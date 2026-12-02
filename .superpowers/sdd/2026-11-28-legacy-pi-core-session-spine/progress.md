@@ -1,4 +1,4 @@
-# SDD ledger — plan: <worktree>/feat-legacy-pi-core-con-4ae7b5c6a61e1514/docs/superpowers/plans/2026-11-28-legacy-pi-core-session-spine.md
+# SDD ledger — plan: docs/superpowers/plans/2026-11-28-legacy-pi-core-session-spine.md
 
 ## Recovery state
 
