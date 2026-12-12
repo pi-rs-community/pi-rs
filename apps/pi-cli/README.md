@@ -1182,12 +1182,27 @@ or escalate `defaultMode`):
 4. Use one dedicated `App ID` per running `pi daemon` instance so Feishu WebSocket delivery does
    not split events across machines.
 
-### Start, pair, reload, and manage approvals
+### Start, service lifecycle, logs, diagnostics, and approvals
 
 ```bash
-# Start the background daemon and inspect active channels
+# Start the background daemon and inspect active channels (delegates to OS service if installed; pass --direct to bypass)
 pi daemon start
 pi daemon status
+
+# Install and manage an Always-On OS user service (launchd on macOS, systemd --user on Linux)
+pi daemon service install
+pi daemon service status
+pi daemon service restart
+pi daemon service start
+pi daemon service uninstall
+
+# Stream redacted, rotation-aware daemon logs (<agent-dir>/daemon/daemon.log, default 100 lines)
+pi daemon logs -n 100
+pi daemon logs -f
+
+# Run non-locking diagnostics (7 offline checks while daemon runs; add --online for Feishu API/WS probe; exit 0/1)
+pi daemon doctor
+pi daemon doctor --online --json
 
 # Issue a 6-digit owner pairing code, then send the code to the bot in a Feishu DM
 pi daemon pair feishu
@@ -1203,6 +1218,40 @@ pi reject <approval-id> [--silent]
 # Cleanly stop the daemon
 pi daemon stop
 ```
+
+- **OS user services (`pi daemon service`):** Installs `~/Library/LaunchAgents/io.pi-rs.daemon[.short-hash].plist`
+  on macOS and `~/.config/systemd/user/pi-daemon[-short-hash].service` on Linux without embedding
+  `channels.json` or shell secrets in the unit manifest (keep credentials inside `0600` `channels.json`).
+  Fatal configuration/storage/path/lock exits record a redacted `<agent-dir>/daemon/service-error.txt`
+  (`0600`) surfaced by `pi daemon service status` and `pi daemon doctor` while preventing service restart
+  spin-loops; on Linux, `service status` and `doctor` also check `loginctl` `Linger` status so user
+  services survive logout.
+- **Diagnostics and logs (`pi daemon doctor` & `pi daemon logs`):** `pi daemon doctor` inspects
+  `permissions` (`0700`/`0600`), `channels_config`, `state_db` (`PRAGMA quick_check`, schema v4,
+  paired owners), `budget`, `models`, `os_service`, and `runtime_process` read-only in `<1s` (working
+  concurrently while the daemon holds `daemon.lock`) and exits `0` when no check fails or `1` when any
+  check fails. Add `--online` to run a live redacted Feishu probe (`tenant_access_token`, `bot/v3/info`,
+  and `/callback/ws/endpoint`). `pi daemon logs [-n <lines>] [-f|--follow]` tracks inode and byte offset
+  so `-f` follows cleanly across `DaemonLogWriter` size rotations (`daemon.log` / `daemon.log.1..3`) and
+  truncations.
+
+### Feishu `/panel` control card & zero-Token slash shortcuts
+
+Verified owners can manage the live daemon directly from any Feishu DM or `@Bot` thread at **0 LLM
+tokens** (working immediately even when models are queued or budget-blocked):
+
+| Shortcut | Purpose |
+| --- | --- |
+| `/panel` / `/status` | Open or refresh the interactive Schema 2.0 control card (mode buttons, model/workspace selectors, quick views) |
+| `/mode [plan\|default\|acceptEdits\|auto\|dontAsk\|bypass]` | Inspect or switch the runtime permission mode |
+| `/model [<provider>/<model_id>]` | Inspect or switch the active thread's model from the offline catalog |
+| `/workspace [<name>\|clear]` | Enter a workspace preset read-only or return to personal `home` |
+| `/budget` | Inspect budget rules, cycle spend, and circuit-breaker status |
+| `/dream [force]` | Trigger a background Dreaming memory consolidation pass |
+| `/approvals` / `/jobs` | List pending tool approvals and scheduled jobs |
+| `/stop` | Interrupt the currently running turn |
+| `/adopt <session_id>` | Adopt an existing local Pi v4 session onto the current thread |
+| `/help` | Show available zero-Token control shortcuts |
 
 ## Development
 

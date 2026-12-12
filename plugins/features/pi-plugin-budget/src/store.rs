@@ -407,6 +407,60 @@ impl SqliteBudgetStore {
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+
+    pub fn open_readonly(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed inspecting budget ledger {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "budget ledger {} must not be a symbolic link",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "budget ledger {} is not a regular file",
+                path.display()
+            ));
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| format!("failed to open budget ledger {}: {err}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(1_000))
+            .map_err(|err| format!("failed to configure SQLite busy_timeout: {err}"))?;
+        let quick_check: String = conn
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .map_err(|err| format!("SQLite quick_check failed on {}: {err}", path.display()))?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "SQLite quick_check failed on {}: {quick_check}",
+                path.display()
+            ));
+        }
+        let has_tables: bool = conn
+            .query_row(
+                "SELECT (
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spend_events')
+                    AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calibrations')
+                );",
+                [],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|err| format!("failed inspecting budget schema in {}: {err}", path.display()))?;
+        if !has_tables {
+            return Err(format!(
+                "budget ledger {} is missing expected tables (`spend_events`, `calibrations`)",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            path,
+            conn: std::sync::Mutex::new(conn),
+        })
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -764,5 +818,27 @@ mod sqlite_tests {
                 .try_fire_alert_latch("global", 1_000, AlertKind::WarnCycle, 4_000, 300.0)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn sqlite_open_readonly_reads_live_wal_and_rejects_missing_or_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-budget.db");
+        assert!(SqliteBudgetStore::open_readonly(&missing).is_err());
+        assert!(!missing.exists(), "open_readonly must not create budget.db");
+
+        let db_path = dir.path().join("budget.db");
+        let live = SqliteBudgetStore::open(&db_path).unwrap();
+        live.record_spend(&sample_event(5_000, "openai", false, 42.5))
+            .unwrap();
+
+        let ro = SqliteBudgetStore::open_readonly(&db_path).unwrap();
+        assert!((ro.sum_spend(None, 0, 10_000).unwrap() - 42.5).abs() < 1e-9);
+        drop(ro);
+        drop(live);
+
+        let corrupt = dir.path().join("corrupt-budget.db");
+        std::fs::write(&corrupt, b"corrupt bytes").unwrap();
+        assert!(SqliteBudgetStore::open_readonly(&corrupt).is_err());
     }
 }

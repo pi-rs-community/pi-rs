@@ -1871,6 +1871,17 @@ async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_li
                 .is_some_and(|s| s.contains("chmod 600")),
             "daemon service status must surface serviceError: {status_json}"
         );
+
+        let doc_fail_out =
+            run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "doctor", "--json"]);
+        assert_eq!(
+            doc_fail_out.status.code(),
+            Some(1),
+            "daemon doctor must exit 1 on Fail checks:\nstdout: {}",
+            String::from_utf8_lossy(&doc_fail_out.stdout)
+        );
+        let doc_fail_str = String::from_utf8_lossy(&doc_fail_out.stdout);
+        assert!(!doc_fail_str.contains(SENTINEL_SECRET));
     }
 
     // 2. Fix `0600` and start with `pi daemon start --direct --json`:
@@ -1913,6 +1924,51 @@ async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_li
         !agent_dir.join("daemon").join("service-error.txt").exists(),
         "healthy startup must clear stale service-error.txt"
     );
+
+    // 3. `pi daemon doctor --json` and `pi daemon logs -n 10` must both work while the daemon
+    //    is actively running and holding `daemon.lock`.
+    let doc_ok_out =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "doctor", "--json"]);
+    assert_eq!(
+        doc_ok_out.status.code(),
+        Some(0),
+        "daemon doctor while running must exit 0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doc_ok_out.stdout),
+        String::from_utf8_lossy(&doc_ok_out.stderr),
+    );
+    let doc_ok_json: Value = serde_json::from_slice(&doc_ok_out.stdout).unwrap();
+    let doc_checks = doc_ok_json["checks"].as_array().unwrap();
+    assert_eq!(doc_checks.len(), 7);
+    assert!(
+        doc_checks
+            .iter()
+            .any(|c| c["id"] == "runtime_process" && c["status"] == "pass"),
+        "expected runtime_process=pass while daemon running: {doc_ok_json}"
+    );
+    assert!(
+        doc_checks
+            .iter()
+            .any(|c| c["id"] == "state_db" && c["status"] == "pass"),
+        "expected state_db=pass while daemon running: {doc_ok_json}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&doc_ok_out.stdout).contains(SENTINEL_SECRET),
+        "doctor JSON must never leak appSecret"
+    );
+
+    let logs_out =
+        run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "logs", "-n", "10"]);
+    assert!(
+        logs_out.status.success(),
+        "daemon logs must exit 0 while daemon running: {}",
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+    let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
+    assert!(
+        logs_stdout.contains("[daemon.lifecycle] daemon engine started"),
+        "pi daemon logs must display live startup line: {logs_stdout}"
+    );
+    assert!(!logs_stdout.contains(SENTINEL_SECRET));
 
     let stop_out = run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "stop"]);
     assert!(stop_out.status.success());

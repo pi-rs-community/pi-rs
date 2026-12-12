@@ -4,11 +4,12 @@ pub mod schema;
 #[cfg(test)]
 mod tests;
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::DaemonError;
 
@@ -21,6 +22,17 @@ pub(crate) use schema::classify_sqlite_error;
 struct DaemonStoreInner {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+}
+
+/// Read-only inspection summary of `<agent_dir>/daemon/state.db` without acquiring `daemon.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonStateDbInspection {
+    pub db_path: PathBuf,
+    pub exists: bool,
+    pub quick_check: String,
+    pub schema_version: i32,
+    pub paired_owners: usize,
+    pub paired_channels: Vec<String>,
 }
 
 /// Thread-safe bundled SQLite WAL state store (`<agent_dir>/daemon/state.db`).
@@ -85,6 +97,134 @@ impl DaemonStore {
                 db_path,
                 conn: Mutex::new(conn),
             }),
+        })
+    }
+
+    /// Inspects `<daemon_dir>/state.db` read-only (`SQLITE_OPEN_READ_ONLY`) without acquiring
+    /// `daemon.lock` or creating/mutating any files on disk.
+    pub fn inspect_readonly(daemon_dir: &Path) -> Result<DaemonStateDbInspection, DaemonError> {
+        let db_path = daemon_dir.join("state.db");
+        match std::fs::symlink_metadata(daemon_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::InsecurePath(format!(
+                        "daemon directory {} must not be a symlink",
+                        daemon_dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(DaemonError::InsecurePath(format!(
+                        "daemon path {} is not a directory",
+                        daemon_dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(DaemonStateDbInspection {
+                    db_path,
+                    exists: false,
+                    quick_check: String::new(),
+                    schema_version: 0,
+                    paired_owners: 0,
+                    paired_channels: Vec::new(),
+                });
+            }
+            Err(err) => return Err(DaemonError::Io(err)),
+        }
+
+        match std::fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::InsecurePath(format!(
+                        "daemon state file {} must not be a symlink",
+                        db_path.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(DaemonError::FatalStorage(format!(
+                        "daemon state path {} is not a regular file",
+                        db_path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(DaemonStateDbInspection {
+                    db_path,
+                    exists: false,
+                    quick_check: String::new(),
+                    schema_version: 0,
+                    paired_owners: 0,
+                    paired_channels: Vec::new(),
+                });
+            }
+            Err(err) => return Err(DaemonError::Io(err)),
+        }
+
+        for suffix in ["-wal", "-shm"] {
+            let companion = companion_path(&db_path, suffix);
+            match std::fs::symlink_metadata(&companion) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(DaemonError::InsecurePath(format!(
+                            "daemon state file {} must not be a symlink",
+                            companion.display()
+                        )));
+                    }
+                    if !meta.is_file() {
+                        return Err(DaemonError::FatalStorage(format!(
+                            "daemon state path {} is not a regular file",
+                            companion.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(DaemonError::Io(err)),
+            }
+        }
+
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(classify_sqlite_error)?;
+        conn.busy_timeout(Duration::from_millis(1_000))
+            .map_err(classify_sqlite_error)?;
+
+        let quick_check: String = conn
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .map_err(classify_sqlite_error)?;
+        let schema_version: i32 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(classify_sqlite_error)?;
+
+        let has_pairings_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owner_pairings');",
+                [],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(classify_sqlite_error)?;
+
+        let mut paired_channels = Vec::new();
+        if has_pairings_table {
+            let mut stmt = conn
+                .prepare("SELECT channel_id FROM owner_pairings ORDER BY channel_id ASC;")
+                .map_err(classify_sqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(classify_sqlite_error)?;
+            for row in rows {
+                paired_channels.push(row.map_err(classify_sqlite_error)?);
+            }
+        }
+
+        Ok(DaemonStateDbInspection {
+            db_path,
+            exists: true,
+            quick_check,
+            schema_version,
+            paired_owners: paired_channels.len(),
+            paired_channels,
         })
     }
 

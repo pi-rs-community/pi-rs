@@ -640,3 +640,65 @@ fn private_dir_rejects_trailing_slash_symlinks_parent_traversal_and_containment_
         Err(DaemonError::InsecurePath(_))
     ));
 }
+
+#[test]
+fn inspect_readonly_works_alongside_live_daemon_lock_and_rejects_corruption_or_symlinks() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let missing_dir = sandbox.path().join("missing-agent").join("daemon");
+    let missing_report =
+        DaemonStore::inspect_readonly(&missing_dir).expect("missing state.db must not fail");
+    assert!(!missing_report.exists);
+    assert!(
+        !missing_dir.exists(),
+        "inspect_readonly must not create dirs"
+    );
+
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("live-agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open live store");
+    let pairing = crate::PairingService::new(store.clone());
+    pairing
+        .bind_owner(
+            "feishu",
+            "ou_owner_1",
+            &pi_plugin::channel::ThreadKey::new("feishu", "oc_chat_1"),
+            true,
+            1_000,
+        )
+        .expect("bind owner while live lock held");
+
+    // Must succeed without touching `daemon.lock` even while `dir` & `store` are alive.
+    let live_report =
+        DaemonStore::inspect_readonly(dir.path()).expect("inspect_readonly while daemon running");
+    assert!(live_report.exists);
+    assert!(live_report.quick_check.eq_ignore_ascii_case("ok"));
+    assert_eq!(live_report.schema_version, SCHEMA_VERSION);
+    assert_eq!(live_report.paired_owners, 1);
+    assert_eq!(live_report.paired_channels, vec!["feishu".to_owned()]);
+    drop(store);
+    drop(dir);
+
+    // Corrupt state.db -> FatalStorage error.
+    let corrupt_dir = sandbox.path().join("corrupt-agent").join("daemon");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("state.db"), b"not a sqlite file").unwrap();
+    let corrupt_err =
+        DaemonStore::inspect_readonly(&corrupt_dir).expect_err("corrupt db must fail");
+    assert!(
+        corrupt_err.is_fatal_storage(),
+        "expected FatalStorage, got {corrupt_err:?}"
+    );
+
+    // Symlink state.db -> InsecurePath error.
+    #[cfg(unix)]
+    {
+        let sym_dir = sandbox.path().join("symlink-agent").join("daemon");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(corrupt_dir.join("state.db"), sym_dir.join("state.db")).unwrap();
+        let sym_err =
+            DaemonStore::inspect_readonly(&sym_dir).expect_err("symlink state.db must fail");
+        assert!(
+            matches!(sym_err, DaemonError::InsecurePath(_)),
+            "expected InsecurePath, got {sym_err:?}"
+        );
+    }
+}
