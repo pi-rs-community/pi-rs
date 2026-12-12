@@ -362,6 +362,13 @@ fn clamp_u64_to_i64(value: u64) -> i64 {
 }
 
 #[cfg(feature = "sqlite")]
+fn sqlite_companion_path(db_path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+#[cfg(feature = "sqlite")]
 impl SqliteBudgetStore {
     pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         let path = path.into();
@@ -423,6 +430,32 @@ impl SqliteBudgetStore {
                 "budget ledger {} is not a regular file",
                 path.display()
             ));
+        }
+        for suffix in ["-wal", "-shm"] {
+            let companion = sqlite_companion_path(&path, suffix);
+            match std::fs::symlink_metadata(&companion) {
+                Ok(companion_meta) => {
+                    if companion_meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "budget ledger {} must not be a symbolic link",
+                            companion.display()
+                        ));
+                    }
+                    if !companion_meta.is_file() {
+                        return Err(format!(
+                            "budget ledger {} is not a regular file",
+                            companion.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed inspecting budget ledger {}: {err}",
+                        companion.display()
+                    ));
+                }
+            }
         }
         let conn = rusqlite::Connection::open_with_flags(
             &path,
@@ -840,5 +873,50 @@ mod sqlite_tests {
         let corrupt = dir.path().join("corrupt-budget.db");
         std::fs::write(&corrupt, b"corrupt bytes").unwrap();
         assert!(SqliteBudgetStore::open_readonly(&corrupt).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_open_readonly_rejects_symlink_and_non_regular_wal_and_shm_companions() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("budget.db");
+        {
+            let store = SqliteBudgetStore::open(&db_path).unwrap();
+            store
+                .record_spend(&sample_event(1_000, "openai", false, 3.0))
+                .unwrap();
+        }
+        let decoy = dir.path().join("decoy");
+        std::fs::write(&decoy, b"decoy").unwrap();
+
+        let wal_path = sqlite_companion_path(&db_path, "-wal");
+        let shm_path = sqlite_companion_path(&db_path, "-shm");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+
+        symlink(&decoy, &wal_path).unwrap();
+        let wal_err = SqliteBudgetStore::open_readonly(&db_path)
+            .err()
+            .expect("symlinked -wal companion must be rejected");
+        assert!(wal_err.contains("symbolic link"), "unexpected: {wal_err}");
+        std::fs::remove_file(&wal_path).unwrap();
+
+        symlink(&decoy, &shm_path).unwrap();
+        let shm_err = SqliteBudgetStore::open_readonly(&db_path)
+            .err()
+            .expect("symlinked -shm companion must be rejected");
+        assert!(shm_err.contains("symbolic link"), "unexpected: {shm_err}");
+        std::fs::remove_file(&shm_path).unwrap();
+
+        std::fs::create_dir(&wal_path).unwrap();
+        let dir_err = SqliteBudgetStore::open_readonly(&db_path)
+            .err()
+            .expect("directory -wal companion must be rejected");
+        assert!(
+            dir_err.contains("not a regular file"),
+            "unexpected: {dir_err}"
+        );
     }
 }

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,8 @@ pub struct DaemonSessionRunner {
     permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
     configured_permission_mode: std::sync::RwLock<OwnerPermissionMode>,
     runtime_override_mode: std::sync::RwLock<Option<OwnerPermissionMode>>,
+    permission_config_reload_epoch: Arc<AtomicU64>,
+    last_observed_reload_epoch: AtomicU64,
     log_sink: Option<Arc<dyn ChannelLogSink>>,
     dreaming_config: Arc<std::sync::RwLock<DreamingConfig>>,
     dreaming_scheduler: DreamingScheduler,
@@ -154,6 +156,7 @@ pub struct DaemonSessionRunner {
     base_allowlisted_build_commands: Vec<String>,
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
     cache: Mutex<HashMap<ThreadKey, CachedDaemonSession>>,
+    thread_turn_gates: Mutex<HashMap<ThreadKey, Arc<tokio::sync::Mutex<()>>>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
     adopted_locators: Mutex<HashMap<ThreadKey, PathBuf>>,
     pending_model_overrides: Mutex<HashMap<ThreadKey, (String, String)>>,
@@ -286,6 +289,8 @@ impl DaemonSessionRunner {
             permission_config: initial_permission_config,
             configured_permission_mode: std::sync::RwLock::new(initial_permission_mode),
             runtime_override_mode: std::sync::RwLock::new(None),
+            permission_config_reload_epoch: Arc::new(AtomicU64::new(0)),
+            last_observed_reload_epoch: AtomicU64::new(0),
             log_sink: None,
             dreaming_config,
             dreaming_scheduler,
@@ -295,6 +300,7 @@ impl DaemonSessionRunner {
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
             cache: Mutex::new(HashMap::new()),
+            thread_turn_gates: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
             adopted_locators: Mutex::new(HashMap::new()),
             pending_model_overrides: Mutex::new(HashMap::new()),
@@ -383,6 +389,14 @@ impl DaemonSessionRunner {
         self
     }
 
+    pub fn with_permission_config_reload_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        let current = epoch.load(Ordering::Acquire);
+        self.last_observed_reload_epoch
+            .store(current, Ordering::Release);
+        self.permission_config_reload_epoch = epoch;
+        self
+    }
+
     pub fn with_log_sink(mut self, sink: Arc<dyn ChannelLogSink>) -> Self {
         self.log_sink = Some(sink);
         self
@@ -414,32 +428,33 @@ impl DaemonSessionRunner {
 
     pub async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
         self.dreaming_scheduler.reset_scan_throttle();
-        let prev_override = self
+        let mut override_guard = self
             .runtime_override_mode
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let baseline = *self
-            .configured_permission_mode
-            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_configured = {
-            let mut perm_cfg = self
-                .permission_config
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if prev_override.is_some_and(|overridden| perm_cfg.mode == overridden) {
-                perm_cfg.mode = baseline;
-                None
-            } else {
-                Some(perm_cfg.mode)
-            }
-        };
-        if let Some(fresh_mode) = next_configured {
+        *override_guard = None;
+
+        let current_epoch = self.permission_config_reload_epoch.load(Ordering::Acquire);
+        let observed_epoch = self
+            .last_observed_reload_epoch
+            .swap(current_epoch, Ordering::AcqRel);
+
+        let mut perm_cfg = self
+            .permission_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if observed_epoch != current_epoch {
+            let fresh_mode = perm_cfg.mode;
             *self
                 .configured_permission_mode
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_mode;
+        } else {
+            let baseline = *self
+                .configured_permission_mode
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            perm_cfg.mode = baseline;
         }
         Ok(Vec::new())
     }
@@ -1164,6 +1179,29 @@ impl DaemonSessionRunner {
             entry.last_target = target;
             entry.last_active_at = Instant::now();
         }
+    }
+
+    pub(super) fn thread_turn_gate(&self, thread: &ThreadKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .thread_turn_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gates.len() > 256 {
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        Arc::clone(
+            gates
+                .entry(thread.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    #[doc(hidden)]
+    pub async fn lock_thread_turn_gate(
+        &self,
+        thread: &ThreadKey,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.thread_turn_gate(thread).lock_owned().await
     }
 
     fn touch_cached_session(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
