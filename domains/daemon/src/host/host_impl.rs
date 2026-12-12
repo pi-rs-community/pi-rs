@@ -504,6 +504,7 @@ impl DaemonSessionRunner {
         let mut target_access_profile = claim.access_profile.clone();
         let mut active_signal_policy = claim.signal_policy.clone();
         let mut has_approval_decision = false;
+        let mut approval_session_id: Option<String> = None;
         let claim_reply_to_message_id = claim.envelopes.iter().rev().find_map(|env| {
             env.external_message_id
                 .as_deref()
@@ -548,6 +549,7 @@ impl DaemonSessionRunner {
                     claim.recovered_from_crash,
                     now_ms,
                 )?;
+                approval_session_id = Some(resolution.approval.session_id.clone());
                 if let Some(bound_thread) = self
                     .lookup_thread_for_session_id(&resolution.approval.session_id)
                     .or_else(|| resolution.approval.thread.clone())
@@ -607,7 +609,38 @@ impl DaemonSessionRunner {
         // Hold the per-thread turn gate from before `render_inbound_envelope` and
         // `acquire_session_for_thread` through completion so `/panel` model/workspace switches
         // cannot race with cold-boot, pending overrides, or `reload()`.
-        let _thread_turn_guard = self.thread_turn_gate(&target_thread).lock_owned().await;
+        //
+        // For `ApprovalDecision` resumes, lock-then-recheck `lookup_thread_for_session_id`
+        // (holding at most one `thread_turn_gate` lock at any instant) in case a concurrent DM
+        // quote-reply Transfer & Detach moved the target session from `signal:*` to `dm_thread`
+        // between resolution lookup and gate acquisition.
+        const MAX_THREAD_MOVE_RETRIES: usize = 4;
+        let mut _thread_turn_guard = self.thread_turn_gate(&target_thread).lock_owned().await;
+        if let Some(ref sid) = approval_session_id {
+            let mut converged = false;
+            for _ in 0..MAX_THREAD_MOVE_RETRIES {
+                match self.lookup_thread_for_session_id(sid) {
+                    Some(moved_thread) if moved_thread != target_thread => {
+                        drop(_thread_turn_guard);
+                        target_thread = moved_thread;
+                        if target_thread.channel_id != TIMER_CHANNEL_ID {
+                            run_ctx = run_ctx.with_source_thread(target_thread.clone());
+                        }
+                        _thread_turn_guard =
+                            self.thread_turn_gate(&target_thread).lock_owned().await;
+                    }
+                    _ => {
+                        converged = true;
+                        break;
+                    }
+                }
+            }
+            if !converged {
+                return Err(DaemonError::TransientStorage(format!(
+                    "session `{sid}` moved threads repeatedly while acquiring turn gate"
+                )));
+            }
+        }
 
         let is_pure_signal_batch = !claim.envelopes.is_empty()
             && claim
@@ -690,6 +723,7 @@ impl DaemonSessionRunner {
             .with_agent_dir(self.base_config.agent_dir.clone());
         if let Some(ref sig_policy) = active_signal_policy
             && sig_policy.output_target == SignalOutputTarget::OwnerDm
+            && target_thread.channel_id == "signal"
         {
             run_ctx = run_ctx
                 .with_source_session_id(session_id.clone())
