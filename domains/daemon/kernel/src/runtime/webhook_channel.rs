@@ -10,8 +10,8 @@ use axum::{Json, Router};
 use pi_plugin::channel::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelPrincipal,
     ChannelRuntimeContext, InboundAttachment, InboundEnvelope, InboundKind, InboxAdmitError,
-    LiveProgressTarget, OutboundDelivery, OutboundReceipt, ReplyPolicy, RunProgressView,
-    ThreadContextMessage, ThreadKey,
+    InboxReceipt, LiveProgressTarget, OutboundDelivery, OutboundReceipt, ReplyPolicy,
+    RunProgressView, ThreadContextMessage, ThreadKey,
 };
 use pi_plugin::{AbortSignal, PluginError, PrepareContext, PrepareError, PrepareResult};
 use serde::{Deserialize, Serialize};
@@ -147,8 +147,39 @@ pub struct WebhookInboundRequest {
     pub received_at_ms: Option<i64>,
 }
 
-/// Built-in loopback reference [`ChannelPlugin`] serving `POST /v1/inbox/{source}` with
-/// Bearer authentication and capturing outbound deliveries in memory and optional callbacks.
+/// JSON request payload accepted by `POST /v1/signals/{source}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookSignalRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    #[serde(default)]
+    pub sender_is_bot: bool,
+    #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub external_message_id: Option<String>,
+    #[serde(default)]
+    pub received_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebhookSignalResponse {
+    status: &'static str,
+    #[serde(flatten)]
+    receipt: InboxReceipt,
+}
+
+/// Built-in loopback reference [`ChannelPlugin`] serving `POST /v1/inbox/{source}` and
+/// `POST /v1/signals/{source}` with Bearer authentication and capturing outbound deliveries in
+/// memory and optional callbacks.
 #[derive(Clone)]
 pub struct LocalWebhookChannelPlugin {
     options: LocalWebhookOptions,
@@ -328,6 +359,7 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
 
         let router = Router::new()
             .route("/v1/inbox/{source}", post(handle_inbox_post))
+            .route("/v1/signals/{source}", post(handle_signals_post))
             .with_state(state);
 
         axum::serve(listener, router)
@@ -433,45 +465,110 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
     }
 }
 
+fn normalize_optional_trimmed(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+enum WebhookReject {
+    MissingBearer,
+    InvalidBearer,
+    EmptySource(&'static str),
+}
+
+impl IntoResponse for WebhookReject {
+    fn into_response(self) -> Response {
+        match self {
+            Self::MissingBearer => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or malformed Authorization Bearer header" })),
+            )
+                .into_response(),
+            Self::InvalidBearer => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid bearer secret" })),
+            )
+                .into_response(),
+            Self::EmptySource(route_label) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("{route_label} source path segment must not be empty")
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn authorize_bearer_and_source(
+    state: &WebhookServerState,
+    headers: &HeaderMap,
+    source: &str,
+    route_label: &'static str,
+) -> Result<String, WebhookReject> {
+    let Some(token) = extract_bearer_token(headers) else {
+        return Err(WebhookReject::MissingBearer);
+    };
+    if !constant_time_eq(token.as_bytes(), state.bearer_secret.as_bytes()) {
+        return Err(WebhookReject::InvalidBearer);
+    }
+
+    let source_trimmed = source.trim();
+    if source_trimmed.is_empty() {
+        return Err(WebhookReject::EmptySource(route_label));
+    }
+
+    Ok(source_trimmed.to_owned())
+}
+
+fn apply_envelope_metadata(
+    mut envelope: InboundEnvelope,
+    dedupe_key: Option<String>,
+    debounce_ms: Option<u64>,
+    external_message_id: Option<String>,
+    received_at_ms: Option<i64>,
+) -> InboundEnvelope {
+    if let Some(dedupe_key) = dedupe_key {
+        envelope = envelope.with_dedupe_key(dedupe_key);
+    }
+    if let Some(debounce_ms) = debounce_ms {
+        envelope = envelope.with_debounce_ms(debounce_ms);
+    }
+    if let Some(external_message_id) = external_message_id {
+        envelope = envelope.with_external_message_id(external_message_id);
+    }
+    if let Some(received_at_ms) = received_at_ms {
+        envelope = envelope.with_received_at_ms(received_at_ms);
+    }
+    envelope
+}
+
+fn inbox_admit_error_response(error: InboxAdmitError) -> Response {
+    match error {
+        InboxAdmitError::Rejected(message) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+        }
+        InboxAdmitError::Storage(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_inbox_post(
     State(state): State<WebhookServerState>,
     Path(source): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<WebhookInboundRequest>,
 ) -> Response {
-    let Some(token) = extract_bearer_token(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or malformed Authorization Bearer header" })),
-        )
-            .into_response();
+    let source_trimmed = match authorize_bearer_and_source(&state, &headers, &source, "inbox") {
+        Ok(source) => source,
+        Err(reject) => return reject.into_response(),
     };
-    if !constant_time_eq(token.as_bytes(), state.bearer_secret.as_bytes()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid bearer secret" })),
-        )
-            .into_response();
-    }
 
-    let source_trimmed = source.trim();
-    if source_trimmed.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "inbox source path segment must not be empty" })),
-        )
-            .into_response();
-    }
-
-    let conversation_id = payload
-        .conversation_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| source_trimmed.to_owned());
-    let thread_id = payload
-        .thread_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let conversation_id =
+        normalize_optional_trimmed(payload.conversation_id).unwrap_or(source_trimmed);
+    let thread_id = normalize_optional_trimmed(payload.thread_id);
     let thread = ThreadKey {
         channel_id: state.channel_id.clone(),
         conversation_id,
@@ -481,10 +578,7 @@ async fn handle_inbox_post(
     let sender = match payload.sender {
         Some(principal) => principal,
         None => {
-            let sender_id = payload
-                .sender_id
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            let sender_id = normalize_optional_trimmed(payload.sender_id)
                 .unwrap_or_else(|| state.owner_principal_id.clone());
             ChannelPrincipal::new(sender_id).with_verified_owner(true)
         }
@@ -516,19 +610,13 @@ async fn handle_inbox_post(
             .into_response();
     };
 
-    let mut envelope = InboundEnvelope::new(thread.clone(), sender.clone(), kind);
-    if let Some(dedupe_key) = payload.dedupe_key {
-        envelope = envelope.with_dedupe_key(dedupe_key);
-    }
-    if let Some(debounce_ms) = payload.debounce_ms {
-        envelope = envelope.with_debounce_ms(debounce_ms);
-    }
-    if let Some(external_message_id) = payload.external_message_id {
-        envelope = envelope.with_external_message_id(external_message_id);
-    }
-    if let Some(received_at_ms) = payload.received_at_ms {
-        envelope = envelope.with_received_at_ms(received_at_ms);
-    }
+    let envelope = apply_envelope_metadata(
+        InboundEnvelope::new(thread.clone(), sender.clone(), kind),
+        payload.dedupe_key,
+        payload.debounce_ms,
+        payload.external_message_id,
+        payload.received_at_ms,
+    );
 
     let pending_prompt_record = match envelope.kind {
         InboundKind::Prompt { ref text, .. } => {
@@ -566,14 +654,70 @@ async fn handle_inbox_post(
             }
             (StatusCode::ACCEPTED, Json(receipt)).into_response()
         }
-        Err(InboxAdmitError::Rejected(message)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
-        }
-        Err(InboxAdmitError::Storage(message)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": message })),
+        Err(error) => inbox_admit_error_response(error),
+    }
+}
+
+async fn handle_signals_post(
+    State(state): State<WebhookServerState>,
+    Path(source): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<WebhookSignalRequest>,
+) -> Response {
+    let source_trimmed = match authorize_bearer_and_source(&state, &headers, &source, "signal") {
+        Ok(source) => source,
+        Err(reject) => return reject.into_response(),
+    };
+
+    if payload.body.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "signal body must not be empty" })),
         )
-            .into_response(),
+            .into_response();
+    }
+
+    let thread = ThreadKey::new(state.channel_id.clone(), source_trimmed.clone());
+    let explicit_sender_id = normalize_optional_trimmed(payload.sender_id);
+    let sender_ids: Vec<String> = explicit_sender_id.iter().cloned().collect();
+    let sender_id = explicit_sender_id.unwrap_or_else(|| format!("webhook:{source_trimmed}"));
+    let sender = ChannelPrincipal::new(sender_id).with_verified_owner(false);
+
+    let kind = InboundKind::ObservedSignal {
+        title: normalize_optional_trimmed(payload.title),
+        body: payload.body,
+        sender_is_bot: payload.sender_is_bot,
+        sender_ids,
+        message_type: Some("webhook".to_owned()),
+        source_label: normalize_optional_trimmed(payload.source_label),
+    };
+
+    let envelope = apply_envelope_metadata(
+        InboundEnvelope::new(thread, sender, kind),
+        normalize_optional_trimmed(payload.dedupe_key),
+        None,
+        normalize_optional_trimmed(payload.external_message_id),
+        payload.received_at_ms,
+    );
+
+    match state.runtime.admit(envelope).await {
+        Ok(receipt) => {
+            let status = if receipt.ignored {
+                "dropped"
+            } else if receipt.deduplicated {
+                "deduplicated"
+            } else if receipt.coalesced {
+                "coalesced"
+            } else {
+                "queued"
+            };
+            (
+                StatusCode::ACCEPTED,
+                Json(WebhookSignalResponse { status, receipt }),
+            )
+                .into_response()
+        }
+        Err(error) => inbox_admit_error_response(error),
     }
 }
 

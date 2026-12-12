@@ -164,6 +164,12 @@ impl DurableInbox {
         envelope.sender.external_user_id = sender_id.clone();
         envelope.received_at_ms.get_or_insert(now_ms);
 
+        if matches!(envelope.kind, InboundKind::ObservedSignal { .. }) {
+            return Ok(AdmitOutcome::Dropped {
+                reason: "unrouted observed signal".to_owned(),
+            });
+        }
+
         let dedupe_key = envelope
             .dedupe_key
             .as_deref()

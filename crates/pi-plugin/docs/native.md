@@ -395,15 +395,16 @@ impl ChannelPlugin for MyChannel {
 
 - **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
   `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`45`), `kind = NativePluginKind::Channel as u32` (`3`),
-  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`4`), alongside `pi_channel_plugin_create_v45`
-  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `4` adds the
-  channel-neutral `ControlPanel` declarative interactive panel IR (`ControlPanel`,
-  `ControlPanelRow`, `ControlPanelButton`, `ControlSelectOption`, `ControlToast`,
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`5`), alongside `pi_channel_plugin_create_v45`
+  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `5` adds
+  `InboundKind::ObservedSignal` for passive channel-observed signals routed through the host's signal
+  rules (building on Channel ABI `4`'s channel-neutral `ControlPanel` declarative interactive panel IR
+  (`ControlPanel`, `ControlPanelRow`, `ControlPanelButton`, `ControlSelectOption`, `ControlToast`,
   `ControlToastLevel`, `ControlReply`), `ControlAction::{Command, PanelAction}`,
   `ChannelCapabilities::control_panel`, `InboxReceipt::sync_reply`,
   `OutboundDelivery::control_panel`, and the domain-neutral `ChannelLogLevel` / `ChannelLogSink` /
-  `ChannelRuntimeContext::{log, log_sink}` touchpoint log sink (building on Channel ABI `3`'s
-  `ApprovalAction::ApproveForSession` and Channel ABI `2`'s `OutboundAttachment` /
+  `ChannelRuntimeContext::{log, log_sink}` touchpoint log sink; Channel ABI `3`'s
+  `ApprovalAction::ApproveForSession`; and Channel ABI `2`'s `OutboundAttachment` /
   `OutboundAttachmentKind` and `OutboundDelivery::attachments`, leaving
   `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins). `NativePluginLoader`
   verifies both the exact-build `build_fingerprint` and
@@ -436,12 +437,13 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 4**).
-Channel ABI 4 adds the channel-neutral `ControlPanel` declarative interactive panel IR,
+The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
+Channel ABI 5 adds `InboundKind::ObservedSignal` for passive channel-observed signals while keeping
+`NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins. Channel ABI 4 added the
+channel-neutral `ControlPanel` declarative interactive panel IR,
 `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`,
 `OutboundDelivery::control_panel`, `ChannelCapabilities::control_panel`, and
-`ChannelLogSink` / `ChannelRuntimeContext::{log, log_sink}` while keeping
-`NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins. Channel ABI 3 added
+`ChannelLogSink` / `ChannelRuntimeContext::{log, log_sink}`. Channel ABI 3 added
 `ApprovalAction::ApproveForSession` for session-scoped tool approvals, extending Channel ABI 2's
 channel-neutral `OutboundDelivery::attachments` (`OutboundAttachmentKind::{Image, File}`). ABI 45 introduced daemon-level `ChannelPlugin` support
 (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION`, layout-invariant
