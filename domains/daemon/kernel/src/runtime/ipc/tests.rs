@@ -549,9 +549,10 @@ async fn daemon_engine_settles_failed_and_panicking_claims_without_deadlocking_t
     let sandbox = tempfile::tempdir().expect("tempdir");
     let agent_dir = sandbox.path().join("agent");
 
-    // Pre-seed 5 prompts (>= max_concurrent_runs = 4), including 3 consecutive failures on
-    // `same_thread` (TransientStorage, InvalidInput, and a task panic!) plus 2 failures on
-    // distinct threads, and a due one-shot timer lease so timer settlement on error is also verified.
+    // Pre-seed 3 distinct-thread prompts + 1 due timer (4 concurrent failing claims) and then
+    // enqueue 2 more consecutive failures on `same_thread` (`InvalidInput` and a task panic!)
+    // once the prior run settles (since pre-seeded contiguous same-thread prompts now coalesce
+    // into a single batch).
     let same_thread = ThreadKey::new("feishu", "dm-same-thread");
     let inbox_handle = {
         let dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
@@ -560,8 +561,6 @@ async fn daemon_engine_settles_failed_and_panicking_claims_without_deadlocking_t
         let inbox = DurableInbox::new(store, pairing);
 
         for (idx, thread) in [
-            same_thread.clone(),
-            same_thread.clone(),
             same_thread.clone(),
             ThreadKey::new("feishu", "dm-other-1"),
             ThreadKey::new("feishu", "dm-other-2"),
@@ -602,11 +601,11 @@ async fn daemon_engine_settles_failed_and_panicking_claims_without_deadlocking_t
         behaviors: Mutex::new(
             vec![
                 ScriptedClaimBehavior::TransientErr("simulated transient LLM failure 1"),
+                ScriptedClaimBehavior::TransientErr("simulated aborted run 2"),
+                ScriptedClaimBehavior::TransientErr("simulated transient failure 3"),
+                ScriptedClaimBehavior::TransientErr("simulated timer run failure 4"),
                 ScriptedClaimBehavior::InvalidInputErr("simulated stale approval decision"),
                 ScriptedClaimBehavior::Panic("simulated host task panic"),
-                ScriptedClaimBehavior::TransientErr("simulated aborted run 4"),
-                ScriptedClaimBehavior::TransientErr("simulated transient failure 5"),
-                ScriptedClaimBehavior::TransientErr("simulated timer run failure 6"),
             ]
             .into(),
         ),
@@ -633,18 +632,53 @@ async fn daemon_engine_settles_failed_and_panicking_claims_without_deadlocking_t
     let running = bound.spawn();
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
 
-    // Wait for all 6 failing claims (5 prompts + 1 timer) to run and settle cleanly.
+    // Wait for the initial 4 failing claims (3 prompts + 1 timer) to run and settle cleanly.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let status = client.status().await.expect("status");
-        if status.inbox.pending == 0 && status.inbox.claimed == 0 && status.inbox.completed == 6 {
+        if status.inbox.pending == 0 && status.inbox.claimed == 0 && status.inbox.completed == 4 {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for failed claims to settle; status={status:?}"
+            "timed out waiting for initial failed claims to settle; status={status:?}"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Sequentially trigger InvalidInputErr and Panic on `same_thread` (bringing total settled
+    // failures to 6 across 3 consecutive failures on `same_thread` + 2 other threads + 1 timer).
+    for (idx, expected_completed) in [(3_usize, 5_usize), (4_usize, 6_usize)] {
+        let env = InboundEnvelope::new(
+            same_thread.clone(),
+            ChannelPrincipal::new("owner-1").with_verified_owner(true),
+            InboundKind::Prompt {
+                text: format!("failing prompt {idx}"),
+                attachments: Vec::new(),
+                workspace_hint: None,
+                reply_policy: ReplyPolicy::Conversational,
+            },
+        )
+        .with_dedupe_key(format!("dedupe-fail-{idx}"));
+        inbox_handle
+            .admit_trusted(env, 1_000 + idx as i64)
+            .expect("admit sequential same_thread failing prompt");
+
+        let step_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = client.status().await.expect("status");
+            if status.inbox.pending == 0
+                && status.inbox.claimed == 0
+                && status.inbox.completed == expected_completed
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < step_deadline,
+                "timed out waiting for sequential failure {idx}; status={status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
 
     // Verify the failed timer's lease was also settled by `DaemonEngine` (no leaked timer lease).

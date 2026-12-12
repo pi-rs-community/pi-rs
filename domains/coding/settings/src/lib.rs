@@ -21,14 +21,14 @@ pub use compaction::{CompactionSettingError, CompactionTokenSettings};
 pub use error::{SettingsDiagnostic, SettingsDiagnosticKind, SettingsError};
 pub use manager::SettingsManager;
 pub use model::{
-    BranchSummarySettings, CodemodeModeSetting, CodemodeSettings, CompactionSettings,
-    DefaultProjectTrust, DoubleEscapeActionSetting, FeatureSettings, FeatureSettingsPatch,
-    FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings, MarkdownSettings,
-    MermaidModeSetting, PackageFilter, PackageSource, PermissionsSettings,
-    PresentationDensitySetting, PresentationIconSetSetting, ProviderRetrySettings,
-    QueueModeSetting, QuietStartupSetting, RetrySettings, SessionPreference, SettingsContext,
-    SettingsScope, SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting,
-    TransportSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
+    AutoClassifierSettings, BranchSummarySettings, CodemodeModeSetting, CodemodeSettings,
+    CompactionSettings, DaemonInteractionSettings, DefaultProjectTrust, DoubleEscapeActionSetting,
+    FeatureSettings, FeatureSettingsPatch, FullscreenExitOutputSetting, FullscreenScrollbarSetting,
+    ImageSettings, MarkdownSettings, MermaidModeSetting, PackageFilter, PackageSource,
+    PermissionsSettings, PresentationDensitySetting, PresentationIconSetSetting,
+    ProviderRetrySettings, QueueModeSetting, QuietStartupSetting, RetrySettings, SessionPreference,
+    SettingsContext, SettingsScope, SettingsValues, TerminalSettings, ThinkingBudgetsSettings,
+    ThinkingLevelSetting, TransportSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
     WorkspaceSettingsOverlay,
 };
 pub use schema::{SETTINGS_SCHEMA_FILE_NAME, settings_json_schema};

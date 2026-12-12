@@ -174,6 +174,29 @@ pub(super) fn match_restrict_rules<'a>(
     })
 }
 
+/// Default per-call timeout for the optional `Auto` mode LLM safety classifier (6 seconds).
+pub const DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS: u64 = 6_000;
+
+/// Live configuration for the optional async `Auto` mode safety classifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutoClassifierConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for AutoClassifierConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: None,
+            timeout_ms: DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS,
+        }
+    }
+}
+
 /// Complete live permission configuration shared between host reload, `ApprovalService` rule
 /// persistence, and [`crate::ApprovalGatePlugin`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,11 +205,22 @@ pub struct PermissionConfig {
     pub mode: OwnerPermissionMode,
     #[serde(flatten)]
     pub rules: PermissionRuleSet,
+    #[serde(default)]
+    pub auto_classifier: AutoClassifierConfig,
 }
 
 impl PermissionConfig {
     pub fn new(mode: OwnerPermissionMode, rules: PermissionRuleSet) -> Self {
-        Self { mode, rules }
+        Self {
+            mode,
+            rules,
+            auto_classifier: AutoClassifierConfig::default(),
+        }
+    }
+
+    pub fn with_auto_classifier(mut self, auto_classifier: AutoClassifierConfig) -> Self {
+        self.auto_classifier = auto_classifier;
+        self
     }
 }
 

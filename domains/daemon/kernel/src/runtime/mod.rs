@@ -19,7 +19,7 @@ use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPluginFactory,
     ChannelRuntimeContext, ControlAction, ControlReply, ControlToast, ControlToastLevel,
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundLevel,
-    ThreadKey,
+    ReplyPolicy, ThreadKey,
 };
 use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use serde::{Deserialize, Serialize};
@@ -39,9 +39,9 @@ use crate::inbox::pairing::require_non_empty;
 use crate::storage::DaemonLogWriter;
 use crate::{
     AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DreamOutcomeStatus, DreamingState,
-    DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim, OutboxDispatcher,
-    OutboxEnqueueRequest, OutboxTarget, PairingService, PrivateDaemonDir, SignalDispatch,
-    SignalExecutionPolicy, SignalOutputTarget, SignalRouter, TimerRunOutcome,
+    DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim, MidRunPromptMode, OutboxDispatcher,
+    OutboxEnqueueRequest, OutboxTarget, OwnerPrecheckOutcome, PairingService, PrivateDaemonDir,
+    SignalDispatch, SignalExecutionPolicy, SignalOutputTarget, SignalRouter, TimerRunOutcome,
 };
 
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(2_500);
@@ -125,6 +125,27 @@ pub trait DaemonSessionHost: Send + Sync {
         target: &str,
         text: &str,
     ) -> Result<(String, ThreadKey, bool), DaemonError>;
+
+    /// Effective policy controlling how Owner prompts arriving while a thread is busy are handled.
+    fn mid_run_prompt_mode(&self) -> MidRunPromptMode {
+        MidRunPromptMode::Batch
+    }
+
+    /// Optional idle-thread prompt coalescing debounce window in milliseconds (`0` disables wait).
+    fn prompt_debounce_ms(&self) -> u64 {
+        0
+    }
+
+    /// Attempts to inject an authorized Owner prompt or `/steer` directly into an active in-flight
+    /// run on `thread`. Returns `Ok(true)` only when delivered into a live non-idle session;
+    /// `Ok(false)` instructs [`NotifyingInboxSink`] to enqueue into [`DurableInbox`] normally.
+    async fn try_steer_active_thread(
+        &self,
+        _thread: &ThreadKey,
+        _envelope: &InboundEnvelope,
+    ) -> Result<bool, DaemonError> {
+        Ok(false)
+    }
 
     async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError>;
 
@@ -316,6 +337,10 @@ impl ControlDedupeCache {
     }
 }
 
+fn is_six_digit_digits(raw: &str) -> bool {
+    raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(super) fn log_daemon_event(
     log_writer: &Option<Arc<DaemonLogWriter>>,
     level: ChannelLogLevel,
@@ -337,6 +362,7 @@ pub(super) struct NotifyingInboxSink {
     pub(super) log_writer: Option<Arc<DaemonLogWriter>>,
     pub(super) signal_router: Option<Arc<SignalRouter>>,
     control_dedupe: Mutex<ControlDedupeCache>,
+    steer_dedupe: Mutex<ControlDedupeCache>,
 }
 
 impl NotifyingInboxSink {
@@ -359,6 +385,7 @@ impl NotifyingInboxSink {
             log_writer,
             signal_router: None,
             control_dedupe: Mutex::new(ControlDedupeCache::default()),
+            steer_dedupe: Mutex::new(ControlDedupeCache::default()),
         }
     }
 
@@ -383,6 +410,176 @@ impl NotifyingInboxSink {
 
         if matches!(envelope.kind, InboundKind::ObservedSignal { .. }) {
             return self.admit_observed_signal(envelope, now_ms);
+        }
+
+        // Fast-path live steer for explicit `/steer <text>` (`ControlAction::Steer`) and for
+        // Owner `InboundKind::Prompt` when the user selected `MidRunPromptMode::Steer`.
+        let (is_explicit_steer, maybe_steer_envelope) = match &envelope.kind {
+            InboundKind::Control {
+                action: ControlAction::Steer { text },
+            } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(InboxAdmitError::Rejected(
+                        "steer text must not be empty".to_owned(),
+                    ));
+                }
+                let mut prompt_env = envelope.clone();
+                prompt_env.kind = InboundKind::Prompt {
+                    text: trimmed.to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                };
+                (true, Some(prompt_env))
+            }
+            InboundKind::Prompt { text, .. }
+                if self.host.mid_run_prompt_mode() == MidRunPromptMode::Steer
+                    && !is_six_digit_digits(text.trim()) =>
+            {
+                (false, Some(envelope.clone()))
+            }
+            _ => (false, None),
+        };
+
+        let mut envelope = envelope;
+        if let Some(mut steer_env) = maybe_steer_envelope {
+            let channel_id = require_non_empty(&steer_env.thread.channel_id, "thread.channel_id")
+                .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+                .to_owned();
+            let conversation_id =
+                require_non_empty(&steer_env.thread.conversation_id, "thread.conversation_id")
+                    .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+                    .to_owned();
+            let thread_id = steer_env
+                .thread
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let normalized_thread = ThreadKey {
+                channel_id: channel_id.clone(),
+                conversation_id,
+                thread_id,
+            };
+            let sender_id = require_non_empty(
+                &steer_env.sender.external_user_id,
+                "sender.external_user_id",
+            )
+            .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+            .to_owned();
+            let dedupe_key = steer_env
+                .dedupe_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned);
+
+            match self.inbox.precheck_owner_and_dedupe(
+                &channel_id,
+                &sender_id,
+                dedupe_key.as_deref(),
+                now_ms,
+            ) {
+                Ok(OwnerPrecheckOutcome::NotOwner) => {
+                    return Ok(InboxReceipt::ignored());
+                }
+                Ok(OwnerPrecheckOutcome::Deduplicated { receipt_id }) => {
+                    return Ok(InboxReceipt {
+                        receipt_id,
+                        deduplicated: true,
+                        coalesced: false,
+                        ignored: false,
+                        sync_reply: None,
+                    });
+                }
+                Ok(OwnerPrecheckOutcome::Authorized) => {
+                    // Guard against concurrent duplicate webhook retries while `try_steer` awaits.
+                    let in_flight_receipt = Uuid::now_v7().to_string();
+                    if let Some(ref key) = dedupe_key {
+                        let duplicate = self
+                            .steer_dedupe
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lookup_or_reserve(&channel_id, key, &in_flight_receipt, now_ms);
+                        if let Some(existing_receipt_id) = duplicate {
+                            return Ok(InboxReceipt {
+                                receipt_id: existing_receipt_id,
+                                deduplicated: true,
+                                coalesced: false,
+                                ignored: false,
+                                sync_reply: None,
+                            });
+                        }
+                    }
+
+                    steer_env.thread = normalized_thread.clone();
+                    steer_env.sender.external_user_id = sender_id;
+                    steer_env.sender.is_verified_owner = true;
+                    steer_env.received_at_ms.get_or_insert(now_ms);
+
+                    let steered = match self
+                        .host
+                        .try_steer_active_thread(&normalized_thread, &steer_env)
+                        .await
+                    {
+                        Ok(steered) => steered,
+                        Err(err) => {
+                            if let Some(ref key) = dedupe_key {
+                                self.steer_dedupe
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&channel_id, key);
+                            }
+                            log_daemon_event(
+                                &self.log_writer,
+                                ChannelLogLevel::Warn,
+                                "daemon.steer",
+                                &format!(
+                                    "live steer failed on thread={normalized_thread}; falling back to durable queue: {err}"
+                                ),
+                            );
+                            false
+                        }
+                    };
+
+                    if steered {
+                        let outcome = self
+                            .inbox
+                            .record_steered_delivery(steer_env, now_ms)
+                            .map_err(|err| InboxAdmitError::Storage(err.to_string()))?;
+                        log_daemon_event(
+                            &self.log_writer,
+                            ChannelLogLevel::Info,
+                            "daemon.steer",
+                            &format!(
+                                "delivered live steer (explicit={is_explicit_steer}) on thread={normalized_thread}"
+                            ),
+                        );
+                        return Ok(outcome.to_receipt());
+                    }
+
+                    // Not steered (thread idle / cold boot / handoff): release in-flight reservation
+                    // and fall through to durable queue admission. For explicit `/steer`, preserve
+                    // the normalized `Prompt` envelope so it runs immediately instead of being lost.
+                    if let Some(ref key) = dedupe_key {
+                        self.steer_dedupe
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&channel_id, key);
+                    }
+                    if is_explicit_steer {
+                        envelope = steer_env;
+                    }
+                }
+                Err(DaemonError::InvalidInput(msg)) => {
+                    return Err(InboxAdmitError::Rejected(msg));
+                }
+                Err(err) => {
+                    return Err(InboxAdmitError::Storage(err.to_string()));
+                }
+            }
         }
 
         let reply_to_message_id = envelope
@@ -413,13 +610,22 @@ impl NotifyingInboxSink {
                 None => ThreadKey::new(trimmed_channel, trimmed_conversation).to_string(),
             }
         });
-        let outcome = match DurableInbox::admit(&self.inbox, envelope, now_ms) {
-            Ok(outcome) => outcome,
-            Err(DaemonError::InvalidInput(message)) => {
-                return Err(InboxAdmitError::Rejected(message));
-            }
-            Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+        let prompt_debounce_ms = if is_explicit_steer {
+            0
+        } else {
+            self.host.prompt_debounce_ms()
         };
+        let outcome =
+            match self
+                .inbox
+                .admit_with_prompt_debounce(envelope, prompt_debounce_ms, now_ms)
+            {
+                Ok(outcome) => outcome,
+                Err(DaemonError::InvalidInput(message)) => {
+                    return Err(InboxAdmitError::Rejected(message));
+                }
+                Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+            };
         if let Some(target) = interrupt_thread_target
             && matches!(outcome, AdmitOutcome::Queued { .. })
         {

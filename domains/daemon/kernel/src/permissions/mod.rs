@@ -19,14 +19,16 @@ pub use approval_types::{
 };
 pub use gate_plugin::ApprovalGatePlugin;
 pub use policy::{
-    PolicyDecision, RiskClassifier, UnattendedPolicy, detect_builtin_high_risk,
-    intersect_permission_mode, suggest_allow_rule,
+    AsyncRiskClassifier, DeterministicPolicyOutcome, PolicyDecision, RiskClassificationRequest,
+    RiskClassifier, UnattendedPolicy, detect_builtin_high_risk, intersect_permission_mode,
+    suggest_allow_rule,
 };
 #[cfg(test)]
 pub(crate) use rules::canonical_args_hash_str;
 pub use rules::{
-    OwnerPermissionMode, PermissionConfig, PermissionRule, PermissionRuleCounts, PermissionRuleSet,
-    canonical_args_hash, canonical_json_string,
+    AutoClassifierConfig, DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, OwnerPermissionMode,
+    PermissionConfig, PermissionRule, PermissionRuleCounts, PermissionRuleSet, canonical_args_hash,
+    canonical_json_string,
 };
 #[cfg(test)]
 pub(crate) use service::DeferApprovalParams;

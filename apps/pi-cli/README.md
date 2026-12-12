@@ -1311,8 +1311,10 @@ tokens** (working immediately even when models are queued or budget-blocked):
 
 | Shortcut | Purpose |
 | --- | --- |
-| `/panel` / `/status` | Open or refresh the interactive Schema 2.0 control card (mode buttons, model/workspace selectors, quick views) |
+| `/panel` / `/status` | Open or refresh the interactive Schema 2.0 control card (mode buttons, mid-run prompt mode, model/workspace selectors, quick views) |
 | `/mode [plan\|default\|acceptEdits\|auto\|dontAsk\|bypass]` | Inspect or switch the runtime permission mode |
+| `/steer-mode [batch\|steer]` | Inspect or switch how prompts arriving while a thread is running are handled (`batch` coalesces backlog; `steer` injects live) |
+| `/steer <text>` | One-shot live steer into the currently running turn (automatically falls back to queued prompt if idle) |
 | `/model [<provider>/<model_id>]` | Inspect or switch the active thread's model from the offline catalog |
 | `/workspace [<name>\|clear]` | Enter a workspace preset read-only or return to personal `home` |
 | `/budget` | Inspect budget rules, cycle spend, and circuit-breaker status |

@@ -3,6 +3,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use pi_plugin::AgentPluginContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,8 +24,9 @@ use super::shell_classifier::{
 };
 use crate::{AccessProfile, DaemonHomeMemory, SignalExecutionPolicy, SignalWorkspaceAccess};
 
-/// Optional pluggable risk classifier invoked in [`OwnerPermissionMode::Auto`] for direct Owner
-/// turns after explicit `deny`/`ask`/`allow` rules and built-in deterministic high-risk guardrails.
+/// Optional pluggable synchronous risk classifier invoked in [`OwnerPermissionMode::Auto`] for
+/// direct Owner turns after explicit `deny`/`ask`/`allow` rules and built-in deterministic
+/// high-risk guardrails.
 ///
 /// Returning `Some(decision)` overrides the default mode fallback; returning `None` falls through
 /// to the built-in `Auto` mode decision.
@@ -34,6 +37,40 @@ pub trait RiskClassifier: Send + Sync {
         tool_name: &str,
         canonical_args: &Value,
     ) -> Option<PolicyDecision>;
+}
+
+/// Structured context passed to an [`AsyncRiskClassifier`] for ambiguous `Auto`-mode tool calls.
+#[derive(Debug, Clone)]
+pub struct RiskClassificationRequest {
+    pub profile: AccessProfile,
+    pub tool_name: String,
+    pub canonical_args: Value,
+    pub cwd: Option<PathBuf>,
+    pub in_isolated_worktree: bool,
+    pub workspace_name: Option<String>,
+    pub current_user_intent: Option<String>,
+}
+
+/// Optional async context-aware risk classifier invoked by [`crate::ApprovalGatePlugin`] only
+/// when [`UnattendedPolicy::evaluate_deterministic`] returns
+/// [`DeterministicPolicyOutcome::NeedsAutoClassifier`].
+///
+/// Implementations MUST fail closed to [`PolicyDecision::DeferForApproval`] on timeout, provider
+/// error, or malformed classifier output.
+#[async_trait]
+pub trait AsyncRiskClassifier: Send + Sync {
+    async fn classify(
+        &self,
+        context: &AgentPluginContext,
+        request: &RiskClassificationRequest,
+    ) -> PolicyDecision;
+}
+
+/// Result of deterministic policy evaluation before optional async `Auto` classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeterministicPolicyOutcome {
+    Decided(PolicyDecision),
+    NeedsAutoClassifier,
 }
 
 /// Outcome of [`UnattendedPolicy::evaluate`] for a candidate tool invocation.
@@ -216,12 +253,35 @@ impl UnattendedPolicy {
         self.signal_policy.as_ref()
     }
 
+    pub fn cwd(&self) -> Option<&PathBuf> {
+        self.cwd.as_ref()
+    }
+
     pub fn evaluate(
         &self,
         profile: &AccessProfile,
         tool_name: &str,
         canonical_args: &Value,
     ) -> PolicyDecision {
+        match self.evaluate_deterministic(profile, tool_name, canonical_args) {
+            DeterministicPolicyOutcome::Decided(decision) => decision,
+            DeterministicPolicyOutcome::NeedsAutoClassifier => PolicyDecision::Allow,
+        }
+    }
+
+    /// Evaluates all deterministic permission rules, background clamps, built-in high-risk
+    /// guardrails, and fast-path allowlists. Returns
+    /// [`DeterministicPolicyOutcome::NeedsAutoClassifier`] ONLY for direct-Owner `Auto`-mode
+    /// mutating calls that require optional async semantic classification (non-readonly
+    /// unallowlisted `bash`, or out-of-worktree file writes) when `auto_classifier.enabled` is true.
+    pub fn evaluate_deterministic(
+        &self,
+        profile: &AccessProfile,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> DeterministicPolicyOutcome {
+        use DeterministicPolicyOutcome::{Decided, NeedsAutoClassifier};
+
         let tool = tool_name.trim();
         match profile {
             AccessProfile::Owner {
@@ -236,16 +296,16 @@ impl UnattendedPolicy {
                     match canonical_args.get("action").and_then(Value::as_str) {
                         Some("follow_up" | "list" | "history") => {}
                         Some(action) => {
-                            return PolicyDecision::Deny {
+                            return Decided(PolicyDecision::Deny {
                                 reason: format!(
                                     "Schedule action `{action}` is denied during background wakes (only `follow_up`, `list`, and `history` are permitted without direct human prompt)."
                                 ),
-                            };
+                            });
                         }
                         None => {
-                            return PolicyDecision::Deny {
+                            return Decided(PolicyDecision::Deny {
                                 reason: "Schedule invocation without a read-only or `follow_up` action is denied during background wakes.".to_owned(),
-                            };
+                            });
                         }
                     }
                 }
@@ -292,47 +352,47 @@ impl UnattendedPolicy {
                                     "Tool `{tool}` cannot modify personal notes (`index.md`/`notes/**`) during signal wakes (read-only)."
                                 ),
                             };
-                            return PolicyDecision::Deny { reason };
+                            return Decided(PolicyDecision::Deny { reason });
                         }
                     } else if tool_mutates_daemon_instructions(home, base_cwd, tool, canonical_args)
                     {
                         if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
-                            return PolicyDecision::Deny {
+                            return Decided(PolicyDecision::Deny {
                                 reason: format!(
                                     "Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."
                                 ),
-                            };
+                            });
                         }
                         if effective_mode != OwnerPermissionMode::Bypass
                             && let Some(rule) = self.config.rules.match_ask(tool, canonical_args)
                         {
-                            return finalize_ask(
+                            return Decided(finalize_ask(
                                 effective_mode,
                                 format!(
                                     "Tool `{tool}` matched `permissions.ask` rule `{rule}` and requires owner approval."
                                 ),
-                            );
+                            ));
                         }
                         if effective_mode == OwnerPermissionMode::Bypass {
-                            return PolicyDecision::Allow;
+                            return Decided(PolicyDecision::Allow);
                         }
-                        return finalize_ask(
+                        return Decided(finalize_ask(
                             effective_mode,
                             format!(
                                 "Modifying protected daemon instructions `{}` requires explicit owner approval.",
                                 home.instructions_path().display()
                             ),
-                        );
+                        ));
                     }
                 }
 
                 // Step 3: Explicit user `deny` rules override EVERYTHING (including Bypass and allow).
                 if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
-                    return PolicyDecision::Deny {
+                    return Decided(PolicyDecision::Deny {
                         reason: format!(
                             "Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."
                         ),
-                    };
+                    });
                 }
 
                 // Step 3b: Signal rule extra `deny` / `ask` overlays and fail-closed non-worktree
@@ -340,12 +400,12 @@ impl UnattendedPolicy {
                 if let Some(ref sig) = self.signal_policy {
                     if let Some(rule) = match_restrict_rules(&sig.extra_deny, tool, canonical_args)
                     {
-                        return PolicyDecision::Deny {
+                        return Decided(PolicyDecision::Deny {
                             reason: format!(
                                 "Tool `{tool}` is denied by signal rule `{}` `extraDeny` (`{rule}`).",
                                 sig.rule_id
                             ),
-                        };
+                        });
                     }
                     if !*in_isolated_worktree && is_mutating_file_tool(tool) {
                         let target_hint = canonical_args
@@ -353,20 +413,20 @@ impl UnattendedPolicy {
                             .and_then(Value::as_str)
                             .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
                             .unwrap_or_default();
-                        return PolicyDecision::Deny {
+                        return Decided(PolicyDecision::Deny {
                             reason: format!(
                                 "File modification via `{tool}`{target_hint} outside an isolated worktree is denied during signal wakes."
                             ),
-                        };
+                        });
                     }
                     if let Some(rule) = match_restrict_rules(&sig.extra_ask, tool, canonical_args) {
-                        return finalize_ask(
+                        return Decided(finalize_ask(
                             effective_mode,
                             format!(
                                 "Tool `{tool}` matched signal rule `{}` `extraAsk` (`{rule}`) and requires owner approval.",
                                 sig.rule_id
                             ),
-                        );
+                        ));
                     }
                 }
 
@@ -375,12 +435,12 @@ impl UnattendedPolicy {
                 if effective_mode != OwnerPermissionMode::Bypass
                     && let Some(rule) = self.config.rules.match_ask(tool, canonical_args)
                 {
-                    return finalize_ask(
+                    return Decided(finalize_ask(
                         effective_mode,
                         format!(
                             "Tool `{tool}` matched `permissions.ask` rule `{rule}` and requires owner approval."
                         ),
-                    );
+                    ));
                 }
 
                 // Step 4b: Personal-note exemption (`index.md`, `notes/**`) after user deny/ask
@@ -392,7 +452,7 @@ impl UnattendedPolicy {
                             || self.signal_policy.is_some())
                             && is_mutating_file_tool(tool)
                         {
-                            return PolicyDecision::Deny {
+                            return Decided(PolicyDecision::Deny {
                                 reason: if self.signal_policy.is_some() {
                                     format!(
                                         "Tool `{tool}` cannot modify personal notes (`index.md`/`notes/**`) during signal wakes (read-only)."
@@ -402,9 +462,9 @@ impl UnattendedPolicy {
                                         "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
                                     )
                                 },
-                            };
+                            });
                         }
-                        return PolicyDecision::Allow;
+                        return Decided(PolicyDecision::Allow);
                     }
                 }
 
@@ -420,13 +480,13 @@ impl UnattendedPolicy {
                     if effective_mode == OwnerPermissionMode::Plan
                         && !self.is_plan_readonly_call(tool, canonical_args)
                     {
-                        return PolicyDecision::Deny {
+                        return Decided(PolicyDecision::Deny {
                             reason: format!(
                                 "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
                             ),
-                        };
+                        });
                     }
-                    return PolicyDecision::Allow;
+                    return Decided(PolicyDecision::Allow);
                 }
 
                 // Step 6: Built-in high-risk guardrails (active in Auto, AcceptEdits, Default,
@@ -434,29 +494,33 @@ impl UnattendedPolicy {
                 if effective_mode != OwnerPermissionMode::Bypass
                     && let Some(risk_reason) = detect_builtin_high_risk(tool, canonical_args)
                 {
-                    return finalize_ask(effective_mode, risk_reason);
+                    return Decided(finalize_ask(effective_mode, risk_reason));
                 }
 
                 // Step 7: Orthogonal mode fallback (+ optional RiskClassifier in Auto).
                 if effective_mode == OwnerPermissionMode::Bypass {
-                    return PolicyDecision::Allow;
+                    return Decided(PolicyDecision::Allow);
                 }
 
                 if let Some(ref sig) = self.signal_policy
                     && tool == "workspace_enter"
                 {
-                    return evaluate_signal_workspace_enter(sig, effective_mode, canonical_args);
+                    return Decided(evaluate_signal_workspace_enter(
+                        sig,
+                        effective_mode,
+                        canonical_args,
+                    ));
                 }
 
                 if effective_mode == OwnerPermissionMode::Plan {
                     if self.is_plan_readonly_call(tool, canonical_args) {
-                        return PolicyDecision::Allow;
+                        return Decided(PolicyDecision::Allow);
                     }
-                    return PolicyDecision::Deny {
+                    return Decided(PolicyDecision::Deny {
                         reason: format!(
                             "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
                         ),
-                    };
+                    });
                 }
 
                 // Always-allowed read-only builtins, read-only first-party tools, and host-verified
@@ -465,14 +529,14 @@ impl UnattendedPolicy {
                     || is_owner_readonly_first_party_builtin(tool)
                     || self.extra_readonly_tools.contains(tool)
                 {
-                    return PolicyDecision::Allow;
+                    return Decided(PolicyDecision::Allow);
                 }
 
                 let direct_owner_auto =
                     effective_mode == OwnerPermissionMode::Auto && !effective_bg;
 
                 match tool {
-                    "schedule" => match canonical_args.get("action").and_then(Value::as_str) {
+                    "schedule" => Decided(match canonical_args.get("action").and_then(Value::as_str) {
                         Some("follow_up" | "list" | "history") => PolicyDecision::Allow,
                         Some("create" | "pause" | "resume" | "remove" | "run_now") => {
                             PolicyDecision::Allow
@@ -488,7 +552,7 @@ impl UnattendedPolicy {
                             "Schedule invocation without a read-only or `follow_up` action requires owner approval."
                                 .to_owned(),
                         ),
-                    },
+                    }),
                     "write" | "edit" | "hashline_edit" | "apply_patch" => {
                         if self.signal_policy.is_some() && !*in_isolated_worktree {
                             let target_hint = canonical_args
@@ -496,35 +560,38 @@ impl UnattendedPolicy {
                                 .and_then(Value::as_str)
                                 .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
                                 .unwrap_or_default();
-                            return PolicyDecision::Deny {
+                            return Decided(PolicyDecision::Deny {
                                 reason: format!(
                                     "File modification via `{tool}`{target_hint} outside an isolated worktree is denied during signal wakes."
                                 ),
-                            };
+                            });
                         }
                         if effective_mode == OwnerPermissionMode::AcceptEdits || *in_isolated_worktree
                         {
-                            return PolicyDecision::Allow;
+                            return Decided(PolicyDecision::Allow);
                         }
                         if direct_owner_auto {
                             if let Some(decision) =
                                 self.consult_risk_classifier(profile, tool, canonical_args)
                             {
-                                return decision;
+                                return Decided(decision);
                             }
-                            return PolicyDecision::Allow;
+                            if self.config.auto_classifier.enabled {
+                                return NeedsAutoClassifier;
+                            }
+                            return Decided(PolicyDecision::Allow);
                         }
                         let target_hint = canonical_args
                             .get("path")
                             .and_then(Value::as_str)
                             .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
                             .unwrap_or_default();
-                        finalize_ask(
+                        Decided(finalize_ask(
                             effective_mode,
                             format!(
                                 "File modification via `{tool}`{target_hint} outside an isolated worktree requires `workspace_enter` or owner approval."
                             ),
-                        )
+                        ))
                     }
                     "bash" => match canonical_args.get("command").and_then(Value::as_str) {
                         Some(cmd) => {
@@ -535,61 +602,65 @@ impl UnattendedPolicy {
                                         allowlisted_build_commands,
                                     ))
                             {
-                                PolicyDecision::Allow
+                                Decided(PolicyDecision::Allow)
                             } else if direct_owner_auto {
                                 if let Some(decision) =
                                     self.consult_risk_classifier(profile, tool, canonical_args)
                                 {
-                                    return decision;
+                                    return Decided(decision);
                                 }
-                                PolicyDecision::Allow
+                                if self.config.auto_classifier.enabled {
+                                    return NeedsAutoClassifier;
+                                }
+                                Decided(PolicyDecision::Allow)
                             } else {
-                                finalize_ask(
+                                Decided(finalize_ask(
                                     effective_mode,
                                     format!(
                                         "Shell command `{}` requires owner approval.",
                                         summarize_snippet(cmd, 120)
                                     ),
-                                )
+                                ))
                             }
                         }
-                        None => finalize_ask(
+                        None => Decided(finalize_ask(
                             effective_mode,
                             "Shell invocation without a string `command` argument requires owner approval."
                                 .to_owned(),
-                        ),
+                        )),
                     },
                     "spawn_agent" => {
                         if direct_owner_auto {
                             if let Some(decision) =
                                 self.consult_risk_classifier(profile, tool, canonical_args)
                             {
-                                return decision;
+                                return Decided(decision);
                             }
-                            return PolicyDecision::Allow;
+                            return Decided(PolicyDecision::Allow);
                         }
-                        finalize_ask(
+                        Decided(finalize_ask(
                             effective_mode,
                             "Spawning a subagent via `spawn_agent` requires owner approval."
                                 .to_owned(),
-                        )
+                        ))
                     }
                     _ => {
                         // External/mutating MCP tools, `codemode`, and unknown tools require
-                        // explicit `allow` rules, `Bypass`, or approval (unless an attached
-                        // `RiskClassifier` explicitly approves them in `Auto`).
+                        // explicit `allow` rules, `Bypass`, or approval (never widened by the
+                        // cheap async `Auto` classifier; only an explicit sync `RiskClassifier`
+                        // attached in tests/code can override).
                         if direct_owner_auto
                             && let Some(decision) =
                                 self.consult_risk_classifier(profile, tool, canonical_args)
                         {
-                            return decision;
+                            return Decided(decision);
                         }
-                        finalize_ask(
+                        Decided(finalize_ask(
                             effective_mode,
                             format!(
                                 "Tool `{tool}` is not pre-authorized for unattended execution and requires owner approval."
                             ),
-                        )
+                        ))
                     }
                 }
             }
@@ -767,11 +838,28 @@ pub fn suggest_allow_rule(tool_name: &str, canonical_args: &Value) -> Option<Str
 pub fn detect_builtin_high_risk(tool_name: &str, canonical_args: &Value) -> Option<String> {
     let tool = canonicalize_rule_tool_name(tool_name);
     match tool.as_str() {
-        "read" | "write" | "edit" | "hashline_edit" | "apply_patch" => {
+        "read" => {
             for path in extract_file_paths(tool.as_str(), canonical_args) {
                 if is_sensitive_credential_path(&path) {
                     return Some(format!(
                         "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(&path, 80)
+                    ));
+                }
+            }
+            None
+        }
+        "write" | "edit" | "hashline_edit" | "apply_patch" => {
+            for path in extract_file_paths(tool.as_str(), canonical_args) {
+                if is_sensitive_credential_path(&path) {
+                    return Some(format!(
+                        "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(&path, 80)
+                    ));
+                }
+                if is_protected_daemon_config_path(&path) {
+                    return Some(format!(
+                        "Modifying protected Pi config `{}` via `{tool}` requires owner approval.",
                         summarize_snippet(&path, 80)
                     ));
                 }
@@ -795,7 +883,17 @@ fn detect_high_risk_bash_command(cmd: &str) -> Option<String> {
         ));
     }
 
-    // 2. Inspect every compound segment (`&&`, `||`, `;`, `|`, `\n`, `$(...)`, backticks).
+    // 2. Non-readonly shell commands mentioning protected `~/.pi/agent/*.json` config files
+    //    (including inline `python3 -c` / `node -e` scripts) require owner approval.
+    if !is_safe_readonly_shell_command(cmd)
+        && let Some(cfg_name) = find_protected_daemon_config_mention(cmd)
+    {
+        return Some(format!(
+            "Shell command potentially modifying protected Pi config `{cfg_name}` requires owner approval."
+        ));
+    }
+
+    // 3. Inspect every compound segment (`&&`, `||`, `;`, `|`, `\n`, `$(...)`, backticks).
     for segment in extract_shell_segments(cmd) {
         if let Some(reason) = detect_high_risk_bash_segment(&segment) {
             return Some(reason);
@@ -1002,6 +1100,24 @@ fn detect_high_risk_bash_segment(segment: &str) -> Option<String> {
                         .windows(2)
                         .any(|w| w[0] == "--" && (w[1] == "." || w[1] == "./")),
                     "restore" => rest.iter().any(|a| a == "." || a == "./"),
+                    "worktree" => rest.iter().any(|a| a == "remove"),
+                    "branch" => {
+                        let force_delete_short = rest.iter().any(|a| {
+                            a == "-D"
+                                || (a.starts_with('-') && !a.starts_with("--") && a.contains('D'))
+                        });
+                        let has_delete = rest.iter().any(|a| {
+                            a == "-d"
+                                || a == "--delete"
+                                || (a.starts_with('-') && !a.starts_with("--") && a.contains('d'))
+                        });
+                        let has_force = rest.iter().any(|a| {
+                            a == "-f"
+                                || a == "--force"
+                                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                        });
+                        force_delete_short || (has_delete && has_force)
+                    }
                     _ => false,
                 };
                 if high_risk {
@@ -1141,6 +1257,40 @@ fn is_sensitive_credential_path(raw: &str) -> bool {
     }
 
     false
+}
+
+const PROTECTED_DAEMON_CONFIG_FILES: [&str; 4] = [
+    "workspaces.json",
+    "models.json",
+    "settings.json",
+    "signals.json",
+];
+
+fn is_protected_daemon_config_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches(['\'', '"']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = normalize_path_for_match(trimmed);
+    let lower = norm.to_ascii_lowercase();
+    for file in PROTECTED_DAEMON_CONFIG_FILES {
+        let suffix = format!("/.pi/agent/{file}");
+        let without_slash = &suffix[1..];
+        if lower.ends_with(&suffix) || lower == without_slash || lower == format!("~{suffix}") {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_protected_daemon_config_mention(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.replace('\\', "/").to_ascii_lowercase();
+    if !lower.contains(".pi") {
+        return None;
+    }
+    PROTECTED_DAEMON_CONFIG_FILES
+        .into_iter()
+        .find(|&file| lower.contains(file))
 }
 
 fn is_core_readonly_builtin(tool: &str) -> bool {

@@ -5093,9 +5093,14 @@ idle session RAM between discrete wakes:
   1. **`DurableInbox` & `PairingService`:** Intercepts one-time 6-digit owner pairing codes (`10m`
      TTL, `5`-guess lockout), recomputes `sender.is_verified_owner` exclusively from authoritative
      `owner_pairings` in `state.db` (dropping unallowlisted non-owner messages before any session
-     boots), enforces 24-hour `(channel_id, dedupe_key)` idempotency and 15-second `coalesce_key`
-     burst alert batching, and guarantees at most one active `InboxClaim` per `ThreadKey` within
-     `DaemonEngine`'s bounded `max_concurrent_runs` pool (default `4`).
+     boots), enforces 24-hour `(channel_id, dedupe_key)` idempotency, 15-second `coalesce_key`
+     burst alert batching, claim-time contiguous same-thread `Prompt` backlog coalescing (up to
+     `MAX_COALESCED_PROMPTS = 16`, never reordering past `ApprovalDecision`, `Control`, `Alert`,
+     `TimerWake`, or signal wakes) plus optional idle-thread `daemon.promptDebounceMs` coalescing,
+     user-selectable `MidRunPromptMode` (`batch` [default] vs `steer`, toggleable via global
+     `settings.json`, `/steer-mode`, or `/panel`, with one-shot `/steer <text>` override and
+     residual-steer reconciliation), and guarantees at most one active `InboxClaim` per `ThreadKey`
+     within `DaemonEngine`'s bounded `max_concurrent_runs` pool (default `4`).
   2. **Dual-mode timers (`GlobalTimerTicker` + `DueTimerSource`):** Unifies user cron/interval
      schedules (`pi-plugin-schedule` via `CodingTimerSource`, retaining per-job OS `flock` handles
      inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
@@ -5111,15 +5116,27 @@ idle session RAM between discrete wakes:
      multi-root workspaces. `prune_clean_idle` removes clean idle worktrees while strictly
      preserving any worktree with uncommitted/untracked changes or unmerged commits ahead of its
      base commit.
-  5. **0-token deferred permissions, declarative rules & `ApprovalGrant`s (`UnattendedPolicy`,
-     `PermissionRuleSet`, `PermissionConfig`, `RiskClassifier`, `ApprovalService`,
-     `ApprovalGatePlugin`):** Combines Claude Code-style orthogonal `OwnerPermissionMode`
-     (`default`, `accept-edits`, `auto` [default], `plan`, `dont-ask`, `bypass`), additive
-     `settings.json` `permissions` rules (`deny` > `ask` > `allow`, where project `.pi/settings.json`
-     overlays require project trust, merge additively, and can never drop global `deny`/`ask` or
-     escalate `defaultMode`), permanent built-in high-risk `ask` guardrails (`rm -rf`, `git push`,
-     `sudo`, sensitive credential paths, `curl | sh`), and an optional pluggable `RiskClassifier`
-     trait extension point. Compound shell commands are evaluated asymmetrically (`deny`/`ask` and
+  5. **0-token deferred permissions, declarative rules, `AsyncRiskClassifier`, & `ApprovalGrant`s
+     (`UnattendedPolicy`, `PermissionRuleSet`, `PermissionConfig`, `RiskClassifier`,
+     `AsyncRiskClassifier`, `ApprovalService`, `ApprovalGatePlugin`):** Combines Claude Code-style
+     orthogonal `OwnerPermissionMode` (`default`, `accept-edits`, `auto` [default], `plan`,
+     `dont-ask`, `bypass`), additive `settings.json` `permissions` rules (`deny` > `ask` > `allow`,
+     where project `.pi/settings.json` overlays require project trust, merge additively, and can
+     never drop global `deny`/`ask`, escalate `defaultMode`, or weaken global `autoClassifier`),
+     permanent built-in high-risk `ask` guardrails (`rm -rf`, `git push`, `git worktree remove`,
+     `git branch -D`, `sudo`, sensitive credential paths, writes to
+     `~/.pi/agent/{workspaces,models,settings,signals}.json`, `curl | sh`), and an optional
+     async context-aware cheap-model `AsyncRiskClassifier` (`DaemonLlmRiskClassifier`, configured
+     via global `permissions.autoClassifier.{enabled, model, timeoutMs}`). In direct-Owner `Auto`
+     mode, read-only tools/shell, allowlisted rules/build commands, and `isolated_worktree` source
+     edits bypass the classifier at 0 latency; only ambiguous side-effect calls (non-readonly
+     unallowlisted `bash` and out-of-worktree file writes) invoke
+     `context.session.complete(DirectCompletionRequest, signal)` with `thinking_level = Off` and
+     bounded output tokens (`<= 128`), memoized per `(run_id, tool_call_id)` across `tool_result`
+     sibling lookahead and `tool_call`, skipped when an explicit `ApprovalGrant` already matches,
+     monotonic (never widening `codemode` or mutating MCP tools), and strictly Fail-Closed to
+     `DeferForApproval` on timeout, provider error, or unparseable output. Compound shell commands
+     are evaluated asymmetrically (`deny`/`ask` and
      high-risk guardrails inspect every sub-segment and command substitution; `allow` rules fail
      closed on unquoted compound operators and non-`/dev/null` redirections). Background wakes
      always hard-deny standing `schedule` mutations, clamp `bypass` to `auto`, and keep conservative

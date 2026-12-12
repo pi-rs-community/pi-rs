@@ -2175,4 +2175,241 @@ mod engine_tests {
         .expect_err("fatal storage must propagate");
         assert!(fatal_err.is_fatal_storage());
     }
+
+    #[tokio::test]
+    async fn notifying_inbox_sink_routes_live_steer_and_falls_back_when_idle_with_dedupe() {
+        use pi_plugin::channel::ReplyPolicy;
+        use std::sync::atomic::AtomicBool;
+
+        struct SteerSpyHost {
+            mode: Mutex<MidRunPromptMode>,
+            busy: AtomicBool,
+            steered: Mutex<Vec<(ThreadKey, String)>>,
+        }
+
+        #[async_trait]
+        impl DaemonSessionHost for SteerSpyHost {
+            async fn execute_claim(
+                &self,
+                claim: InboxClaim,
+            ) -> Result<HostClaimOutcome, DaemonError> {
+                Ok(HostClaimOutcome {
+                    claim_id: claim.claim_id,
+                    thread: claim.thread,
+                    session_id: "sess-steer".to_owned(),
+                    session_jsonl_path: None,
+                    active_cwd: PathBuf::from("/tmp"),
+                    active_workspace: None,
+                    deferred_for_approval: false,
+                    diagnostics: Vec::new(),
+                })
+            }
+            async fn evict_idle_sessions(&self) -> usize {
+                0
+            }
+            fn active_in_memory_session_count(&self) -> usize {
+                0
+            }
+            fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+                None
+            }
+            async fn list_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn session_snapshot(
+                &self,
+                _target: &str,
+                _now_ms: i64,
+            ) -> Result<DaemonSessionSnapshot, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn steer_or_resolve_idle_session(
+                &self,
+                _target: &str,
+                _text: &str,
+            ) -> Result<(String, ThreadKey, bool), DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn interrupt_session(
+                &self,
+                _target: &str,
+            ) -> Result<(String, bool), DaemonError> {
+                Ok(("sess-steer".into(), false))
+            }
+            async fn release_session_lease(
+                &self,
+                _target: &str,
+            ) -> Result<SessionLeaseRelease, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn handoff_session(
+                &self,
+                _thread: &ThreadKey,
+                _session_id_or_path: &str,
+            ) -> Result<DaemonHandoffReport, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn prune_worktrees(
+                &self,
+                _max_idle_ms: i64,
+            ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn mid_run_prompt_mode(&self) -> MidRunPromptMode {
+                *self.mode.lock().unwrap()
+            }
+            async fn try_steer_active_thread(
+                &self,
+                thread: &ThreadKey,
+                envelope: &InboundEnvelope,
+            ) -> Result<bool, DaemonError> {
+                if !self.busy.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                if let InboundKind::Prompt { text, .. } = &envelope.kind {
+                    self.steered
+                        .lock()
+                        .unwrap()
+                        .push((thread.clone(), text.clone()));
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            async fn shutdown(&self) -> Result<(), DaemonError> {
+                Ok(())
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let host = Arc::new(SteerSpyHost {
+            mode: Mutex::new(MidRunPromptMode::Batch),
+            busy: AtomicBool::new(true),
+            steered: Mutex::new(Vec::new()),
+        });
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let sink = NotifyingInboxSink::new(
+            inbox.clone(),
+            DurableOutbox::new(store, pairing),
+            host.clone(),
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+
+        // 1. In `Batch` mode, ordinary Prompt queues durably (does NOT live-steer), while explicit
+        //    `/steer` (`ControlAction::Steer`) live-steers AND dedupes retries for 24h.
+        let r_batch = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    owner_dm.clone(),
+                    ChannelPrincipal::new("ou_owner"),
+                    InboundKind::Prompt {
+                        text: "queued-in-batch".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-batch"),
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert!(!r_batch.ignored && !r_batch.deduplicated);
+        assert!(host.steered.lock().unwrap().is_empty());
+        assert_eq!(inbox.queue_counts().unwrap().pending, 1);
+
+        let steer_env = InboundEnvelope::new(
+            owner_dm.clone(),
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::Steer {
+                    text: "pivot now".into(),
+                },
+            },
+        )
+        .with_dedupe_key("d-steer-1");
+        let r_steer = sink
+            .admit_with_now_ms(steer_env.clone(), 2_100)
+            .await
+            .unwrap();
+        assert!(!r_steer.ignored && !r_steer.deduplicated);
+        assert_eq!(host.steered.lock().unwrap().len(), 1);
+        assert_eq!(host.steered.lock().unwrap()[0].1, "pivot now");
+        // Replay with same dedupe_key MUST deduplicate without double-steering.
+        let r_steer_dup = sink.admit_with_now_ms(steer_env, 2_200).await.unwrap();
+        assert!(r_steer_dup.deduplicated);
+        assert_eq!(host.steered.lock().unwrap().len(), 1);
+
+        // 2. Switching to `Steer` mode routes ordinary Prompts live when busy, and falls back to
+        //    durable queue when idle.
+        *host.mode.lock().unwrap() = MidRunPromptMode::Steer;
+        let r_auto_steer = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    owner_dm.clone(),
+                    ChannelPrincipal::new("ou_owner"),
+                    InboundKind::Prompt {
+                        text: "live-prompt-steer".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-auto-steer"),
+                2_300,
+            )
+            .await
+            .unwrap();
+        assert!(!r_auto_steer.ignored && !r_auto_steer.deduplicated);
+        assert_eq!(host.steered.lock().unwrap().len(), 2);
+        assert_eq!(host.steered.lock().unwrap()[1].1, "live-prompt-steer");
+
+        // When idle, explicit `/steer` converts to a queued Prompt so it is never lost.
+        host.busy.store(false, Ordering::SeqCst);
+        let r_idle_steer = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    owner_dm.clone(),
+                    ChannelPrincipal::new("ou_owner"),
+                    InboundKind::Control {
+                        action: ControlAction::Steer {
+                            text: "after-idle".into(),
+                        },
+                    },
+                )
+                .with_dedupe_key("d-idle-steer"),
+                2_400,
+            )
+            .await
+            .unwrap();
+        assert!(!r_idle_steer.ignored && !r_idle_steer.deduplicated);
+        assert_eq!(host.steered.lock().unwrap().len(), 2);
+        let claimed = inbox.claim_next_ready(2_400, 4).unwrap().unwrap();
+        assert_eq!(claimed.envelopes.len(), 2);
+        let texts: Vec<&str> = claimed
+            .envelopes
+            .iter()
+            .map(|e| match &e.kind {
+                InboundKind::Prompt { text, .. } => text.as_str(),
+                other => panic!("unexpected kind: {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, vec!["queued-in-batch", "after-idle"]);
+    }
 }

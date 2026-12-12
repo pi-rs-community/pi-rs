@@ -109,7 +109,11 @@ impl SettingsManager {
             deny: merge_unique_strings(&global.permissions.deny, &overlay_permissions.deny),
             ask: merge_unique_strings(&global.permissions.ask, &overlay_permissions.ask),
             allow: merge_unique_strings(&global.permissions.allow, &overlay_permissions.allow),
+            // Project/workspace overlays may never weaken or redirect the global auto classifier.
+            auto_classifier: global.permissions.auto_classifier.clone(),
         };
+        // Daemon interaction preferences are strictly global-owned.
+        effective.daemon = global.daemon.clone();
 
         self.state
             .lock()

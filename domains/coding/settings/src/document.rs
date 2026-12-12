@@ -5,14 +5,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::{
-    BranchSummarySettings, CompactionSettings, DefaultProjectTrust, DoubleEscapeActionSetting,
-    FeatureSettings, FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings,
-    MarkdownSettings, MermaidModeSetting, PackageSource, PermissionsSettings,
-    PresentationDensitySetting, PresentationIconSetSetting, ProviderRetrySettings,
-    QueueModeSetting, QuietStartupSetting, RetrySettings, SettingsDiagnostic,
-    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues, TerminalSettings,
-    ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting, TreeFilterModeSetting,
-    TuiModeSetting,
+    AutoClassifierSettings, BranchSummarySettings, CompactionSettings, DaemonInteractionSettings,
+    DefaultProjectTrust, DoubleEscapeActionSetting, FeatureSettings, FullscreenExitOutputSetting,
+    FullscreenScrollbarSetting, ImageSettings, MarkdownSettings, MermaidModeSetting, PackageSource,
+    PermissionsSettings, PresentationDensitySetting, PresentationIconSetSetting,
+    ProviderRetrySettings, QueueModeSetting, QuietStartupSetting, RetrySettings,
+    SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues,
+    TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting,
+    TreeFilterModeSetting, TuiModeSetting,
 };
 
 pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, SettingsError> {
@@ -68,6 +68,7 @@ pub(crate) fn decode_values(
         features: decode_features(document, origin, diagnostics),
         codemode: decode_codemode(document, origin, diagnostics),
         permissions: decode_permissions(document, origin, diagnostics),
+        daemon: decode_daemon(document, origin, diagnostics),
         default_provider: optional_string(document, "defaultProvider", origin, diagnostics),
         default_model: optional_string(document, "defaultModel", origin, diagnostics),
         model_thinking_levels: optional_object(
@@ -358,6 +359,10 @@ fn decode_features(
     }
 }
 
+const MIN_AUTO_CLASSIFIER_TIMEOUT_MS: u64 = 1_000;
+const MAX_AUTO_CLASSIFIER_TIMEOUT_MS: u64 = 30_000;
+const MAX_PROMPT_DEBOUNCE_MS: u64 = 15_000;
+
 fn decode_permissions(
     document: &Map<String, Value>,
     origin: Option<(SettingsScope, &Path)>,
@@ -366,6 +371,7 @@ fn decode_permissions(
     let Some(object) = optional_object(document, "permissions", origin, diagnostics) else {
         return PermissionsSettings::default();
     };
+    let auto_classifier = decode_auto_classifier(object, origin, diagnostics);
     PermissionsSettings {
         default_mode: optional_string(object, "defaultMode", origin, diagnostics)
             .map(|value| value.trim().to_string())
@@ -373,6 +379,83 @@ fn decode_permissions(
         deny: trimmed_string_list(object, "deny", origin, diagnostics),
         ask: trimmed_string_list(object, "ask", origin, diagnostics),
         allow: trimmed_string_list(object, "allow", origin, diagnostics),
+        auto_classifier,
+    }
+}
+
+fn decode_auto_classifier(
+    permissions: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> AutoClassifierSettings {
+    let Some(object) = optional_object(permissions, "autoClassifier", origin, diagnostics) else {
+        return AutoClassifierSettings::default();
+    };
+    let enabled = optional_bool(object, "enabled", origin, diagnostics);
+    let model = optional_string(object, "model", origin, diagnostics)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let timeout_ms = optional_u64(object, "timeoutMs", origin, diagnostics).and_then(|ms| {
+        if (MIN_AUTO_CLASSIFIER_TIMEOUT_MS..=MAX_AUTO_CLASSIFIER_TIMEOUT_MS).contains(&ms) {
+            Some(ms)
+        } else {
+            invalid(
+                origin,
+                format!(
+                    "permissions.autoClassifier.timeoutMs must be between {MIN_AUTO_CLASSIFIER_TIMEOUT_MS} and {MAX_AUTO_CLASSIFIER_TIMEOUT_MS}"
+                ),
+                diagnostics,
+            );
+            None
+        }
+    });
+    AutoClassifierSettings {
+        enabled,
+        model,
+        timeout_ms,
+    }
+}
+
+fn decode_daemon(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> DaemonInteractionSettings {
+    let Some(object) = optional_object(document, "daemon", origin, diagnostics) else {
+        return DaemonInteractionSettings::default();
+    };
+    let mid_run_prompt_mode = optional_string(object, "midRunPromptMode", origin, diagnostics)
+        .and_then(|value| {
+            let norm = value.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "batch" | "steer") {
+                Some(norm)
+            } else {
+                invalid(
+                    origin,
+                    format!(
+                        "unsupported daemon.midRunPromptMode value {value:?} (expected \"batch\" or \"steer\")"
+                    ),
+                    diagnostics,
+                );
+                None
+            }
+        });
+    let prompt_debounce_ms = optional_u64(object, "promptDebounceMs", origin, diagnostics)
+        .and_then(|ms| {
+            if ms <= MAX_PROMPT_DEBOUNCE_MS {
+                Some(ms)
+            } else {
+                invalid(
+                    origin,
+                    format!("daemon.promptDebounceMs must be <= {MAX_PROMPT_DEBOUNCE_MS}"),
+                    diagnostics,
+                );
+                None
+            }
+        });
+    DaemonInteractionSettings {
+        mid_run_prompt_mode,
+        prompt_debounce_ms,
     }
 }
 

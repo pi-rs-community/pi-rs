@@ -107,6 +107,7 @@ pub(super) struct DaemonSessionState {
     pub permission_config: Arc<RwLock<PermissionConfig>>,
     pub signal_policy: Arc<RwLock<Option<SignalExecutionPolicy>>>,
     pub run_outbox_context: RwLock<Option<RunOutboxContext>>,
+    pub current_user_prompt: RwLock<Option<String>>,
     pub chain_depth: AtomicU32,
 }
 
@@ -135,6 +136,7 @@ impl DaemonSessionState {
             permission_config: Arc::new(RwLock::new(PermissionConfig::default())),
             signal_policy: Arc::new(RwLock::new(None)),
             run_outbox_context: RwLock::new(None),
+            current_user_prompt: RwLock::new(None),
             chain_depth: AtomicU32::new(0),
         }
     }
@@ -159,6 +161,40 @@ impl DaemonSessionState {
             .state_sidecar_path
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    pub(super) fn set_current_user_prompt(&self, prompt: Option<String>) {
+        *self
+            .current_user_prompt
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prompt;
+    }
+
+    pub(super) fn append_steered_user_prompt(&self, steered: &str) {
+        let trimmed = steered.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .current_user_prompt
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(existing) if !existing.trim().is_empty() => {
+                existing.push_str("\n\n[Steer update]: ");
+                existing.push_str(trimmed);
+            }
+            _ => {
+                *guard = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn current_user_prompt(&self) -> Option<String> {
+        self.current_user_prompt
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(super) fn current_signal_policy(&self) -> Option<SignalExecutionPolicy> {

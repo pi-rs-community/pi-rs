@@ -3563,6 +3563,287 @@ mod approval_gate_tests {
         assert_eq!(outbox.list_records().unwrap().len(), 3);
     }
 
+    #[test]
+    fn builtin_high_risk_protects_daemon_configs_and_destructive_git_worktree_branch_ops() {
+        // 1. Destructive git worktree/branch ops require approval.
+        assert!(
+            detect_builtin_high_risk(
+                "bash",
+                &json!({ "command": "git worktree remove --force /tmp/wt" })
+            )
+            .is_some()
+        );
+        assert!(
+            detect_builtin_high_risk("bash", &json!({ "command": "git branch -D pi/abc123" }))
+                .is_some()
+        );
+        assert!(
+            detect_builtin_high_risk(
+                "bash",
+                &json!({ "command": "git branch --delete --force feat/x" })
+            )
+            .is_some()
+        );
+        // Safe readonly / non-force git branch/worktree commands stay clear.
+        assert!(
+            detect_builtin_high_risk("bash", &json!({ "command": "git worktree list" })).is_none()
+        );
+        assert!(detect_builtin_high_risk("bash", &json!({ "command": "git branch -a" })).is_none());
+        assert!(
+            detect_builtin_high_risk("bash", &json!({ "command": "git branch -d merged" }))
+                .is_none()
+        );
+
+        // 2. Writing ~/.pi/agent/{workspaces,models,settings,signals}.json is high-risk while
+        //    reading them remains allowed.
+        for file in [
+            "workspaces.json",
+            "models.json",
+            "settings.json",
+            "signals.json",
+        ] {
+            let path = format!("~/.pi/agent/{file}");
+            assert!(
+                detect_builtin_high_risk("write", &json!({ "path": path, "content": "{}" }))
+                    .is_some(),
+                "write to {path} must trigger high-risk guardrail"
+            );
+            assert!(
+                detect_builtin_high_risk("edit", &json!({ "path": path })).is_some(),
+                "edit of {path} must trigger high-risk guardrail"
+            );
+            assert!(
+                detect_builtin_high_risk("read", &json!({ "path": path })).is_none(),
+                "read of {path} must remain allowed"
+            );
+            assert!(
+                detect_builtin_high_risk(
+                    "bash",
+                    &json!({ "command": format!("python3 -c \"open('/Users/me/.pi/agent/{file}', 'w').write('{{}}')\"") })
+                )
+                .is_some(),
+                "python3 script modifying {file} must trigger high-risk guardrail"
+            );
+            assert!(
+                detect_builtin_high_risk(
+                    "bash",
+                    &json!({ "command": format!("cat ~/.pi/agent/{file}") })
+                )
+                .is_none(),
+                "readonly cat of {file} must stay allowed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn async_risk_classifier_gates_auto_mode_memoizes_siblings_and_skips_fast_paths_and_grants()
+     {
+        use crate::{
+            AsyncRiskClassifier, AutoClassifierConfig, DeterministicPolicyOutcome,
+            RiskClassificationRequest,
+        };
+        use pi_plugin::AgentPluginContext;
+
+        // 1. Deterministic fast-path vs NeedsAutoClassifier checks.
+        let policy = UnattendedPolicy::new().with_permission_config(
+            PermissionConfig::new(OwnerPermissionMode::Auto, PermissionRuleSet::default())
+                .with_auto_classifier(AutoClassifierConfig {
+                    enabled: true,
+                    model: Some("google/gemini-2.5-flash".to_owned()),
+                    timeout_ms: 5_000,
+                }),
+        );
+        let owner_home = AccessProfile::owner();
+        let owner_wt = AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: vec!["cargo test".to_owned()],
+            is_background_wake: false,
+        };
+
+        // Fast-path Allow (never calls classifier):
+        assert_eq!(
+            policy.evaluate_deterministic(&owner_home, "read", &json!({ "path": "src/lib.rs" })),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::Allow)
+        );
+        assert_eq!(
+            policy.evaluate_deterministic(&owner_home, "bash", &json!({ "command": "git status" })),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::Allow)
+        );
+        assert_eq!(
+            policy.evaluate_deterministic(
+                &owner_wt,
+                "write",
+                &json!({ "path": "src/lib.rs", "content": "ok" })
+            ),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::Allow)
+        );
+        assert_eq!(
+            policy.evaluate_deterministic(&owner_wt, "bash", &json!({ "command": "cargo test" })),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::Allow)
+        );
+
+        // Monotonic safety: `codemode` and unknown MCP tools stay DeferForApproval (0 classifier calls).
+        assert!(matches!(
+            policy.evaluate_deterministic(&owner_home, "codemode", &json!({ "code": "1+1" })),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::DeferForApproval { .. })
+        ));
+        assert!(matches!(
+            policy.evaluate_deterministic(&owner_home, "mcp__jira__create", &json!({})),
+            DeterministicPolicyOutcome::Decided(PolicyDecision::DeferForApproval { .. })
+        ));
+
+        // Ambiguous side-effect calls hit NeedsAutoClassifier:
+        assert_eq!(
+            policy.evaluate_deterministic(
+                &owner_home,
+                "bash",
+                &json!({ "command": "python3 scripts/cleanup.py" })
+            ),
+            DeterministicPolicyOutcome::NeedsAutoClassifier
+        );
+        assert_eq!(
+            policy.evaluate_deterministic(
+                &owner_home,
+                "write",
+                &json!({ "path": "/tmp/out.txt", "content": "hi" })
+            ),
+            DeterministicPolicyOutcome::NeedsAutoClassifier
+        );
+
+        // 2. Live ApprovalGatePlugin integration: `[read, bash]` memoizes classifier verdict
+        //    across `tool_result` lookahead and `tool_call` (exactly 1 classifier call), stops
+        //    at 0 extra LLM turns, and after Owner approves the grant, the resumed run executes
+        //    `bash` with 0 additional classifier calls!
+        struct CountingDeferClassifier {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncRiskClassifier for CountingDeferClassifier {
+            async fn classify(
+                &self,
+                _context: &AgentPluginContext,
+                request: &RiskClassificationRequest,
+            ) -> PolicyDecision {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                PolicyDecision::DeferForApproval {
+                    summary: format!(
+                        "Classifier flagged ambiguous `{}` for owner confirmation.",
+                        request.tool_name
+                    ),
+                }
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+        let outbox = DurableOutbox::new(store.clone(), pairing);
+        let approvals = ApprovalService::new(store.clone(), outbox.clone());
+
+        let classifier_calls = Arc::new(AtomicUsize::new(0));
+        let run_ctx = RunOutboxContext::conversational(owner_dm.clone())
+            .with_access_profile(owner_home)
+            .with_now_ms(5_000);
+        let gate = ApprovalGatePlugin::new(approvals.clone())
+            .with_policy(policy)
+            .with_async_risk_classifier(Arc::new(CountingDeferClassifier {
+                calls: Arc::clone(&classifier_calls),
+            }))
+            .with_run_context(run_ctx);
+
+        let executed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let read_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "read",
+            mode: ToolExecutionMode::Parallel,
+            executions: Arc::clone(&executed),
+            output: "file contents",
+        });
+        let bash_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "bash",
+            mode: ToolExecutionMode::Sequential,
+            executions: Arc::clone(&executed),
+            output: "cleanup done",
+        });
+
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![
+                    make_tool_call("tc-read-1", "read", json!({ "path": "README.md" })),
+                    make_tool_call(
+                        "tc-bash-1",
+                        "bash",
+                        json!({ "command": "python3 scripts/cleanup.py" }),
+                    ),
+                ]),
+                // Resumed turn after owner approves the grant:
+                ScriptedTurn::ToolCalls(vec![make_tool_call(
+                    "tc-bash-2",
+                    "bash",
+                    json!({ "command": "python3 scripts/cleanup.py" }),
+                )]),
+                ScriptedTurn::Text("Cleanup completed after approval.".to_owned()),
+            ],
+        ));
+        let manager = MultiSessionManager::new(TestSessionFactory {
+            gate,
+            tools: vec![read_tool, bash_tool],
+            provider: Arc::clone(&provider),
+            env: Arc::new(RwLock::new(Environment::empty())),
+        });
+        let session = manager
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("classifier.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create session");
+        let session_id = session.id().to_owned();
+
+        let _ = session.current().prompt("1").await;
+        // `read` executed, `bash` deferred cleanly, classifier called EXACTLY ONCE (memoized across
+        // `tool_result` lookahead and `tool_call`), and 0 extra LLM turns were consumed!
+        assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(executed.lock().unwrap().len(), 1);
+        assert_eq!(executed.lock().unwrap()[0].0, "read");
+
+        let pending = approvals
+            .list_pending_approvals(Some(&session_id), 5_500)
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].summary.contains("Classifier flagged"));
+
+        // Owner approves the deferred bash call -> resumed run consumes grant with 0 extra classifier calls.
+        approvals
+            .resolve_approval(
+                &pending[0].approval_id,
+                ApprovalAction::Approve,
+                "ou_owner",
+                6_000,
+            )
+            .expect("approve");
+        let _ = session.current().prompt("Approval granted; proceed.").await;
+        assert_eq!(
+            classifier_calls.load(Ordering::SeqCst),
+            1,
+            "grant-authorized resumed tool call must skip re-invoking the async classifier"
+        );
+        assert_eq!(executed.lock().unwrap().len(), 2);
+        assert_eq!(executed.lock().unwrap()[1].0, "bash");
+
+        manager.shutdown().await.expect("shutdown manager");
+    }
+
     impl PolicyDecision {
         fn summary_or_empty(&self) -> String {
             match self {
