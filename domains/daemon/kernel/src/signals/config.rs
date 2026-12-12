@@ -938,12 +938,13 @@ fn validate_rule_id(raw: &str) -> Result<String, DaemonError> {
             "signal rule `id` must not be empty".to_owned(),
         ));
     }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | '\0'))
+    if matches!(trimmed, "." | "..")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | '\0'))
     {
         return Err(DaemonError::InvalidInput(format!(
-            "signal rule `id` (`{trimmed}`) must not contain whitespace, control characters, or path separators"
+            "signal rule `id` (`{trimmed}`) must not be `.` or `..` or contain whitespace, control characters, or path separators"
         )));
     }
     Ok(trimmed.to_owned())
