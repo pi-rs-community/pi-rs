@@ -6,7 +6,7 @@ use pi_coding::{OfflineModelCatalogSnapshot, load_offline_model_catalog};
 use pi_daemon_kernel::{
     DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, MidRunPromptMode,
     OutboxEnqueueRequest, OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot,
-    collect_incremental_transcripts, redact_sensitive_text,
+    redact_sensitive_text,
 };
 use pi_plugin::channel::{
     ChannelLogLevel, ControlAction, ControlPanel, ControlPanelButton, ControlPanelRow,
@@ -16,6 +16,7 @@ use pi_plugin::channel::{
 use pi_plugin_workspace::resolve_preset_spec;
 use pi_session_jsonl::read_jsonl;
 
+use super::dreaming_runner::DreamRunRequest;
 use super::DaemonSessionRunner;
 use super::workspace_tool::read_persisted_workspace_state;
 
@@ -282,6 +283,8 @@ fn build_workspace_select_options(
 fn render_dream_completion_summary(report: &DaemonDreamReport) -> String {
     let status_label = match report.status {
         DreamOutcomeStatus::Completed => "已完成记忆整理",
+        DreamOutcomeStatus::PendingReview => "已生成待审阅提案，请确认应用或丢弃",
+        DreamOutcomeStatus::DryRun => "已完成预演（未修改线上 Wiki）",
         DreamOutcomeStatus::SkippedNoActivity => "暂无新活动，已跳过",
         DreamOutcomeStatus::SkippedBudget => "受预算门禁限制已跳过",
         DreamOutcomeStatus::Failed => "执行失败",
@@ -850,20 +853,18 @@ impl DaemonSessionRunner {
             ));
         };
 
+        let active_ids = self.active_busy_session_ids();
         if !force {
-            let cfg = self.dreaming_config();
-            let state = self.dreaming_scheduler.load_state()?;
-            let delta = collect_incremental_transcripts(
-                &self.sessions_dir,
-                state.last_reviewed_mtime_ms,
-                cfg.max_transcript_excerpt_bytes,
-            )?;
-            if delta.is_none() {
+            let status = self.wiki_dream_status()?;
+            let has_work = status.pending_inbox_notes > 0
+                || status.unanalyzed_sessions > 0
+                || status.analyzed_pending_reduce_sessions > 0;
+            if !has_work {
                 drop(owned_guard);
                 self.log_event(
                     ChannelLogLevel::Info,
                     "daemon.dream",
-                    "manual dream skipped (no incremental session activity)",
+                    "manual dream skipped (no incremental session activity or inbox notes)",
                 );
                 return Ok(info_toast_only(
                     "暂无新会话活动，已跳过 Dreaming（0 Token）",
@@ -880,9 +881,14 @@ impl DaemonSessionRunner {
             &format!("spawning background manual dream (force={force}) for thread={thread}"),
         );
 
+        let dream_req = DreamRunRequest {
+            force,
+            focus: None,
+            dry_run: false,
+        };
         tokio::spawn(async move {
             let _guard = owned_guard;
-            let outcome = worker.run_dream_locked(force, now_ms).await;
+            let outcome = worker.run_dream_locked(dream_req, now_ms, active_ids).await;
             let finished_ms = pi_utils::time::unix_timestamp_ms().max(now_ms);
             let message = render_dream_outcome_message(outcome, worker.log_sink.as_ref());
             let req =

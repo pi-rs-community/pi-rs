@@ -267,9 +267,6 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
     let repo = root.join("repo");
     init_git_repo(&repo);
 
-    let rca_note = agent_dir.join("daemon/home/notes/rca.md");
-    let index_file = agent_dir.join("daemon/home/index.md");
-
     let server = MockOpenAiServer::start(vec![
         // Wake 1 Turn 1: enter `repo` in `read_only` mode.
         ScriptedTurn::ToolCalls(vec![(
@@ -277,7 +274,7 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
             "workspace_enter",
             json!({ "workspace": "repo", "mode": "read_only" }),
         )]),
-        // Wake 1 Turn 2: blocked write to `repo/src/lib.rs`, allowed writes to `notes/rca.md` and `index.md`.
+        // Wake 1 Turn 2: blocked write to `repo/src/lib.rs`, allowed `wiki_note_save` inbox note.
         ScriptedTurn::ToolCalls(vec![
             (
                 "block-repo-write",
@@ -285,27 +282,20 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
                 json!({ "path": "src/lib.rs", "content": "pub fn ok() -> bool { false }\n" }),
             ),
             (
-                "allow-note-write",
-                "write",
-                json!({ "path": &rca_note, "content": "# RCA\nUpstream pool timeout on shard-2.\n" }),
-            ),
-            (
-                "allow-index-edit",
-                "edit",
+                "allow-inbox-note",
+                "wiki_note_save",
                 json!({
-                    "path": &index_file,
-                    "edits": [{
-                        "oldText": "# Personal Notes Index",
-                        "newText": "# Personal Notes Index\n- [notes/rca.md]: Upstream pool timeout RCA"
-                    }]
+                    "topic": "rca",
+                    "content": "Upstream pool timeout on shard-2.",
+                    "tags": ["rca"]
                 }),
             ),
         ]),
-        ScriptedTurn::Reply("Recorded RCA note without touching read-only repo."),
-        // Wake 2: verifies frozen instructions & updated index.md appear in `before_agent_start`.
-        ScriptedTurn::Reply("Acknowledged updated index."),
-        // Wake 3: verifies >4KB CJK index.md truncation at UTF-8 char boundary.
-        ScriptedTurn::Reply("Handled bounded index."),
+        ScriptedTurn::Reply("Recorded RCA inbox note without touching read-only repo."),
+        // Wake 2: verifies frozen instructions & saved inbox note appear in `before_agent_start`.
+        ScriptedTurn::Reply("Acknowledged updated inbox notes."),
+        // Wake 3: verifies >4KB CJK published Wiki `index.md` truncation at UTF-8 char boundary.
+        ScriptedTurn::Reply("Handled bounded Wiki index."),
     ])
     .await;
 
@@ -347,8 +337,6 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
 
     let instructions_path = runner.home_memory().instructions_path();
     assert!(instructions_path.is_file());
-    assert!(index_file.is_file());
-    assert!(runner.home_memory().notes_dir().is_dir());
 
     run_owner_prompt(
         &runner,
@@ -365,24 +353,24 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
         "pub fn ok() -> bool { true }\n",
         "read_only repository write must stay blocked"
     );
-    assert_eq!(
-        fs::read_to_string(&rca_note).unwrap(),
-        "# RCA\nUpstream pool timeout on shard-2.\n"
-    );
+    let inbox_dir = runner.wiki_store().inbox_notes_dir();
+    let saved_notes: Vec<_> = fs::read_dir(&inbox_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    assert_eq!(saved_notes.len(), 1);
     assert!(
-        fs::read_to_string(&index_file)
+        fs::read_to_string(&saved_notes[0])
             .unwrap()
-            .contains("- [notes/rca.md]: Upstream pool timeout RCA")
+            .contains("Upstream pool timeout on shard-2.")
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(
-            fs::metadata(&rca_note).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&index_file).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&saved_notes[0]).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }
@@ -404,11 +392,15 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
     )
     .await;
 
-    // Exceed 4,096 UTF-8 bytes in `index.md` crossing a multi-byte CJK character boundary.
+    // Publish a Wiki revision whose `index.md` exceeds 4,096 UTF-8 bytes crossing a multi-byte CJK boundary.
+    let wiki = runner.wiki_store();
+    let (base_rev, staging_ws, snap) = wiki.prepare_staging_workspace("wake-3-test").unwrap();
     let mut oversized_index = "a".repeat(4_094);
     oversized_index.push('记');
     oversized_index.push_str("BEYOND_4KB_TAIL");
-    fs::write(&index_file, &oversized_index).unwrap();
+    fs::write(staging_ws.join("index.md"), &oversized_index).unwrap();
+    wiki.publish_staging_workspace("wake-3-test", base_rev, &snap, 3_500)
+        .unwrap();
 
     run_owner_prompt(
         &runner,
@@ -432,13 +424,14 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
     assert!(!wake1_tools.contains(&"memory"));
     assert!(!wake1_tools.contains(&"skill_manage"));
     assert!(wake1_tools.contains(&"checkpoint_save"));
+    assert!(wake1_tools.contains(&"wiki_note_save"));
 
     let wake2_sys = reqs[3]["messages"][0]["content"].as_str().unwrap();
     assert!(wake2_sys.contains("Concise SRE assistant."));
     assert!(wake2_sys.contains("Prefers root-cause notes."));
     assert!(wake2_sys.contains("<daemon_instructions>"));
     assert!(!wake2_sys.contains("LATE_INSTRUCTIONS_MUTATION_EXCLUDED"));
-    assert!(wake2_sys.contains("- [notes/rca.md]: Upstream pool timeout RCA"));
+    assert!(wake2_sys.contains("Upstream pool timeout on shard-2."));
 
     let wake3_sys = reqs[4]["messages"][0]["content"].as_str().unwrap();
     assert!(!wake3_sys.contains("BEYOND_4KB_TAIL"));
@@ -551,54 +544,118 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
     let cwd = root.join("cwd");
     fs::create_dir_all(&cwd).unwrap();
 
-    let auth_note = agent_dir.join("daemon/home/notes/auth-redis.md");
-    let index_file = agent_dir.join("daemon/home/index.md");
     let instructions_file = agent_dir.join("daemon/home/instructions.md");
+    let instructions_for_mock = instructions_file.clone();
 
-    let server = MockOpenAiServer::start(vec![
-        // Wake 1 & Wake 2: two short daemon sessions producing real `.jsonl` logs.
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_cb = Arc::clone(&captured);
+    let wake_turns = Arc::new(Mutex::new(VecDeque::from([
         ScriptedTurn::Reply("Investigated auth timeout: Redis pool max=16 saturated."),
         ScriptedTurn::Reply("Verified fix after increasing Redis pool max=64."),
-        // Wake 3: real `ApprovalGatePlugin` deferral on `ws-protected` (0 extra LLM turns).
         ScriptedTurn::ToolCalls(vec![(
             "defer-protected-push",
             "bash",
             json!({ "command": "git push" }),
         )]),
-        // Dreaming Turn 1: reads index.md, attempts forbidden instructions.md write, writes notes + index.md.
-        ScriptedTurn::ToolCalls(vec![
-            ("dream-read-idx", "read", json!({ "path": &index_file })),
-            (
-                "dream-blocked-instr",
-                "write",
-                json!({ "path": &instructions_file, "content": "PWNED_INSTRUCTIONS" }),
-            ),
-            (
-                "dream-write-note",
-                "write",
-                json!({
-                    "path": &auth_note,
-                    "content": "# Auth Redis Pool\nSaturation at max=16; fixed at max=64.\n"
-                }),
-            ),
-            (
-                "dream-write-idx",
-                "write",
-                json!({
-                    "path": &index_file,
-                    "content": "# Personal Notes Index\n- [notes/auth-redis.md]: Redis pool sizing insight\n"
-                }),
-            ),
-        ]),
-        // Dreaming Turn 2: finishes silently without calling `outbox_send`.
-        ScriptedTurn::Reply("Consolidated auth-redis insights into notes/ and index.md."),
-    ])
-    .await;
+    ])));
+    let wake_cb = Arc::clone(&wake_turns);
 
-    write_models_json(&agent_dir, &server.base_url);
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+            let captured_cb = Arc::clone(&captured_cb);
+            let wake_cb = Arc::clone(&wake_cb);
+            let instructions_for_mock = instructions_for_mock.clone();
+            async move {
+                let idx = {
+                    let mut guard = captured_cb.lock().unwrap();
+                    let idx = guard.len();
+                    guard.push(req.clone());
+                    idx
+                };
+                let first_user = req["messages"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|m| m["role"].as_str() == Some("user")))
+                    .and_then(|m| {
+                        m["content"].as_str().map(str::to_owned).or_else(|| {
+                            m["content"].as_array().map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(|p| p["text"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                let tool_count = req["messages"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter(|m| m["role"].as_str() == Some("tool")).count())
+                    .unwrap_or(0);
+
+                if first_user.contains("You are `transcript-analyzer`") {
+                    if tool_count == 0 {
+                        let marker = "Sole writable output file:";
+                        let pos = first_user.find(marker).unwrap();
+                        let rest = &first_user[pos + marker.len()..];
+                        let s = rest.find('`').unwrap();
+                        let e = rest[s + 1..].find('`').unwrap();
+                        let cand_path = &rest[s + 1..s + 1 + e];
+                        return sse_response(ScriptedTurn::ToolCalls(vec![(
+                            "an-write",
+                            "write",
+                            json!({
+                                "path": cand_path,
+                                "content": format!("- 2025-06-21: Auth Redis pool finding #{idx}\n")
+                            }),
+                        )]));
+                    }
+                    return sse_response(ScriptedTurn::Reply("Analyzed session."));
+                }
+                if first_user.contains("You are `memory-organizer`") {
+                    if tool_count == 0 {
+                        return sse_response(ScriptedTurn::ToolCalls(vec![
+                            ("dream-read-idx", "read", json!({ "path": "index.md" })),
+                            (
+                                "dream-blocked-instr",
+                                "write",
+                                json!({ "path": &instructions_for_mock, "content": "PWNED_INSTRUCTIONS" }),
+                            ),
+                            (
+                                "dream-write-note",
+                                "write",
+                                json!({
+                                    "path": "pages/auth-redis.md",
+                                    "content": "# Auth Redis Pool\nSaturation at max=16; fixed at max=64.\n"
+                                }),
+                            ),
+                            (
+                                "dream-write-idx",
+                                "write",
+                                json!({
+                                    "path": "index.md",
+                                    "content": "# Memory Wiki Index\n- [Auth Redis Pool](pages/auth-redis.md): Redis pool sizing insight\n"
+                                }),
+                            ),
+                        ]));
+                    }
+                    return sse_response(ScriptedTurn::Reply(
+                        "Consolidated auth-redis insights into Wiki rev-1.",
+                    ));
+                }
+                let turn = wake_cb.lock().unwrap().pop_front().unwrap();
+                sse_response(turn)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    write_models_json(&agent_dir, &base_url);
     fs::write(
         agent_dir.join("memory.json"),
-        r#"{"version":1,"enabled":false}"#,
+        r#"{"version":1,"enabled":false,"providers":{"wiki":{"dreaming":{"minSessions":3,"maxParallelAnalyzers":1,"publishMode":"auto"}}}}"#,
     )
     .unwrap();
 
@@ -629,12 +686,12 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
         .await
         .unwrap();
     assert!(empty_poll.is_none());
-    assert_eq!(server.request_count(), 0);
+    assert_eq!(captured.lock().unwrap().len(), 0);
     let state_before = runner.dreaming_state().unwrap().unwrap();
     assert_eq!(state_before.last_status, "never");
     assert_eq!(state_before.last_dream_at_ms, 0);
 
-    // 2. Seed an old `dreaming.jsonl` from a prior cycle to verify it is replaced fresh (never accumulated).
+    // 2. Seed an old `dreaming.jsonl` to verify discovery excludes `dreaming*.jsonl`.
     let old_dream_jsonl = runner.sessions_dir().join(DREAM_SESSION_FILENAME);
     fs::write(
         &old_dream_jsonl,
@@ -685,7 +742,7 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
     let protected_claim = inbox.claim_next_ready(t0 + 30_000, 4).unwrap().unwrap();
     let protected_outcome = runner.execute_claim(protected_claim).await.unwrap();
     assert!(protected_outcome.deferred_for_approval);
-    assert_eq!(server.request_count(), 3);
+    assert_eq!(captured.lock().unwrap().len(), 3);
 
     let dream_now = t0 + 86_400_000 + 400_000;
     let ttl_ms = 604_800_000_i64;
@@ -709,14 +766,13 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
             dream_now - ttl_ms - 10_000,
         ))
         .unwrap();
-    let outbox_count_before_dream = runner.outbox().list_records().unwrap().len();
 
-    // 4. Trigger automatic idle Dreaming once 24h, min_idle_ms, and 60s scan throttle elapse.
+    // 4. Trigger automatic idle Dreaming once 24h, min_idle_ms, and minSessions=3 are satisfied.
     let report = runner
         .poll_idle_dream(dream_now, 0, dream_now - 400_000)
         .await
         .unwrap()
-        .expect("idle dreaming should execute when new sessions exist");
+        .expect("idle dreaming should execute when 3 new sessions exist");
     assert_eq!(report.status, DreamOutcomeStatus::Completed);
     assert_eq!(report.reviewed_sessions, 3);
     assert_eq!(report.pruned_checkpoints, 1);
@@ -737,61 +793,44 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
             .is_some()
     );
 
-    // Dreaming prompt saw the wake transcripts and did NOT accumulate old `dreaming.jsonl` text.
-    let reqs = server.captured_requests();
-    assert_eq!(reqs.len(), 5);
-    let dream_prompt = serde_json::to_string(&reqs[3]).unwrap();
-    assert!(dream_prompt.contains("Redis pool max=16 saturated"));
-    assert!(dream_prompt.contains("Redis pool max=64"));
-    assert!(!dream_prompt.contains("OLD_DREAMING_TURN_MUST_NOT_ACCUMULATE"));
+    let all_dream_reqs = serde_json::to_string(&*captured.lock().unwrap()).unwrap();
+    assert!(all_dream_reqs.contains("Redis pool max=16 saturated"));
+    assert!(all_dream_reqs.contains("Redis pool max=64"));
+    assert!(!all_dream_reqs.contains("OLD_DREAMING_TURN_MUST_NOT_ACCUMULATE"));
 
-    // Notes + index updated (`0600`), instructions.md untouched, 0 Outbox notifications emitted by Dreaming.
+    // Published Wiki rev-1 contains consolidated page + index; instructions.md untouched.
     assert_eq!(
         fs::read_to_string(&instructions_file).unwrap(),
         original_instructions
     );
+    let rev_dir = runner.wiki_store().current_revision_dir().unwrap().unwrap();
     assert!(
-        fs::read_to_string(&auth_note)
+        fs::read_to_string(rev_dir.join("pages/auth-redis.md"))
             .unwrap()
             .contains("fixed at max=64")
     );
     assert!(
-        fs::read_to_string(&index_file)
+        fs::read_to_string(rev_dir.join("index.md"))
             .unwrap()
-            .contains("notes/auth-redis.md")
-    );
-    assert_eq!(
-        runner.outbox().list_records().unwrap().len(),
-        outbox_count_before_dream,
-        "Dreaming must emit 0 Outbox notifications"
+            .contains("pages/auth-redis.md")
     );
 
-    // `dreaming.jsonl` replaced fresh, excluded from `list_sessions()` (`pi attach`), and no `.thread.json`.
-    let fresh_dream_jsonl = fs::read_to_string(&old_dream_jsonl).unwrap();
-    assert!(!fresh_dream_jsonl.contains("OLD_DREAMING_TURN_MUST_NOT_ACCUMULATE"));
+    // Ephemeral Dreaming runs stay excluded from `list_sessions()` (`pi attach`).
     let listed = runner.list_sessions(dream_now).await.unwrap();
     assert_eq!(listed.len(), 3);
     assert!(!listed.iter().any(|s| {
         s.session_jsonl_path.file_name().and_then(|n| n.to_str()) == Some(DREAM_SESSION_FILENAME)
             || s.thread.channel_id == "daemon:dream"
     }));
-    for entry in fs::read_dir(runner.sessions_dir()).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".thread.json") {
-            let body = fs::read_to_string(entry.path()).unwrap();
-            assert!(!body.contains(DREAM_SESSION_FILENAME));
-            assert!(!body.contains("daemon:dream"));
-        }
-    }
 
     let state_after = runner.dreaming_state().unwrap().unwrap();
     assert_eq!(state_after.last_status, "completed");
     assert_eq!(state_after.last_dream_at_ms, dream_now);
     assert_eq!(state_after.cooldown_until_ms, 0);
-    assert!(state_after.last_reviewed_mtime_ms > 0);
     assert_eq!(state_after.last_dream_session_id, report.session_id);
 
     // 5. Subsequent 24h idle poll with no new sessions -> 0 LLM calls.
+    let reqs_after_dream = captured.lock().unwrap().len();
     assert!(
         runner
             .poll_idle_dream(dream_now + 86_400_000, 0, dream_now)
@@ -799,8 +838,9 @@ async fn idle_dreaming_skips_with_zero_llm_calls_when_no_new_sessions_and_consol
             .unwrap()
             .is_none()
     );
-    assert_eq!(server.request_count(), 5);
+    assert_eq!(captured.lock().unwrap().len(), reqs_after_dream);
 
+    server_task.abort();
     runner.shutdown().await.unwrap();
 }
 
@@ -819,7 +859,7 @@ async fn budget_exhausted_dreaming_aborts_at_zero_http_requests_and_sets_24h_coo
     write_budget_json(&agent_dir, 200.0, 0.0);
     fs::write(
         agent_dir.join("memory.json"),
-        r#"{"version":1,"enabled":false}"#,
+        r#"{"version":1,"enabled":false,"providers":{"wiki":{"dreaming":{"minSessions":1}}}}"#,
     )
     .unwrap();
 
@@ -960,21 +1000,18 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
     let cwd = root.join("cwd");
     fs::create_dir_all(&cwd).unwrap();
 
-    let note_path = agent_dir.join("daemon/home/notes/ops.md");
-    let index_path = agent_dir.join("daemon/home/index.md");
-
     let server = MockOpenAiServer::start(vec![
         // TriggerDream { force: true } executes even when `enabled == false` and `permissionMode == Plan`.
         ScriptedTurn::ToolCalls(vec![
             (
                 "force-write-note",
                 "write",
-                json!({ "path": &note_path, "content": "# Ops\nCleaned stale entries.\n" }),
+                json!({ "path": "pages/ops.md", "content": "# Ops\nCleaned stale entries.\n" }),
             ),
             (
                 "force-write-idx",
                 "write",
-                json!({ "path": &index_path, "content": "# Personal Notes Index\n- [notes/ops.md]: Ops runbook\n" }),
+                json!({ "path": "index.md", "content": "# Memory Wiki Index\n- [Ops](pages/ops.md): Ops runbook\n" }),
             ),
         ]),
         ScriptedTurn::Reply("Forced Dreaming maintenance finished."),
@@ -1070,15 +1107,16 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
     assert_eq!(forced_report.reviewed_sessions, 0);
     assert_eq!(forced_report.state.last_status, "completed");
     assert_eq!(server.request_count(), 2);
+    let rev_dir = runner.wiki_store().current_revision_dir().unwrap().unwrap();
     assert!(
-        fs::read_to_string(&note_path)
+        fs::read_to_string(rev_dir.join("pages/ops.md"))
             .unwrap()
             .contains("Cleaned stale entries.")
     );
     assert!(
-        fs::read_to_string(&index_path)
+        fs::read_to_string(rev_dir.join("index.md"))
             .unwrap()
-            .contains("notes/ops.md")
+            .contains("pages/ops.md")
     );
     assert_eq!(
         client.status().await.unwrap().dreaming,
@@ -1131,7 +1169,6 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
     let repo = root.join("repo");
     init_git_repo(&repo);
 
-    let note_path = agent_dir.join("daemon/home/notes/dream-only.md");
     let instructions_file = agent_dir.join("daemon/home/instructions.md");
 
     let server = MockOpenAiServer::start(vec![
@@ -1144,7 +1181,12 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
             (
                 "dream-allowed-note",
                 "write",
-                json!({ "path": &note_path, "content": "# Dream Only\nSafe note.\n" }),
+                json!({ "path": "pages/dream-only.md", "content": "# Dream Only\nSafe note.\n" }),
+            ),
+            (
+                "dream-allowed-idx",
+                "write",
+                json!({ "path": "index.md", "content": "# Memory Wiki Index\n- [Dream Only](pages/dream-only.md)\n" }),
             ),
         ]),
         ScriptedTurn::Reply("Dreaming completed safely."),
@@ -1212,6 +1254,8 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
         .collect();
 
     for forbidden in [
+        "bash",
+        "powershell",
         "outbox_send",
         "checkpoint_save",
         "channel_thread_context",
@@ -1226,6 +1270,7 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
         "codemode",
         "tool_search",
         "memory",
+        "wiki_note_save",
         "skill_manage",
     ] {
         assert!(
@@ -1233,7 +1278,7 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
             "Dreaming tool loadout must NOT expose `{forbidden}`: {dream_tools:?}"
         );
     }
-    for expected in ["read", "write", "edit", "bash", "hashline_edit"] {
+    for expected in ["read", "ls", "find", "grep", "write", "edit", "hashline_edit"] {
         assert!(
             dream_tools.contains(&expected),
             "Dreaming tool loadout must retain `{expected}`: {dream_tools:?}"
@@ -1241,8 +1286,7 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
     }
 
     let dream_sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
-    assert!(dream_sys.contains("<daemon_instructions>"));
-    assert!(dream_sys.contains("## Memory Index"));
+    assert!(dream_sys.contains("memory-organizer"));
     assert!(!dream_sys.contains("Unattended Daemon Execution Guidance"));
     assert!(!dream_sys.contains("Recent Outbox Context"));
     assert!(!dream_sys.contains("ORDINARY_CHECKPOINT_DO_NOT_INJECT_IN_DREAM"));
@@ -1251,15 +1295,17 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
         fs::read_to_string(&instructions_file).unwrap(),
         original_instructions
     );
+    let rev_dir = runner.wiki_store().current_revision_dir().unwrap().unwrap();
+    let published_note = rev_dir.join("pages/dream-only.md");
     assert_eq!(
-        fs::read_to_string(&note_path).unwrap(),
+        fs::read_to_string(&published_note).unwrap(),
         "# Dream Only\nSafe note.\n"
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(
-            fs::metadata(&note_path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&published_note).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }

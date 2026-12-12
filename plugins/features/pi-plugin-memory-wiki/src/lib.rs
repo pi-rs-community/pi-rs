@@ -22,8 +22,8 @@ pub use config::{
 };
 pub use cursors::{
     CursorTable, SessionCursorEntry, SessionCursorStatus, StagingReport, StagingRunStatus,
-    find_pending_review_report, load_staging_report, mark_pending_review_superseded,
-    save_staging_report,
+    find_pending_review_report, format_utc_date_iso, generate_dream_run_id, load_staging_report,
+    mark_pending_review_superseded, save_staging_report,
 };
 pub use error::WikiMemoryError;
 pub use fs_guard::{
