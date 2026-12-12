@@ -1954,4 +1954,225 @@ mod engine_tests {
 
         spawned.stop_and_join().await.expect("stop engine cleanly");
     }
+
+    #[tokio::test]
+    async fn signal_forward_claim_error_handling_preserves_transient_and_drops_invalid_input() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&daemon_dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let config = crate::SignalConfig::from_json_str(
+            r#"{
+                "schema": 1,
+                "rules": [
+                    {
+                        "id": "ci-fwd-retry",
+                        "enabled": true,
+                        "source": { "channel": "feishu", "conversationId": "oc_ci" },
+                        "match": { "keywordsAny": ["FAIL"] },
+                        "coalesce": { "windowSeconds": 0 },
+                        "dispatch": "forward",
+                        "forwardLevel": "urgent"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse config");
+
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store.clone(), pairing);
+        let signal_router = Arc::new(crate::SignalRouter::new(
+            config,
+            inbox.clone(),
+            outbox.clone(),
+        ));
+
+        struct NoopHost;
+        #[async_trait::async_trait]
+        impl DaemonSessionHost for NoopHost {
+            async fn execute_claim(
+                &self,
+                _claim: InboxClaim,
+            ) -> Result<HostClaimOutcome, DaemonError> {
+                unreachable!()
+            }
+            async fn evict_idle_sessions(&self) -> usize {
+                0
+            }
+            fn active_in_memory_session_count(&self) -> usize {
+                0
+            }
+            fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+                None
+            }
+            async fn list_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn session_snapshot(
+                &self,
+                target: &str,
+                _now_ms: i64,
+            ) -> Result<DaemonSessionSnapshot, DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn steer_or_resolve_idle_session(
+                &self,
+                target: &str,
+                _text: &str,
+            ) -> Result<(String, ThreadKey, bool), DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn interrupt_session(
+                &self,
+                _target: &str,
+            ) -> Result<(String, bool), DaemonError> {
+                Ok((String::new(), false))
+            }
+            async fn release_session_lease(
+                &self,
+                target: &str,
+            ) -> Result<SessionLeaseRelease, DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn handoff_session(
+                &self,
+                thread: &ThreadKey,
+                session_id_or_path: &str,
+            ) -> Result<DaemonHandoffReport, DaemonError> {
+                Ok(DaemonHandoffReport {
+                    session_id: session_id_or_path.to_owned(),
+                    thread: thread.clone(),
+                    session_jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+                })
+            }
+            fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn prune_worktrees(
+                &self,
+                _max_idle_ms: i64,
+            ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn shutdown(&self) -> Result<(), DaemonError> {
+                Ok(())
+            }
+        }
+
+        let bound = DaemonEngine::bind_with_dir(
+            daemon_dir,
+            store,
+            Arc::new(ChannelPluginDriver::empty()),
+            Arc::new(NoopHost),
+            None,
+            DaemonEngineOptions::default(),
+        )
+        .expect("bind engine");
+
+        // 1. TransientStorage error releases Forward claim for retry (never drops it!).
+        signal_router
+            .route_observed_signal(
+                InboundEnvelope::new(
+                    ThreadKey::new("feishu", "oc_ci"),
+                    ChannelPrincipal::new("cli_bot"),
+                    InboundKind::ObservedSignal {
+                        title: Some("FAIL #1".to_owned()),
+                        body: "transient test".to_owned(),
+                        sender_is_bot: true,
+                        sender_ids: vec!["cli_bot".to_owned()],
+                        message_type: None,
+                        source_label: None,
+                    },
+                )
+                .with_dedupe_key("fwd-transient-1"),
+                2_000,
+            )
+            .unwrap();
+        let claim_1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+        let policy_1 = claim_1.signal_policy.clone().unwrap();
+        let should_continue = settle_signal_forward_claim_result(
+            &bound.state,
+            &claim_1,
+            &policy_1,
+            Err(DaemonError::TransientStorage("sqlite busy".to_owned())),
+            2_100,
+        )
+        .expect("transient error is recoverable");
+        assert!(
+            !should_continue,
+            "transient error should yield inner claim loop rather than hot-spinning"
+        );
+        let counts_after_transient = inbox.queue_counts().unwrap();
+        assert_eq!(counts_after_transient.pending, 1);
+        assert_eq!(counts_after_transient.claimed, 0);
+        assert_eq!(counts_after_transient.completed, 0);
+
+        // Retry claims the exact recovered Forward batch and delivers cleanly.
+        let retried = inbox.claim_next_ready(2_200, 4).unwrap().unwrap();
+        assert!(retried.recovered_from_crash);
+        assert_eq!(retried.envelopes.len(), 1);
+        assert_eq!(
+            retried.envelopes[0].dedupe_key.as_deref(),
+            Some("fwd-transient-1")
+        );
+        handle_signal_forward_claim(&bound.state, &retried, &policy_1, 2_250)
+            .expect("retried forward succeeds");
+        assert_eq!(outbox.list_records().unwrap().len(), 1);
+        assert_eq!(inbox.queue_counts().unwrap().completed, 1);
+
+        // 2. InvalidInput error completes/drops the permanent bad claim without stalling the queue.
+        signal_router
+            .route_observed_signal(
+                InboundEnvelope::new(
+                    ThreadKey::new("feishu", "oc_ci"),
+                    ChannelPrincipal::new("cli_bot"),
+                    InboundKind::ObservedSignal {
+                        title: Some("FAIL #2".to_owned()),
+                        body: "invalid input test".to_owned(),
+                        sender_is_bot: true,
+                        sender_ids: vec!["cli_bot".to_owned()],
+                        message_type: None,
+                        source_label: None,
+                    },
+                )
+                .with_dedupe_key("fwd-invalid-2"),
+                3_000,
+            )
+            .unwrap();
+        let claim_2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+        let policy_2 = claim_2.signal_policy.clone().unwrap();
+        let should_continue_invalid = settle_signal_forward_claim_result(
+            &bound.state,
+            &claim_2,
+            &policy_2,
+            Err(DaemonError::InvalidInput("bad source thread".to_owned())),
+            3_100,
+        )
+        .expect("invalid input is settled");
+        assert!(should_continue_invalid);
+        let counts_after_invalid = inbox.queue_counts().unwrap();
+        assert_eq!(counts_after_invalid.pending, 0);
+        assert_eq!(counts_after_invalid.claimed, 0);
+        assert_eq!(counts_after_invalid.completed, 2);
+
+        // 3. FatalStorage error propagates directly.
+        let fatal_err = settle_signal_forward_claim_result(
+            &bound.state,
+            &claim_2,
+            &policy_2,
+            Err(DaemonError::FatalStorage("disk corrupted".to_owned())),
+            3_200,
+        )
+        .expect_err("fatal storage must propagate");
+        assert!(fatal_err.is_fatal_storage());
+    }
 }

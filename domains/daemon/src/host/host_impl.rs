@@ -487,14 +487,23 @@ impl DaemonSessionRunner {
                 .thread_turn_gate(&initial_handoff.signal_thread)
                 .lock_owned()
                 .await;
-            if let Some(fresh_handoff) = self.signal_rules.lookup_handoff(
+            let displaced = if let Some(fresh_handoff) = self.signal_rules.lookup_handoff(
                 &claim.thread.channel_id,
                 &claim.thread.conversation_id,
                 card_msg_id,
             )? {
-                self.transfer_signal_handoff_to_dm_thread(&claim.thread, &fresh_handoff, now_ms)?;
-            }
+                self.transfer_signal_handoff_to_dm_thread_inner(
+                    &claim.thread,
+                    &fresh_handoff,
+                    now_ms,
+                )?
+            } else {
+                None
+            };
             drop(old_turn_guard);
+            if let Some(displaced) = displaced {
+                let _ = self.owner_manager.close_session(&displaced.session).await;
+            }
         }
 
         // Resolve any `ApprovalDecision` envelopes, minting `ApprovalGrant`s and locating the

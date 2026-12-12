@@ -104,7 +104,7 @@ struct PersistedThreadBinding {
 }
 
 #[derive(Clone)]
-struct CachedDaemonSession {
+pub(super) struct CachedDaemonSession {
     thread: ThreadKey,
     session: PiSession,
     state: Arc<DaemonSessionState>,
@@ -1196,6 +1196,16 @@ impl DaemonSessionRunner {
         handoff: &SignalCardHandoff,
         now_ms: i64,
     ) -> Result<(), DaemonError> {
+        let _ = self.transfer_signal_handoff_to_dm_thread_inner(dm_thread, handoff, now_ms)?;
+        Ok(())
+    }
+
+    pub(super) fn transfer_signal_handoff_to_dm_thread_inner(
+        &self,
+        dm_thread: &ThreadKey,
+        handoff: &SignalCardHandoff,
+        now_ms: i64,
+    ) -> Result<Option<CachedDaemonSession>, DaemonError> {
         let old_thread = &handoff.signal_thread;
         let old_binding_path = self.thread_binding_path_for_thread(old_thread);
         let new_binding_path = self.thread_binding_path_for_thread(dm_thread);
@@ -1253,7 +1263,7 @@ impl DaemonSessionRunner {
             now_ms,
         )?;
         if consumed.is_none() || old_thread == dm_thread {
-            return Ok(());
+            return Ok(None);
         }
 
         if let Some(ref ws) = persisted_ws {
@@ -1262,6 +1272,8 @@ impl DaemonSessionRunner {
             if old_sidecar_path != new_sidecar_path {
                 remove_regular_file_if_exists(&old_sidecar_path)?;
             }
+        } else {
+            remove_regular_file_if_exists(&new_sidecar_path)?;
         }
 
         let new_binding = PersistedThreadBinding {
@@ -1270,20 +1282,28 @@ impl DaemonSessionRunner {
             jsonl_path,
         };
         self.write_thread_binding_file(&new_binding)?;
-        if !session_id.trim().is_empty() {
-            self.session_id_to_thread
+        {
+            let mut map = self
+                .session_id_to_thread
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id, dm_thread.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|sid, thread| thread != dm_thread || sid == session_id.as_str());
+            if !session_id.trim().is_empty() {
+                map.insert(session_id.clone(), dm_thread.clone());
+            }
         }
         if old_binding_path != new_binding_path {
             remove_regular_file_if_exists(&old_binding_path)?;
         }
 
-        self.adopted_locators
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(old_thread);
+        {
+            let mut adopted = self
+                .adopted_locators
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            adopted.remove(old_thread);
+            adopted.remove(dm_thread);
+        }
         self.pending_model_overrides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1293,11 +1313,12 @@ impl DaemonSessionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(old_thread);
 
-        {
+        let displaced = {
             let mut guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev_dm = guard.remove(dm_thread);
             if let Some(mut entry) = guard.remove(old_thread) {
                 entry.thread = dm_thread.clone();
                 entry.state.set_signal_policy(None);
@@ -1306,9 +1327,10 @@ impl DaemonSessionRunner {
                 entry.last_active_at = Instant::now();
                 guard.insert(dm_thread.clone(), entry);
             }
-        }
+            prev_dm.filter(|entry| entry.session.id() != session_id)
+        };
 
-        Ok(())
+        Ok(displaced)
     }
 
     fn lookup_thread_for_session_id(&self, session_id: &str) -> Option<ThreadKey> {

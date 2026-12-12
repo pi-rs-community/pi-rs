@@ -1385,7 +1385,7 @@ fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batc
     let block_len = (fence_body_end + "</untrusted_signal>".len()) - fence_start;
     assert!(block_len <= super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_ITEM_BYTES + 256);
 
-    // Batch of 5 max-size items must hit 24 KiB cap and omit overflow items.
+    // Batch of 5 max-size items must hit 24 KiB cap (accounting for "\n\n" separators) and omit overflow items.
     let big_body = "x".repeat(super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_ITEM_BYTES);
     let batch: Vec<_> = (0..5)
         .map(|i| make_env(&format!("msg-{i}"), big_body.clone()))
@@ -1394,6 +1394,50 @@ fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batc
         super::wakeup_prompt::render_signal_wake_prompt(&policy, &batch, &agent_dir).unwrap();
     assert!(rendered_batch.contains("additional signal(s) omitted at 24 KiB batch limit"));
     assert!(rendered_batch.matches("<untrusted_signal ").count() < 5);
+    let first_tag = rendered_batch.find("<untrusted_signal ").unwrap();
+    let last_close =
+        rendered_batch.rfind("</untrusted_signal>").unwrap() + "</untrusted_signal>".len();
+    assert!(
+        last_close - first_tag <= super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_BATCH_BYTES,
+        "joined <untrusted_signal> blocks including \\n\\n separators must fit within 24 KiB (got {})",
+        last_close - first_tag
+    );
+
+    // Oversized tag attributes (`source`, `sender`, `message_id`) must be capped cleanly at 256 UTF-8 bytes.
+    let long_utf8 = "🔥中a".repeat(120);
+    let oversized_attr_env = InboundEnvelope::new(
+        source_thread,
+        ChannelPrincipal::new("bot_id_1").with_display_name(long_utf8.clone()),
+        InboundKind::ObservedSignal {
+            title: Some("Attr Cap".to_owned()),
+            body: "body".to_owned(),
+            sender_is_bot: true,
+            sender_ids: vec!["bot_id_1".to_owned()],
+            message_type: None,
+            source_label: Some(long_utf8.clone()),
+        },
+    )
+    .with_external_message_id(long_utf8);
+    let rendered_attrs =
+        super::wakeup_prompt::render_signal_wake_prompt(&policy, &[oversized_attr_env], &agent_dir)
+            .unwrap();
+    let tag_start = rendered_attrs.find("<untrusted_signal ").unwrap();
+    let tag_end = tag_start + rendered_attrs[tag_start..].find('>').unwrap();
+    let open_tag = &rendered_attrs[tag_start..=tag_end];
+    for attr in ["source=\"", "sender=\"", "message_id=\""] {
+        let val_start = open_tag.find(attr).unwrap() + attr.len();
+        let val_end = val_start + open_tag[val_start..].find('"').unwrap();
+        let val = &open_tag[val_start..val_end];
+        assert!(
+            val.len() <= 256,
+            "{attr} must be capped <= 256 bytes, got {}",
+            val.len()
+        );
+        assert!(
+            val.ends_with("..."),
+            "{attr} should terminate with ellipsis marker: {val}"
+        );
+    }
 }
 
 #[tokio::test]

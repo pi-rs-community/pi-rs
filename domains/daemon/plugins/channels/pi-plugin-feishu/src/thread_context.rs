@@ -221,14 +221,14 @@ pub(crate) fn extract_interactive_card_title_and_body(
         .get("header")
         .and_then(|h| h.get("title"))
         .and_then(|t| {
-            t.get("content")
-                .and_then(Value::as_str)
-                .or_else(|| t.as_str())
-                .or_else(|| t.get("text").and_then(Value::as_str))
-                .or_else(|| select_i18n_string(t.get("i18n")))
+            non_empty_trimmed(t.get("content").and_then(Value::as_str))
+                .or_else(|| non_empty_trimmed(t.as_str()))
+                .or_else(|| non_empty_trimmed(t.get("text").and_then(Value::as_str)))
+                .or_else(|| {
+                    select_i18n_string(t.get("i18n")).and_then(|s| non_empty_trimmed(Some(s)))
+                })
         })
-        .or_else(|| parsed.get("title").and_then(Value::as_str))
-        .and_then(|s| non_empty_trimmed(Some(s)))
+        .or_else(|| non_empty_trimmed(parsed.get("title").and_then(Value::as_str)))
         .map(str::to_owned);
 
     let mut body_parts = Vec::new();
@@ -900,6 +900,42 @@ mod tests {
         assert_eq!(
             extract_interactive_card_title_and_body(&no_title),
             Some((None, "Pipeline FAILED on main".to_owned()))
+        );
+
+        let empty_content_i18n_fallback = json!({
+            "schema": "2.0",
+            "header": {
+                "title": {
+                    "tag": "plain_text",
+                    "content": "   ",
+                    "i18n": { "en_us": "Fallback i18n Title" }
+                }
+            },
+            "body": {
+                "elements": [{ "tag": "markdown", "content": "Body text" }]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            extract_interactive_card_title_and_body(&empty_content_i18n_fallback),
+            Some((
+                Some("Fallback i18n Title".to_owned()),
+                "Body text".to_owned()
+            ))
+        );
+
+        let empty_header_legacy_fallback = json!({
+            "header": { "title": { "content": "" } },
+            "title": "Legacy Title Fallback",
+            "elements": [{ "tag": "markdown", "content": "Body text 2" }]
+        })
+        .to_string();
+        assert_eq!(
+            extract_interactive_card_title_and_body(&empty_header_legacy_fallback),
+            Some((
+                Some("Legacy Title Fallback".to_owned()),
+                "Body text 2".to_owned()
+            ))
         );
 
         assert_eq!(extract_interactive_card_title_and_body("{}"), None);

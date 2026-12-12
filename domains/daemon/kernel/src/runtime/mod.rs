@@ -1128,34 +1128,26 @@ impl BoundDaemonEngine {
                             && signal_policy.dispatch == SignalDispatch::Forward
                         {
                             let finish_now = pi_utils::time::unix_timestamp_ms();
-                            if let Err(err) = handle_signal_forward_claim(
+                            let forward_res = handle_signal_forward_claim(
                                 &state,
                                 &claim,
                                 signal_policy,
                                 finish_now,
+                            );
+                            match settle_signal_forward_claim_result(
+                                &state,
+                                &claim,
+                                signal_policy,
+                                forward_res,
+                                finish_now,
                             ) {
-                                if err.is_fatal_storage() {
+                                Ok(true) => continue,
+                                Ok(false) => break,
+                                Err(err) => {
                                     loop_error = Some(err);
                                     break;
                                 }
-                                log_daemon_event(
-                                    &state.options.log_writer,
-                                    ChannelLogLevel::Warn,
-                                    "daemon.signals",
-                                    &format!(
-                                        "failed forwarding signal batch for rule={}: {err}",
-                                        signal_policy.rule_id
-                                    ),
-                                );
-                                if let Err(complete_err) =
-                                    state.inbox.complete_claim(&claim.claim_id, finish_now)
-                                    && complete_err.is_fatal_storage()
-                                {
-                                    loop_error = Some(complete_err);
-                                    break;
-                                }
                             }
-                            continue;
                         }
 
                         let is_ordinary = !crate::is_dream_thread(&claim.thread);
@@ -1452,6 +1444,47 @@ impl DaemonEngine {
             socket_cleanup,
             daemon_dir,
         })
+    }
+}
+
+fn settle_signal_forward_claim_result(
+    state: &EngineSharedState,
+    claim: &InboxClaim,
+    signal_policy: &SignalExecutionPolicy,
+    result: Result<(), DaemonError>,
+    finish_now: i64,
+) -> Result<bool, DaemonError> {
+    let Err(err) = result else {
+        return Ok(true);
+    };
+    if err.is_fatal_storage() {
+        return Err(err);
+    }
+    log_daemon_event(
+        &state.options.log_writer,
+        ChannelLogLevel::Warn,
+        "daemon.signals",
+        &format!(
+            "failed forwarding signal batch for rule={}: {err}",
+            signal_policy.rule_id
+        ),
+    );
+    if matches!(err, DaemonError::InvalidInput(_)) {
+        if let Err(complete_err) = state.inbox.complete_claim(&claim.claim_id, finish_now)
+            && complete_err.is_fatal_storage()
+        {
+            return Err(complete_err);
+        }
+        Ok(true)
+    } else {
+        if let Err(release_err) = state
+            .inbox
+            .release_claim_for_recovery(&claim.claim_id, finish_now)
+            && release_err.is_fatal_storage()
+        {
+            return Err(release_err);
+        }
+        Ok(false)
     }
 }
 
