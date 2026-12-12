@@ -87,13 +87,31 @@ pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &Buil
     }
 }
 
+struct OfflineNoopTransport;
+
+#[async_trait::async_trait]
+impl pi::provider::HttpTransport for OfflineNoopTransport {
+    async fn post_json(
+        &self,
+        _url: &str,
+        _headers: &BTreeMap<String, String>,
+        _body: &Arc<serde_json::value::RawValue>,
+        _signal: pi_core::AbortSignal,
+    ) -> Result<pi::provider::HttpResponse, pi::provider::TransportError> {
+        Err(pi::provider::TransportError::Request(
+            "network transport disabled in offline catalog".to_owned(),
+        ))
+    }
+}
+
 pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<String, String> {
     let mut gateways = BTreeMap::from([(
         "radius".to_owned(),
         pi_plugin_gateways::radius::radius_gateway_url(),
     )]);
-    if let Ok(models) = pi_plugin_models::ModelsPlugin::load(
+    if let Ok(models) = pi_plugin_models::ModelsPlugin::load_with_transport(
         pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
+        Arc::new(OfflineNoopTransport),
     ) {
         for (id, _, base_url) in models.radius_oauth_providers() {
             gateways.insert(
@@ -107,6 +125,9 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
 
 fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
     let mut cached = BTreeMap::new();
+    if !agent_dir.join("models-store.json").is_file() {
+        return cached;
+    }
     for id in configured_radius_gateways_on_disk(agent_dir).into_keys() {
         if let Some(models) =
             pi_plugin_gateways::radius::read_models_store_all_models(agent_dir, &id)
@@ -556,6 +577,238 @@ pub(crate) fn load_coding_workspace_for_generation(
     })
 }
 
+/// One available chat model discovered in the offline local catalog snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineModelCatalogEntry {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub context_window: u64,
+    pub reasoning: bool,
+}
+
+impl OfflineModelCatalogEntry {
+    pub fn full_id(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+}
+
+/// Lightweight, zero-network, zero-MCP model catalog snapshot loaded from local disk state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineModelCatalogSnapshot {
+    pub entries: Vec<OfflineModelCatalogEntry>,
+    pub scoped_models: Vec<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub diagnostics: Vec<String>,
+}
+
+impl OfflineModelCatalogSnapshot {
+    pub fn contains_model(&self, provider: &str, model_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.provider == provider && entry.id == model_id)
+    }
+}
+
+/// Loads available models, resolved `enabledModels` (`scoped_models`), and default model
+/// selection purely offline without starting MCP servers or making HTTP catalog requests.
+pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapshot {
+    let settings = crate::host::settings::GenerationSettings::load(
+        &pi_settings::SettingsManager::new(&config.agent_dir),
+        config,
+        false,
+    );
+    let mut diagnostics: Vec<String> = settings
+        .diagnostics
+        .iter()
+        .map(|diag| diag.message.clone())
+        .collect();
+
+    let catalog_config = load_provider_catalog_config(config, &settings.values).with_offline(true);
+    if let Some(error) = &catalog_config.models_read_error {
+        diagnostics.push(error.clone());
+    }
+
+    let offline_transport: Arc<dyn pi::provider::HttpTransport> = Arc::new(OfflineNoopTransport);
+    let providers = match BuiltinProviderSet::prepare_with_overrides(
+        &catalog_config,
+        None,
+        Some(Arc::clone(&offline_transport)),
+    ) {
+        Ok(providers) => providers,
+        Err(error) => {
+            diagnostics.push(error.to_string());
+            return OfflineModelCatalogSnapshot {
+                default_provider: settings.values.default_provider.clone(),
+                default_model: settings.values.default_model.clone(),
+                diagnostics,
+                ..OfflineModelCatalogSnapshot::default()
+            };
+        }
+    };
+
+    let models_plugin = match pi_plugin_models::ModelsPlugin::load_with_transport(
+        providers.model_options(&catalog_config),
+        offline_transport,
+    ) {
+        Ok(models_plugin) => Some(models_plugin),
+        Err(error) => {
+            diagnostics.push(error.to_string());
+            None
+        }
+    };
+
+    struct OfflineProviderSink(Vec<Arc<dyn pi_plugin::ProviderPlugin>>);
+
+    impl pi::providers::catalog::ProviderPluginSink for OfflineProviderSink {
+        fn register_provider<F, P>(mut self, factory: F) -> Self
+        where
+            F: Fn() -> P + Send + Sync + 'static,
+            P: pi_plugin::ProviderPlugin + 'static,
+        {
+            self.0.push(Arc::new(factory()));
+            self
+        }
+
+        fn try_register_provider<F, P, E>(mut self, factory: F) -> Self
+        where
+            F: Fn() -> Result<P, E> + Send + Sync + 'static,
+            P: pi_plugin::ProviderPlugin + 'static,
+            E: std::fmt::Display,
+        {
+            if let Ok(plugin) = factory() {
+                self.0.push(Arc::new(plugin));
+            }
+            self
+        }
+    }
+
+    let mut sink = providers.register_providers(OfflineProviderSink(Vec::new()), &catalog_config);
+    if let Some(models_plugin) = models_plugin {
+        sink.0.push(Arc::new(models_plugin));
+    }
+
+    let frozen = match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0)
+    {
+        Ok((_, _, frozen)) => frozen,
+        Err(error) => {
+            diagnostics.push(error.to_string());
+            return OfflineModelCatalogSnapshot {
+                default_provider: settings.values.default_provider.clone(),
+                default_model: settings.values.default_model.clone(),
+                diagnostics,
+                ..OfflineModelCatalogSnapshot::default()
+            };
+        }
+    };
+
+    let available = frozen.model_runtime().available_models();
+    let entries: Vec<OfflineModelCatalogEntry> = available
+        .iter()
+        .map(|spec| OfflineModelCatalogEntry {
+            provider: spec.provider.to_string(),
+            id: spec.id.to_string(),
+            name: spec.name.clone(),
+            context_window: spec.context_window,
+            reasoning: spec.reasoning,
+        })
+        .collect();
+
+    let scope_patterns = settings.values.enabled_models.clone().unwrap_or_default();
+    let scoped_models = pi::session::resolve_model_scope(&scope_patterns, &available)
+        .into_iter()
+        .map(|scoped| format!("{}/{}", scoped.model.provider, scoped.model.id))
+        .collect();
+
+    let (default_provider, default_model) =
+        resolve_offline_default_model(config, &settings.values, &available, &mut diagnostics);
+
+    OfflineModelCatalogSnapshot {
+        entries,
+        scoped_models,
+        default_provider,
+        default_model,
+        diagnostics,
+    }
+}
+
+fn resolve_offline_default_model(
+    config: &Config,
+    settings: &SettingsValues,
+    available: &[pi_core::ModelSpec],
+    diagnostics: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
+    if available.is_empty() {
+        if let (Some(dp), Some(dm)) = (
+            settings.default_provider.as_deref(),
+            settings.default_model.as_deref(),
+        ) {
+            diagnostics.push(format!(
+                "Settings model {dp}/{dm} is unavailable because no offline models have credentials"
+            ));
+        }
+        return (None, None);
+    }
+
+    if let Some(requested_model) = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if let Some(requested_provider) = config.requested_provider.as_deref() {
+            let model_id = requested_model
+                .strip_prefix(&format!("{requested_provider}/"))
+                .unwrap_or(requested_model);
+            if let Some(found) = available.iter().find(|spec| {
+                spec.provider
+                    .as_str()
+                    .eq_ignore_ascii_case(requested_provider)
+                    && (spec.id.as_str().eq_ignore_ascii_case(model_id)
+                        || spec.name.eq_ignore_ascii_case(model_id))
+            }) {
+                return (Some(found.provider.to_string()), Some(found.id.to_string()));
+            }
+            return (
+                Some(requested_provider.to_owned()),
+                Some(model_id.to_owned()),
+            );
+        }
+        let matches: Vec<&pi_core::ModelSpec> = available
+            .iter()
+            .filter(|spec| {
+                spec.id.as_str().eq_ignore_ascii_case(requested_model)
+                    || spec.name.eq_ignore_ascii_case(requested_model)
+                    || format!("{}/{}", spec.provider, spec.id)
+                        .eq_ignore_ascii_case(requested_model)
+            })
+            .collect();
+        if let [found] = matches.as_slice() {
+            return (Some(found.provider.to_string()), Some(found.id.to_string()));
+        }
+    }
+
+    if let (Some(dp), Some(dm)) = (
+        settings.default_provider.as_deref(),
+        settings.default_model.as_deref(),
+    ) {
+        if let Some(found) = available
+            .iter()
+            .find(|spec| spec.provider.as_str() == dp && spec.id.as_str() == dm.trim())
+        {
+            return (Some(found.provider.to_string()), Some(found.id.to_string()));
+        }
+        diagnostics.push(format!(
+            "Settings model {dp}/{dm} is not in the registered model catalog"
+        ));
+    }
+
+    available.first().map_or((None, None), |first| {
+        (Some(first.provider.to_string()), Some(first.id.to_string()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use pi::StoredCredential;
@@ -795,5 +1048,93 @@ mod tests {
 
         let plugin = resolved.into_plugin();
         assert!(plugin.config().lazy_root_context_files);
+    }
+
+    #[test]
+    fn load_offline_model_catalog_reads_models_json_without_network_or_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        std::fs::write(
+            agent_dir.join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "offline-fixture": {
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "api": "openai-completions",
+                        "apiKey": "fixture-secret",
+                        "models": [
+                            { "id": "alpha-1", "name": "Alpha One", "contextWindow": 128000 },
+                            { "id": "beta-2", "name": "Beta Two", "reasoning": true }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({
+                "defaultProvider": "offline-fixture",
+                "defaultModel": "beta-2",
+                "enabledModels": ["offline-fixture/beta-2", "offline-fixture/alpha-1"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Even if an unreachable MCP server is configured, offline catalog must never start MCP.
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "unreachable": {
+                        "command": "/nonexistent/mcp-binary-that-must-not-spawn"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = Config::new(cwd, agent_dir);
+        config.offline = false;
+        config.load_mcp_config = true;
+
+        let started = std::time::Instant::now();
+        let snapshot = load_offline_model_catalog(&config);
+        let elapsed = started.elapsed();
+
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_millis(50)
+        };
+        assert!(
+            elapsed < budget,
+            "offline catalog took too long ({elapsed:?}, budget {budget:?})"
+        );
+        assert!(snapshot.contains_model("offline-fixture", "alpha-1"));
+        assert!(snapshot.contains_model("offline-fixture", "beta-2"));
+        assert_eq!(
+            snapshot.scoped_models,
+            vec![
+                "offline-fixture/beta-2".to_owned(),
+                "offline-fixture/alpha-1".to_owned()
+            ]
+        );
+        assert_eq!(
+            snapshot.default_provider.as_deref(),
+            Some("offline-fixture")
+        );
+        assert_eq!(snapshot.default_model.as_deref(), Some("beta-2"));
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            snapshot.diagnostics
+        );
     }
 }

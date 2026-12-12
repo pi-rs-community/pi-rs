@@ -11,14 +11,14 @@ use pi::session::{
 };
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
 use pi_daemon_kernel::{
-    AccessProfile, DREAM_SESSION_FILENAME, DaemonDreamReport, DaemonError, DaemonHandoffReport,
-    DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot, DaemonSessionSummary,
-    DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome, InboxClaim,
-    LiveEventSink, RunOutboxContext, SessionLeaseRelease, TIMER_CHANNEL_ID, TaskCheckpoint,
-    TimerRunOutcome, effective_chain_depth_for_claim, is_dream_thread,
+    AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamReport, DaemonError,
+    DaemonHandoffReport, DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot,
+    DaemonSessionSummary, DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome,
+    InboxClaim, LiveEventSink, RunOutboxContext, SessionLeaseRelease, TIMER_CHANNEL_ID,
+    TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim, is_dream_thread,
     resume_prompt_for_approval_resolution,
 };
-use pi_plugin::channel::{ControlAction, InboundKind, ThreadKey};
+use pi_plugin::channel::{ControlAction, ControlReply, InboundKind, ThreadKey};
 use tokio::sync::oneshot;
 
 use super::wakeup_prompt::{
@@ -1044,8 +1044,17 @@ impl DaemonSessionHost for DaemonSessionRunner {
     }
 
     async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
-        self.dreaming_scheduler.reset_scan_throttle();
-        Ok(Vec::new())
+        DaemonSessionRunner::reload_host(self).await
+    }
+
+    async fn handle_control_action(
+        &self,
+        thread: &ThreadKey,
+        action: ControlAction,
+        ctx: &DaemonControlContext,
+        now_ms: i64,
+    ) -> Result<ControlReply, DaemonError> {
+        DaemonSessionRunner::handle_control_action(self, thread, action, ctx, now_ms).await
     }
 
     async fn run_dream(&self, force: bool, now_ms: i64) -> Result<DaemonDreamReport, DaemonError> {

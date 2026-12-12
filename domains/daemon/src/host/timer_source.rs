@@ -116,6 +116,21 @@ impl CodingTimerSource {
 
         (store_roots, cwd_to_preset_name)
     }
+
+    pub(super) fn list_all_jobs(&self) -> Result<Vec<pi_plugin_schedule::Job>, DaemonError> {
+        let (store_roots, _preset_map) = self.collect_store_roots_and_preset_map();
+        let mut all_jobs = Vec::new();
+        for root in store_roots {
+            let jobs = pi_plugin_schedule::list_jobs(&root).map_err(|err| {
+                DaemonError::TransientStorage(format!(
+                    "failed listing schedule jobs from {}: {err}",
+                    root.display()
+                ))
+            })?;
+            all_jobs.extend(jobs);
+        }
+        Ok(all_jobs)
+    }
 }
 
 impl DueTimerSource for CodingTimerSource {

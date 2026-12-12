@@ -125,6 +125,13 @@ pub fn claim_due_jobs(store_root: &Path, now_ms: i64) -> Result<Vec<Claim>> {
     Store::new(store_root.to_path_buf()).claim_all_due(now_ms)
 }
 
+/// Reads all scheduled jobs from `<store_dir>/jobs.json` without acquiring any exclusive lock.
+///
+/// Returns an empty list if `<store_dir>/jobs.json` does not exist.
+pub fn list_jobs(store_dir: &Path) -> Result<Vec<Job>> {
+    Ok(Store::new(store_dir.to_path_buf()).read()?.jobs)
+}
+
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
@@ -699,5 +706,35 @@ mod tests {
             store.history(&cwd_a, Some(&id_a)).unwrap()[0].status,
             Status::Unknown
         );
+    }
+
+    #[test]
+    fn list_jobs_reads_without_locking_and_returns_empty_when_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store_root = directory.path().join("schedule");
+
+        // Missing store directory/file returns empty without creating directories or lock files.
+        assert!(list_jobs(&store_root).unwrap().is_empty());
+        assert!(!store_root.exists());
+
+        let store = Store::new(store_root.clone());
+        let created = store.create(job(directory.path())).unwrap();
+        let _claimed = store.claim(directory.path(), 1_000).unwrap().unwrap();
+
+        // Hold `store.lock` exclusively AFTER claiming (which also holds `<id>.lock`) to prove
+        // `list_jobs` reads `jobs.json` purely read-only without blocking on or acquiring any lock.
+        let store_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(store_root.join("store.lock"))
+            .unwrap();
+        store_lock.lock_exclusive().unwrap();
+
+        let listed = list_jobs(&store_root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+        assert_eq!(listed[0].name, created.name);
     }
 }

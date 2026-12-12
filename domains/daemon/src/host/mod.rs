@@ -1,3 +1,4 @@
+mod control_panel;
 mod dreaming_runner;
 mod host_impl;
 mod persona;
@@ -36,9 +37,14 @@ use pi_daemon_kernel::{
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
 use pi_plugin::SessionExecutionOrigin;
-use pi_plugin::channel::{ChannelPluginDriver, OutboundLevel, ThreadKey};
+use pi_plugin::channel::{
+    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
+};
 use pi_plugin_bash::BashToolOptions;
-use pi_plugin_workspace::NamedWorkspacePreset;
+use pi_plugin_workspace::{
+    NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
+    resolve_preset_spec,
+};
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec};
@@ -50,8 +56,8 @@ pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 use wakeup_prompt::{DaemonLiveApprovalGatePlugin, DaemonSessionPlugin};
 use workspace_tool::{
-    DaemonSessionState, DaemonWorkspaceState, merge_allowlisted_commands,
-    read_persisted_workspace_state,
+    DaemonSessionState, DaemonWorkspaceState, PersistedDaemonWorkspaceState,
+    merge_allowlisted_commands, read_persisted_workspace_state, write_persisted_workspace_state,
 };
 use worktrees::{ensure_private_dir, short_hex_hash};
 
@@ -137,6 +143,9 @@ pub struct DaemonSessionRunner {
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
+    configured_permission_mode: std::sync::RwLock<OwnerPermissionMode>,
+    runtime_override_mode: std::sync::RwLock<Option<OwnerPermissionMode>>,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
     dreaming_config: Arc<std::sync::RwLock<DreamingConfig>>,
     dreaming_scheduler: DreamingScheduler,
     dream_lock: Arc<tokio::sync::Mutex<()>>,
@@ -147,6 +156,8 @@ pub struct DaemonSessionRunner {
     cache: Mutex<HashMap<ThreadKey, CachedDaemonSession>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
     adopted_locators: Mutex<HashMap<ThreadKey, PathBuf>>,
+    pending_model_overrides: Mutex<HashMap<ThreadKey, (String, String)>>,
+    pending_workspace_overrides: Mutex<HashMap<ThreadKey, Option<String>>>,
     live_event_sink: std::sync::RwLock<Option<LiveEventSink>>,
 }
 
@@ -245,6 +256,11 @@ impl DaemonSessionRunner {
         )
         .with_shared_config(Arc::clone(&dreaming_config));
 
+        let initial_permission_mode = initial_permission_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode;
+
         Ok(Self {
             base_config: config,
             owner_config,
@@ -268,6 +284,9 @@ impl DaemonSessionRunner {
             js_plugin_host: None,
             mcp_oauth_host: None,
             permission_config: initial_permission_config,
+            configured_permission_mode: std::sync::RwLock::new(initial_permission_mode),
+            runtime_override_mode: std::sync::RwLock::new(None),
+            log_sink: None,
             dreaming_config,
             dreaming_scheduler,
             dream_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -278,6 +297,8 @@ impl DaemonSessionRunner {
             cache: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
             adopted_locators: Mutex::new(HashMap::new()),
+            pending_model_overrides: Mutex::new(HashMap::new()),
+            pending_workspace_overrides: Mutex::new(HashMap::new()),
             live_event_sink: std::sync::RwLock::new(None),
         })
     }
@@ -327,6 +348,14 @@ impl DaemonSessionRunner {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode = mode;
+        *self
+            .configured_permission_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+        *self
+            .runtime_override_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self
     }
 
@@ -334,12 +363,85 @@ impl DaemonSessionRunner {
         mut self,
         config: Arc<std::sync::RwLock<PermissionConfig>>,
     ) -> Self {
+        let baseline = config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode;
+        *self
+            .configured_permission_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = baseline;
+        *self
+            .runtime_override_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.approvals = self.approvals.with_rule_persister(build_rule_persister(
             self.settings.clone(),
             Arc::clone(&config),
         ));
         self.permission_config = config;
         self
+    }
+
+    pub fn with_log_sink(mut self, sink: Arc<dyn ChannelLogSink>) -> Self {
+        self.log_sink = Some(sink);
+        self
+    }
+
+    pub(super) fn log_event(&self, level: ChannelLogLevel, component: &str, message: &str) {
+        if let Some(ref sink) = self.log_sink {
+            sink.log(level, component, message);
+        }
+    }
+
+    pub fn set_runtime_permission_mode(&self, mode: OwnerPermissionMode) {
+        *self
+            .runtime_override_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode);
+        self.permission_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode = mode;
+    }
+
+    pub fn is_permission_mode_runtime_override(&self) -> bool {
+        self.runtime_override_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
+        self.dreaming_scheduler.reset_scan_throttle();
+        let prev_override = self
+            .runtime_override_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let baseline = *self
+            .configured_permission_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_configured = {
+            let mut perm_cfg = self
+                .permission_config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prev_override.is_some_and(|overridden| perm_cfg.mode == overridden) {
+                perm_cfg.mode = baseline;
+                None
+            } else {
+                Some(perm_cfg.mode)
+            }
+        };
+        if let Some(fresh_mode) = next_configured {
+            *self
+                .configured_permission_mode
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_mode;
+        }
+        Ok(Vec::new())
     }
 
     pub fn permission_config(&self) -> PermissionConfig {
@@ -663,6 +765,21 @@ impl DaemonSessionRunner {
             is_background_wake: use_subagent_origin,
         };
 
+        let pending_ws = self
+            .pending_workspace_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned();
+        if let Some(target_preset) = pending_ws {
+            self.set_thread_workspace_readonly(thread, target_preset.as_deref())
+                .map_err(DaemonError::InvalidInput)?;
+            self.pending_workspace_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(thread);
+        }
+
         let state = Arc::new(DaemonSessionState::new(
             self.base_config.agent_dir.clone(),
             self.home_memory.clone(),
@@ -705,6 +822,28 @@ impl DaemonSessionRunner {
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
         };
 
+        let pending_model = self
+            .pending_model_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned();
+        if let Some((provider, model_id)) = pending_model {
+            session
+                .current()
+                .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
+                .await
+                .map_err(|err| {
+                    DaemonError::InvalidInput(format!(
+                        "failed applying pending model {provider}/{model_id}: {err}"
+                    ))
+                })?;
+            self.pending_model_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(thread);
+        }
+
         let session_id = session.id();
         state.set_session_id_hint(session_id.clone());
         self.record_thread_binding(thread, &session_id, &jsonl_path);
@@ -730,133 +869,139 @@ impl DaemonSessionRunner {
             .clone())
     }
 
+    pub(super) fn list_workspace_presets(&self) -> BTreeMap<String, NamedWorkspacePreset> {
+        let mut presets = BTreeMap::new();
+        let path = self.base_config.agent_dir.join(WORKSPACES_FILE_NAME);
+        if let Ok(Some(doc)) = WorkspacesDocument::load_file(&path) {
+            for preset in doc.workspaces() {
+                presets.insert(preset.name.clone(), preset.clone());
+            }
+        }
+        for (name, preset) in self.extra_presets.iter() {
+            presets.insert(name.clone(), preset.clone());
+        }
+        presets
+    }
+
+    pub(super) fn resolve_workspace_preset(
+        &self,
+        requested: &str,
+    ) -> Result<NamedWorkspacePreset, String> {
+        let name = requested.trim();
+        if name.is_empty() {
+            return Err("workspace preset name must not be empty".to_owned());
+        }
+        if let Some(preset) = self.extra_presets.get(name) {
+            return Ok(preset.clone());
+        }
+        if name == "default"
+            && let Some(preset) = self.extra_presets.values().find(|entry| entry.default)
+        {
+            return Ok(preset.clone());
+        }
+        let path = self.base_config.agent_dir.join(WORKSPACES_FILE_NAME);
+        let doc = WorkspacesDocument::load_file(&path)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "workspace '{name}' not found ({} does not exist)",
+                    path.display()
+                )
+            })?;
+        doc.resolve(name).cloned().map_err(|err| err.to_string())
+    }
+
+    pub fn set_thread_workspace_readonly(
+        &self,
+        thread: &ThreadKey,
+        preset_name: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let sidecar = self.workspace_sidecar_path_for_thread(thread);
+        let Some(name) = preset_name.map(str::trim).filter(|n| !n.is_empty()) else {
+            match fs::symlink_metadata(&sidecar) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "workspace sidecar {} must not be a symlink",
+                            sidecar.display()
+                        ));
+                    }
+                    if meta.is_file() {
+                        fs::remove_file(&sidecar).map_err(|err| {
+                            format!("failed removing {}: {err}", sidecar.display())
+                        })?;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("failed inspecting {}: {err}", sidecar.display()));
+                }
+            }
+            if let Some(entry) = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(thread)
+                .cloned()
+            {
+                entry.state.reset_to_home(&self.home_dir);
+            }
+            return Ok(None);
+        };
+
+        let preset = self.resolve_workspace_preset(name)?;
+        let base_spec =
+            resolve_preset_spec(&preset, &self.base_config.agent_dir).map_err(|e| e.to_string())?;
+        let source_repo_root = base_spec.cwd().to_path_buf();
+        let (instructions, _) = resolve_preset_instructions(&preset, &self.base_config.agent_dir);
+        let persisted = PersistedDaemonWorkspaceState {
+            workspace_name: preset.name.clone(),
+            mode: WorkspaceEnterMode::ReadOnly,
+            active_cwd: source_repo_root.clone(),
+            source_repo_root: Some(source_repo_root),
+            spec: base_spec,
+            confine_to_roots: true,
+            worktree: None,
+            allowlisted_build_commands: preset.allowlisted_build_commands.clone(),
+        };
+        write_persisted_workspace_state(&sidecar, &persisted)?;
+        if let Some(entry) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned()
+        {
+            entry
+                .state
+                .apply_persisted_with_instructions(&persisted, instructions);
+        }
+        Ok(Some(preset.name))
+    }
+
     fn build_generation_overlay(
         &self,
         bound_thread: ThreadKey,
         state: Arc<DaemonSessionState>,
         use_subagent_origin: bool,
     ) -> SessionGenerationOverlay {
-        self.build_generation_overlay_with_permission_config(
+        let shared_permission_config = Arc::clone(&self.permission_config);
+        build_generation_overlay_from_parts(GenerationOverlayParts {
             bound_thread,
             state,
             use_subagent_origin,
-            None,
-        )
-    }
-
-    fn build_generation_overlay_with_permission_config(
-        &self,
-        bound_thread: ThreadKey,
-        state: Arc<DaemonSessionState>,
-        use_subagent_origin: bool,
-        permission_config_override: Option<Arc<std::sync::RwLock<PermissionConfig>>>,
-    ) -> SessionGenerationOverlay {
-        let settings_snapshot = self.settings.load(
-            &self
-                .owner_config
-                .settings_context(state.is_project_trusted()),
-        );
-        let effective_settings = settings_snapshot.effective();
-        let effective_features = self.owner_config.effective_features(effective_settings);
-        let auto_resize_images = effective_settings.images.auto_resize;
-        let has_hashline = effective_features.hashline;
-        let has_schedule = effective_features.schedule;
-        let bash_options = BashToolOptions::new(
-            effective_settings
-                .shell_path
-                .as_deref()
-                .map(expand_tilde_path),
-            effective_settings.shell_command_prefix.clone(),
-        );
-
-        let outbox = self.outbox.clone();
-        let worktrees = self.worktrees.clone();
-        let channel_driver = self.channel_driver.clone();
-        let extra_presets = Arc::clone(&self.extra_presets);
-        let state_for_daemon_plugin = Arc::clone(&state);
-
-        let approvals = self.approvals.clone();
-        let effective_permission_config = permission_config_override
-            .as_ref()
-            .map(|cfg| {
-                cfg.read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-            })
-            .unwrap_or_else(|| self.permission_config());
-        let shared_permission_config =
-            permission_config_override.unwrap_or_else(|| Arc::clone(&self.permission_config));
-        let scoped_overlay_perms = if self.owner_config.workspace_preset.is_some() {
-            &settings_snapshot.workspace().permissions
-        } else {
-            &settings_snapshot.project().permissions
-        };
-        let scoped_rules = PermissionRuleSet {
-            deny: scoped_overlay_perms.deny.clone(),
-            ask: scoped_overlay_perms.ask.clone(),
-            allow: scoped_overlay_perms.allow.clone(),
-        };
-        let policy = UnattendedPolicy::new()
-            .with_permission_config(effective_permission_config)
-            .with_rules(scoped_rules)
-            .with_readonly_tools(self.extra_readonly_tools.iter().cloned())
-            .with_daemon_home(self.home_memory.clone())
-            .with_cwd(state.active_cwd());
-        let state_for_approval_gate = Arc::clone(&state);
-        let frozen_prefix = Arc::clone(&self.frozen_prefix);
-
-        let mut overlay = SessionGenerationOverlay::new();
-        if use_subagent_origin {
-            overlay = overlay.with_execution_origin(SessionExecutionOrigin::Subagent);
-        }
-        if is_dream_thread(&bound_thread) {
-            let mut dream_allowed_tools = vec![
-                "read".to_owned(),
-                "grep".to_owned(),
-                "find".to_owned(),
-                "ls".to_owned(),
-                "write".to_owned(),
-                "edit".to_owned(),
-                "bash".to_owned(),
-                "powershell".to_owned(),
-            ];
-            if has_hashline {
-                dream_allowed_tools.push("hashline_edit".to_owned());
-            }
-            overlay = overlay.with_allowed_tools(dream_allowed_tools);
-        }
-
-        overlay
-            .with_plugin(move || {
-                Arc::new(DaemonSessionPlugin {
-                    state: Arc::clone(&state_for_daemon_plugin),
-                    outbox: outbox.clone(),
-                    worktrees: worktrees.clone(),
-                    channel_driver: channel_driver.clone(),
-                    bound_thread: bound_thread.clone(),
-                    extra_presets: Arc::clone(&extra_presets),
-                    frozen_prefix: Arc::clone(&frozen_prefix),
-                    auto_resize_images,
-                    has_hashline,
-                    has_schedule,
-                    bash_options: bash_options.clone(),
-                })
-            })
-            .with_plugin(move || {
-                let clock_state = Arc::clone(&state_for_approval_gate);
-                let mut gate = ApprovalGatePlugin::new(approvals.clone())
-                    .with_policy(policy.clone())
-                    .with_shared_permission_config(Arc::clone(&shared_permission_config))
-                    .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
-                    .with_clock(move || clock_state.effective_now_ms());
-                if let Some(sid) = state_for_approval_gate.session_id_hint() {
-                    gate = gate.with_session_id(sid);
-                }
-                Arc::new(DaemonLiveApprovalGatePlugin {
-                    inner: gate,
-                    state: Arc::clone(&state_for_approval_gate),
-                })
-            })
+            settings: &self.settings,
+            owner_config: &self.owner_config,
+            outbox: &self.outbox,
+            worktrees: &self.worktrees,
+            channel_driver: self.channel_driver.as_ref(),
+            extra_presets: &self.extra_presets,
+            approvals: &self.approvals,
+            shared_permission_config,
+            extra_readonly_tools: &self.extra_readonly_tools,
+            home_memory: &self.home_memory,
+            frozen_prefix: &self.frozen_prefix,
+        })
     }
 
     fn resolve_adoptable_session_path(
@@ -1032,6 +1177,131 @@ impl DaemonSessionRunner {
         }
         self.record_thread_binding(thread, session_id, jsonl_path);
     }
+}
+
+struct GenerationOverlayParts<'a> {
+    bound_thread: ThreadKey,
+    state: Arc<DaemonSessionState>,
+    use_subagent_origin: bool,
+    settings: &'a SettingsManager,
+    owner_config: &'a Config,
+    outbox: &'a DurableOutbox,
+    worktrees: &'a ManagedWorktreeService,
+    channel_driver: Option<&'a Arc<ChannelPluginDriver>>,
+    extra_presets: &'a Arc<BTreeMap<String, NamedWorkspacePreset>>,
+    approvals: &'a ApprovalService,
+    shared_permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
+    extra_readonly_tools: &'a BTreeSet<String>,
+    home_memory: &'a DaemonHomeMemory,
+    frozen_prefix: &'a Arc<[String]>,
+}
+
+fn build_generation_overlay_from_parts(
+    parts: GenerationOverlayParts<'_>,
+) -> SessionGenerationOverlay {
+    let settings_snapshot = parts.settings.load(
+        &parts
+            .owner_config
+            .settings_context(parts.state.is_project_trusted()),
+    );
+    let effective_settings = settings_snapshot.effective();
+    let effective_features = parts.owner_config.effective_features(effective_settings);
+    let auto_resize_images = effective_settings.images.auto_resize;
+    let has_hashline = effective_features.hashline;
+    let has_schedule = effective_features.schedule;
+    let bash_options = BashToolOptions::new(
+        effective_settings
+            .shell_path
+            .as_deref()
+            .map(expand_tilde_path),
+        effective_settings.shell_command_prefix.clone(),
+    );
+
+    let outbox = parts.outbox.clone();
+    let worktrees = parts.worktrees.clone();
+    let channel_driver = parts.channel_driver.cloned();
+    let extra_presets = Arc::clone(parts.extra_presets);
+    let state_for_daemon_plugin = Arc::clone(&parts.state);
+
+    let approvals = parts.approvals.clone();
+    let effective_permission_config = parts
+        .shared_permission_config
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let shared_permission_config = parts.shared_permission_config;
+    let scoped_overlay_perms = if parts.owner_config.workspace_preset.is_some() {
+        &settings_snapshot.workspace().permissions
+    } else {
+        &settings_snapshot.project().permissions
+    };
+    let scoped_rules = PermissionRuleSet {
+        deny: scoped_overlay_perms.deny.clone(),
+        ask: scoped_overlay_perms.ask.clone(),
+        allow: scoped_overlay_perms.allow.clone(),
+    };
+    let policy = UnattendedPolicy::new()
+        .with_permission_config(effective_permission_config)
+        .with_rules(scoped_rules)
+        .with_readonly_tools(parts.extra_readonly_tools.iter().cloned())
+        .with_daemon_home(parts.home_memory.clone())
+        .with_cwd(parts.state.active_cwd());
+    let state_for_approval_gate = Arc::clone(&parts.state);
+    let frozen_prefix = Arc::clone(parts.frozen_prefix);
+    let bound_thread = parts.bound_thread;
+
+    let mut overlay = SessionGenerationOverlay::new();
+    if parts.use_subagent_origin {
+        overlay = overlay.with_execution_origin(SessionExecutionOrigin::Subagent);
+    }
+    if is_dream_thread(&bound_thread) {
+        let mut dream_allowed_tools = vec![
+            "read".to_owned(),
+            "grep".to_owned(),
+            "find".to_owned(),
+            "ls".to_owned(),
+            "write".to_owned(),
+            "edit".to_owned(),
+            "bash".to_owned(),
+            "powershell".to_owned(),
+        ];
+        if has_hashline {
+            dream_allowed_tools.push("hashline_edit".to_owned());
+        }
+        overlay = overlay.with_allowed_tools(dream_allowed_tools);
+    }
+
+    overlay
+        .with_plugin(move || {
+            Arc::new(DaemonSessionPlugin {
+                state: Arc::clone(&state_for_daemon_plugin),
+                outbox: outbox.clone(),
+                worktrees: worktrees.clone(),
+                channel_driver: channel_driver.clone(),
+                bound_thread: bound_thread.clone(),
+                extra_presets: Arc::clone(&extra_presets),
+                frozen_prefix: Arc::clone(&frozen_prefix),
+                auto_resize_images,
+                has_hashline,
+                has_schedule,
+                bash_options: bash_options.clone(),
+            })
+        })
+        .with_plugin(move || {
+            let clock_state = Arc::clone(&state_for_approval_gate);
+            let mut gate = ApprovalGatePlugin::new(approvals.clone())
+                .with_policy(policy.clone())
+                .with_shared_permission_config(Arc::clone(&shared_permission_config))
+                .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
+                .with_clock(move || clock_state.effective_now_ms());
+            if let Some(sid) = state_for_approval_gate.session_id_hint() {
+                gate = gate.with_session_id(sid);
+            }
+            Arc::new(DaemonLiveApprovalGatePlugin {
+                inner: gate,
+                state: Arc::clone(&state_for_approval_gate),
+            })
+        })
 }
 
 fn build_manager(

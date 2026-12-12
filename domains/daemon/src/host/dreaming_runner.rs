@@ -1,25 +1,85 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
+use pi::MultiSessionManager;
 use pi::session::{PromptOutcome, SessionInput};
-use pi_coding::jsonl_session_options;
+use pi_coding::{Config, ProjectTrustService, jsonl_session_options};
 use pi_core::{AssistantMessage, Message, StopReason};
 use pi_daemon_kernel::{
-    AccessProfile, DREAM_JOB_ID, DREAM_SESSION_FILENAME, DaemonDreamReport, DaemonError,
-    DaemonHomeMemory, DreamOutcomeStatus, DreamingState, OwnerPermissionMode, RunOutboxContext,
+    AccessProfile, ApprovalService, DREAM_JOB_ID, DREAM_SESSION_FILENAME, DaemonDreamReport,
+    DaemonError, DaemonHomeMemory, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
+    DreamingState, DurableOutbox, OwnerPermissionMode, PermissionConfig, RunOutboxContext,
     TIMER_PRINCIPAL_ID, collect_incremental_transcripts, dream_thread_key,
 };
-use pi_plugin::channel::{ChannelPrincipal, InboundEnvelope, InboundKind};
+use pi_plugin::channel::{
+    ChannelLogSink, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope, InboundKind, ThreadKey,
+};
+use pi_plugin_workspace::NamedWorkspacePreset;
+use pi_settings::SettingsManager;
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec};
 
-use super::DaemonSessionRunner;
 use super::host_impl::extract_assistant_text;
 use super::workspace_tool::{DaemonSessionState, DaemonWorkspaceState};
+use super::worktrees::ManagedWorktreeService;
+use super::{DaemonSessionRunner, GenerationOverlayParts, build_generation_overlay_from_parts};
+
+#[derive(Clone)]
+pub(super) struct DreamWorker {
+    pub(super) dreaming_config: Arc<RwLock<DreamingConfig>>,
+    pub(super) dreaming_scheduler: DreamingScheduler,
+    pub(super) sessions_dir: PathBuf,
+    pub(super) home_dir: PathBuf,
+    pub(super) home_memory: DaemonHomeMemory,
+    pub(super) base_config: Config,
+    pub(super) owner_config: Config,
+    pub(super) settings: SettingsManager,
+    pub(super) project_trust: ProjectTrustService,
+    pub(super) owner_manager: MultiSessionManager,
+    pub(super) outbox: DurableOutbox,
+    pub(super) approvals: ApprovalService,
+    pub(super) worktrees: ManagedWorktreeService,
+    pub(super) channel_driver: Option<Arc<ChannelPluginDriver>>,
+    pub(super) permission_config: Arc<RwLock<PermissionConfig>>,
+    pub(super) extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
+    pub(super) frozen_prefix: Arc<[String]>,
+    pub(super) extra_readonly_tools: BTreeSet<String>,
+    pub(super) dream_thread_binding_path: PathBuf,
+    pub(super) dream_workspace_sidecar_path: PathBuf,
+    pub(super) log_sink: Option<Arc<dyn ChannelLogSink>>,
+}
 
 impl DaemonSessionRunner {
+    pub(super) fn dream_worker(&self) -> DreamWorker {
+        let dream_thread = dream_thread_key();
+        DreamWorker {
+            dreaming_config: Arc::clone(&self.dreaming_config),
+            dreaming_scheduler: self.dreaming_scheduler.clone(),
+            sessions_dir: self.sessions_dir.clone(),
+            home_dir: self.home_dir.clone(),
+            home_memory: self.home_memory.clone(),
+            base_config: self.base_config.clone(),
+            owner_config: self.owner_config.clone(),
+            settings: self.settings.clone(),
+            project_trust: self.project_trust.clone(),
+            owner_manager: self.owner_manager.clone(),
+            outbox: self.outbox.clone(),
+            approvals: self.approvals.clone(),
+            worktrees: self.worktrees.clone(),
+            channel_driver: self.channel_driver.clone(),
+            permission_config: Arc::clone(&self.permission_config),
+            extra_presets: Arc::clone(&self.extra_presets),
+            frozen_prefix: Arc::clone(&self.frozen_prefix),
+            extra_readonly_tools: self.extra_readonly_tools.clone(),
+            dream_thread_binding_path: self.thread_binding_path_for_thread(&dream_thread),
+            dream_workspace_sidecar_path: self.workspace_sidecar_path_for_thread(&dream_thread),
+            log_sink: self.log_sink.clone(),
+        }
+    }
+
     /// Loads the persisted [`DreamingState`] row from `state.db`.
     pub fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {
         self.dreaming_scheduler.load_state().map(Some)
@@ -54,7 +114,7 @@ impl DaemonSessionRunner {
         if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
             return Ok(None);
         }
-        let dream_guard = self.dream_lock.lock().await;
+        let _dream_guard = self.dream_lock.lock().await;
         if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
             return Ok(None);
         }
@@ -65,7 +125,8 @@ impl DaemonSessionRunner {
         )? {
             return Ok(None);
         }
-        self.run_dream_locked(false, now_ms, &dream_guard)
+        self.dream_worker()
+            .run_dream_locked(false, now_ms)
             .await
             .map(Some)
     }
@@ -82,17 +143,22 @@ impl DaemonSessionRunner {
         force: bool,
         now_ms: i64,
     ) -> Result<DaemonDreamReport, DaemonError> {
-        let dream_guard = self.dream_lock.lock().await;
-        self.run_dream_locked(force, now_ms, &dream_guard).await
+        let _dream_guard = self.dream_lock.lock().await;
+        self.dream_worker().run_dream_locked(force, now_ms).await
     }
+}
 
-    async fn run_dream_locked(
+impl DreamWorker {
+    pub(super) async fn run_dream_locked(
         &self,
         force: bool,
         now_ms: i64,
-        _dream_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<DaemonDreamReport, DaemonError> {
-        let cfg = self.dreaming_config();
+        let cfg = self
+            .dreaming_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let state = self.dreaming_scheduler.load_state()?;
 
         let delta = collect_incremental_transcripts(
@@ -176,16 +242,30 @@ impl DaemonSessionRunner {
         // Spec §5.3.4: Dreaming always executes under `Auto` permissions (even if the owner set
         // `Plan` mode for interactive prompts) while `is_background_wake = true` keeps
         // `instructions.md` constitutionally hard-denied and `index.md` / `notes/**` write-exempt.
-        let mut dream_perm_config = self.permission_config();
+        let mut dream_perm_config = self
+            .permission_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         dream_perm_config.mode = OwnerPermissionMode::Auto;
         let dream_perm_shared = Arc::new(RwLock::new(dream_perm_config));
 
-        let overlay = self.build_generation_overlay_with_permission_config(
-            dream_thread,
-            Arc::clone(&session_state),
-            true,
-            Some(dream_perm_shared),
-        );
+        let overlay = build_generation_overlay_from_parts(GenerationOverlayParts {
+            bound_thread: dream_thread,
+            state: Arc::clone(&session_state),
+            use_subagent_origin: true,
+            settings: &self.settings,
+            owner_config: &self.owner_config,
+            outbox: &self.outbox,
+            worktrees: &self.worktrees,
+            channel_driver: self.channel_driver.as_ref(),
+            extra_presets: &self.extra_presets,
+            approvals: &self.approvals,
+            shared_permission_config: dream_perm_shared,
+            extra_readonly_tools: &self.extra_readonly_tools,
+            home_memory: &self.home_memory,
+            frozen_prefix: &self.frozen_prefix,
+        });
         let create_opts = jsonl_session_options(&dream_jsonl_path)
             .overlay(overlay)
             .with_cwd(&self.home_dir)
@@ -283,17 +363,14 @@ impl DaemonSessionRunner {
         })
     }
 
-    fn remove_previous_dream_files(
-        &self,
-        dream_thread: &pi_plugin::channel::ThreadKey,
-    ) -> Result<(), DaemonError> {
+    fn remove_previous_dream_files(&self, _dream_thread: &ThreadKey) -> Result<(), DaemonError> {
         let dream_jsonl_path = self.sessions_dir.join(DREAM_SESSION_FILENAME);
         remove_regular_file_or_reject_symlink(&dream_jsonl_path, "dreaming session file")?;
         for stray in [
             self.sessions_dir.join("dreaming.thread.json"),
             self.sessions_dir.join("dreaming.workspace.json"),
-            self.thread_binding_path_for_thread(dream_thread),
-            self.workspace_sidecar_path_for_thread(dream_thread),
+            self.dream_thread_binding_path.clone(),
+            self.dream_workspace_sidecar_path.clone(),
         ] {
             let _ = remove_regular_file_or_reject_symlink(&stray, "dreaming sidecar");
         }
