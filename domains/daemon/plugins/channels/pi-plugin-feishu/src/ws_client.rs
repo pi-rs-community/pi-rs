@@ -204,6 +204,7 @@ pub(crate) struct WsEndpoint {
 enum SessionExit {
     Cancelled,
     Reconnect,
+    ReconnectImmediate,
 }
 
 fn log_ws(
@@ -381,14 +382,23 @@ where
         .await
         {
             SessionExit::Cancelled => return Ok(()),
-            SessionExit::Reconnect => {
+            exit @ (SessionExit::Reconnect | SessionExit::ReconnectImmediate) => {
+                if cancel.is_aborted() {
+                    return Ok(());
+                }
                 consecutive_reconnects = consecutive_reconnects.saturating_add(1);
                 if reconnect_limit_exceeded(&config, consecutive_reconnects) {
                     let msg = "Feishu WebSocket reconnect limit exceeded";
                     log_ws(log_sink.as_ref(), &client, ChannelLogLevel::Error, msg);
                     return Err(PluginError::Failure(msg.to_owned()));
                 }
-                let delay = config.reconnect_delay();
+                let immediate =
+                    matches!(exit, SessionExit::ReconnectImmediate) && consecutive_reconnects == 1;
+                let delay = if immediate {
+                    Duration::ZERO
+                } else {
+                    config.reconnect_delay()
+                };
                 log_ws(
                     log_sink.as_ref(),
                     &client,
@@ -539,8 +549,7 @@ where
                     "ping pong timeout; reconnecting",
                 );
                 let _ = send_ws_message(&mut ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
-                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
-                return SessionExit::Reconnect;
+                return SessionExit::ReconnectImmediate;
             }
             () = stale_sleep => {
                 log_ws(
@@ -550,7 +559,6 @@ where
                     "connection stale (2 * PingInterval elapsed without pong); reconnecting",
                 );
                 let _ = send_ws_message(&mut ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
-                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
                 return SessionExit::Reconnect;
             }
             _ = wake_tick.tick() => {
@@ -1931,8 +1939,8 @@ mod tests {
                                 "URL": format!("{}/ws?service_id=7&conn={hit}", st.ws_base_url),
                                 "ClientConfig": {
                                     "ReconnectCount": -1,
-                                    "ReconnectInterval": 0,
-                                    "ReconnectNonce": 0,
+                                    "ReconnectInterval": 120.0,
+                                    "ReconnectNonce": 30.0,
                                     "PingInterval": 10.0
                                 }
                             }
@@ -2070,8 +2078,8 @@ mod tests {
                                 "URL": format!("{}/ws?service_id=9&conn={hit}", st.ws_base_url),
                                 "ClientConfig": {
                                     "ReconnectCount": -1,
-                                    "ReconnectInterval": 0,
-                                    "ReconnectNonce": 0,
+                                    "ReconnectInterval": 120.0,
+                                    "ReconnectNonce": 30.0,
                                     "PingInterval": 60.0
                                 }
                             }
@@ -2414,5 +2422,246 @@ mod tests {
             .expect("loop shutdown")
             .expect("join");
         assert!(exit.is_ok());
+    }
+
+    #[tokio::test]
+    async fn immediate_reconnect_failure_falls_back_to_reconnect_delay_backoff() {
+        // Case A: ReconnectImmediate triggers immediate /callback/ws/endpoint hit #2, which fails;
+        // subsequent retries must honor ReconnectInterval backoff instead of spin-hammering.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://{addr}");
+            let ws_base_url = format!("ws://{addr}");
+            let endpoint_hits = Arc::new(AtomicUsize::new(0));
+            let hit2_seen = Arc::new(Notify::new());
+
+            #[derive(Clone)]
+            struct EndpointFailState {
+                ws_base_url: String,
+                endpoint_hits: Arc<AtomicUsize>,
+                hit2_seen: Arc<Notify>,
+            }
+
+            let state = EndpointFailState {
+                ws_base_url,
+                endpoint_hits: Arc::clone(&endpoint_hits),
+                hit2_seen: Arc::clone(&hit2_seen),
+            };
+
+            let app = Router::new()
+                .route(
+                    "/callback/ws/endpoint",
+                    post(|State(st): State<EndpointFailState>| async move {
+                        let hit = st.endpoint_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit >= 2 {
+                            st.hit2_seen.notify_one();
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "code": 500, "msg": "simulated endpoint failure" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "code": 0,
+                                "msg": "ok",
+                                "data": {
+                                    "URL": format!("{}/ws?service_id=15&conn={hit}", st.ws_base_url),
+                                    "ClientConfig": {
+                                        "ReconnectCount": -1,
+                                        "ReconnectInterval": 2.0,
+                                        "ReconnectNonce": 0.0,
+                                        "PingInterval": 10.0
+                                    }
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/ws",
+                    get(|ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(|mut socket| async move {
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if matches!(msg, AxumWsMessage::Close(_)) {
+                                    break;
+                                }
+                            }
+                        })
+                        .into_response()
+                    }),
+                )
+                .with_state(state);
+
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let options = FeishuOptions {
+                domain: base_url,
+                app_id: WS_APP_ID.to_owned(),
+                app_secret: Some(WS_APP_SECRET.to_owned()),
+                ..FeishuOptions::default()
+            };
+            let auth = FeishuAuthClient::from_options(&options).unwrap();
+            let sink = Arc::new(CaptureWsLogSink::default());
+            let log_sink: Arc<dyn ChannelLogSink> = Arc::clone(&sink) as Arc<dyn ChannelLogSink>;
+            let heartbeat = FeishuWsHeartbeatOptions {
+                pong_timeout: Duration::from_millis(80),
+                ..FeishuWsHeartbeatOptions::default()
+            };
+            let (abort_handle, cancel) = AbortHandle::new();
+
+            let started = Instant::now();
+            let loop_task = tokio::spawn(run_feishu_ws_loop_with_options(
+                auth,
+                Some(log_sink),
+                heartbeat,
+                cancel,
+                |_| async { WsDataDispatchOutcome::ok() },
+            ));
+
+            tokio::time::timeout(Duration::from_millis(500), hit2_seen.notified())
+                .await
+                .expect("immediate reconnect must attempt endpoint hit #2 without 2s delay");
+            assert!(started.elapsed() < Duration::from_millis(500));
+
+            // Wait 300ms inside the 2000ms backoff window: hit count must stay at 2 (no spin loop).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                endpoint_hits.load(Ordering::SeqCst),
+                2,
+                "failed immediate reconnect must back off via ReconnectInterval instead of spinning"
+            );
+
+            abort_handle.abort();
+            let exit = tokio::time::timeout(Duration::from_secs(1), loop_task)
+                .await
+                .expect("backoff sleep must abort promptly on cancel")
+                .expect("join");
+            assert!(exit.is_ok());
+
+            let logs = sink.snapshot();
+            assert!(
+                logs.iter().any(|(lvl, comp, msg)| {
+                    *lvl == ChannelLogLevel::Warn
+                        && comp == "feishu.ws"
+                        && msg.contains("endpoint handshake failed; retrying in 2000ms")
+                }),
+                "expected 2000ms backoff log after failed immediate reconnect, got: {logs:?}"
+            );
+        }
+
+        // Case B: ReconnectImmediate hits WS connect failure when ReconnectCount = 1 ->
+        // consecutive_reconnects increments to 2 > 1 and terminates immediately with Error.
+        {
+            let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = dead_listener.local_addr().unwrap();
+            drop(dead_listener);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://{addr}");
+            let ws_base_url = format!("ws://{addr}");
+            let endpoint_hits = Arc::new(AtomicUsize::new(0));
+
+            #[derive(Clone)]
+            struct ConnectFailState {
+                ws_base_url: String,
+                dead_ws_url: String,
+                endpoint_hits: Arc<AtomicUsize>,
+            }
+
+            let state = ConnectFailState {
+                ws_base_url,
+                dead_ws_url: format!("ws://{dead_addr}/ws?service_id=16"),
+                endpoint_hits: Arc::clone(&endpoint_hits),
+            };
+
+            let app = Router::new()
+                .route(
+                    "/callback/ws/endpoint",
+                    post(|State(st): State<ConnectFailState>| async move {
+                        let hit = st.endpoint_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let url = if hit == 1 {
+                            format!("{}/ws?service_id=16&conn=1", st.ws_base_url)
+                        } else {
+                            st.dead_ws_url.clone()
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "code": 0,
+                                "msg": "ok",
+                                "data": {
+                                    "URL": url,
+                                    "ClientConfig": {
+                                        "ReconnectCount": 1,
+                                        "ReconnectInterval": 2.0,
+                                        "ReconnectNonce": 0.0,
+                                        "PingInterval": 10.0
+                                    }
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/ws",
+                    get(|ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(|mut socket| async move {
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if matches!(msg, AxumWsMessage::Close(_)) {
+                                    break;
+                                }
+                            }
+                        })
+                        .into_response()
+                    }),
+                )
+                .with_state(state);
+
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let options = FeishuOptions {
+                domain: base_url,
+                app_id: WS_APP_ID.to_owned(),
+                app_secret: Some(WS_APP_SECRET.to_owned()),
+                ..FeishuOptions::default()
+            };
+            let auth = FeishuAuthClient::from_options(&options).unwrap();
+            let sink = Arc::new(CaptureWsLogSink::default());
+            let log_sink: Arc<dyn ChannelLogSink> = Arc::clone(&sink) as Arc<dyn ChannelLogSink>;
+            let heartbeat = FeishuWsHeartbeatOptions {
+                pong_timeout: Duration::from_millis(80),
+                ..FeishuWsHeartbeatOptions::default()
+            };
+            let (_abort, cancel) = AbortHandle::new();
+
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                run_feishu_ws_loop_with_options(
+                    auth,
+                    Some(log_sink),
+                    heartbeat,
+                    cancel,
+                    |_| async { WsDataDispatchOutcome::ok() },
+                ),
+            )
+            .await
+            .expect("ReconnectCount=1 with failing immediate connect must terminate < 1s");
+
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(endpoint_hits.load(Ordering::SeqCst), 2);
+            let err = result.expect_err("exceeding ReconnectCount=1 must return error");
+            assert!(
+                err.to_string().contains("connect failed"),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }
