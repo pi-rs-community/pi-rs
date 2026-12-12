@@ -8,7 +8,10 @@ pub mod cursors;
 pub mod error;
 pub mod fs_guard;
 pub mod inbox_notes;
+pub mod prompts;
 pub mod store;
+pub mod transcripts;
+pub mod verify;
 
 pub use config::{
     HERMES_MEMORY_PROVIDER_ID, LegacyDreamingFallback, MemoryProfileSelection, PublishMode,
@@ -30,4 +33,13 @@ pub use inbox_notes::{
     InboxSnapshot, InboxSnapshotEntry, consume_unchanged_inbox_notes, count_inbox_notes,
     render_inbox_notes_prompt_section, save_inbox_note, snapshot_inbox_notes,
 };
+pub use prompts::{build_analyzer_prompt, build_organizer_prompt, build_repair_prompt};
 pub use store::{CurrentRevisionPointer, RevisionManifest, WikiMemoryStore, WikiPathKind};
+pub use transcripts::{
+    DiscoveredSessionWork, TranscriptChunk, discover_incremental_sessions,
+    wrap_untrusted_transcript,
+};
+pub use verify::{
+    StagingDiffSummary, VerificationIssue, VerificationIssueKind, VerificationReport,
+    compute_staging_diff, verify_staging_workspace,
+};
