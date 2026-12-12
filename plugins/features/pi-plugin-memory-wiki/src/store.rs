@@ -12,8 +12,8 @@ use crate::cursors::{
     CURSORS_FILENAME, STAGING_DIRNAME, StagingRunStatus, load_staging_report, validate_run_id,
 };
 use crate::fs_guard::{
-    acquire_publish_lock, atomic_write_private_file_0600, ensure_private_dir_0700,
-    read_private_file_nofollow, reject_symlink_components, user_home_dir,
+    PublishLockGuard, acquire_publish_lock, atomic_write_private_file_0600,
+    ensure_private_dir_0700, read_private_file_nofollow, reject_symlink_components, user_home_dir,
 };
 use crate::inbox_notes::{
     INBOX_NOTES_DIRNAME, InboxSnapshot, consume_unchanged_inbox_notes,
@@ -439,7 +439,27 @@ impl WikiMemoryStore {
         now_ms: i64,
     ) -> Result<CurrentRevisionPointer, WikiMemoryError> {
         validate_run_id(run_id)?;
-        let _lock = acquire_publish_lock(&self.config.store_dir)?;
+        let lock = acquire_publish_lock(&self.config.store_dir)?;
+        self.publish_staging_workspace_locked(
+            &lock,
+            run_id,
+            expected_base_revision,
+            inbox_snapshot,
+            now_ms,
+        )
+    }
+
+    /// Same as [`Self::publish_staging_workspace`], while reusing a caller-held `.publish.lock`
+    /// so publishing, cursor commit, and staging report updates execute inside one critical section.
+    pub fn publish_staging_workspace_locked(
+        &self,
+        _lock: &PublishLockGuard,
+        run_id: &str,
+        expected_base_revision: u64,
+        inbox_snapshot: &InboxSnapshot,
+        now_ms: i64,
+    ) -> Result<CurrentRevisionPointer, WikiMemoryError> {
+        validate_run_id(run_id)?;
 
         let current_ptr = self.current_revision()?;
         let actual_rev = current_ptr.as_ref().map(|p| p.revision).unwrap_or(0);
@@ -655,7 +675,11 @@ impl WikiMemoryStore {
             }
         }
 
-        // Preserve any staging dir still referenced by unconsolidated Phase 1 cursors
+        // Preserve any staging dir still referenced by unconsolidated Phase 1 cursors, matching
+        // both the configured `staging_root()` and canonical `canonical_store_dir()/staging` so
+        // non-canonical paths (such as `/var` vs `/private/var` on macOS) never drop active runs.
+        let raw_staging_root = self.staging_root();
+        let canonical_staging_root = self.canonical_store_dir.join(STAGING_DIRNAME);
         let active_cursor_dirs: BTreeSet<String> =
             crate::cursors::CursorTable::load(&self.config.store_dir)
                 .map(|table| {
@@ -663,9 +687,24 @@ impl WikiMemoryStore {
                         .sessions
                         .values()
                         .filter_map(|e| e.pending_candidate_path.as_ref())
-                        .filter_map(|p| p.strip_prefix(self.staging_root()).ok())
-                        .filter_map(|rel| rel.components().next())
-                        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+                        .filter_map(|p| {
+                            let rel = p
+                                .strip_prefix(&raw_staging_root)
+                                .or_else(|_| p.strip_prefix(&canonical_staging_root))
+                                .ok()
+                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    fs::canonicalize(p).ok().and_then(|canon| {
+                                        canon
+                                            .strip_prefix(&canonical_staging_root)
+                                            .ok()
+                                            .map(Path::to_path_buf)
+                                    })
+                                })?;
+                            rel.components()
+                                .next()
+                                .and_then(|c| c.as_os_str().to_str().map(str::to_owned))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1009,6 +1048,90 @@ mod tests {
                 .migrate_legacy_daemon_home_if_needed(&daemon_home, 2_000)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_publish_staging_workspace_locked_commits_under_held_publish_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WikiMemoryConfig::default_for_agent_dir(dir.path()).unwrap();
+        let store = WikiMemoryStore::open(cfg).unwrap();
+
+        let (base, ws, snap) = store.prepare_staging_workspace("run-locked").unwrap();
+        atomic_write_private_file_0600(&ws.join("index.md"), b"# Locked\n").unwrap();
+        atomic_write_private_file_0600(&ws.join("pages").join("a.md"), b"# A\n").unwrap();
+
+        let lock = acquire_publish_lock(store.store_dir()).unwrap();
+        let ptr = store
+            .publish_staging_workspace_locked(&lock, "run-locked", base, &snap, 5_000)
+            .unwrap();
+        assert_eq!(ptr.revision, 1);
+
+        let mut cursors = crate::cursors::CursorTable::load(store.store_dir()).unwrap();
+        cursors.commit_run_sessions(&["s1".to_owned()], 5_000);
+        cursors.save_locked(store.store_dir(), &lock).unwrap();
+    }
+
+    #[test]
+    fn test_gc_preserves_staging_dir_referenced_by_canonical_cursor_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let non_canon_store_dir = dir.path().join("agent").join(".").join("wiki-store");
+        let mut cfg = WikiMemoryConfig::default_for_agent_dir(dir.path()).unwrap();
+        cfg.store_dir = non_canon_store_dir;
+        let store = WikiMemoryStore::open(cfg).unwrap();
+
+        let (base, _ws, snap) = store.prepare_staging_workspace("run-cursor-ref").unwrap();
+        let canonical_cand = store
+            .canonical_store_dir()
+            .join(STAGING_DIRNAME)
+            .join("run-cursor-ref")
+            .join("candidates")
+            .join("s1.md");
+        atomic_write_private_file_0600(&canonical_cand, b"- Important finding\n").unwrap();
+
+        // Record `run-cursor-ref` with status `Superseded` (GC-eligible unless protected by cursors)
+        crate::cursors::save_staging_report(
+            store.store_dir(),
+            &crate::cursors::StagingReport {
+                run_id: "run-cursor-ref".to_owned(),
+                base_revision: base,
+                published_revision: None,
+                focus: None,
+                status: StagingRunStatus::Superseded,
+                summary_markdown: None,
+                diff_markdown: None,
+                added_pages: Vec::new(),
+                modified_pages: Vec::new(),
+                removed_pages: Vec::new(),
+                analyzed_sessions: vec!["s1".to_owned()],
+                pre_run_committed_offsets: BTreeMap::new(),
+                inbox_snapshot: snap,
+                created_at_ms: 1_000,
+                resolved_at_ms: Some(1_100),
+                error: None,
+            },
+        )
+        .unwrap();
+
+        {
+            let lock = acquire_publish_lock(store.store_dir()).unwrap();
+            let mut cursors = crate::cursors::CursorTable::load(store.store_dir()).unwrap();
+            cursors.record_phase1_analyzed(
+                "s1",
+                "daemon",
+                dir.path().join("s1.jsonl"),
+                128,
+                1_000,
+                canonical_cand.clone(),
+                1_000,
+            );
+            cursors.save_locked(store.store_dir(), &lock).unwrap();
+        }
+
+        store.gc_old_revisions_and_staging(2).unwrap();
+        assert!(
+            canonical_cand.is_file(),
+            "GC must preserve staging candidate referenced via canonical path even when store_dir is non-canonical"
         );
     }
 }

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::WikiMemoryError;
 use crate::fs_guard::{
-    expand_tilde, read_private_file_nofollow, resolve_safe_store_dir, user_home_dir,
+    expand_tilde, read_config_file_nofollow, resolve_safe_store_dir, user_home_dir,
 };
 
 pub const WIKI_MEMORY_PROVIDER_ID: &str = "wiki";
@@ -206,7 +206,7 @@ struct RawWikiProviderConfig {
 
 fn read_memory_document(agent_dir: &Path) -> Result<RawMemoryConfigDocument, WikiMemoryError> {
     let path = agent_dir.join("memory.json");
-    let Some(bytes) = read_private_file_nofollow(&path, MAX_MEMORY_CONFIG_BYTES, "memory.json")?
+    let Some(bytes) = read_config_file_nofollow(&path, MAX_MEMORY_CONFIG_BYTES, "memory.json")?
     else {
         return Ok(RawMemoryConfigDocument::default());
     };
@@ -560,5 +560,36 @@ mod tests {
             wiki.dreaming.session_sources,
             vec![SessionSourceKind::Interactive]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_memory_json_allows_0664_and_rejects_world_writable_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.json");
+        std::fs::write(&path, r#"{"version":1,"enabled":true,"provider":"wiki"}"#).unwrap();
+
+        // Standard Linux `umask 0002` creates `0664` — must be accepted for `memory.json`.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let sel = load_memory_profile_for_terminal(dir.path()).unwrap();
+        assert_eq!(sel.provider, "wiki");
+
+        // World-writable `0666` must still be rejected.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
+
+        // Symlinked `memory.json` must still be rejected.
+        let outside = dir.path().join("outside.json");
+        std::fs::write(
+            &outside,
+            r#"{"version":1,"enabled":true,"provider":"wiki"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
     }
 }

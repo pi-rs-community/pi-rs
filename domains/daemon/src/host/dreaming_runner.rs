@@ -403,33 +403,41 @@ pub fn apply_staging_run_in_store(
     now_ms: i64,
 ) -> Result<WikiDreamActionResult, DaemonError> {
     let store_dir = wiki_store.store_dir();
-    let mut report = load_staging_report(store_dir, run_id)
-        .map_err(map_wiki_err)?
-        .ok_or_else(|| DaemonError::InvalidInput(format!("staging run `{run_id}` not found")))?;
-    if report.status != StagingRunStatus::PendingReview {
-        return Err(DaemonError::InvalidInput(format!(
-            "staging run `{run_id}` is `{:?}`, expected `pending_review`",
-            report.status
-        )));
-    }
-
-    let workspace_dir = wiki_store.staging_root().join(run_id).join("workspace");
-    let verify_report =
-        verify_staging_workspace(&workspace_dir, wiki_store.config().max_index_bytes, &[])
-            .map_err(map_wiki_err)?;
-    if !verify_report.is_ok() {
-        let details = format_verification_issues(&verify_report.issues);
-        return Err(DaemonError::InvalidInput(format!(
-            "cannot apply staging run `{run_id}`: Phase 3 verification failed: {details}"
-        )));
-    }
-
-    let ptr = wiki_store
-        .publish_staging_workspace(run_id, report.base_revision, &report.inbox_snapshot, now_ms)
-        .map_err(map_wiki_err)?;
-
-    {
+    let ptr = {
         let lock = acquire_publish_lock(store_dir).map_err(map_wiki_err)?;
+        let mut report = load_staging_report(store_dir, run_id)
+            .map_err(map_wiki_err)?
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(format!("staging run `{run_id}` not found"))
+            })?;
+        if report.status != StagingRunStatus::PendingReview {
+            return Err(DaemonError::InvalidInput(format!(
+                "staging run `{run_id}` is `{:?}`, expected `pending_review`",
+                report.status
+            )));
+        }
+
+        let workspace_dir = wiki_store.staging_root().join(run_id).join("workspace");
+        let verify_report =
+            verify_staging_workspace(&workspace_dir, wiki_store.config().max_index_bytes, &[])
+                .map_err(map_wiki_err)?;
+        if !verify_report.is_ok() {
+            let details = format_verification_issues(&verify_report.issues);
+            return Err(DaemonError::InvalidInput(format!(
+                "cannot apply staging run `{run_id}`: Phase 3 verification failed: {details}"
+            )));
+        }
+
+        let ptr = wiki_store
+            .publish_staging_workspace_locked(
+                &lock,
+                run_id,
+                report.base_revision,
+                &report.inbox_snapshot,
+                now_ms,
+            )
+            .map_err(map_wiki_err)?;
+
         let mut cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
         cursors.commit_run_sessions(&report.analyzed_sessions, now_ms);
         cursors
@@ -439,7 +447,8 @@ pub fn apply_staging_run_in_store(
         report.published_revision = Some(ptr.revision);
         report.resolved_at_ms = Some(now_ms);
         save_staging_report(store_dir, &report).map_err(map_wiki_err)?;
-    }
+        ptr
+    };
 
     let _ = wiki_store.gc_old_revisions_and_staging(wiki_store.config().dreaming.max_snapshots);
     Ok(WikiDreamActionResult {
@@ -460,18 +469,20 @@ pub fn discard_staging_run_in_store(
     now_ms: i64,
 ) -> Result<WikiDreamActionResult, DaemonError> {
     let store_dir = wiki_store.store_dir();
-    let mut report = load_staging_report(store_dir, run_id)
-        .map_err(map_wiki_err)?
-        .ok_or_else(|| DaemonError::InvalidInput(format!("staging run `{run_id}` not found")))?;
-    if report.status != StagingRunStatus::PendingReview {
-        return Err(DaemonError::InvalidInput(format!(
-            "staging run `{run_id}` is `{:?}`, expected `pending_review`",
-            report.status
-        )));
-    }
-
-    {
+    let current_rev = {
         let lock = acquire_publish_lock(store_dir).map_err(map_wiki_err)?;
+        let mut report = load_staging_report(store_dir, run_id)
+            .map_err(map_wiki_err)?
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(format!("staging run `{run_id}` not found"))
+            })?;
+        if report.status != StagingRunStatus::PendingReview {
+            return Err(DaemonError::InvalidInput(format!(
+                "staging run `{run_id}` is `{:?}`, expected `pending_review`",
+                report.status
+            )));
+        }
+
         let mut cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
         cursors.discard_run_sessions(&report.analyzed_sessions, now_ms);
         cursors
@@ -480,12 +491,12 @@ pub fn discard_staging_run_in_store(
         report.status = StagingRunStatus::Discarded;
         report.resolved_at_ms = Some(now_ms);
         save_staging_report(store_dir, &report).map_err(map_wiki_err)?;
-    }
+        wiki_store
+            .current_revision()
+            .map_err(map_wiki_err)?
+            .map(|p| p.revision)
+    };
 
-    let current_rev = wiki_store
-        .current_revision()
-        .map_err(map_wiki_err)?
-        .map(|p| p.revision);
     let _ = wiki_store.gc_old_revisions_and_staging(wiki_store.config().dreaming.max_snapshots);
     Ok(WikiDreamActionResult {
         action: "discard".to_owned(),
@@ -805,6 +816,28 @@ async fn run_orchestrated_dream(
         }
     }
 
+    // Capture prior Phase 1 findings for any `AnalyzedPendingReduce` session that grew via delta
+    // append (`work.start_offset == prev.analyzed_byte_offset`, i.e., neither truncated nor
+    // `--force --focus` re-analyzing from `committed_byte_offset`), so prior unconsolidated
+    // findings are merged with the new delta instead of being dropped or overwritten.
+    let mut prior_candidates_for_delta: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for work in &discovered {
+        if let Some(prev) = cursors_before.sessions.get(&work.session_id)
+            && prev.status == SessionCursorStatus::AnalyzedPendingReduce
+            && prev.analyzed_byte_offset > 0
+            && work.start_offset == prev.analyzed_byte_offset
+            && let Some(old_cand_path) = prev.pending_candidate_path.as_ref()
+            && let Ok(Some(bytes)) = read_private_file_nofollow(
+                old_cand_path,
+                MAX_CANDIDATE_FILE_BYTES,
+                "prior candidate",
+            )
+            && !is_no_signal_candidate(&bytes)
+        {
+            prior_candidates_for_delta.insert(work.session_id.clone(), bytes);
+        }
+    }
+
     // Phase 1: Bounded Parallel Map (`transcript-analyzer` ephemeral workers).
     let sem = Arc::new(Semaphore::new(dream_cfg.max_parallel_analyzers.max(1)));
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -821,6 +854,7 @@ async fn run_orchestrated_dream(
         let today_task = today_iso.clone();
         let analyzer_model_task = dream_cfg.analyzer_model.clone();
         let dry_run = req.dry_run;
+        let prior_candidate_bytes = prior_candidates_for_delta.remove(&work.session_id);
 
         join_set.spawn(async move {
             if cancel_flag.load(Ordering::Acquire) {
@@ -928,6 +962,7 @@ async fn run_orchestrated_dream(
 
             // Inspect candidate output and immediately commit Phase 1 cursor under `.publish.lock`
             // before dropping `_permit` so mid-batch budget aborts never lose completed sessions.
+            enforce_private_file_mode(&candidate_path);
             let candidate_bytes =
                 read_private_file_nofollow(&candidate_path, MAX_CANDIDATE_FILE_BYTES, "candidate")
                     .ok()
@@ -938,6 +973,35 @@ async fn run_orchestrated_dream(
             };
 
             if is_no_signal {
+                if let Some(prior_bytes) = prior_candidate_bytes {
+                    if let Err(err) = atomic_write_private_file_0600(&candidate_path, &prior_bytes)
+                    {
+                        return Phase1Outcome::Failed {
+                            session_id: work.session_id,
+                            reason: format!("failed preserving prior candidate findings: {err}"),
+                        };
+                    }
+                    if !dry_run
+                        && let Ok(lock) = acquire_publish_lock(&store_dir_task)
+                        && let Ok(mut cursors) = CursorTable::load(&store_dir_task)
+                    {
+                        cursors.record_phase1_analyzed(
+                            &work.session_id,
+                            &work.source_kind,
+                            work.jsonl_path.clone(),
+                            work.end_offset,
+                            work.mtime_ms,
+                            candidate_path.clone(),
+                            now_ms,
+                        );
+                        let _ = cursors.save_locked(&store_dir_task, &lock);
+                    }
+                    return Phase1Outcome::Signal {
+                        session_id: work.session_id,
+                        candidate_path,
+                        mtime_ms: work.mtime_ms,
+                    };
+                }
                 let _ = fs::remove_file(&candidate_path);
                 if !dry_run
                     && let Ok(lock) = acquire_publish_lock(&store_dir_task)
@@ -959,7 +1023,17 @@ async fn run_orchestrated_dream(
                 };
             }
 
-            enforce_private_file_mode(&candidate_path);
+            if let (Some(prior_bytes), Some(delta_bytes)) =
+                (prior_candidate_bytes, candidate_bytes.as_deref())
+            {
+                let merged = merge_candidate_bytes(&prior_bytes, delta_bytes);
+                if let Err(err) = atomic_write_private_file_0600(&candidate_path, &merged) {
+                    return Phase1Outcome::Failed {
+                        session_id: work.session_id,
+                        reason: format!("failed merging prior and delta candidate findings: {err}"),
+                    };
+                }
+            }
             if !dry_run
                 && let Ok(lock) = acquire_publish_lock(&store_dir_task)
                 && let Ok(mut cursors) = CursorTable::load(&store_dir_task)
@@ -1256,7 +1330,9 @@ async fn run_orchestrated_dream(
 
     let mut organizer_summary = extract_assistant_text(&org_outcome, false);
 
-    // Phase 3: Deterministic verification gate + at most 1 auto-repair turn for repairable issues.
+    // Phase 3: Normalize regular Staging workspace modes (`0700`/`0600`, skipping symlinks so
+    // verification still hard-blocks them), then run deterministic verification + at most 1 repair turn.
+    enforce_private_staging_tree_modes(&workspace_dir);
     let mut verify_report = verify_staging_workspace(&workspace_dir, wiki_cfg.max_index_bytes, &[])
         .map_err(map_wiki_err)?;
 
@@ -1316,6 +1392,7 @@ async fn run_orchestrated_dream(
                 );
             }
         }
+        enforce_private_staging_tree_modes(&workspace_dir);
         verify_report = verify_staging_workspace(&workspace_dir, wiki_cfg.max_index_bytes, &[])
             .map_err(map_wiki_err)?;
     }
@@ -1421,15 +1498,14 @@ async fn run_orchestrated_dream(
         });
     }
 
-    // Case C: `PublishMode::Auto` (atomic publish, commit cursors, prune checkpoints, GC, Digest card).
-    let ptr = ctx
-        .wiki_store
-        .publish_staging_workspace(&run_id, base_rev, &inbox_snapshot, now_ms)
-        .map_err(map_wiki_err)?;
-
+    // Case C: `PublishMode::Auto` (atomic publish + cursor commit + report update under one lock).
     let session_id_list: Vec<String> = all_run_session_ids.into_iter().collect();
-    {
+    let ptr = {
         let lock = acquire_publish_lock(&store_dir).map_err(map_wiki_err)?;
+        let ptr = ctx
+            .wiki_store
+            .publish_staging_workspace_locked(&lock, &run_id, base_rev, &inbox_snapshot, now_ms)
+            .map_err(map_wiki_err)?;
         let mut cursors = CursorTable::load(&store_dir).map_err(map_wiki_err)?;
         cursors.commit_run_sessions(&session_id_list, now_ms);
         cursors
@@ -1439,7 +1515,8 @@ async fn run_orchestrated_dream(
         report.published_revision = Some(ptr.revision);
         report.resolved_at_ms = Some(now_ms);
         save_staging_report(&store_dir, &report).map_err(map_wiki_err)?;
-    }
+        ptr
+    };
 
     let _ = ctx
         .wiki_store
@@ -1687,6 +1764,26 @@ fn format_verification_issues(issues: &[pi_plugin_memory_wiki::VerificationIssue
         .join("; ")
 }
 
+fn merge_candidate_bytes(prior: &[u8], delta: &[u8]) -> Vec<u8> {
+    let mut merged =
+        Vec::with_capacity((prior.len() + delta.len() + 2).min(MAX_CANDIDATE_FILE_BYTES));
+    merged.extend_from_slice(prior);
+    if !merged.ends_with(b"\n") {
+        merged.push(b'\n');
+    }
+    merged.push(b'\n');
+    merged.extend_from_slice(delta);
+    if merged.len() > MAX_CANDIDATE_FILE_BYTES {
+        let text = String::from_utf8_lossy(&merged);
+        let mut end = MAX_CANDIDATE_FILE_BYTES.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text.as_bytes()[..end].to_vec();
+    }
+    merged
+}
+
 fn enforce_private_file_mode(path: &Path) {
     #[cfg(unix)]
     {
@@ -1700,6 +1797,45 @@ fn enforce_private_file_mode(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Normalizes permissions on regular files (`0600`) and regular directories (`0700`) inside a
+/// Phase 2 Staging workspace without ever following symlinks (leaving symlinks intact for
+/// `verify_staging_workspace` to hard-reject).
+fn enforce_private_staging_tree_modes(workspace_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut stack = vec![workspace_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if entry_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if entry_meta.is_dir() {
+                    stack.push(path);
+                } else if entry_meta.is_file() {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = workspace_dir;
 }
 
 fn map_wiki_err(err: WikiMemoryError) -> DaemonError {
