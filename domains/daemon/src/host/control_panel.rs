@@ -1398,7 +1398,7 @@ impl DaemonSessionRunner {
                 let cooldown_display = if rule.cooldown_remaining_ms > 0 {
                     format!(
                         "冷却剩 {}",
-                        format_duration_secs((rule.cooldown_remaining_ms + 999) / 1000)
+                        format_duration_secs(rule.cooldown_remaining_ms.saturating_add(999) / 1000)
                     )
                 } else if rule.limits.cooldown_seconds > 0 {
                     format!("冷却 {}s（就绪）", rule.limits.cooldown_seconds)
@@ -1440,7 +1440,6 @@ impl DaemonSessionRunner {
             (
                 std::cmp::Reverse(rule.enabled),
                 std::cmp::Reverse(latest_activity),
-                std::cmp::Reverse(!rule.paused),
                 idx,
             )
         });

@@ -147,7 +147,10 @@ fn format_rule_status_line(rule: &SignalRuleStatusSnapshot) -> String {
         .map(|lbl| format!(" ({})", redact_sensitive_text(lbl, &[])))
         .unwrap_or_default();
     let cooldown = if rule.cooldown_remaining_ms > 0 {
-        format!("{}s remaining", (rule.cooldown_remaining_ms + 999) / 1000)
+        format!(
+            "{}s remaining",
+            rule.cooldown_remaining_ms.saturating_add(999) / 1000
+        )
     } else if rule.limits.cooldown_seconds > 0 {
         format!("{}s (ready)", rule.limits.cooldown_seconds)
     } else {

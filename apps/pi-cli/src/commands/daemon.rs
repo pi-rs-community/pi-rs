@@ -1065,6 +1065,11 @@ impl ChannelDiscoveryConfig {
         &self,
         ctx: &PrepareContext,
     ) -> Result<Vec<ChannelPluginFactory>, DaemonError> {
+        *self
+            .staged_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
         let mut loader_opts = NativePluginLoaderOptions::new(&self.cwd, &self.agent_dir);
         loader_opts.project_trusted = self.project_trusted;
         loader_opts
