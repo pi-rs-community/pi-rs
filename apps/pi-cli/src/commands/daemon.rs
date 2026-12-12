@@ -34,8 +34,8 @@ use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
 use crate::cli::{
-    Cli, DaemonCommand, DaemonWorktreeCommand, evaluate_noninteractive_project_trust,
-    resolve_app_config,
+    Cli, DaemonCommand, DaemonDreamSubcommand, DaemonWorktreeCommand,
+    evaluate_noninteractive_project_trust, resolve_app_config,
 };
 
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -110,7 +110,23 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
         DaemonCommand::Worktree { command, json } => {
             run_worktree(cli, command.as_ref(), *json).await
         }
-        DaemonCommand::Dream { force, json } => run_dream(cli, *force, *json).await,
+        DaemonCommand::Dream {
+            subcommand,
+            force,
+            focus,
+            dry_run,
+            json,
+        } => {
+            run_dream_command(
+                cli,
+                subcommand.as_ref(),
+                *force,
+                focus.as_deref(),
+                *dry_run,
+                *json,
+            )
+            .await
+        }
         DaemonCommand::Logs { lines, follow } => {
             super::daemon_ops::run_logs(cli, *lines, *follow).await
         }
@@ -1805,39 +1821,85 @@ fn count_markdown_files_recursive(dir: &Path) -> usize {
     count
 }
 
-async fn run_dream(cli: &Cli, force: bool, json_output: bool) -> Result<i32, String> {
+async fn run_dream_command(
+    cli: &Cli,
+    subcommand: Option<&DaemonDreamSubcommand>,
+    force: bool,
+    focus: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
-    let report = client
-        .trigger_dream(force)
-        .await
-        .map_err(|err| format_ipc_error(&agent_dir, err))?;
 
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "Dreaming {}: reviewed {} session(s), pruned {} stale checkpoint(s){}.",
-            report.status.as_str(),
-            report.reviewed_sessions,
-            report.pruned_checkpoints,
-            report
-                .session_id
-                .as_deref()
-                .map(|sid| format!(" (session {sid})"))
-                .unwrap_or_default()
-        );
-        if let Some(ref summary) = report.summary {
-            println!("  Summary: {summary}");
+    match subcommand {
+        None => {
+            let report = client
+                .trigger_dream_with_options(force, focus.map(str::to_owned), dry_run)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            super::memory::print_dream_report(&report, json_output, "pi daemon dream")?;
+            Ok(if report.status == DreamOutcomeStatus::Failed {
+                1
+            } else {
+                0
+            })
         }
-    }
-    if report.status == DreamOutcomeStatus::Failed {
-        Ok(1)
-    } else {
-        Ok(0)
+        Some(DaemonDreamSubcommand::Status { json }) => {
+            let effective_json = *json || json_output;
+            let status = client
+                .dream_status()
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            if effective_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                );
+            } else {
+                super::memory::print_daemon_dream_status_human(&status);
+            }
+            Ok(0)
+        }
+        Some(DaemonDreamSubcommand::Apply { run_id, json }) => {
+            let effective_json = *json || json_output;
+            let res = client
+                .dream_apply(run_id)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            super::memory::print_dream_action(&res, effective_json)?;
+            Ok(0)
+        }
+        Some(DaemonDreamSubcommand::Discard { run_id, json }) => {
+            let effective_json = *json || json_output;
+            let res = client
+                .dream_discard(run_id)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            super::memory::print_dream_action(&res, effective_json)?;
+            Ok(0)
+        }
+        Some(DaemonDreamSubcommand::History { json }) => {
+            let effective_json = *json || json_output;
+            let revisions = client
+                .dream_history()
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            super::memory::print_dream_history(&revisions, effective_json)?;
+            Ok(0)
+        }
+        Some(DaemonDreamSubcommand::Rollback {
+            target_revision,
+            json,
+        }) => {
+            let effective_json = *json || json_output;
+            let res = client
+                .dream_rollback(*target_revision)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            super::memory::print_dream_action(&res, effective_json)?;
+            Ok(0)
+        }
     }
 }
 
@@ -2140,7 +2202,10 @@ mod tests {
             parsed_dream.command,
             Some(CliCommand::Daemon {
                 command: DaemonCommand::Dream {
+                    subcommand: None,
                     force: true,
+                    focus: None,
+                    dry_run: false,
                     json: true,
                 }
             })
