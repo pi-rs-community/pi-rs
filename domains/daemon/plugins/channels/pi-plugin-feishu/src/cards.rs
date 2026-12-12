@@ -1,7 +1,8 @@
 use pi_plugin::Presentation;
 use pi_plugin::channel::{
-    ApprovalAction, LiveProgressTarget, OutboundActionButton, OutboundDelivery, OutboundLevel,
-    RunProgressStage, RunProgressView, ThreadKey,
+    ApprovalAction, ControlPanel, ControlPanelButton, ControlPanelRow, LiveProgressTarget,
+    OutboundActionButton, OutboundButtonStyle, OutboundDelivery, OutboundLevel, RunProgressStage,
+    RunProgressView, ThreadKey,
 };
 use serde_json::{Map, Value, json};
 
@@ -878,6 +879,227 @@ pub(crate) fn build_locked_approval_card_json(
     })
 }
 
+/// Builds a Schema 2.0 interactive Feishu control panel card from channel-neutral [`ControlPanel`] IR.
+pub(crate) fn build_control_panel_card_json(thread: &ThreadKey, panel: &ControlPanel) -> Value {
+    let title = panel.title.trim();
+    let title = if title.is_empty() {
+        "🎛️ Pi 控制面板"
+    } else {
+        title
+    };
+    let badge = panel
+        .badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (header_template, badge_color) = match badge {
+        Some(b) if b.contains("熔断") => ("red", "red"),
+        Some(b) if b.contains("告警") => ("orange", "orange"),
+        Some(b) if b.contains("运行时") => ("wathet", "orange"),
+        _ => ("blue", "blue"),
+    };
+
+    let mut header = Map::new();
+    header.insert("template".to_owned(), json!(header_template));
+    header.insert(
+        "title".to_owned(),
+        json!({
+            "tag": "plain_text",
+            "content": truncate_chars(title, 160),
+        }),
+    );
+    if let Some(badge_text) = badge {
+        header.insert(
+            "text_tag_list".to_owned(),
+            json!([
+                {
+                    "tag": "text_tag",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": truncate_chars(badge_text, 40),
+                    },
+                    "color": badge_color,
+                }
+            ]),
+        );
+    }
+
+    let mut elements = Vec::new();
+    let summary = panel.summary_markdown.trim();
+    if !summary.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": truncate_utf8_bytes(summary, MAX_CARD_MARKDOWN_BYTES),
+        }));
+    } else if panel.rows.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": " ",
+        }));
+    }
+
+    if !panel.rows.is_empty() && !elements.is_empty() {
+        elements.push(json!({ "tag": "hr" }));
+    }
+
+    for row in &panel.rows {
+        match row {
+            ControlPanelRow::Buttons { label, buttons } => {
+                if buttons.is_empty() {
+                    continue;
+                }
+                if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    elements.push(json!({
+                        "tag": "markdown",
+                        "content": format!("**{}**", truncate_chars(lbl, 120)),
+                    }));
+                }
+                for chunk in buttons.chunks(3) {
+                    let columns: Vec<Value> = chunk
+                        .iter()
+                        .map(|btn| {
+                            json!({
+                                "tag": "column",
+                                "width": "weighted",
+                                "weight": 1,
+                                "elements": [build_panel_button_json(thread, btn)],
+                            })
+                        })
+                        .collect();
+                    elements.push(json!({
+                        "tag": "column_set",
+                        "flex_mode": "bisect",
+                        "horizontal_spacing": "small",
+                        "columns": columns,
+                    }));
+                }
+            }
+            ControlPanelRow::Select {
+                action_id,
+                label,
+                placeholder,
+                selected_value,
+                options,
+            } => {
+                if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    elements.push(json!({
+                        "tag": "markdown",
+                        "content": format!("**{}**", truncate_chars(lbl, 120)),
+                    }));
+                }
+                if options.is_empty() {
+                    elements.push(json!({
+                        "tag": "markdown",
+                        "content": format!("_{}（暂无可选项）_", truncate_chars(placeholder.trim(), 100)),
+                    }));
+                    continue;
+                }
+                let option_items: Vec<Value> = options
+                    .iter()
+                    .take(100)
+                    .map(|opt| {
+                        json!({
+                            "text": {
+                                "tag": "plain_text",
+                                "content": truncate_chars(opt.label.trim(), 100),
+                            },
+                            "value": opt.value,
+                        })
+                    })
+                    .collect();
+                let mut select_obj = Map::new();
+                select_obj.insert("tag".to_owned(), json!("select_static"));
+                select_obj.insert("width".to_owned(), json!("fill"));
+                select_obj.insert(
+                    "placeholder".to_owned(),
+                    json!({
+                        "tag": "plain_text",
+                        "content": truncate_chars(placeholder.trim(), 100),
+                    }),
+                );
+                if let Some(selected) = selected_value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && options.iter().take(100).any(|opt| opt.value == selected)
+                {
+                    select_obj.insert("initial_option".to_owned(), json!(selected));
+                }
+                select_obj.insert("options".to_owned(), Value::Array(option_items));
+                select_obj.insert(
+                    "behaviors".to_owned(),
+                    json!([
+                        {
+                            "type": "callback",
+                            "value": build_panel_callback_value(action_id, None, thread),
+                        }
+                    ]),
+                );
+                elements.push(Value::Object(select_obj));
+            }
+        }
+    }
+
+    json!({
+        "schema": "2.0",
+        "config": {
+            "wide_screen_mode": true,
+            "update_multi": true,
+        },
+        "header": Value::Object(header),
+        "body": {
+            "elements": elements,
+        },
+    })
+}
+
+fn build_panel_button_json(thread: &ThreadKey, btn: &ControlPanelButton) -> Value {
+    let btn_type = if btn.active {
+        "primary"
+    } else {
+        match btn.style {
+            OutboundButtonStyle::Primary => "primary",
+            OutboundButtonStyle::Secondary => "default",
+            OutboundButtonStyle::Danger => "danger",
+        }
+    };
+    let raw_label = btn.label.trim();
+    let display_label = if btn.active && !raw_label.starts_with("✓ ") {
+        format!("✓ {}", truncate_chars(raw_label, 48))
+    } else {
+        truncate_chars(raw_label, 50)
+    };
+    let callback_value = build_panel_callback_value(&btn.action_id, btn.value.as_deref(), thread);
+    json!({
+        "tag": "button",
+        "type": btn_type,
+        "size": "small",
+        "width": "fill",
+        "text": {
+            "tag": "plain_text",
+            "content": display_label,
+        },
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": callback_value,
+            }
+        ],
+    })
+}
+
+fn build_panel_callback_value(action_id: &str, value: Option<&str>, thread: &ThreadKey) -> Value {
+    let mut map = Map::new();
+    map.insert("kind".to_owned(), json!("panel"));
+    map.insert("action_id".to_owned(), json!(action_id));
+    if let Some(val) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("value".to_owned(), json!(val));
+    }
+    insert_thread_fields(&mut map, thread);
+    Value::Object(map)
+}
+
 pub(crate) fn is_terminal_progress_stage(stage: RunProgressStage) -> bool {
     matches!(
         stage,
@@ -1011,9 +1233,10 @@ mod tests {
     use std::sync::Arc;
 
     use pi_plugin::channel::{
-        ApprovalAction, ChannelRuntimeContext, InboundEnvelope, InboundKind, InboxAdmitError,
-        InboxReceipt, InboxSink, LiveProgressTarget, OutboundActionButton, OutboundButtonStyle,
-        OutboundDelivery, OutboundLevel, RunProgressStage, RunProgressView, ThreadKey,
+        ApprovalAction, ChannelRuntimeContext, ControlPanel, ControlPanelButton, ControlPanelRow,
+        ControlSelectOption, InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt,
+        InboxSink, LiveProgressTarget, OutboundActionButton, OutboundButtonStyle, OutboundDelivery,
+        OutboundLevel, RunProgressStage, RunProgressView, ThreadKey,
     };
     use serde_json::{Value, json};
     use tokio::sync::Mutex;
@@ -1585,5 +1808,148 @@ mod tests {
         collect_elements_by_tag(&final_card, "img", &mut imgs);
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0]["img_key"], "img_v3_chart_1");
+    }
+
+    #[test]
+    fn build_control_panel_card_json_renders_schema_2_column_set_and_select_static() {
+        let thread = ThreadKey::thread("feishu", "oc_grp_panel", "om_root_panel");
+        let panel = ControlPanel {
+            title: "🎛️ Pi 控制面板".to_owned(),
+            badge: Some("auto（配置默认）".to_owned()),
+            summary_markdown: "- **权限模式**：`auto`（配置默认）".to_owned(),
+            rows: vec![
+                ControlPanelRow::Buttons {
+                    label: Some("权限模式".to_owned()),
+                    buttons: vec![
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("plan".to_owned()),
+                            label: "Plan".to_owned(),
+                            style: OutboundButtonStyle::Secondary,
+                            active: false,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("default".to_owned()),
+                            label: "Default".to_owned(),
+                            style: OutboundButtonStyle::Secondary,
+                            active: false,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("acceptEdits".to_owned()),
+                            label: "AcceptEdits".to_owned(),
+                            style: OutboundButtonStyle::Secondary,
+                            active: false,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("auto".to_owned()),
+                            label: "Auto".to_owned(),
+                            style: OutboundButtonStyle::Primary,
+                            active: true,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("dontAsk".to_owned()),
+                            label: "DontAsk".to_owned(),
+                            style: OutboundButtonStyle::Secondary,
+                            active: false,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("bypass".to_owned()),
+                            label: "Bypass".to_owned(),
+                            style: OutboundButtonStyle::Danger,
+                            active: false,
+                        },
+                    ],
+                },
+                ControlPanelRow::Select {
+                    action_id: "panel:model".to_owned(),
+                    label: Some("切换模型".to_owned()),
+                    placeholder: "选择会话模型".to_owned(),
+                    selected_value: Some("openai/gpt-5".to_owned()),
+                    options: vec![
+                        ControlSelectOption {
+                            label: "openai/gpt-5".to_owned(),
+                            value: "openai/gpt-5".to_owned(),
+                        },
+                        ControlSelectOption {
+                            label: "anthropic/claude-sonnet".to_owned(),
+                            value: "anthropic/claude-sonnet".to_owned(),
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let card = build_control_panel_card_json(&thread, &panel);
+        assert_eq!(card["schema"], "2.0");
+        assert_eq!(card["config"]["update_multi"], true);
+        assert_eq!(card["header"]["title"]["content"], "🎛️ Pi 控制面板");
+        assert_eq!(
+            card["header"]["text_tag_list"][0]["text"]["content"],
+            "auto（配置默认）"
+        );
+
+        let mut column_sets = Vec::new();
+        collect_elements_by_tag(&card, "column_set", &mut column_sets);
+        assert_eq!(
+            column_sets.len(),
+            2,
+            "6 buttons must be chunked into 2 column_set rows of 3: {card}"
+        );
+        for row in &column_sets {
+            let cols = row["columns"].as_array().expect("columns array");
+            assert_eq!(cols.len(), 3, "each column_set row must have 3 columns");
+        }
+
+        let mut buttons = Vec::new();
+        collect_elements_by_tag(&card, "button", &mut buttons);
+        assert_eq!(buttons.len(), 6);
+        let active_btn = buttons
+            .iter()
+            .find(|btn| {
+                button_callback_value(btn).and_then(|v| v.get("value").and_then(Value::as_str))
+                    == Some("auto")
+            })
+            .expect("active Auto button");
+        assert_eq!(active_btn["type"], "primary");
+        assert_eq!(active_btn["text"]["content"], "✓ Auto");
+
+        let bypass_btn = buttons
+            .iter()
+            .find(|btn| {
+                button_callback_value(btn).and_then(|v| v.get("value").and_then(Value::as_str))
+                    == Some("bypass")
+            })
+            .expect("bypass button");
+        assert_eq!(bypass_btn["type"], "danger");
+        let cb = button_callback_value(bypass_btn).expect("callback value");
+        assert_eq!(cb["kind"], "panel");
+        assert_eq!(cb["action_id"], "panel:mode");
+        assert_eq!(cb["channel_id"], "feishu");
+        assert_eq!(cb["conversation_id"], "oc_grp_panel");
+        assert_eq!(cb["thread_id"], "om_root_panel");
+
+        let mut selects = Vec::new();
+        collect_elements_by_tag(&card, "select_static", &mut selects);
+        assert_eq!(selects.len(), 1);
+        let sel = selects[0];
+        assert_eq!(sel["initial_option"], "openai/gpt-5");
+        assert_eq!(sel["placeholder"]["tag"], "plain_text");
+        assert_eq!(sel["placeholder"]["content"], "选择会话模型");
+        let opts = sel["options"].as_array().expect("select options");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0]["text"]["tag"], "plain_text");
+        assert_eq!(opts[0]["text"]["content"], "openai/gpt-5");
+        assert_eq!(opts[0]["value"], "openai/gpt-5");
+        let sel_cb = &sel["behaviors"][0]["value"];
+        assert_eq!(sel_cb["kind"], "panel");
+        assert_eq!(sel_cb["action_id"], "panel:model");
+        assert_eq!(sel_cb["channel_id"], "feishu");
+        assert_eq!(sel_cb["conversation_id"], "oc_grp_panel");
+        assert_eq!(sel_cb["thread_id"], "om_root_panel");
     }
 }

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use pi_plugin::channel::{
-    ApprovalAction, ChannelPrincipal, ChannelRuntimeContext, ControlAction, InboundAttachment,
-    InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+    ApprovalAction, ChannelPrincipal, ChannelRuntimeContext, ControlAction, ControlReply,
+    ControlToastLevel, InboundAttachment, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -17,7 +17,7 @@ use crate::attachments::{
     MAX_ATTACHMENTS_PER_MESSAGE,
 };
 use crate::auth::FeishuAuthClient;
-use crate::cards::build_locked_approval_card_json;
+use crate::cards::{build_control_panel_card_json, build_locked_approval_card_json};
 use crate::ws_client::WsDataDispatchOutcome;
 use crate::ws_proto::{MESSAGE_TYPE_CARD, MESSAGE_TYPE_EVENT};
 
@@ -416,21 +416,28 @@ impl FeishuInboundRouter {
             ));
         };
 
-        let Some(action) = event.get("action").and_then(Value::as_object) else {
+        let Some(raw_action) = event.get("action") else {
             return WsDataDispatchOutcome::ok_with_data(toast_payload(
                 "warning",
                 INVALID_CARD_TOAST,
             ));
         };
 
-        let Some(action_value) = extract_action_value_object(action.get("value")) else {
+        let Ok(card_action) = serde_json::from_value::<FeishuCardAction>(raw_action.clone()) else {
             return WsDataDispatchOutcome::ok_with_data(toast_payload(
                 "warning",
                 INVALID_CARD_TOAST,
             ));
         };
 
-        let form_value = action.get("form_value").and_then(Value::as_object);
+        let Some(action_value) = extract_action_value_object(card_action.value.as_ref()) else {
+            return WsDataDispatchOutcome::ok_with_data(toast_payload(
+                "warning",
+                INVALID_CARD_TOAST,
+            ));
+        };
+
+        let form_value = card_action.form_value.as_ref().and_then(Value::as_object);
         let context = event.get("context").and_then(Value::as_object);
         let open_chat_id = context
             .and_then(|ctx| ctx.get("open_chat_id"))
@@ -557,7 +564,7 @@ impl FeishuInboundRouter {
                     .and_then(|s| non_empty_trimmed(Some(s)));
 
                 let envelope = assemble_envelope(
-                    thread,
+                    thread.clone(),
                     sender,
                     InboundKind::ApprovalDecision {
                         approval_id: approval_id.clone(),
@@ -607,6 +614,67 @@ impl FeishuInboundRouter {
                                 "data": locked_card,
                             }
                         }))
+                    }
+                }
+            }
+            "panel" => {
+                let Some(action_id) = action_value
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| non_empty_trimmed(Some(s)))
+                    .map(str::to_owned)
+                else {
+                    return WsDataDispatchOutcome::ok_with_data(toast_payload(
+                        "warning",
+                        INVALID_CARD_TOAST,
+                    ));
+                };
+
+                let value = card_action
+                    .option
+                    .as_deref()
+                    .and_then(|s| non_empty_trimmed(Some(s)))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        action_value
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .and_then(|s| non_empty_trimmed(Some(s)))
+                            .map(str::to_owned)
+                    });
+
+                let envelope = assemble_envelope(
+                    thread.clone(),
+                    sender,
+                    InboundKind::Control {
+                        action: ControlAction::PanelAction { action_id, value },
+                    },
+                    dedupe_key,
+                    open_message_id,
+                    received_at_ms,
+                );
+
+                match runtime.admit(envelope).await {
+                    Err(_) => WsDataDispatchOutcome::ok_with_data(toast_payload(
+                        "warning",
+                        ADMIT_FAILED_TOAST,
+                    )),
+                    Ok(receipt) if receipt.ignored => {
+                        // Review Focus #2 & #3: non-owner click MUST return warning toast with NO `card` field.
+                        WsDataDispatchOutcome::ok_with_data(toast_payload(
+                            "warning",
+                            NON_OWNER_TOAST,
+                        ))
+                    }
+                    Ok(receipt) if receipt.deduplicated => WsDataDispatchOutcome::ok_with_data(
+                        toast_payload("info", DEDUPLICATED_TOAST),
+                    ),
+                    Ok(receipt) => {
+                        let data = match receipt.sync_reply {
+                            Some(reply) => build_panel_callback_response(&thread, reply),
+                            None => toast_payload("info", "已处理"),
+                        };
+                        WsDataDispatchOutcome::ok_with_data(data)
                     }
                 }
             }
@@ -875,18 +943,38 @@ fn build_inbound_kind(
     })
 }
 
+const PANEL_SLASH_COMMANDS: &[&str] = &[
+    "/panel",
+    "/status",
+    "/mode",
+    "/model",
+    "/workspace",
+    "/budget",
+    "/dream",
+    "/approvals",
+    "/jobs",
+    "/help",
+];
+
 fn parse_control_shortcut(trimmed: &str) -> Option<ControlAction> {
     if trimmed == "/stop" {
         return Some(ControlAction::Interrupt);
     }
     let mut parts = trimmed.split_whitespace();
-    if parts.next() == Some("/adopt")
+    let first = parts.next()?;
+    if first == "/adopt"
         && let Some(session_id) = parts.next()
         && parts.next().is_none()
         && !session_id.is_empty()
     {
         return Some(ControlAction::AdoptSession {
             session_id: session_id.to_owned(),
+        });
+    }
+    let lower = first.to_ascii_lowercase();
+    if PANEL_SLASH_COMMANDS.contains(&lower.as_str()) {
+        return Some(ControlAction::Command {
+            command: trimmed.to_owned(),
         });
     }
     None
@@ -1312,6 +1400,49 @@ fn toast_payload(toast_type: &str, content: &str) -> Value {
     })
 }
 
+fn control_toast_type(level: ControlToastLevel) -> &'static str {
+    match level {
+        ControlToastLevel::Info => "info",
+        ControlToastLevel::Success => "success",
+        ControlToastLevel::Warning => "warning",
+        ControlToastLevel::Error => "error",
+    }
+}
+
+fn build_panel_callback_response(thread: &ThreadKey, reply: ControlReply) -> Value {
+    let mut response = Map::new();
+    if let Some(toast) = reply.toast {
+        let content = toast.message.trim();
+        if !content.is_empty() {
+            response.insert(
+                "toast".to_owned(),
+                json!({
+                    "type": control_toast_type(toast.level),
+                    "content": content,
+                }),
+            );
+        }
+    }
+    if let Some(panel) = reply.updated_panel {
+        response.insert(
+            "card".to_owned(),
+            json!({
+                "type": "raw",
+                "data": build_control_panel_card_json(thread, &panel),
+            }),
+        );
+    }
+    if response.is_empty() {
+        let fallback = reply
+            .fallback_markdown
+            .as_deref()
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .unwrap_or("已处理");
+        return toast_payload("info", fallback);
+    }
+    Value::Object(response)
+}
+
 pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|value| !value.is_empty())
 }
@@ -1322,6 +1453,16 @@ pub(crate) fn parse_timestamp_ms(raw: Option<&str>) -> Option<i64> {
 
 fn is_six_digit_code(value: &str) -> bool {
     value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Debug, Deserialize)]
+struct FeishuCardAction {
+    #[serde(default)]
+    value: Option<Value>,
+    #[serde(default)]
+    form_value: Option<Value>,
+    #[serde(default)]
+    option: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1402,8 +1543,9 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use pi_plugin::channel::{
-        ApprovalAction, ChannelRuntimeContext, ControlAction, InboundEnvelope, InboundKind,
-        InboxAdmitError, InboxReceipt, InboxSink, ThreadKey,
+        ApprovalAction, ChannelRuntimeContext, ControlAction, ControlPanel, ControlPanelButton,
+        ControlPanelRow, ControlReply, ControlToast, ControlToastLevel, InboundEnvelope,
+        InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundButtonStyle, ThreadKey,
     };
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -1447,6 +1589,7 @@ mod tests {
     #[derive(Clone)]
     enum MockReceiptMode {
         Accept,
+        AcceptWithSyncReply(ControlReply),
         Ignored,
         Deduplicated,
     }
@@ -1516,6 +1659,10 @@ mod tests {
                 match mode {
                     MockReceiptMode::Accept => {
                         Ok(InboxReceipt::accepted(Uuid::now_v7().to_string()))
+                    }
+                    MockReceiptMode::AcceptWithSyncReply(reply) => {
+                        Ok(InboxReceipt::accepted(Uuid::now_v7().to_string())
+                            .with_sync_reply(reply))
                     }
                     MockReceiptMode::Ignored => Ok(InboxReceipt::ignored()),
                     MockReceiptMode::Deduplicated => Ok(InboxReceipt {
@@ -2699,6 +2846,268 @@ mod tests {
             server_state.bot_info_hits.load(Ordering::SeqCst),
             0,
             "unmentioned group message must skip /open-apis/bot/v3/info HTTP probe"
+        );
+    }
+
+    #[test]
+    fn parse_control_shortcut_recognizes_all_panel_slash_commands_and_preserves_stop_adopt() {
+        assert_eq!(
+            parse_control_shortcut("/stop"),
+            Some(ControlAction::Interrupt)
+        );
+        assert_eq!(
+            parse_control_shortcut("/adopt sess-1"),
+            Some(ControlAction::AdoptSession {
+                session_id: "sess-1".to_owned(),
+            })
+        );
+
+        let expected_commands = [
+            "/panel",
+            "/STATUS",
+            "/mode",
+            "/mode bypass",
+            "/model openai/gpt-5",
+            "/workspace pi-rs",
+            "/budget",
+            "/dream",
+            "/dream force",
+            "/approvals",
+            "/jobs",
+            "/help",
+        ];
+        for cmd in expected_commands {
+            assert_eq!(
+                parse_control_shortcut(cmd),
+                Some(ControlAction::Command {
+                    command: cmd.to_owned(),
+                }),
+                "expected `{cmd}` to map to ControlAction::Command"
+            );
+        }
+
+        for non_cmd in ["/unknown", "/panel-extra", "/status/ok", "/adopt"] {
+            assert_eq!(
+                parse_control_shortcut(non_cmd),
+                None,
+                "expected `{non_cmd}` NOT to be parsed as a control shortcut"
+            );
+        }
+        assert!(matches!(
+            build_inbound_kind("/unknown".to_owned(), Vec::new(), Vec::new()),
+            Some(InboundKind::Prompt { text, .. }) if text == "/unknown"
+        ));
+    }
+
+    #[tokio::test]
+    async fn panel_card_callback_extracts_select_static_option_and_returns_in_place_card_update() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state).await;
+        let tmp = TempTestDir::new("inbound-panel-select");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_panel_select".to_owned(),
+            app_secret: Some("sec_panel_select".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        let updated_panel = ControlPanel {
+            title: "🎛️ Pi 控制面板".to_owned(),
+            badge: Some("auto（配置默认）".to_owned()),
+            summary_markdown: "- **当前模型**：`openai/gpt-5`".to_owned(),
+            rows: vec![ControlPanelRow::Buttons {
+                label: Some("快捷操作".to_owned()),
+                buttons: vec![ControlPanelButton {
+                    action_id: "panel:refresh".to_owned(),
+                    value: None,
+                    label: "🔄 刷新".to_owned(),
+                    style: OutboundButtonStyle::Secondary,
+                    active: false,
+                }],
+            }],
+        };
+        inbox
+            .set_mode(MockReceiptMode::AcceptWithSyncReply(ControlReply {
+                toast: Some(ControlToast {
+                    level: ControlToastLevel::Success,
+                    message: "已切换模型为 openai/gpt-5".to_owned(),
+                }),
+                updated_panel: Some(updated_panel),
+                fallback_markdown: None,
+            }))
+            .await;
+
+        let select_payload = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": "ev_panel_select_1",
+                "event_type": "card.action.trigger",
+                "create_time": "1730000003000"
+            },
+            "event": {
+                "operator": { "open_id": "ou_owner" },
+                "token": "tok_panel_select_1",
+                "action": {
+                    "tag": "select_static",
+                    "option": "openai/gpt-5",
+                    "value": {
+                        "kind": "panel",
+                        "action_id": "panel:model",
+                        "channel_id": "feishu",
+                        "conversation_id": "oc_p2p"
+                    }
+                },
+                "context": {
+                    "open_message_id": "om_panel_card_1",
+                    "open_chat_id": "oc_p2p"
+                }
+            }
+        }))
+        .unwrap();
+
+        let out = router
+            .handle_ws_data_frame(MESSAGE_TYPE_CARD, &select_payload, &runtime)
+            .await;
+        assert_eq!(out.code, 200);
+        let data = out
+            .data_json
+            .expect("panel select callback must return sync response JSON");
+        assert_eq!(data["toast"]["type"], "success");
+        assert_eq!(data["toast"]["content"], "已切换模型为 openai/gpt-5");
+        assert_eq!(data["card"]["type"], "raw");
+        assert_eq!(data["card"]["data"]["schema"], "2.0");
+
+        let admitted = inbox.take_all().await;
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted[0].kind,
+            InboundKind::Control {
+                action: ControlAction::PanelAction {
+                    action_id: "panel:model".to_owned(),
+                    value: Some("openai/gpt-5".to_owned()),
+                }
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn panel_card_callback_with_toast_only_omits_card_field() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state).await;
+        let tmp = TempTestDir::new("inbound-panel-toast-only");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_panel_toast".to_owned(),
+            app_secret: Some("sec_panel_toast".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // 1. Busy thread warning (`updated_panel: None`) -> warning toast with NO `card` field.
+        inbox
+            .set_mode(MockReceiptMode::AcceptWithSyncReply(ControlReply {
+                toast: Some(ControlToast {
+                    level: ControlToastLevel::Warning,
+                    message: "当前会话正在执行任务，请等待完成或先 /stop 后再切换模型".to_owned(),
+                }),
+                updated_panel: None,
+                fallback_markdown: None,
+            }))
+            .await;
+        let busy_payload = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": "ev_panel_busy_1",
+                "event_type": "card.action.trigger",
+                "create_time": "1730000004000"
+            },
+            "event": {
+                "operator": { "open_id": "ou_owner" },
+                "token": "tok_panel_busy_1",
+                "action": {
+                    "tag": "select_static",
+                    "option": "openai/gpt-5",
+                    "value": {
+                        "kind": "panel",
+                        "action_id": "panel:model",
+                        "channel_id": "feishu",
+                        "conversation_id": "oc_p2p"
+                    }
+                },
+                "context": {
+                    "open_message_id": "om_panel_card_2",
+                    "open_chat_id": "oc_p2p"
+                }
+            }
+        }))
+        .unwrap();
+
+        let busy_out = router
+            .handle_ws_data_frame(MESSAGE_TYPE_CARD, &busy_payload, &runtime)
+            .await;
+        assert_eq!(busy_out.code, 200);
+        let busy_data = busy_out.data_json.expect("busy panel callback toast");
+        assert_eq!(busy_data["toast"]["type"], "warning");
+        assert!(
+            busy_data.get("card").is_none(),
+            "toast-only panel callback MUST omit `card` field: {busy_data}"
+        );
+
+        // 2. Non-owner click (`InboxReceipt::ignored()`) -> warning toast with NO `card` field.
+        inbox.set_mode(MockReceiptMode::Ignored).await;
+        let non_owner_payload = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": "ev_panel_non_owner_1",
+                "event_type": "card.action.trigger",
+                "create_time": "1730000005000"
+            },
+            "event": {
+                "operator": { "open_id": "ou_mallory" },
+                "token": "tok_panel_non_owner_1",
+                "action": {
+                    "tag": "button",
+                    "value": {
+                        "kind": "panel",
+                        "action_id": "panel:mode",
+                        "value": "bypass",
+                        "channel_id": "feishu",
+                        "conversation_id": "oc_p2p"
+                    }
+                },
+                "context": {
+                    "open_message_id": "om_panel_card_2",
+                    "open_chat_id": "oc_p2p"
+                }
+            }
+        }))
+        .unwrap();
+
+        let non_owner_out = router
+            .handle_ws_data_frame(MESSAGE_TYPE_CARD, &non_owner_payload, &runtime)
+            .await;
+        assert_eq!(non_owner_out.code, 200);
+        let non_owner_data = non_owner_out
+            .data_json
+            .expect("non-owner panel callback toast");
+        assert_eq!(non_owner_data["toast"]["type"], "warning");
+        assert_eq!(non_owner_data["toast"]["content"], NON_OWNER_TOAST);
+        assert!(
+            non_owner_data.get("card").is_none(),
+            "non-owner panel callback MUST omit `card` field: {non_owner_data}"
         );
     }
 }

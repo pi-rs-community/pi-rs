@@ -39,7 +39,7 @@ use futures::stream;
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonSessionRunner,
-    DaemonStore, PairingService, PrivateDaemonDir, SpawnedDaemonEngine,
+    DaemonStore, OwnerPermissionMode, PairingService, PrivateDaemonDir, SpawnedDaemonEngine,
 };
 use pi_plugin::PrepareContext;
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
@@ -253,6 +253,12 @@ enum ScriptedTurn {
         chunks: Vec<&'static str>,
         chunk_delay: Duration,
     },
+    BarrierReply {
+        entered: Arc<Notify>,
+        release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        content: &'static str,
+        usage: Option<(u64, u64)>,
+    },
     HttpError {
         status: u16,
         body: &'static str,
@@ -444,6 +450,46 @@ async fn scripted_turn_response(turn: ScriptedTurn) -> Response {
                 "model": "test-model",
                 "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
             });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        }
+        ScriptedTurn::BarrierReply {
+            entered,
+            release,
+            content,
+            usage,
+        } => {
+            entered.notify_waiters();
+            let rx = release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            let chunk = json!({
+                "id": "feishu-e2e-barrier",
+                "object": "chat.completion.chunk",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": content },
+                    "finish_reason": null
+                }]
+            });
+            let mut end = json!({
+                "id": "feishu-e2e-barrier",
+                "object": "chat.completion.chunk",
+                "model": "test-model",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+            });
+            if let Some((prompt_tokens, completion_tokens)) = usage {
+                end["usage"] = json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                });
+            }
             (
                 [(header::CONTENT_TYPE, "text/event-stream")],
                 format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
@@ -1528,6 +1574,24 @@ fn spawn_feishu_daemon(
     progress_throttle_interval: Duration,
     reload_source: Option<Arc<Mutex<Result<FeishuOptions, String>>>>,
 ) -> (SpawnedDaemonEngine, DaemonIpcClient, DaemonStore) {
+    spawn_feishu_daemon_with_mode(
+        agent_dir,
+        cwd,
+        feishu_opts,
+        progress_throttle_interval,
+        reload_source,
+        None,
+    )
+}
+
+fn spawn_feishu_daemon_with_mode(
+    agent_dir: &Path,
+    cwd: &Path,
+    feishu_opts: FeishuOptions,
+    progress_throttle_interval: Duration,
+    reload_source: Option<Arc<Mutex<Result<FeishuOptions, String>>>>,
+    permission_mode: Option<OwnerPermissionMode>,
+) -> (SpawnedDaemonEngine, DaemonIpcClient, DaemonStore) {
     let daemon_dir = PrivateDaemonDir::open(agent_dir).unwrap();
     let store = DaemonStore::open(&daemon_dir).unwrap();
     let prepare_ctx = PrepareContext::default();
@@ -1543,9 +1607,12 @@ fn spawn_feishu_daemon(
     );
 
     let cfg = build_coding_config(cwd, agent_dir);
-    let runner = DaemonSessionRunner::new(cfg, store.clone())
+    let mut runner = DaemonSessionRunner::new(cfg, store.clone())
         .unwrap()
         .with_channel_driver(Arc::clone(&channel_driver));
+    if let Some(mode) = permission_mode {
+        runner = runner.with_permission_mode(mode);
+    }
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
     let mut engine_opts = DaemonEngineOptions {
@@ -3646,6 +3713,904 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         reqs_before_gen2_event + 1,
         "post-reload event must be admitted exactly once with zero duplicate handling"
     );
+
+    engine.stop_and_join().await.expect("clean daemon stop");
+}
+
+// ---------------------------------------------------------------------------
+// Project A AC #5: Interactive Control Panel E2E (Schema 2.0, callbacks, zero-LLM)
+// ---------------------------------------------------------------------------
+
+fn find_panel_button_value(
+    value: &Value,
+    target_action_id: &str,
+    target_value: Option<&str>,
+) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some("button")
+                && let Some(behaviors) = map.get("behaviors").and_then(Value::as_array)
+            {
+                for b in behaviors {
+                    if b.get("type").and_then(Value::as_str) == Some("callback")
+                        && let Some(val) = b.get("value")
+                        && val.get("kind").and_then(Value::as_str) == Some("panel")
+                        && val.get("action_id").and_then(Value::as_str) == Some(target_action_id)
+                        && val.get("value").and_then(Value::as_str) == target_value
+                    {
+                        return Some(val.clone());
+                    }
+                }
+            }
+            map.values()
+                .find_map(|child| find_panel_button_value(child, target_action_id, target_value))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_panel_button_value(item, target_action_id, target_value)),
+        _ => None,
+    }
+}
+
+fn find_panel_button_element<'a>(
+    value: &'a Value,
+    target_action_id: &str,
+    target_value: Option<&str>,
+) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some("button")
+                && let Some(behaviors) = map.get("behaviors").and_then(Value::as_array)
+                && behaviors.iter().any(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("callback")
+                        && b.get("value")
+                            .and_then(|v| v.get("kind"))
+                            .and_then(Value::as_str)
+                            == Some("panel")
+                        && b.get("value")
+                            .and_then(|v| v.get("action_id"))
+                            .and_then(Value::as_str)
+                            == Some(target_action_id)
+                        && b.get("value")
+                            .and_then(|v| v.get("value"))
+                            .and_then(Value::as_str)
+                            == target_value
+                })
+            {
+                return Some(value);
+            }
+            map.values()
+                .find_map(|child| find_panel_button_element(child, target_action_id, target_value))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_panel_button_element(item, target_action_id, target_value)),
+        _ => None,
+    }
+}
+
+fn find_panel_select_element<'a>(value: &'a Value, target_action_id: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("tag").and_then(Value::as_str) == Some("select_static")
+                && let Some(behaviors) = map.get("behaviors").and_then(Value::as_array)
+                && behaviors.iter().any(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("callback")
+                        && b.get("value")
+                            .and_then(|v| v.get("kind"))
+                            .and_then(Value::as_str)
+                            == Some("panel")
+                        && b.get("value")
+                            .and_then(|v| v.get("action_id"))
+                            .and_then(Value::as_str)
+                            == Some(target_action_id)
+                })
+            {
+                return Some(value);
+            }
+            map.values()
+                .find_map(|child| find_panel_select_element(child, target_action_id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_panel_select_element(item, target_action_id)),
+        _ => None,
+    }
+}
+
+fn select_static_action_event(
+    event_id: &str,
+    operator_open_id: &str,
+    open_chat_id: &str,
+    open_message_id: &str,
+    action_value: Value,
+    selected_option: &str,
+) -> Value {
+    json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": event_id,
+            "event_type": "card.action.trigger",
+            "create_time": "1730000003000"
+        },
+        "event": {
+            "operator": { "open_id": operator_open_id },
+            "token": format!("tok_{event_id}"),
+            "action": {
+                "tag": "select_static",
+                "option": selected_option,
+                "value": action_value
+            },
+            "context": {
+                "open_chat_id": open_chat_id,
+                "open_message_id": open_message_id
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn feishu_mock_e2e_control_panel_full_lifecycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    let ws_alpha = root.join("ws-alpha");
+    let ws_beta = root.join("ws-beta");
+    init_git_repo(&repo_dir);
+    init_git_repo(&ws_alpha);
+    init_git_repo(&ws_beta);
+
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let release_holder = Arc::new(Mutex::new(Some(release_rx)));
+
+    let openai = MockOpenAiServer::start(vec![
+        // Turn 1-2: In `bypass` mode -> bash executes immediately with 0 approval cards.
+        ScriptedTurn::ToolCalls(vec![(
+            "cp-bash-bypass",
+            "bash",
+            json!({ "command": "echo bypassed_ok > bypass.marker" }),
+        )]),
+        ScriptedTurn::Reply("Bypass bash succeeded."),
+        // Turn 3-4: In `auto` mode -> high-risk `git push` defers for approval -> Owner rejects.
+        ScriptedTurn::ToolCalls(vec![(
+            "cp-bash-risk",
+            "bash",
+            json!({ "command": "git push origin main" }),
+        )]),
+        ScriptedTurn::Reply("Aborted risky push after rejection."),
+        // Turn 5-6: After reload restores `plan` mode -> `write` is denied.
+        ScriptedTurn::ToolCalls(vec![(
+            "cp-write-plan",
+            "write",
+            json!({ "path": "blocked_in_plan.txt", "content": "nope" }),
+        )]),
+        ScriptedTurn::Reply("Denied write in plan mode."),
+        // Turn 7: Barrier run on `alt-model` + `ws-beta`; returns usage exceeding $0.50 budget cap.
+        ScriptedTurn::BarrierReply {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release_holder),
+            content: "Busy turn completed on alt-model.",
+            usage: Some((500, 500)),
+        },
+    ])
+    .await;
+
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "feishu-e2e-fixture": {
+                    "baseUrl": openai.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [
+                        {
+                            "id": "test-model",
+                            "input": ["text", "image"],
+                            "contextWindow": 100000,
+                            "maxTokens": 1024,
+                            "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0 }
+                        },
+                        {
+                            "id": "alt-model",
+                            "input": ["text", "image"],
+                            "contextWindow": 100000,
+                            "maxTokens": 1024,
+                            "cost": { "input": 1000.0, "output": 1000.0, "cacheRead": 0.0, "cacheWrite": 0.0 }
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            { "name": "ws-alpha", "primaryRoot": ws_alpha },
+            { "name": "ws-beta", "primaryRoot": ws_beta }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("budget.json"),
+        json!({
+            "enabled": true,
+            "warnAt": 0.8,
+            "global": {
+                "start": "2025-01-01",
+                "end": "2025-01-31",
+                "autoRenew": true,
+                "limitUsd": 0.50
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let feishu = MockFeishuServer::start("cli_cp_e2e", "sec_cp_e2e").await;
+    let opts = build_feishu_options(&feishu, &agent_dir, FeishuCardMode::Auto, 15);
+    let reload_source = Arc::new(Mutex::new(Ok(opts.clone())));
+    let (engine, ipc, store) = spawn_feishu_daemon_with_mode(
+        &agent_dir,
+        &repo_dir,
+        opts,
+        Duration::from_millis(20),
+        Some(Arc::clone(&reload_source)),
+        Some(OwnerPermissionMode::Plan),
+    );
+    PairingService::new(store)
+        .bind_owner(
+            FEISHU_CHANNEL_ID,
+            "ou_owner_cp",
+            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_cp"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    feishu
+        .wait_for_ws_connections(1, Duration::from_secs(5))
+        .await;
+
+    // 1. Owner sends `/panel` -> receives Schema 2.0 interactive panel card with 0 LLM calls.
+    feishu
+        .push_event(
+            "m_cp_panel_1",
+            p2p_text_event(
+                "ev_cp_panel_1",
+                "om_cp_panel_1",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "/panel",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            st.im_sent_messages.lock().unwrap().iter().any(|m| {
+                m.msg_type == "interactive"
+                    && m.parsed_content()["header"]["title"]["content"] == "🎛️ Pi 控制面板"
+            })
+        })
+        .await;
+    assert_eq!(
+        openai.request_count(),
+        0,
+        "/panel must execute with 0 LLM calls"
+    );
+
+    let (panel1_msg_id, panel1_card) = {
+        let msgs = feishu.state.im_sent_messages.lock().unwrap();
+        let m = msgs
+            .iter()
+            .rfind(|m| {
+                m.msg_type == "interactive"
+                    && m.parsed_content()["header"]["title"]["content"] == "🎛️ Pi 控制面板"
+            })
+            .expect("initial panel card");
+        (m.message_id.clone(), m.parsed_content())
+    };
+    assert_eq!(panel1_card["schema"], "2.0");
+    assert_eq!(panel1_card["config"]["update_multi"], true);
+    assert_eq!(
+        panel1_card["header"]["text_tag_list"][0]["text"]["content"],
+        "plan（配置默认）"
+    );
+    let plan_btn =
+        find_panel_button_element(&panel1_card, "panel:mode", Some("plan")).expect("Plan button");
+    assert_eq!(plan_btn["type"], "primary");
+    assert_eq!(plan_btn["text"]["content"], "✓ Plan");
+    assert!(json_contains_tag(&panel1_card, "column_set"));
+    let model_select =
+        find_panel_select_element(&panel1_card, "panel:model").expect("model select_static");
+    assert_eq!(
+        model_select["initial_option"],
+        "feishu-e2e-fixture/test-model"
+    );
+    let ws_select = find_panel_select_element(&panel1_card, "panel:workspace")
+        .expect("workspace select_static");
+    assert!(ws_select["options"].to_string().contains("ws-beta"));
+
+    // 1b. Non-Owner clicking panel button or dropdown gets warning toast with NO `card` field.
+    let bypass_val = find_panel_button_value(&panel1_card, "panel:mode", Some("bypass")).unwrap();
+    let model_select_val = model_select["behaviors"][0]["value"].clone();
+    for (msg_id, ev_payload) in [
+        (
+            "m_cp_non_owner_btn",
+            card_action_event(
+                "ev_cp_non_owner_btn",
+                "ou_intruder_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                bypass_val.clone(),
+                None,
+            ),
+        ),
+        (
+            "m_cp_non_owner_sel",
+            select_static_action_event(
+                "ev_cp_non_owner_sel",
+                "ou_intruder_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                model_select_val.clone(),
+                "feishu-e2e-fixture/alt-model",
+            ),
+        ),
+    ] {
+        let ack = feishu.push_card_action(msg_id, ev_payload).await;
+        assert_eq!(ack.response_code, 200);
+        assert!(ack.elapsed < Duration::from_secs(3));
+        let data = ack.response_data.expect("non-owner sync toast");
+        assert_eq!(data["toast"]["type"], "warning");
+        assert!(
+            data.get("card").is_none(),
+            "non-owner click MUST NOT return `card`: {data}"
+        );
+    }
+    assert_eq!(openai.request_count(), 0);
+
+    // 1c. Owner clicks `panel:dream` (`auto`) with no activity -> <3s sync info toast, 0 LLM calls.
+    let dream_auto_val =
+        find_panel_button_value(&panel1_card, "panel:dream", Some("auto")).unwrap();
+    let dream_skip_ack = feishu
+        .push_card_action(
+            "m_cp_dream_skip",
+            card_action_event(
+                "ev_cp_dream_skip",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                dream_auto_val.clone(),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(dream_skip_ack.response_code, 200);
+    assert!(dream_skip_ack.elapsed < Duration::from_secs(3));
+    let dream_skip_data = dream_skip_ack.response_data.expect("dream skip response");
+    assert_eq!(dream_skip_data["toast"]["type"], "info");
+    assert!(dream_skip_data.get("card").is_none());
+    assert_eq!(openai.request_count(), 0);
+
+    // 2. Owner clicks `panel:mode` (`bypass`) -> <3s sync toast + updated card -> bash runs unapproved!
+    let bypass_ack = feishu
+        .push_card_action(
+            "m_cp_mode_bypass",
+            card_action_event(
+                "ev_cp_mode_bypass",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                bypass_val,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(bypass_ack.response_code, 200);
+    assert!(bypass_ack.elapsed < Duration::from_secs(3));
+    let bypass_data = bypass_ack.response_data.expect("bypass mode ack");
+    assert_eq!(bypass_data["toast"]["type"], "success");
+    assert_eq!(bypass_data["card"]["type"], "raw");
+    let bypass_card = &bypass_data["card"]["data"];
+    assert_eq!(bypass_card["schema"], "2.0");
+    assert_eq!(
+        bypass_card["header"]["text_tag_list"][0]["text"]["content"],
+        "bypass（运行时）"
+    );
+    assert_eq!(
+        find_panel_button_element(bypass_card, "panel:mode", Some("bypass")).unwrap()["text"]["content"],
+        "✓ Bypass"
+    );
+    assert_eq!(openai.request_count(), 0);
+
+    let daemon_home = agent_dir.join("daemon").join("home");
+    feishu
+        .push_event(
+            "m_cp_run_bypass",
+            p2p_text_event(
+                "ev_cp_run_bypass",
+                "om_cp_run_bypass",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "run bypass bash",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Bypass bash succeeded.")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 1, Duration::from_secs(5)).await;
+    assert!(
+        daemon_home.join("bypass.marker").is_file(),
+        "bypass mode must execute bash without approval"
+    );
+    assert_eq!(openai.request_count(), 2);
+
+    // Switch mode to `auto` -> high-risk `git push` defers for approval -> Owner rejects.
+    let auto_val = find_panel_button_value(bypass_card, "panel:mode", Some("auto")).unwrap();
+    let auto_ack = feishu
+        .push_card_action(
+            "m_cp_mode_auto",
+            card_action_event(
+                "ev_cp_mode_auto",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                auto_val,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(auto_ack.response_code, 200);
+    assert!(auto_ack.elapsed < Duration::from_secs(3));
+    let auto_data = auto_ack.response_data.expect("auto mode ack");
+    assert_eq!(auto_data["toast"]["type"], "success");
+    assert_eq!(
+        auto_data["card"]["data"]["header"]["text_tag_list"][0]["text"]["content"],
+        "auto（运行时）"
+    );
+    assert_eq!(openai.request_count(), 2);
+
+    feishu
+        .push_event(
+            "m_cp_run_auto",
+            p2p_text_event(
+                "ev_cp_run_auto",
+                "om_cp_run_auto",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "try risky git push in auto",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.im_sent_messages.lock().unwrap().iter().any(|m| {
+                m.msg_type == "interactive"
+                    && find_button_value_by_decision(&m.parsed_content(), "reject").is_some()
+            })
+        })
+        .await;
+    let (appr_msg_id, reject_val) = {
+        let msgs = feishu.state.im_sent_messages.lock().unwrap();
+        let m = msgs
+            .iter()
+            .rfind(|m| {
+                m.msg_type == "interactive"
+                    && find_button_value_by_decision(&m.parsed_content(), "reject").is_some()
+            })
+            .expect("auto mode approval card");
+        (
+            m.message_id.clone(),
+            find_button_value_by_decision(&m.parsed_content(), "reject").unwrap(),
+        )
+    };
+    let reject_ack = feishu
+        .push_card_action(
+            "m_cp_appr_reject",
+            card_action_event(
+                "ev_cp_appr_reject",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &appr_msg_id,
+                reject_val,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(reject_ack.response_code, 200);
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Aborted risky push after rejection.")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 2, Duration::from_secs(5)).await;
+    assert_eq!(openai.request_count(), 4);
+
+    // `reload` resets runtime mode override back to configured `plan` baseline!
+    let reload_status = ipc.reload().await.expect("reload succeeds");
+    assert_eq!(reload_status.channel_generation, 2);
+    feishu
+        .wait_for_ws_connections(2, Duration::from_secs(5))
+        .await;
+
+    feishu
+        .push_event(
+            "m_cp_panel_2",
+            p2p_text_event(
+                "ev_cp_panel_2",
+                "om_cp_panel_2",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "/panel",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            st.im_sent_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.msg_type == "interactive"
+                        && m.parsed_content()["header"]["title"]["content"] == "🎛️ Pi 控制面板"
+                })
+                .count()
+                >= 2
+        })
+        .await;
+    let panel2_card = {
+        let msgs = feishu.state.im_sent_messages.lock().unwrap();
+        msgs.iter()
+            .rfind(|m| {
+                m.msg_type == "interactive"
+                    && m.parsed_content()["header"]["title"]["content"] == "🎛️ Pi 控制面板"
+            })
+            .unwrap()
+            .parsed_content()
+    };
+    assert_eq!(
+        panel2_card["header"]["text_tag_list"][0]["text"]["content"], "plan（配置默认）",
+        "reload must reset runtime permission override back to configured Plan baseline"
+    );
+    assert_eq!(openai.request_count(), 4);
+
+    feishu
+        .push_event(
+            "m_cp_run_plan_after_reload",
+            p2p_text_event(
+                "ev_cp_run_plan",
+                "om_cp_run_plan",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "try write in plan after reload",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Denied write in plan mode.")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 3, Duration::from_secs(5)).await;
+    assert!(!daemon_home.join("blocked_in_plan.txt").exists());
+    assert_eq!(openai.request_count(), 6);
+
+    // 3. Owner selects model & workspace via `select_static` (`event.action.option`), then tests
+    //    busy-thread warning toast WITHOUT `card` field while a scripted run is in flight.
+    let model_sel_ack = feishu
+        .push_card_action(
+            "m_cp_sel_model",
+            select_static_action_event(
+                "ev_cp_sel_model",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                model_select_val.clone(),
+                "feishu-e2e-fixture/alt-model",
+            ),
+        )
+        .await;
+    assert_eq!(model_sel_ack.response_code, 200);
+    assert!(model_sel_ack.elapsed < Duration::from_secs(3));
+    let model_sel_data = model_sel_ack.response_data.expect("model select ack");
+    assert_eq!(model_sel_data["toast"]["type"], "success");
+    assert_eq!(
+        find_panel_select_element(&model_sel_data["card"]["data"], "panel:model").unwrap()["initial_option"],
+        "feishu-e2e-fixture/alt-model"
+    );
+
+    let ws_select_val = ws_select["behaviors"][0]["value"].clone();
+    let ws_sel_ack = feishu
+        .push_card_action(
+            "m_cp_sel_ws",
+            select_static_action_event(
+                "ev_cp_sel_ws",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                ws_select_val.clone(),
+                "ws-beta",
+            ),
+        )
+        .await;
+    assert_eq!(ws_sel_ack.response_code, 200);
+    assert!(ws_sel_ack.elapsed < Duration::from_secs(3));
+    let ws_sel_data = ws_sel_ack.response_data.expect("workspace select ack");
+    assert_eq!(ws_sel_data["toast"]["type"], "success");
+    let updated_panel_card = ws_sel_data["card"]["data"].clone();
+    assert_eq!(
+        find_panel_select_element(&updated_panel_card, "panel:workspace").unwrap()["initial_option"],
+        "ws-beta"
+    );
+    assert_eq!(openai.request_count(), 6);
+
+    // Start in-flight run on `alt-model` + `ws-beta`!
+    feishu
+        .push_event(
+            "m_cp_busy_turn",
+            p2p_text_event(
+                "ev_cp_busy_turn",
+                "om_cp_busy_turn",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "run busy turn on alt-model in ws-beta",
+                None,
+            ),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("busy turn must reach MockOpenAiServer barrier");
+    let busy_req = openai.captured_requests()[6].clone();
+    assert_eq!(busy_req["model"].as_str(), Some("alt-model"));
+    assert!(
+        busy_req.to_string().contains("ws-beta"),
+        "expected switched workspace `ws-beta` in active session request: {busy_req}"
+    );
+
+    // While run is in flight -> model & workspace select return warning toast with NO `card` field!
+    for (msg_id, ev_id, val, opt) in [
+        (
+            "m_cp_busy_model",
+            "ev_cp_busy_model",
+            model_select_val.clone(),
+            "feishu-e2e-fixture/test-model",
+        ),
+        (
+            "m_cp_busy_ws",
+            "ev_cp_busy_ws",
+            ws_select_val.clone(),
+            "ws-alpha",
+        ),
+    ] {
+        let busy_ack = feishu
+            .push_card_action(
+                msg_id,
+                select_static_action_event(
+                    ev_id,
+                    "ou_owner_cp",
+                    "oc_dm_cp",
+                    &panel1_msg_id,
+                    val,
+                    opt,
+                ),
+            )
+            .await;
+        assert_eq!(busy_ack.response_code, 200);
+        assert!(busy_ack.elapsed < Duration::from_secs(3));
+        let busy_data = busy_ack.response_data.expect("busy warning response");
+        assert_eq!(busy_data["toast"]["type"], "warning");
+        assert!(
+            busy_data.get("card").is_none(),
+            "busy thread rejection MUST NOT return `card`: {busy_data}"
+        );
+    }
+
+    // Release busy turn -> completes cleanly with $1.00 spend (> $0.50 limit), exhausting budget!
+    let _ = release_tx.send(());
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Busy turn completed on alt-model.")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 4, Duration::from_secs(5)).await;
+    assert_eq!(openai.request_count(), 7);
+
+    // 4. Budget exhausted at 100%: normal prompt stops at budget gate (0 LLM calls),
+    //    while `/panel`, `/budget`, and `panel:view` (`budget`) all still respond immediately!
+    feishu
+        .push_event(
+            "m_cp_budget_blocked_prompt",
+            p2p_text_event(
+                "ev_cp_budget_blocked_prompt",
+                "om_cp_budget_blocked_prompt",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "this prompt should be blocked by 100% budget",
+                None,
+            ),
+        )
+        .await;
+    wait_until_inbox_idle(&ipc, 5, Duration::from_secs(5)).await;
+    assert_eq!(
+        openai.request_count(),
+        7,
+        "100% budget exhaustion must block LLM prompt calls"
+    );
+
+    feishu
+        .push_event(
+            "m_cp_panel_budget_cmd",
+            p2p_text_event(
+                "ev_cp_panel_budget_cmd",
+                "om_cp_panel_budget_cmd",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "/panel",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            st.im_sent_messages.lock().unwrap().iter().any(|m| {
+                m.msg_type == "interactive"
+                    && m.parsed_content()["header"]["title"]["content"] == "🎛️ Pi 控制面板"
+                    && m.content.contains("[BLOCKED]")
+            })
+        })
+        .await;
+
+    feishu
+        .push_event(
+            "m_cp_budget_cmd",
+            p2p_text_event(
+                "ev_cp_budget_cmd",
+                "om_cp_budget_cmd",
+                "oc_dm_cp",
+                "ou_owner_cp",
+                "/budget",
+                None,
+            ),
+        )
+        .await;
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            st.im_sent_messages.lock().unwrap().iter().any(|m| {
+                m.msg_type == "interactive"
+                    && m.parsed_content()["header"]["title"]["content"] == "💰 预算详情"
+                    && m.content.contains("$1.00")
+            })
+        })
+        .await;
+
+    let view_budget_val =
+        find_panel_button_value(&updated_panel_card, "panel:view", Some("budget")).unwrap();
+    let view_budget_ack = feishu
+        .push_card_action(
+            "m_cp_view_budget",
+            card_action_event(
+                "ev_cp_view_budget",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                view_budget_val,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(view_budget_ack.response_code, 200);
+    assert!(view_budget_ack.elapsed < Duration::from_secs(3));
+    let view_budget_data = view_budget_ack.response_data.expect("view budget card");
+    assert_eq!(
+        view_budget_data["card"]["data"]["header"]["title"]["content"],
+        "💰 预算详情"
+    );
+    assert_eq!(
+        view_budget_data["card"]["data"]["header"]["text_tag_list"][0]["text"]["content"],
+        "已熔断"
+    );
+    assert_eq!(openai.request_count(), 7);
+
+    // 5. Clicking `panel:dream` (`auto`) with incremental sessions spawns async background Dreaming
+    //    and returns `<3s` sync response without blocking WS ACK.
+    let dream_async_ack = feishu
+        .push_card_action(
+            "m_cp_dream_async",
+            card_action_event(
+                "ev_cp_dream_async",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                dream_auto_val,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(dream_async_ack.response_code, 200);
+    assert!(dream_async_ack.elapsed < Duration::from_secs(3));
+    let dream_async_data = dream_async_ack.response_data.expect("async dream ack");
+    assert_eq!(dream_async_data["toast"]["type"], "success");
+    assert_eq!(dream_async_data["card"]["type"], "raw");
+    feishu
+        .wait_for_rest(Duration::from_secs(5), |st| {
+            st.has_delivered_text("Dreaming")
+        })
+        .await;
+    assert_eq!(openai.request_count(), 7);
+
+    // 6. Final Non-Owner check on updated panel controls -> warning toast, NO `card`, zero state mutation.
+    let final_non_owner_ack = feishu
+        .push_card_action(
+            "m_cp_final_non_owner",
+            select_static_action_event(
+                "ev_cp_final_non_owner",
+                "ou_intruder_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                ws_select_val,
+                "__clear__",
+            ),
+        )
+        .await;
+    assert_eq!(final_non_owner_ack.response_code, 200);
+    assert!(final_non_owner_ack.elapsed < Duration::from_secs(3));
+    let final_non_owner_data = final_non_owner_ack
+        .response_data
+        .expect("final non-owner response");
+    assert_eq!(final_non_owner_data["toast"]["type"], "warning");
+    assert!(final_non_owner_data.get("card").is_none());
+
+    // Confirm workspace remained `ws-beta` and mode remained `plan` after non-owner attempt.
+    let refresh_val = find_panel_button_value(&panel2_card, "panel:refresh", None).unwrap();
+    let refresh_ack = feishu
+        .push_card_action(
+            "m_cp_final_refresh",
+            card_action_event(
+                "ev_cp_final_refresh",
+                "ou_owner_cp",
+                "oc_dm_cp",
+                &panel1_msg_id,
+                refresh_val,
+                None,
+            ),
+        )
+        .await;
+    let refreshed_card = refresh_ack.response_data.unwrap()["card"]["data"].clone();
+    assert_eq!(
+        refreshed_card["header"]["text_tag_list"][0]["text"]["content"],
+        "plan（配置默认）"
+    );
+    assert_eq!(
+        find_panel_select_element(&refreshed_card, "panel:model").unwrap()["initial_option"],
+        "feishu-e2e-fixture/alt-model"
+    );
+    assert_eq!(
+        find_panel_select_element(&refreshed_card, "panel:workspace").unwrap()["initial_option"],
+        "ws-beta"
+    );
+    assert_eq!(openai.request_count(), 7);
 
     engine.stop_and_join().await.expect("clean daemon stop");
 }
