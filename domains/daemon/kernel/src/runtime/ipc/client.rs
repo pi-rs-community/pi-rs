@@ -5,8 +5,9 @@ use tokio::io::BufReader;
 use tokio::net::UnixStream;
 
 use super::protocol::{
-    DaemonDreamReport, DaemonHandoffReport, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
-    DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport,
+    DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
+    DaemonLiveEvent, DaemonPairReport, DaemonReloadReport, DaemonSessionSnapshot,
+    DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport, DaemonWikiRevisionSummary,
     DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, map_ipc_error,
     read_ndjson_frame, write_ndjson_frame,
 };
@@ -376,10 +377,93 @@ impl DaemonIpcClient {
     }
 
     pub async fn trigger_dream(&self, force: bool) -> Result<DaemonDreamReport, DaemonError> {
-        match self.request(&IpcRequest::TriggerDream { force }).await? {
+        self.trigger_dream_with_options(force, None, false).await
+    }
+
+    pub async fn trigger_dream_with_options(
+        &self,
+        force: bool,
+        focus: Option<String>,
+        dry_run: bool,
+    ) -> Result<DaemonDreamReport, DaemonError> {
+        match self
+            .request(&IpcRequest::TriggerDream {
+                force,
+                focus,
+                dry_run,
+            })
+            .await?
+        {
             IpcResponse::DreamReport(report) => Ok(report),
             other => Err(DaemonError::InvalidInput(format!(
                 "unexpected IPC response for TriggerDream: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn dream_status(&self) -> Result<DaemonDreamStatusReport, DaemonError> {
+        match self.request(&IpcRequest::DreamStatus).await? {
+            IpcResponse::DreamStatus(report) => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for DreamStatus: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn dream_apply(
+        &self,
+        run_id: impl Into<String>,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        match self
+            .request(&IpcRequest::DreamApply {
+                run_id: run_id.into(),
+            })
+            .await?
+        {
+            IpcResponse::DreamAction(report) => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for DreamApply: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn dream_discard(
+        &self,
+        run_id: impl Into<String>,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        match self
+            .request(&IpcRequest::DreamDiscard {
+                run_id: run_id.into(),
+            })
+            .await?
+        {
+            IpcResponse::DreamAction(report) => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for DreamDiscard: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn dream_history(&self) -> Result<Vec<DaemonWikiRevisionSummary>, DaemonError> {
+        match self.request(&IpcRequest::DreamHistory).await? {
+            IpcResponse::DreamHistory { revisions } => Ok(revisions),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for DreamHistory: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn dream_rollback(
+        &self,
+        target_revision: Option<u64>,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        match self
+            .request(&IpcRequest::DreamRollback { target_revision })
+            .await?
+        {
+            IpcResponse::DreamAction(report) => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for DreamRollback: {other:?}"
             ))),
         }
     }

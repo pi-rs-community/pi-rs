@@ -433,6 +433,62 @@ pub struct DaemonDreamReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: DreamingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_pages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_pages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_pages: Vec<String>,
+}
+
+/// Read-only Wiki memory and Dreaming queue snapshot returned by [`IpcRequest::DreamStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDreamStatusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+    pub page_count: usize,
+    pub pending_inbox_notes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_review_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_review_summary: Option<String>,
+    pub unanalyzed_sessions: usize,
+    pub analyzed_pending_reduce_sessions: usize,
+    pub publish_mode: String,
+    pub dreaming: DreamingState,
+}
+
+/// Action confirmation returned by [`IpcRequest::DreamApply`], [`IpcRequest::DreamDiscard`],
+/// and [`IpcRequest::DreamRollback`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDreamActionReport {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub message: String,
+}
+
+/// Published immutable Wiki revision entry returned by [`IpcRequest::DreamHistory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonWikiRevisionSummary {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_revision: Option<u64>,
+    pub run_id: String,
+    pub page_count: usize,
+    pub published_at_ms: i64,
+    pub sha256: String,
 }
 
 /// NDJSON request sent by local CLI/TUI clients over `<agent_dir>/daemon/daemon.sock`.
@@ -499,6 +555,22 @@ pub enum IpcRequest {
     TriggerDream {
         #[serde(default)]
         force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    DreamStatus,
+    DreamApply {
+        run_id: String,
+    },
+    DreamDiscard {
+        run_id: String,
+    },
+    DreamHistory,
+    DreamRollback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_revision: Option<u64>,
     },
     ListSignals,
     SetSignalPaused {
@@ -563,6 +635,11 @@ pub enum IpcResponse {
         release: SessionLeaseRelease,
     },
     DreamReport(DaemonDreamReport),
+    DreamStatus(DaemonDreamStatusReport),
+    DreamAction(DaemonDreamActionReport),
+    DreamHistory {
+        revisions: Vec<DaemonWikiRevisionSummary>,
+    },
     Signals {
         signals: Vec<crate::SignalRuleStatusSnapshot>,
     },
@@ -637,6 +714,11 @@ impl<'de> Deserialize<'de> for IpcResponse {
                 release: SessionLeaseRelease,
             },
             DreamReport(DaemonDreamReport),
+    DreamStatus(DaemonDreamStatusReport),
+    DreamAction(DaemonDreamActionReport),
+    DreamHistory {
+        revisions: Vec<DaemonWikiRevisionSummary>,
+    },
             Signals {
                 signals: Vec<crate::SignalRuleStatusSnapshot>,
             },
@@ -694,6 +776,11 @@ impl<'de> Deserialize<'de> for IpcResponse {
                     },
                     NonStreamResponse::LeaseReleased { release } => Self::LeaseReleased { release },
                     NonStreamResponse::DreamReport(report) => Self::DreamReport(report),
+                    NonStreamResponse::DreamStatus(status) => Self::DreamStatus(status),
+                    NonStreamResponse::DreamAction(action) => Self::DreamAction(action),
+                    NonStreamResponse::DreamHistory { revisions } => {
+                        Self::DreamHistory { revisions }
+                    }
                     NonStreamResponse::Signals { signals } => Self::Signals { signals },
                     NonStreamResponse::SignalUpdated { signal } => Self::SignalUpdated { signal },
                 })

@@ -2245,3 +2245,410 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
 
     spawned.stop_and_join().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollback_with_owner_auth()
+ {
+    use pi_core::AbortSignal;
+    use pi_daemon::{DaemonEngine, DaemonEngineOptions, PairingService};
+    use pi_plugin::channel::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
+        OutboundDelivery, OutboundReceipt,
+    };
+    use pi_plugin_memory_wiki::{
+        CursorTable, StagingReport, StagingRunStatus, acquire_publish_lock, save_staging_report,
+    };
+    use tokio::sync::Notify;
+
+    struct WikiPanelChannel {
+        runtime: Mutex<Option<ChannelRuntimeContext>>,
+        started_notify: Arc<Notify>,
+        delivered: Mutex<Vec<OutboundDelivery>>,
+        delivered_notify: Arc<Notify>,
+    }
+
+    impl WikiPanelChannel {
+        fn new() -> Self {
+            Self {
+                runtime: Mutex::new(None),
+                started_notify: Arc::new(Notify::new()),
+                delivered: Mutex::new(Vec::new()),
+                delivered_notify: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelPlugin for WikiPanelChannel {
+        type Options = ();
+
+        fn channel_id(&self) -> &str {
+            "feishu"
+        }
+
+        async fn start(
+            &self,
+            runtime: ChannelRuntimeContext,
+            cancel: AbortSignal,
+        ) -> Result<(), pi_plugin::PluginError> {
+            *self.runtime.lock().unwrap() = Some(runtime);
+            self.started_notify.notify_waiters();
+            cancel.wait().await;
+            Ok(())
+        }
+
+        async fn deliver(
+            &self,
+            item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            self.delivered.lock().unwrap().push(item);
+            self.delivered_notify.notify_waiters();
+            Ok(OutboundReceipt::with_message_id("om_wiki_panel_1"))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        json!({
+            "version": 1,
+            "enabled": true,
+            "provider": "wiki",
+            "providers": {
+                "wiki": {
+                    "dreaming": {
+                        "minSessions": 1,
+                        "publishMode": "review"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let runner = Arc::new(
+        DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "m-1"), store.clone())
+            .unwrap(),
+    );
+    let owner_dm = ThreadKey::new("feishu", "dm-owner");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let wiki = runner.wiki_store();
+
+    // Publish initial rev-1 so rollback has an earlier revision target after rev-2 is applied.
+    let (base0, ws0, snap0) = wiki.prepare_staging_workspace("seed-rev-1").unwrap();
+    fs::write(ws0.join("pages/init.md"), "# Init\nInitial page.\n").unwrap();
+    fs::write(
+        ws0.join("index.md"),
+        "# Memory Wiki Index\n- [Init](pages/init.md)\n",
+    )
+    .unwrap();
+    wiki.publish_staging_workspace("seed-rev-1", base0, &snap0, 2_000)
+        .unwrap();
+
+    // Seed a staged `pending_review` run (`dream-rev-2`) ready to apply.
+    let (base1, ws1, snap1) = wiki.prepare_staging_workspace("dream-rev-2").unwrap();
+    fs::write(ws1.join("pages/ops.md"), "# Ops\nNew runbook.\n").unwrap();
+    fs::write(
+        ws1.join("index.md"),
+        "# Memory Wiki Index\n- [Init](pages/init.md)\n- [Ops](pages/ops.md)\n",
+    )
+    .unwrap();
+    {
+        let lock = acquire_publish_lock(wiki.store_dir()).unwrap();
+        let mut cursors = CursorTable::load(wiki.store_dir()).unwrap();
+        let cand_path = wiki
+            .staging_root()
+            .join("dream-rev-2")
+            .join("candidates")
+            .join("s-apply.md");
+        fs::write(&cand_path, "- Durable ops note\n").unwrap();
+        cursors.record_phase1_analyzed(
+            "s-apply",
+            "daemon",
+            agent_dir.join("daemon/sessions/s-apply.jsonl"),
+            128,
+            2_500,
+            cand_path,
+            2_500,
+        );
+        cursors.save_locked(wiki.store_dir(), &lock).unwrap();
+    }
+    save_staging_report(
+        wiki.store_dir(),
+        &StagingReport {
+            run_id: "dream-rev-2".to_owned(),
+            base_revision: base1,
+            published_revision: None,
+            focus: None,
+            status: StagingRunStatus::PendingReview,
+            summary_markdown: Some("Added Ops runbook".to_owned()),
+            diff_markdown: Some("- + `pages/ops.md`".to_owned()),
+            added_pages: vec!["pages/ops.md".to_owned()],
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
+            analyzed_sessions: vec!["s-apply".to_owned()],
+            pre_run_committed_offsets: std::collections::BTreeMap::from([("s-apply".to_owned(), 0)]),
+            inbox_snapshot: snap1,
+            created_at_ms: 3_000,
+            resolved_at_ms: None,
+            error: None,
+        },
+    )
+    .unwrap();
+
+    let channel = Arc::new(WikiPanelChannel::new());
+    let driver = Arc::new(
+        ChannelPluginDriver::new(vec![Arc::clone(&channel) as Arc<dyn ChannelPlugin>]).unwrap(),
+    );
+    let started_wait = channel.started_notify.notified();
+    tokio::pin!(started_wait);
+    started_wait.as_mut().enable();
+
+    let bound = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
+        None,
+        DaemonEngineOptions {
+            idle_check_interval: Duration::from_millis(50),
+            outbox_dispatch_interval: Duration::from_millis(20),
+            ..DaemonEngineOptions::default()
+        },
+    )
+    .unwrap();
+    let spawned = bound.spawn();
+    tokio::time::timeout(Duration::from_secs(2), started_wait)
+        .await
+        .expect("channel started");
+    let runtime = channel.runtime.lock().unwrap().clone().unwrap();
+
+    // 1. Open `/panel`: summary shows `Wiki rev-1 · 1 页` and inline Apply / Discard buttons.
+    let delivered_wait = channel.delivered_notify.notified();
+    tokio::pin!(delivered_wait);
+    delivered_wait.as_mut().enable();
+    runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::Command {
+                        command: "/panel".to_owned(),
+                    },
+                },
+            )
+            .with_dedupe_key("wiki-panel-open-1"),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), delivered_wait)
+        .await
+        .expect("main panel delivered");
+    let main_panel = channel
+        .delivered
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|d| d.control_panel.clone())
+        .expect("main panel payload");
+    assert!(
+        main_panel.summary_markdown.contains("Wiki rev-1 · 1 页"),
+        "panel summary must display Wiki rev-1 · 1 页: {}",
+        main_panel.summary_markdown
+    );
+    let has_apply = main_panel.rows.iter().any(|row| match row {
+        ControlPanelRow::Buttons { buttons, .. } => buttons.iter().any(|b| {
+            b.action_id == "panel:dream_apply" && b.value.as_deref() == Some("dream-rev-2")
+        }),
+        _ => false,
+    });
+    let has_discard = main_panel.rows.iter().any(|row| match row {
+        ControlPanelRow::Buttons { buttons, .. } => buttons.iter().any(|b| {
+            b.action_id == "panel:dream_discard" && b.value.as_deref() == Some("dream-rev-2")
+        }),
+        _ => false,
+    });
+    assert!(has_apply && has_discard, "expected Apply & Discard buttons in {main_panel:?}");
+
+    // 2. Non-Owner clicking `panel:dream_apply` is rejected and leaves rev-1 untouched.
+    let non_owner = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_intruder"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:dream_apply".to_owned(),
+                        value: Some("dream-rev-2".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("wiki-apply-intruder"),
+        )
+        .await
+        .unwrap();
+    assert!(non_owner.ignored);
+    assert!(non_owner.sync_reply.is_none());
+    assert_eq!(wiki.current_revision().unwrap().unwrap().revision, 1);
+
+    // 3. Owner clicking `panel:dream_apply` returns synchronously (<3s) with updated panel & rev-2 published.
+    let t_apply = Instant::now();
+    let apply_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:dream_apply".to_owned(),
+                        value: Some("dream-rev-2".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("wiki-apply-owner"),
+        )
+        .await
+        .unwrap();
+    assert!(t_apply.elapsed() < Duration::from_secs(3));
+    let applied_panel = apply_receipt
+        .sync_reply
+        .expect("sync reply for dream_apply")
+        .updated_panel
+        .expect("updated panel after apply");
+    assert!(
+        applied_panel.summary_markdown.contains("Wiki rev-2 · 2 页"),
+        "expected rev-2 after apply: {}",
+        applied_panel.summary_markdown
+    );
+    assert_eq!(wiki.current_revision().unwrap().unwrap().revision, 2);
+    let cursors_after_apply = CursorTable::load(wiki.store_dir()).unwrap();
+    assert_eq!(
+        cursors_after_apply
+            .sessions
+            .get("s-apply")
+            .unwrap()
+            .committed_byte_offset,
+        128
+    );
+
+    // 4. Owner clicking `panel:dream_rollback` switches pointer back to rev-1 and refreshes panel.
+    let rollback_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:dream_rollback".to_owned(),
+                        value: Some("1".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("wiki-rollback-owner"),
+        )
+        .await
+        .unwrap();
+    let rolled_panel = rollback_receipt
+        .sync_reply
+        .expect("sync reply for rollback")
+        .updated_panel
+        .expect("updated panel after rollback");
+    assert!(rolled_panel.summary_markdown.contains("Wiki rev-1 · 1 页"));
+    assert_eq!(wiki.current_revision().unwrap().unwrap().revision, 1);
+
+    // 5. Stage another pending_review run and click `panel:dream_discard`: marks discarded & advances committed offset.
+    let (base2, _ws2, snap2) = wiki.prepare_staging_workspace("dream-discard-3").unwrap();
+    {
+        let lock = acquire_publish_lock(wiki.store_dir()).unwrap();
+        let mut cursors = CursorTable::load(wiki.store_dir()).unwrap();
+        let cand_path = wiki
+            .staging_root()
+            .join("dream-discard-3")
+            .join("candidates")
+            .join("s-discard.md");
+        fs::write(&cand_path, "- Unwanted draft\n").unwrap();
+        cursors.record_phase1_analyzed(
+            "s-discard",
+            "daemon",
+            agent_dir.join("daemon/sessions/s-discard.jsonl"),
+            256,
+            5_000,
+            cand_path,
+            5_000,
+        );
+        cursors.save_locked(wiki.store_dir(), &lock).unwrap();
+    }
+    save_staging_report(
+        wiki.store_dir(),
+        &StagingReport {
+            run_id: "dream-discard-3".to_owned(),
+            base_revision: base2,
+            published_revision: None,
+            focus: None,
+            status: StagingRunStatus::PendingReview,
+            summary_markdown: Some("Draft to discard".to_owned()),
+            diff_markdown: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
+            analyzed_sessions: vec!["s-discard".to_owned()],
+            pre_run_committed_offsets: std::collections::BTreeMap::from([("s-discard".to_owned(), 0)]),
+            inbox_snapshot: snap2,
+            created_at_ms: 5_000,
+            resolved_at_ms: None,
+            error: None,
+        },
+    )
+    .unwrap();
+
+    let discard_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:dream_discard".to_owned(),
+                        value: Some("dream-discard-3".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("wiki-discard-owner"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        discard_receipt
+            .sync_reply
+            .expect("sync reply for discard")
+            .updated_panel
+            .is_some()
+    );
+    assert_eq!(wiki.current_revision().unwrap().unwrap().revision, 1);
+    let cursors_after_discard = CursorTable::load(wiki.store_dir()).unwrap();
+    assert_eq!(
+        cursors_after_discard
+            .sessions
+            .get("s-discard")
+            .unwrap()
+            .committed_byte_offset,
+        256
+    );
+    assert_eq!(cursors_after_discard.pending_reduce_count(), 0);
+
+    spawned.stop_and_join().await.unwrap();
+}

@@ -30,9 +30,9 @@ use uuid::Uuid;
 
 use self::ipc::server::handle_ipc_connection;
 use self::ipc::{
-    DaemonDreamReport, DaemonHandoffReport, DaemonLiveEvent, DaemonSessionSnapshot,
-    DaemonSessionSummary, DaemonWorktreeInfo, InboxQueueCounts, OutboxStatusCounts,
-    SessionLeaseRelease,
+    DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
+    DaemonLiveEvent, DaemonSessionSnapshot, DaemonSessionSummary, DaemonWikiRevisionSummary,
+    DaemonWorktreeInfo, InboxQueueCounts, OutboxStatusCounts, SessionLeaseRelease,
 };
 use self::progress_bridge::{AbortOnDrop, run_live_progress_bridge};
 use crate::inbox::pairing::require_non_empty;
@@ -195,7 +195,71 @@ pub trait DaemonSessionHost: Send + Sync {
             pruned_checkpoints: 0,
             summary: None,
             state: DreamingState::default(),
+            run_id: None,
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         })
+    }
+
+    async fn run_dream_with_options(
+        &self,
+        force: bool,
+        _focus: Option<String>,
+        _dry_run: bool,
+        now_ms: i64,
+    ) -> Result<DaemonDreamReport, DaemonError> {
+        self.run_dream(force, now_ms).await
+    }
+
+    fn dream_status(&self) -> Result<DaemonDreamStatusReport, DaemonError> {
+        Ok(DaemonDreamStatusReport {
+            current_revision: None,
+            page_count: 0,
+            pending_inbox_notes: 0,
+            pending_review_run_id: None,
+            pending_review_summary: None,
+            unanalyzed_sessions: 0,
+            analyzed_pending_reduce_sessions: 0,
+            publish_mode: "auto".to_owned(),
+            dreaming: self.dreaming_state()?.unwrap_or_default(),
+        })
+    }
+
+    async fn dream_apply(
+        &self,
+        _run_id: &str,
+        _now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        Err(DaemonError::InvalidInput(
+            "dream_apply is not supported by this daemon host".to_owned(),
+        ))
+    }
+
+    async fn dream_discard(
+        &self,
+        _run_id: &str,
+        _now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        Err(DaemonError::InvalidInput(
+            "dream_discard is not supported by this daemon host".to_owned(),
+        ))
+    }
+
+    fn dream_history(&self) -> Result<Vec<DaemonWikiRevisionSummary>, DaemonError> {
+        Ok(Vec::new())
+    }
+
+    async fn dream_rollback(
+        &self,
+        _target_revision: Option<u64>,
+        _now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        Err(DaemonError::InvalidInput(
+            "dream_rollback is not supported by this daemon host".to_owned(),
+        ))
     }
 
     fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {
