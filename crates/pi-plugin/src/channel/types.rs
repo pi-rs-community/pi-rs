@@ -298,6 +298,21 @@ pub enum InboundKind {
     Control {
         action: ControlAction,
     },
+    /// Passive channel-observed signal routed through the host's signal rules rather than
+    /// treated as a direct human prompt or trusted control command.
+    ObservedSignal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        body: String,
+        #[serde(default)]
+        sender_is_bot: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sender_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
+    },
 }
 
 impl InboundKind {
@@ -307,7 +322,8 @@ impl InboundKind {
             Self::Alert { .. }
             | Self::TimerWake { .. }
             | Self::ApprovalDecision { .. }
-            | Self::Control { .. } => ReplyPolicy::SilentUnlessActionable,
+            | Self::Control { .. }
+            | Self::ObservedSignal { .. } => ReplyPolicy::SilentUnlessActionable,
         }
     }
 
@@ -316,7 +332,9 @@ impl InboundKind {
             Self::Prompt { workspace_hint, .. }
             | Self::Alert { workspace_hint, .. }
             | Self::TimerWake { workspace_hint, .. } => workspace_hint.as_deref(),
-            Self::ApprovalDecision { .. } | Self::Control { .. } => None,
+            Self::ApprovalDecision { .. } | Self::Control { .. } | Self::ObservedSignal { .. } => {
+                None
+            }
         }
     }
 
@@ -997,8 +1015,8 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn channel_plugin_abi_version_is_bumped_to_4_while_native_abi_stays_45() {
-        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 4);
+    fn channel_plugin_abi_version_is_bumped_to_5_while_native_abi_stays_45() {
+        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
         assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
     }
 
@@ -1013,12 +1031,6 @@ mod tests {
 
     #[test]
     fn channel_abi_v4_control_panel_and_log_sink_contracts() {
-        #[cfg(feature = "native")]
-        {
-            assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 4);
-            assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
-        }
-
         let panel = ControlPanel {
             title: "Pi Control Panel".to_owned(),
             badge: Some("auto".to_owned()),
@@ -1185,5 +1197,70 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn channel_abi_v5_observed_signal_contracts() {
+        #[cfg(feature = "native")]
+        {
+            assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
+            assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+        }
+
+        let full = InboundKind::ObservedSignal {
+            title: Some("Build #42 failed".to_owned()),
+            body: "cargo test failed".to_owned(),
+            sender_is_bot: true,
+            sender_ids: vec!["ci-bot".to_owned(), "app_123".to_owned()],
+            message_type: Some("webhook".to_owned()),
+            source_label: Some("CI Pipeline".to_owned()),
+        };
+        assert_eq!(full.reply_policy(), ReplyPolicy::SilentUnlessActionable);
+        assert_eq!(full.workspace_hint(), None);
+        assert_eq!(full.coalesce_key(), None);
+
+        let full_json = serde_json::to_value(&full).expect("serialize full ObservedSignal");
+        assert_eq!(full_json["type"], "observedSignal");
+        assert_eq!(full_json["title"], "Build #42 failed");
+        assert_eq!(full_json["body"], "cargo test failed");
+        assert_eq!(full_json["senderIsBot"], true);
+        assert_eq!(
+            full_json["senderIds"],
+            serde_json::json!(["ci-bot", "app_123"])
+        );
+        assert_eq!(full_json["messageType"], "webhook");
+        assert_eq!(full_json["sourceLabel"], "CI Pipeline");
+        let full_roundtrip: InboundKind =
+            serde_json::from_value(full_json).expect("deserialize full ObservedSignal");
+        assert_eq!(full_roundtrip, full);
+
+        let minimal = InboundKind::ObservedSignal {
+            title: None,
+            body: "heartbeat".to_owned(),
+            sender_is_bot: false,
+            sender_ids: Vec::new(),
+            message_type: None,
+            source_label: None,
+        };
+        assert_eq!(minimal.reply_policy(), ReplyPolicy::SilentUnlessActionable);
+        assert_eq!(minimal.workspace_hint(), None);
+        assert_eq!(minimal.coalesce_key(), None);
+
+        let minimal_json =
+            serde_json::to_value(&minimal).expect("serialize minimal ObservedSignal");
+        assert_eq!(minimal_json["type"], "observedSignal");
+        assert_eq!(minimal_json["body"], "heartbeat");
+        assert_eq!(minimal_json["senderIsBot"], false);
+        assert!(minimal_json.get("title").is_none());
+        assert!(minimal_json.get("senderIds").is_none());
+        assert!(minimal_json.get("messageType").is_none());
+        assert!(minimal_json.get("sourceLabel").is_none());
+
+        let decoded_minimal: InboundKind = serde_json::from_value(serde_json::json!({
+            "type": "observedSignal",
+            "body": "heartbeat"
+        }))
+        .expect("deserialize minimal ObservedSignal without optional fields");
+        assert_eq!(decoded_minimal, minimal);
     }
 }

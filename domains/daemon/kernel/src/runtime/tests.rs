@@ -488,6 +488,314 @@ mod webhook_channel_tests {
 
         driver.shutdown(Duration::from_secs(2)).await;
     }
+
+    #[tokio::test]
+    async fn webhook_signals_endpoint_requires_bearer_emits_observed_signal_and_keeps_legacy_inbox_unchanged()
+     {
+        use async_trait::async_trait;
+        use pi_plugin::channel::{InboundEnvelope, InboxAdmitError, InboxSink};
+
+        struct RecordingInbox {
+            inner: DurableInbox,
+            captured: Mutex<Vec<InboundEnvelope>>,
+        }
+
+        #[async_trait]
+        impl InboxSink for RecordingInbox {
+            async fn admit(
+                &self,
+                envelope: InboundEnvelope,
+            ) -> Result<InboxReceipt, InboxAdmitError> {
+                self.captured.lock().unwrap().push(envelope.clone());
+                InboxSink::admit(&self.inner, envelope).await
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store, pairing.clone());
+
+        let webhook_thread = ThreadKey::new(LOCAL_WEBHOOK_CHANNEL_ID, "ci");
+        pairing
+            .bind_owner(
+                LOCAL_WEBHOOK_CHANNEL_ID,
+                "local-owner",
+                &webhook_thread,
+                true,
+                pi_utils::time::unix_timestamp_ms(),
+            )
+            .expect("bind local-webhook owner");
+
+        let recording = Arc::new(RecordingInbox {
+            inner: inbox.clone(),
+            captured: Mutex::new(Vec::new()),
+        });
+
+        let plugin = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("signal-secret"))
+                .expect("construct local-webhook"),
+        );
+        let driver = ChannelPluginDriver::new(vec![plugin.clone()]).expect("build channel driver");
+        driver
+            .start_all(ChannelRuntimeContext::new(recording.clone()))
+            .await;
+
+        let addr = tokio::time::timeout(Duration::from_secs(2), plugin.wait_until_listening())
+            .await
+            .expect("local-webhook must start listening");
+
+        // 1. Unauthenticated / wrong Bearer requests to `/v1/signals/{source}` return 401.
+        let (no_auth_status, _) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            None,
+            &json!({ "body": "unauthorized signal" }),
+        )
+        .await;
+        assert_eq!(no_auth_status, 401);
+
+        let (wrong_auth_status, _) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            Some("wrong-secret"),
+            &json!({ "body": "wrong secret signal" }),
+        )
+        .await;
+        assert_eq!(wrong_auth_status, 401);
+        assert!(recording.captured.lock().unwrap().is_empty());
+
+        // 2. Empty/whitespace signal body is rejected with 400 Bad Request.
+        let (empty_status, _) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            Some("signal-secret"),
+            &json!({ "title": "Only title", "body": "   " }),
+        )
+        .await;
+        assert_eq!(empty_status, 400);
+        assert!(recording.captured.lock().unwrap().is_empty());
+
+        // 3. Valid Bearer POST `/v1/signals/ci` emits untrusted `InboundKind::ObservedSignal`
+        //    and fails closed with 202 `{ "status": "dropped", "ignored": true }` when dropped
+        //    by `DurableInbox`.
+        let (sig_status, sig_resp) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            Some("signal-secret"),
+            &json!({
+                "title": "Pipeline #42 failed",
+                "body": "cargo test failed in pi-daemon-kernel",
+                "senderId": "ci-bot",
+                "senderIsBot": true,
+                "sourceLabel": "CI Pipeline",
+                "dedupeKey": "sig-42"
+            }),
+        )
+        .await;
+        assert_eq!(
+            sig_status, 202,
+            "unexpected status {sig_status}: {sig_resp}"
+        );
+        let sig_json: serde_json::Value =
+            serde_json::from_str(&sig_resp).expect("decode signal response JSON");
+        assert_eq!(sig_json["status"], "dropped");
+        assert_eq!(sig_json["ignored"], true);
+        assert_eq!(sig_json["deduplicated"], false);
+        assert_eq!(sig_json["coalesced"], false);
+
+        {
+            let captured = recording.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let env = &captured[0];
+            assert_eq!(env.thread, webhook_thread);
+            assert_eq!(env.sender.external_user_id, "ci-bot");
+            assert!(!env.sender.is_verified_owner);
+            assert_eq!(env.dedupe_key.as_deref(), Some("sig-42"));
+            assert_eq!(
+                env.kind,
+                InboundKind::ObservedSignal {
+                    title: Some("Pipeline #42 failed".to_owned()),
+                    body: "cargo test failed in pi-daemon-kernel".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["ci-bot".to_owned()],
+                    message_type: Some("webhook".to_owned()),
+                    source_label: Some("CI Pipeline".to_owned()),
+                }
+            );
+        }
+        assert_eq!(
+            inbox
+                .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+                .expect("claim after dropped signal"),
+            None,
+            "dropped ObservedSignal must never enqueue an inbox claim"
+        );
+
+        // 4. Even if `senderId` names the paired owner or is omitted, `/v1/signals/ci` keeps
+        //    `is_verified_owner = false` and still fails closed in `DurableInbox`.
+        let (owner_spoof_status, owner_spoof_resp) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            Some("signal-secret"),
+            &json!({
+                "senderId": "local-owner",
+                "body": "minimal signal"
+            }),
+        )
+        .await;
+        assert_eq!(owner_spoof_status, 202);
+        let owner_spoof_json: serde_json::Value = serde_json::from_str(&owner_spoof_resp).unwrap();
+        assert_eq!(owner_spoof_json["status"], "dropped");
+        assert_eq!(owner_spoof_json["ignored"], true);
+
+        let (omitted_sender_status, omitted_sender_resp) = send_http_post(
+            addr,
+            "/v1/signals/ci",
+            Some("signal-secret"),
+            &json!({ "body": "anonymous webhook ping" }),
+        )
+        .await;
+        assert_eq!(omitted_sender_status, 202);
+        let omitted_json: serde_json::Value = serde_json::from_str(&omitted_sender_resp).unwrap();
+        assert_eq!(omitted_json["status"], "dropped");
+        {
+            let captured = recording.captured.lock().unwrap();
+            assert_eq!(captured.len(), 3);
+            assert!(!captured[1].sender.is_verified_owner);
+            assert!(!captured[2].sender.is_verified_owner);
+            assert!(!captured[2].sender.external_user_id.trim().is_empty());
+            assert_eq!(
+                captured[2].kind,
+                InboundKind::ObservedSignal {
+                    title: None,
+                    body: "anonymous webhook ping".to_owned(),
+                    sender_is_bot: false,
+                    sender_ids: Vec::new(),
+                    message_type: Some("webhook".to_owned()),
+                    source_label: None,
+                }
+            );
+        }
+
+        // 5. Legacy `POST /v1/inbox/ci` with `{ "title", "body" }` stays 100% unchanged and
+        //    emits trusted `InboundKind::Alert`.
+        let (legacy_status, legacy_resp) = send_http_post(
+            addr,
+            "/v1/inbox/ci",
+            Some("signal-secret"),
+            &json!({
+                "title": "Disk Full",
+                "body": "/var/log at 95%"
+            }),
+        )
+        .await;
+        assert_eq!(legacy_status, 202, "legacy inbox failed: {legacy_resp}");
+        let legacy_receipt: InboxReceipt =
+            serde_json::from_str(&legacy_resp).expect("decode legacy InboxReceipt");
+        assert!(!legacy_receipt.ignored);
+        assert!(!legacy_receipt.receipt_id.is_empty());
+
+        let claim = inbox
+            .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+            .expect("claim legacy alert")
+            .expect("legacy alert must be queued");
+        assert_eq!(claim.thread, webhook_thread);
+        assert!(matches!(
+            &claim.envelopes[0].kind,
+            InboundKind::Alert { title, body, .. }
+                if title == "Disk Full" && body == "/var/log at 95%"
+        ));
+
+        driver.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn webhook_signals_endpoint_maps_queued_coalesced_deduplicated_and_dropped_statuses() {
+        use std::collections::VecDeque;
+
+        use async_trait::async_trait;
+        use pi_plugin::channel::{InboundEnvelope, InboxAdmitError, InboxSink};
+
+        struct ScriptedInbox {
+            receipts: Mutex<VecDeque<InboxReceipt>>,
+        }
+
+        #[async_trait]
+        impl InboxSink for ScriptedInbox {
+            async fn admit(
+                &self,
+                _envelope: InboundEnvelope,
+            ) -> Result<InboxReceipt, InboxAdmitError> {
+                Ok(self
+                    .receipts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(InboxReceipt::ignored))
+            }
+        }
+
+        let scripted = Arc::new(ScriptedInbox {
+            receipts: Mutex::new(VecDeque::from([
+                InboxReceipt::accepted("rcpt-queued"),
+                InboxReceipt {
+                    receipt_id: "rcpt-coalesced".to_owned(),
+                    deduplicated: false,
+                    coalesced: true,
+                    ignored: false,
+                    sync_reply: None,
+                },
+                InboxReceipt {
+                    receipt_id: "rcpt-dedup".to_owned(),
+                    deduplicated: true,
+                    coalesced: false,
+                    ignored: false,
+                    sync_reply: None,
+                },
+                InboxReceipt::ignored(),
+            ])),
+        });
+
+        let plugin = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("status-secret"))
+                .expect("construct local-webhook"),
+        );
+        let driver = ChannelPluginDriver::new(vec![plugin.clone()]).expect("build channel driver");
+        driver.start_all(ChannelRuntimeContext::new(scripted)).await;
+
+        let addr = tokio::time::timeout(Duration::from_secs(2), plugin.wait_until_listening())
+            .await
+            .expect("local-webhook must start listening");
+
+        for (expected_status, expected_id, expected_flags) in [
+            ("queued", "rcpt-queued", (false, false, false)),
+            ("coalesced", "rcpt-coalesced", (false, true, false)),
+            ("deduplicated", "rcpt-dedup", (true, false, false)),
+            ("dropped", "", (false, false, true)),
+        ] {
+            let (code, raw) = send_http_post(
+                addr,
+                "/v1/signals/ci",
+                Some("status-secret"),
+                &json!({ "body": "signal payload" }),
+            )
+            .await;
+            assert_eq!(code, 202);
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["status"], expected_status);
+            assert_eq!(parsed["receiptId"], expected_id);
+            assert_eq!(parsed["deduplicated"], expected_flags.0);
+            assert_eq!(parsed["coalesced"], expected_flags.1);
+            assert_eq!(parsed["ignored"], expected_flags.2);
+            let receipt: InboxReceipt =
+                serde_json::from_str(&raw).expect("response must also decode as InboxReceipt");
+            assert_eq!(receipt.receipt_id, expected_id);
+        }
+
+        driver.shutdown(Duration::from_secs(2)).await;
+    }
 }
 
 mod engine_tests {

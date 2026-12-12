@@ -541,3 +541,47 @@ async fn concurrent_tasks_claiming_same_thread_never_double_lease() {
         "concurrent tasks targeting the same ThreadKey must yield at most 1 active lease"
     );
 }
+
+#[test]
+fn inbox_drops_unrouted_observed_signal_even_for_paired_owner() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store, pairing.clone());
+
+    let thread = ThreadKey::new("local-webhook", "ci");
+    pairing
+        .bind_owner("local-webhook", "local-owner", &thread, true, 1_000)
+        .expect("bind owner");
+
+    let outcome = inbox
+        .admit(
+            InboundEnvelope::new(
+                thread,
+                ChannelPrincipal::new("local-owner").with_verified_owner(true),
+                InboundKind::ObservedSignal {
+                    title: Some("Signal".to_owned()),
+                    body: "must not become a prompt".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["local-owner".to_owned()],
+                    message_type: Some("webhook".to_owned()),
+                    source_label: Some("ci".to_owned()),
+                },
+            ),
+            2_000,
+        )
+        .expect("admit ObservedSignal");
+
+    assert_eq!(
+        outcome,
+        AdmitOutcome::Dropped {
+            reason: "unrouted observed signal".to_owned(),
+        }
+    );
+    assert_eq!(inbox.claim_next_ready(2_000, 4).expect("claim"), None);
+    let counts = inbox.queue_counts().expect("queue counts");
+    assert_eq!(counts.pending, 0);
+    assert_eq!(counts.claimed, 0);
+    assert_eq!(counts.completed, 0);
+}

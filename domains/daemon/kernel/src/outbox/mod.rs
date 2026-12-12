@@ -339,11 +339,14 @@ impl RunOutboxContext {
             }
             InboundKind::Alert { .. }
             | InboundKind::TimerWake { .. }
-            | InboundKind::Control { .. } => OutboxTarget::DefaultOwner,
+            | InboundKind::Control { .. }
+            | InboundKind::ObservedSignal { .. } => OutboxTarget::DefaultOwner,
         };
         let is_background_wake = matches!(
             envelope.kind,
-            InboundKind::Alert { .. } | InboundKind::TimerWake { .. }
+            InboundKind::Alert { .. }
+                | InboundKind::TimerWake { .. }
+                | InboundKind::ObservedSignal { .. }
         );
         Self {
             run_id: Uuid::now_v7().to_string(),
@@ -387,7 +390,9 @@ impl RunOutboxContext {
             && claim.envelopes.iter().all(|env| {
                 matches!(
                     env.kind,
-                    InboundKind::TimerWake { .. } | InboundKind::Alert { .. }
+                    InboundKind::TimerWake { .. }
+                        | InboundKind::Alert { .. }
+                        | InboundKind::ObservedSignal { .. }
                 )
             });
 

@@ -536,7 +536,9 @@ pub(super) fn is_background_timer_or_alert_claim(claim: &InboxClaim) -> bool {
         && claim.envelopes.iter().all(|env| {
             matches!(
                 env.kind,
-                InboundKind::TimerWake { .. } | InboundKind::Alert { .. }
+                InboundKind::TimerWake { .. }
+                    | InboundKind::Alert { .. }
+                    | InboundKind::ObservedSignal { .. }
             )
         })
 }
@@ -620,6 +622,28 @@ pub(super) async fn render_inbound_envelope(
             },
             Vec::new(),
         ),
+        InboundKind::ObservedSignal {
+            title,
+            body,
+            sender_is_bot: _,
+            sender_ids: _,
+            message_type: _,
+            source_label,
+        } => {
+            let mut out = String::new();
+            if let Some(label) = source_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push_str(&format!("Signal ({label}):\n"));
+            }
+            if let Some(title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(&format!("{title}\n\n"));
+            }
+            out.push_str(body);
+            (out, Vec::new())
+        }
     }
 }
 
