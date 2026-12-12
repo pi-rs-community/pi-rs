@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::WikiMemoryError;
-use crate::fs_guard::{expand_tilde, read_private_file_nofollow, resolve_safe_store_dir, user_home_dir};
+use crate::fs_guard::{
+    expand_tilde, read_private_file_nofollow, resolve_safe_store_dir, user_home_dir,
+};
 
 pub const WIKI_MEMORY_PROVIDER_ID: &str = "wiki";
 pub const HERMES_MEMORY_PROVIDER_ID: &str = "hermes";
@@ -254,9 +256,13 @@ fn resolve_wiki_provider_config(
     legacy_fallback: Option<&LegacyDreamingFallback>,
 ) -> Result<WikiMemoryConfig, WikiMemoryError> {
     let raw: RawWikiProviderConfig = match raw_value {
-        Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|err| {
-            WikiMemoryError::InvalidConfig(format!("invalid providers.wiki configuration: {err}"))
-        })?,
+        Some(value) if !value.is_null() => {
+            serde_json::from_value(value.clone()).map_err(|err| {
+                WikiMemoryError::InvalidConfig(format!(
+                    "invalid providers.wiki configuration: {err}"
+                ))
+            })?
+        }
         _ => RawWikiProviderConfig::default(),
     };
 
@@ -393,10 +399,8 @@ fn resolve_wiki_provider_config(
         )));
     }
 
-    let clean_model = |opt: Option<String>| {
-        opt.map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
+    let clean_model =
+        |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
 
     Ok(WikiMemoryConfig {
         store_dir,
@@ -445,7 +449,11 @@ pub fn load_memory_profile_for_terminal(
         .filter(|value| !value.is_null());
     let has_explicit_wiki_block = explicit_wiki.is_some();
     let wiki = if doc.provider == WIKI_MEMORY_PROVIDER_ID || has_explicit_wiki_block {
-        Some(resolve_wiki_provider_config(agent_dir, explicit_wiki, None)?)
+        Some(resolve_wiki_provider_config(
+            agent_dir,
+            explicit_wiki,
+            None,
+        )?)
     } else {
         None
     };

@@ -178,10 +178,7 @@ impl WikiMemoryStore {
         }
         let mut files = BTreeMap::new();
         collect_regular_files(&pages_dir, &pages_dir, &mut files)?;
-        Ok(files
-            .keys()
-            .filter(|rel| rel.ends_with(".md"))
-            .count())
+        Ok(files.keys().filter(|rel| rel.ends_with(".md")).count())
     }
 
     /// Renders bounded read-only Wiki `index.md` + `pages/` guidance + pending `inbox-notes/` for wakeup.
@@ -618,7 +615,7 @@ impl WikiMemoryStore {
                 manifests.push(manifest);
             }
         }
-        manifests.sort_by(|a, b| b.revision.cmp(&a.revision));
+        manifests.sort_by_key(|a| std::cmp::Reverse(a.revision));
         Ok(manifests)
     }
 
@@ -659,20 +656,19 @@ impl WikiMemoryStore {
         }
 
         // Preserve any staging dir still referenced by unconsolidated Phase 1 cursors
-        let active_cursor_dirs: BTreeSet<String> = crate::cursors::CursorTable::load(
-            &self.config.store_dir,
-        )
-        .map(|table| {
-            table
-                .sessions
-                .values()
-                .filter_map(|e| e.pending_candidate_path.as_ref())
-                .filter_map(|p| p.strip_prefix(self.staging_root()).ok())
-                .filter_map(|rel| rel.components().next())
-                .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        let active_cursor_dirs: BTreeSet<String> =
+            crate::cursors::CursorTable::load(&self.config.store_dir)
+                .map(|table| {
+                    table
+                        .sessions
+                        .values()
+                        .filter_map(|e| e.pending_candidate_path.as_ref())
+                        .filter_map(|p| p.strip_prefix(self.staging_root()).ok())
+                        .filter_map(|rel| rel.components().next())
+                        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
 
         let staging_root = self.staging_root();
         if staging_root.is_dir() {
@@ -692,8 +688,8 @@ impl WikiMemoryStore {
                 if active_cursor_dirs.contains(run_id) {
                     continue;
                 }
-                match load_staging_report(&self.config.store_dir, run_id) {
-                    Ok(Some(report)) => match report.status {
+                if let Ok(Some(report)) = load_staging_report(&self.config.store_dir, run_id) {
+                    match report.status {
                         StagingRunStatus::Running | StagingRunStatus::PendingReview => {}
                         StagingRunStatus::Failed => {
                             failed_runs.push((report.created_at_ms, run_id.to_owned()));
@@ -704,8 +700,7 @@ impl WikiMemoryStore {
                         | StagingRunStatus::DryRun => {
                             removable_runs.push(run_id.to_owned());
                         }
-                    },
-                    _ => {}
+                    }
                 }
             }
 
@@ -945,12 +940,16 @@ mod tests {
         let (b0, ws0, s0) = store.prepare_staging_workspace("r1").unwrap();
         std::fs::write(ws0.join("index.md"), "# Rev1\n").unwrap();
         std::fs::write(ws0.join("pages").join("p1.md"), "one\n").unwrap();
-        store.publish_staging_workspace("r1", b0, &s0, 1_000).unwrap();
+        store
+            .publish_staging_workspace("r1", b0, &s0, 1_000)
+            .unwrap();
 
         let (b1, ws1, s1) = store.prepare_staging_workspace("r2").unwrap();
         std::fs::write(ws1.join("index.md"), "# Rev2\n").unwrap();
         std::fs::write(ws1.join("pages").join("p1.md"), "two\n").unwrap();
-        store.publish_staging_workspace("r2", b1, &s1, 2_000).unwrap();
+        store
+            .publish_staging_workspace("r2", b1, &s1, 2_000)
+            .unwrap();
 
         let rolled = store.rollback_to_revision(None, 3_000).unwrap();
         assert_eq!(rolled.revision, 1);
@@ -971,7 +970,7 @@ mod tests {
 
     #[test]
     fn test_migrate_legacy_daemon_home_copies_non_default_notes_without_deleting_originals_or_instructions()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         let daemon_home = dir.path().join("daemon").join("home");
         std::fs::create_dir_all(daemon_home.join("notes")).unwrap();

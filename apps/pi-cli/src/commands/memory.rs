@@ -26,9 +26,7 @@ pub(crate) async fn run_memory(cli: &Cli, command: &MemoryCommand) -> Result<i32
             focus,
             dry_run,
             json,
-        } => {
-            run_memory_dream(cli, &agent_dir, *force, focus.as_deref(), *dry_run, *json).await
-        }
+        } => run_memory_dream(cli, &agent_dir, *force, focus.as_deref(), *dry_run, *json).await,
         MemoryCommand::Apply { run_id, json } => run_memory_apply(&agent_dir, run_id, *json).await,
         MemoryCommand::Discard { run_id, json } => {
             run_memory_discard(&agent_dir, run_id, *json).await
@@ -65,7 +63,8 @@ async fn run_memory_status(agent_dir: &Path, json_output: bool) -> Result<i32, S
     let now_ms = unix_now_ms();
     let client = DaemonIpcClient::for_agent_dir(agent_dir);
 
-    let (daemon_online, status): (bool, DaemonDreamStatusReport) = if client.socket_path().exists() {
+    let (daemon_online, status): (bool, DaemonDreamStatusReport) = if client.socket_path().exists()
+    {
         match client.dream_status().await {
             Ok(report) => (true, report),
             Err(err) if is_daemon_offline_error(&err) => {
@@ -205,8 +204,8 @@ async fn run_memory_apply(
             Ok(rep) => rep,
             Err(err) if is_daemon_offline_error(&err) => {
                 let store = open_local_wiki_store(agent_dir, now_ms)?;
-                let action =
-                    apply_staging_run_in_store(&store, run_id, now_ms).map_err(|e| e.to_string())?;
+                let action = apply_staging_run_in_store(&store, run_id, now_ms)
+                    .map_err(|e| e.to_string())?;
                 DaemonDreamActionReport {
                     action: action.action,
                     run_id: action.run_id,
@@ -386,7 +385,10 @@ pub(super) fn print_daemon_dream_status_human(status: &DaemonDreamStatusReport) 
         .current_revision
         .map(|r| format!("rev-{r}"))
         .unwrap_or_else(|| "none (rev-0)".to_owned());
-    println!("Wiki revision:              {rev_str} ({} page(s))", status.page_count);
+    println!(
+        "Wiki revision:              {rev_str} ({} page(s))",
+        status.page_count
+    );
     println!("Publish mode:               {}", status.publish_mode);
     println!("Pending inbox-notes:        {}", status.pending_inbox_notes);
     println!(
@@ -401,7 +403,10 @@ pub(super) fn print_daemon_dream_status_human(status: &DaemonDreamStatusReport) 
     } else {
         println!("Pending review proposal:    none");
     }
-    println!("Last Dreaming status:       {}", status.dreaming.last_status);
+    println!(
+        "Last Dreaming status:       {}",
+        status.dreaming.last_status
+    );
 }
 
 pub(super) fn print_dream_action(

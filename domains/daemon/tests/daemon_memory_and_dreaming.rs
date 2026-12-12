@@ -1278,7 +1278,15 @@ async fn dreaming_session_omits_outbox_checkpoint_workspace_schedule_subagent_an
             "Dreaming tool loadout must NOT expose `{forbidden}`: {dream_tools:?}"
         );
     }
-    for expected in ["read", "ls", "find", "grep", "write", "edit", "hashline_edit"] {
+    for expected in [
+        "read",
+        "ls",
+        "find",
+        "grep",
+        "write",
+        "edit",
+        "hashline_edit",
+    ] {
         assert!(
             dream_tools.contains(&expected),
             "Dreaming tool loadout must retain `{expected}`: {dream_tools:?}"

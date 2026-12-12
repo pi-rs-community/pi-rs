@@ -736,9 +736,8 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
     )
     .unwrap();
     let wiki_store = runner.wiki_store();
-    let (base_rev, staging_ws, inbox_snap) = wiki_store
-        .prepare_staging_workspace("wake2-test")
-        .unwrap();
+    let (base_rev, staging_ws, inbox_snap) =
+        wiki_store.prepare_staging_workspace("wake2-test").unwrap();
     fs::write(
         staging_ws.join("index.md"),
         "# Memory Wiki Index\n- [CI runbook](pages/ci.md)\n",
@@ -1872,7 +1871,11 @@ fn test_daemon_tool_fence_allows_readonly_wiki_in_readonly_workspace_and_denies_
             .join("rev-000001")
             .join("index.md"),
         wiki_store.store_dir().join("current-revision.json"),
-        wiki_store.store_dir().join("staging").join("r1").join("diff.md"),
+        wiki_store
+            .store_dir()
+            .join("staging")
+            .join("r1")
+            .join("diff.md"),
     ] {
         let write_args = serde_json::json!({ "path": protected }).to_string();
         assert!(

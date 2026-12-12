@@ -232,6 +232,13 @@ fn test_offline_pi_memory_status_history_apply_discard_rollback_without_daemon()
     assert_eq!(store.current_revision().unwrap().unwrap().revision, 1);
 
     let cursors_after = CursorTable::load(store.store_dir()).unwrap();
-    assert_eq!(cursors_after.sessions.get("s2").unwrap().committed_byte_offset, 256);
+    assert_eq!(
+        cursors_after
+            .sessions
+            .get("s2")
+            .unwrap()
+            .committed_byte_offset,
+        256
+    );
     assert_eq!(cursors_after.pending_reduce_count(), 0);
 }

@@ -714,11 +714,11 @@ impl<'de> Deserialize<'de> for IpcResponse {
                 release: SessionLeaseRelease,
             },
             DreamReport(DaemonDreamReport),
-    DreamStatus(DaemonDreamStatusReport),
-    DreamAction(DaemonDreamActionReport),
-    DreamHistory {
-        revisions: Vec<DaemonWikiRevisionSummary>,
-    },
+            DreamStatus(DaemonDreamStatusReport),
+            DreamAction(DaemonDreamActionReport),
+            DreamHistory {
+                revisions: Vec<DaemonWikiRevisionSummary>,
+            },
             Signals {
                 signals: Vec<crate::SignalRuleStatusSnapshot>,
             },

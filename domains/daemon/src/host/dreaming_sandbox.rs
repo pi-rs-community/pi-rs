@@ -351,7 +351,11 @@ impl Plugin for OrganizerSandboxPlugin {
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
         let tool_name = event.tool_call.name.as_str();
-        if !self.allowed_tools.iter().any(|allowed| allowed == tool_name) {
+        if !self
+            .allowed_tools
+            .iter()
+            .any(|allowed| allowed == tool_name)
+        {
             return Ok(block_tool(format!(
                 "Tool `{tool_name}` is prohibited in the zero-shell Dreaming Organizer sandbox."
             )));

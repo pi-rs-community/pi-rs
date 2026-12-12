@@ -250,7 +250,10 @@ pub fn discover_incremental_sessions(
             .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
 
         let header_prefix = match header_cwd {
-            Some(cwd) => format!("# Session {session_id} (source: {}, cwd: {cwd})\n", cand.source_kind),
+            Some(cwd) => format!(
+                "# Session {session_id} (source: {}, cwd: {cwd})\n",
+                cand.source_kind
+            ),
             None => format!("# Session {session_id} (source: {})\n", cand.source_kind),
         };
         let chunks = pack_turns_into_chunks(
@@ -402,7 +405,8 @@ fn read_incremental_turns(
                     .unwrap_or(false);
                 let text = extract_content_text(msg.get("content"));
                 let trimmed = text.trim();
-                let snippet = truncate_utf8_at_char_boundary(trimmed, MAX_TOOL_RESULT_SUMMARY_BYTES);
+                let snippet =
+                    truncate_utf8_at_char_boundary(trimmed, MAX_TOOL_RESULT_SUMMARY_BYTES);
                 let status = if is_err { "error" } else { "ok" };
                 turns.push(format!(
                     "- {ts_tag}ToolResult({tool_name}, {status}): {snippet}"
@@ -461,10 +465,7 @@ fn extract_tool_call_names(content: Option<&Value>) -> Vec<String> {
         .filter_map(|block| {
             let kind = block.get("type").and_then(Value::as_str)?;
             if matches!(kind, "toolCall" | "tool_call" | "toolUse" | "tool_use") {
-                block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                block.get("name").and_then(Value::as_str).map(str::to_owned)
             } else {
                 None
             }
@@ -588,7 +589,10 @@ mod tests {
         write_sample_jsonl(
             &interactive_sessions.join("ws-hash").join("s2.jsonl"),
             "s2",
-            &[("user", "cargo build quirk"), ("assistant", "set RUSTFLAGS")],
+            &[
+                ("user", "cargo build quirk"),
+                ("assistant", "set RUSTFLAGS"),
+            ],
         );
         write_sample_jsonl(
             &interactive_sessions
@@ -623,7 +627,10 @@ mod tests {
         write_sample_jsonl(
             &path,
             "cjk-1",
-            &[("user", &injected), ("assistant", &"结论记录✅".repeat(400))],
+            &[
+                ("user", &injected),
+                ("assistant", &"结论记录✅".repeat(400)),
+            ],
         );
 
         let cfg = WikiDreamingConfig {

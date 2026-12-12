@@ -173,7 +173,9 @@ pub(crate) fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
         return path.to_path_buf();
     };
     if raw_str == "~" {
-        return home.map(Path::to_path_buf).unwrap_or_else(|| path.to_path_buf());
+        return home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf());
     }
     if let Some(rest) = raw_str.strip_prefix("~/")
         && let Some(home_dir) = home
@@ -216,9 +218,7 @@ pub fn ensure_private_dir_0700(path: &Path, label: &str) -> Result<(), WikiMemor
             }
             Ok(())
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            create_private_dir_recursive(path, label)
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => create_private_dir_recursive(path, label),
         Err(err) => Err(WikiMemoryError::Io(err)),
     }
 }

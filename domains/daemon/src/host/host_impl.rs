@@ -29,9 +29,7 @@ use super::wakeup_prompt::{
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
-use super::{
-    DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest, PersistedThreadBinding,
-};
+use super::{DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest, PersistedThreadBinding};
 
 const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
 

@@ -218,7 +218,9 @@ fn check_markdown_links(
     known_files: &BTreeSet<String>,
     issues: &mut Vec<VerificationIssue>,
 ) {
-    let parent_dir = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = Path::new(rel_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     let mut in_code_fence = false;
 
     for (idx, line) in text.lines().enumerate() {
@@ -271,7 +273,9 @@ fn check_markdown_links(
                     kind: VerificationIssueKind::DeadLink,
                     rel_path: rel_path.to_owned(),
                     line: Some(idx + 1),
-                    detail: format!("broken relative Wiki link `{clean}` (target `{normalized}` does not exist)"),
+                    detail: format!(
+                        "broken relative Wiki link `{clean}` (target `{normalized}` does not exist)"
+                    ),
                 });
             }
         }
@@ -378,7 +382,10 @@ fn is_placeholder_value(val: &str) -> bool {
 
 /// Linear-time secret/credential detector returning `(1-based line_no, pattern_label)` pairs
 /// without ever returning the matched secret value.
-pub fn scan_secrets_in_text(text: &str, extra_known_secrets: &[&str]) -> Vec<(usize, &'static str)> {
+pub fn scan_secrets_in_text(
+    text: &str,
+    extra_known_secrets: &[&str],
+) -> Vec<(usize, &'static str)> {
     let mut findings = Vec::new();
 
     for (idx, line) in text.lines().enumerate() {
@@ -490,14 +497,18 @@ fn scan_line_sensitive_kv(line: &str) -> Option<&'static str> {
             }
 
             let mut j = after_key;
-            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`')) {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`'))
+            {
                 j += 1;
             }
             if j >= bytes.len() || !matches!(bytes[j], b'=' | b':') {
                 continue;
             }
             j += 1;
-            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`')) {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`'))
+            {
                 j += 1;
             }
             let val_start = j;
@@ -572,7 +583,11 @@ pub fn compute_staging_diff(
     for p in &removed_pages {
         lines.push(format!("- - `{p}`"));
     }
-    if !index_changed && added_pages.is_empty() && modified_pages.is_empty() && removed_pages.is_empty() {
+    if !index_changed
+        && added_pages.is_empty()
+        && modified_pages.is_empty()
+        && removed_pages.is_empty()
+    {
         lines.push("- (no file changes)".to_owned());
     }
 

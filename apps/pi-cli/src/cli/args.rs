@@ -1724,9 +1724,11 @@ mod tests {
         use super::{DaemonCommand, DaemonDreamSubcommand, MemoryCommand};
 
         let parse = |args: &[&str]| {
-            let (kept, ext) =
-                split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
-            assert!(ext.is_empty(), "unexpected extension flags for {args:?}: {ext:?}");
+            let (kept, ext) = split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
+            assert!(
+                ext.is_empty(),
+                "unexpected extension flags for {args:?}: {ext:?}"
+            );
             Cli::try_parse_pi_from(kept).expect("parse cli")
         };
 
