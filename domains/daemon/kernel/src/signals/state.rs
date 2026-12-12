@@ -246,6 +246,7 @@ impl SignalRuleStore {
                     expires_at_ms: now_ms.saturating_add(SIGNAL_COALESCE_BUCKET_TTL_MS),
                 },
             );
+            enforce_bucket_capacity(&mut state.buckets);
             state.updated_at_ms = now_ms;
             upsert_rule_state_in_tx(tx, &state)?;
             Ok(new_id)
@@ -331,13 +332,12 @@ impl SignalRuleStore {
             .map_err(classify_sqlite_error)?;
 
             let mut state = load_rule_state_in_conn(tx, &handoff.rule_id)?;
-            if let Some(ref ckey) = handoff.coalesce_key {
-                state.buckets.remove(ckey);
-            }
             if let Some(ref old_bucket_id) = handoff.signal_thread.thread_id {
                 state
                     .buckets
                     .retain(|_, entry| entry.bucket_id != *old_bucket_id);
+            } else if let Some(ref ckey) = handoff.coalesce_key {
+                state.buckets.remove(ckey);
             }
             state.updated_at_ms = now_ms;
             upsert_rule_state_in_tx(tx, &state)?;
@@ -420,6 +420,18 @@ pub(crate) fn upsert_rule_state_in_tx(
     )
     .map_err(classify_sqlite_error)?;
     Ok(())
+}
+
+pub(crate) fn active_bucket_id_in_state<'a>(
+    state: &'a SignalRuleStateRow,
+    coalesce_key: &str,
+    now_ms: i64,
+) -> Option<&'a str> {
+    state
+        .buckets
+        .get(coalesce_key)
+        .filter(|entry| now_ms < entry.expires_at_ms)
+        .map(|entry| entry.bucket_id.as_str())
 }
 
 pub(crate) fn resolve_or_allocate_bucket_in_state(

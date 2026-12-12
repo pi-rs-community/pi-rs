@@ -376,6 +376,23 @@ fn load_signals_config_enforces_0600_no_symlink_preset_union_and_fail_fast_valid
                 }
             ]
         }),
+        // Path-segment rule IDs "." and ".."
+        json!({
+            "schema": 1,
+            "rules": [{
+                "id": ".",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] }
+            }]
+        }),
+        json!({
+            "schema": 1,
+            "rules": [{
+                "id": "..",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] }
+            }]
+        }),
     ] {
         let bad_agent = sandbox
             .path()
@@ -1030,4 +1047,159 @@ async fn outbox_dispatcher_records_signal_card_handoff_on_owner_dm_delivery() {
         .resolve_or_allocate_coalesce_bucket("prod-alert-p0", "signal:prod-alert-p0:A1", 3_100)
         .expect("allocate rotated bucket");
     assert_ne!(next_bucket, allocated);
+}
+
+#[test]
+fn dropped_wake_signals_during_cooldown_or_daily_cap_never_allocate_or_evict_buckets() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    pairing
+        .bind_owner(
+            "feishu",
+            "ou_owner",
+            &ThreadKey::new("feishu", "oc_owner_dm"),
+            true,
+            1_000,
+        )
+        .expect("bind owner");
+
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing);
+    let cfg: SignalConfig = serde_json::from_value(json!({
+        "schema": 1,
+        "rules": [{
+            "id": "r-cap",
+            "enabled": true,
+            "source": { "channel": "feishu", "conversationId": "oc_ops" },
+            "match": { "keywordsAny": ["P0"] },
+            "coalesce": { "windowSeconds": 15, "keyRegex": "alert_id=([A-Za-z0-9_-]+)" },
+            "dispatch": "wake",
+            "limits": { "cooldownSeconds": 60, "maxWakesPerDay": 2 }
+        }]
+    }))
+    .expect("parse config");
+
+    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(Shanghai);
+    let t0 = shanghai_ms(2026, 12, 12, 10, 0);
+
+    // Pre-populate 512 active buckets so any new allocation would LRU-evict `signal:r-cap:seed-0`.
+    let seed_0 = router
+        .rule_store()
+        .resolve_or_allocate_coalesce_bucket("r-cap", "signal:r-cap:seed-0", t0)
+        .expect("seed 0");
+    for idx in 1..512 {
+        router
+            .rule_store()
+            .resolve_or_allocate_coalesce_bucket(
+                "r-cap",
+                &format!("signal:r-cap:seed-{idx}"),
+                t0 + idx,
+            )
+            .expect("seed bucket");
+    }
+
+    // Trigger 1 with an existing seed key (`seed-511`) so `wakes_today = 1` and cooldown starts.
+    let res1 = router
+        .route_observed_signal(
+            observed_signal(
+                "feishu",
+                "oc_ops",
+                "bot",
+                true,
+                vec![],
+                None,
+                "P0 alert_id=seed-511",
+            ),
+            t0 + 1_000,
+        )
+        .expect("route trigger 1");
+    assert!(matches!(res1.admit_outcome, AdmitOutcome::Queued { .. }));
+
+    // Helper to read raw `coalesce_buckets_json` keys from SQLite.
+    let read_bucket_keys = || -> std::collections::BTreeMap<String, serde_json::Value> {
+        let raw: String = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT coalesce_buckets_json FROM signal_rule_state WHERE rule_id = 'r-cap'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(crate::storage::classify_sqlite_error)
+            })
+            .expect("query coalesce_buckets_json");
+        serde_json::from_str(&raw).expect("parse coalesce_buckets_json")
+    };
+
+    // During cooldown (t0 + 10s..t0 + 20s): 5 distinct new keys drop and must NOT allocate or evict `seed-0`.
+    for i in 0..5 {
+        let dropped = router
+            .route_observed_signal(
+                observed_signal(
+                    "feishu",
+                    "oc_ops",
+                    "bot",
+                    true,
+                    vec![],
+                    None,
+                    &format!("P0 alert_id=cd-noise-{i}"),
+                ),
+                t0 + 10_000 + i * 1_000,
+            )
+            .expect("cooldown drop");
+        assert!(dropped.admit_outcome.is_dropped());
+    }
+    let after_cooldown = read_bucket_keys();
+    assert_eq!(after_cooldown.len(), 512);
+    assert_eq!(
+        after_cooldown["signal:r-cap:seed-0"]["bucketId"].as_str(),
+        Some(seed_0.as_str()),
+        "cooldown-dropped signals must not evict active bucket `seed-0`"
+    );
+    assert!(!after_cooldown.contains_key("signal:r-cap:cd-noise-0"));
+
+    // After cooldown expires, trigger 2 (`seed-510`) hits maxWakesPerDay=2.
+    let res2 = router
+        .route_observed_signal(
+            observed_signal(
+                "feishu",
+                "oc_ops",
+                "bot",
+                true,
+                vec![],
+                None,
+                "P0 alert_id=seed-510",
+            ),
+            t0 + 62_000,
+        )
+        .expect("route trigger 2");
+    assert!(matches!(res2.admit_outcome, AdmitOutcome::Queued { .. }));
+
+    // Past daily cap (t0 + 130s): 5 distinct new keys drop and must NOT allocate or evict `seed-0`.
+    for i in 0..5 {
+        let dropped = router
+            .route_observed_signal(
+                observed_signal(
+                    "feishu",
+                    "oc_ops",
+                    "bot",
+                    true,
+                    vec![],
+                    None,
+                    &format!("P0 alert_id=cap-noise-{i}"),
+                ),
+                t0 + 130_000 + i * 1_000,
+            )
+            .expect("cap drop");
+        assert!(dropped.admit_outcome.is_dropped());
+    }
+    let after_cap = read_bucket_keys();
+    assert_eq!(after_cap.len(), 512);
+    assert_eq!(
+        after_cap["signal:r-cap:seed-0"]["bucketId"].as_str(),
+        Some(seed_0.as_str()),
+        "daily-cap-dropped signals must not evict active bucket `seed-0`"
+    );
+    assert!(!after_cap.contains_key("signal:r-cap:cap-noise-0"));
 }

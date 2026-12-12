@@ -6,8 +6,9 @@ use pi_plugin::channel::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey}
 use super::config::{SignalConfig, SignalRule};
 use super::policy::SignalDispatch;
 use super::state::{
-    SignalRuleStateRow, SignalRuleStatusSnapshot, SignalRuleStore, format_local_date,
-    load_rule_state_in_conn, resolve_or_allocate_bucket_in_state, upsert_rule_state_in_tx,
+    SignalRuleStateRow, SignalRuleStatusSnapshot, SignalRuleStore, active_bucket_id_in_state,
+    format_local_date, load_rule_state_in_conn, resolve_or_allocate_bucket_in_state,
+    upsert_rule_state_in_tx,
 };
 use crate::inbox::pairing::require_non_empty;
 use crate::inbox::{
@@ -208,30 +209,25 @@ impl SignalRouter {
                 });
             }
 
-            // 3. Allocate/reuse virtual signal thread + build SignalExecutionPolicy.
-            let (signal_thread, bucket_id) = match rule.dispatch {
-                SignalDispatch::Wake => {
-                    let bucket =
-                        resolve_or_allocate_bucket_in_state(&mut state, &coalesce_key, now_ms);
-                    let thread = ThreadKey::thread("signal", &rule.id, &bucket);
-                    (thread, Some(bucket))
+            // 3. Inspect any existing unexpired bucket without mutating `state.buckets`, and check
+            //    whether an active pending coalesce batch already exists within the burst window.
+            let existing_coalesce_thread = if window_ms > 0 {
+                match rule.dispatch {
+                    SignalDispatch::Wake => {
+                        active_bucket_id_in_state(&state, &coalesce_key, now_ms)
+                            .map(|bucket| ThreadKey::thread("signal", &rule.id, bucket))
+                    }
+                    SignalDispatch::Forward => {
+                        Some(ThreadKey::thread("signal-forward", &rule.id, &coalesce_key))
+                    }
                 }
-                SignalDispatch::Forward => {
-                    let thread = ThreadKey::thread("signal-forward", &rule.id, &coalesce_key);
-                    (thread, None)
-                }
+            } else {
+                None
             };
-
-            let policy = rule.build_execution_policy(
-                envelope.thread.clone(),
-                envelope_source_label.as_deref(),
-                coalesce_key.clone(),
-                bucket_id,
-            );
 
             // 4. If an active pending coalesce batch already exists within the window, join it
             //    without consuming an extra cooldown or daily wake slot.
-            if window_ms > 0
+            if let Some(signal_thread) = existing_coalesce_thread
                 && has_active_signal_coalesce_batch_in_tx(
                     tx,
                     &signal_thread,
@@ -239,11 +235,26 @@ impl SignalRouter {
                     now_ms,
                 )?
             {
+                let (resolved_thread, policy) = build_signal_route_target(
+                    &rule,
+                    &mut state,
+                    &envelope.thread,
+                    envelope_source_label.as_deref(),
+                    &coalesce_key,
+                    now_ms,
+                );
+                debug_assert_eq!(resolved_thread, signal_thread);
                 state.last_matched_at_ms = Some(now_ms);
                 state.updated_at_ms = now_ms;
                 upsert_rule_state_in_tx(tx, &state)?;
-                let admit_outcome =
-                    enqueue_signal_in_tx(tx, envelope, &signal_thread, &policy, window_ms, now_ms)?;
+                let admit_outcome = enqueue_signal_in_tx(
+                    tx,
+                    envelope,
+                    &resolved_thread,
+                    &policy,
+                    window_ms,
+                    now_ms,
+                )?;
                 return Ok(TxSignalDecision {
                     outcome: admit_outcome,
                     cap_reminder: None,
@@ -300,7 +311,15 @@ impl SignalRouter {
                 });
             }
 
-            // 7. Admit new signal batch and record trigger.
+            // 7. Admit new signal batch: allocate/reuse bucket only after passing cooldown & cap.
+            let (signal_thread, policy) = build_signal_route_target(
+                &rule,
+                &mut state,
+                &envelope.thread,
+                envelope_source_label.as_deref(),
+                &coalesce_key,
+                now_ms,
+            );
             state.last_matched_at_ms = Some(now_ms);
             state.last_triggered_at_ms = Some(now_ms);
             state.wake_date_local = Some(today_local);
@@ -340,4 +359,32 @@ impl SignalRouter {
             cap_reminder_enqueued,
         })
     }
+}
+
+fn build_signal_route_target(
+    rule: &SignalRule,
+    state: &mut SignalRuleStateRow,
+    source_thread: &ThreadKey,
+    envelope_source_label: Option<&str>,
+    coalesce_key: &str,
+    now_ms: i64,
+) -> (ThreadKey, super::policy::SignalExecutionPolicy) {
+    let (signal_thread, bucket_id) = match rule.dispatch {
+        SignalDispatch::Wake => {
+            let bucket = resolve_or_allocate_bucket_in_state(state, coalesce_key, now_ms);
+            let thread = ThreadKey::thread("signal", &rule.id, &bucket);
+            (thread, Some(bucket))
+        }
+        SignalDispatch::Forward => {
+            let thread = ThreadKey::thread("signal-forward", &rule.id, coalesce_key);
+            (thread, None)
+        }
+    };
+    let policy = rule.build_execution_policy(
+        source_thread.clone(),
+        envelope_source_label,
+        coalesce_key.to_owned(),
+        bucket_id,
+    );
+    (signal_thread, policy)
 }
