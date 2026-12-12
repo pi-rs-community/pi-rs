@@ -952,7 +952,13 @@ async fn poll_idle_dream_revalidates_predicates_after_acquiring_dream_lock() {
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
     let cwd = root.join("cwd");
+    fs::create_dir_all(&agent_dir).unwrap();
     fs::create_dir_all(&cwd).unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":true,"provider":"wiki","providers":{"wiki":{"dreaming":{"minSessions":1}}}}"#,
+    )
+    .unwrap();
 
     let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
     let store = DaemonStore::open(&daemon_dir).unwrap();

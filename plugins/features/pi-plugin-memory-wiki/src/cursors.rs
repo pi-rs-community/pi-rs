@@ -3,7 +3,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::WikiMemoryError;
 use crate::fs_guard::{
@@ -268,6 +270,19 @@ pub(crate) fn validate_run_id(run_id: &str) -> Result<(), WikiMemoryError> {
         )));
     }
     Ok(())
+}
+
+/// Generates a fresh, filesystem-safe UUIDv7 Dreaming run identifier (`dream-<hex>`).
+pub fn generate_dream_run_id() -> String {
+    format!("dream-{}", Uuid::now_v7().simple())
+}
+
+/// Formats a Unix millisecond timestamp as an absolute UTC ISO date (`YYYY-MM-DD`).
+pub fn format_utc_date_iso(now_ms: i64) -> String {
+    Utc.timestamp_millis_opt(now_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string())
 }
 
 pub fn load_staging_report(

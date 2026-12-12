@@ -1,5 +1,6 @@
 mod control_panel;
 mod dreaming_runner;
+mod dreaming_sandbox;
 mod host_impl;
 mod persona;
 mod risk_classifier;
@@ -56,6 +57,11 @@ use pi_settings::SettingsManager;
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec};
 use serde::{Deserialize, Serialize};
 
+pub use dreaming_runner::{
+    DreamRunRequest, WikiDreamActionResult, WikiDreamStatusSnapshot, apply_staging_run_in_store,
+    build_wiki_status_snapshot, discard_staging_run_in_store, rollback_wiki_in_store,
+    run_offline_wiki_dream,
+};
 pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
 pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
@@ -1646,22 +1652,6 @@ fn build_generation_overlay_from_parts(
     let mut overlay = SessionGenerationOverlay::new();
     if parts.use_subagent_origin {
         overlay = overlay.with_execution_origin(SessionExecutionOrigin::Subagent);
-    }
-    if is_dream_thread(&bound_thread) {
-        let mut dream_allowed_tools = vec![
-            "read".to_owned(),
-            "grep".to_owned(),
-            "find".to_owned(),
-            "ls".to_owned(),
-            "write".to_owned(),
-            "edit".to_owned(),
-            "bash".to_owned(),
-            "powershell".to_owned(),
-        ];
-        if has_hashline {
-            dream_allowed_tools.push("hashline_edit".to_owned());
-        }
-        overlay = overlay.with_allowed_tools(dream_allowed_tools);
     }
 
     overlay

@@ -111,6 +111,8 @@ impl Default for DreamingState {
 #[serde(rename_all = "snake_case")]
 pub enum DreamOutcomeStatus {
     Completed,
+    PendingReview,
+    DryRun,
     SkippedNoActivity,
     SkippedBudget,
     Failed,
@@ -120,6 +122,8 @@ impl DreamOutcomeStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::PendingReview => "pending_review",
+            Self::DryRun => "dry_run",
             Self::SkippedNoActivity => "skipped_no_activity",
             Self::SkippedBudget => "skipped_budget",
             Self::Failed => "failed",
@@ -259,13 +263,13 @@ impl DreamingScheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    /// Evaluates whether an automatic background Dreaming pass is due without invoking any LLM.
+    /// Evaluates Gate 1 (time, idle window, empty `DurableInbox`, cooldown, interval, and 60s
+    /// scan throttle) without running the legacy single-directory `.jsonl` scan.
     ///
-    /// Enforces `enabled`, `active_runs == 0`, `min_idle_ms`, empty `DurableInbox`,
-    /// `cooldown_until_ms`, `interval_ms`, a `60_000 ms` in-memory disk-scan throttle, and at
-    /// least one non-`dreaming.jsonl` `.jsonl` session newer than `last_reviewed_mtime_ms` with
-    /// at least one user or assistant message entry.
-    pub fn poll_automatic_due(
+    /// Callers implementing multi-source Wiki evidence checks (Gate 2) and `pending_review` guards
+    /// (Gate 3) should invoke [`Self::reset_scan_throttle`] once work is confirmed so an immediate
+    /// locked re-verification succeeds.
+    pub fn poll_automatic_time_and_inbox_ready(
         &self,
         now_ms: i64,
         active_runs: usize,
@@ -306,6 +310,30 @@ impl DreamingScheduler {
             *last_scan = Some(now_ms);
         }
 
+        Ok(true)
+    }
+
+    /// Evaluates whether an automatic background Dreaming pass is due without invoking any LLM.
+    ///
+    /// Enforces `enabled`, `active_runs == 0`, `min_idle_ms`, empty `DurableInbox`,
+    /// `cooldown_until_ms`, `interval_ms`, a `60_000 ms` in-memory disk-scan throttle, and at
+    /// least one non-`dreaming.jsonl` `.jsonl` session newer than `last_reviewed_mtime_ms` with
+    /// at least one user or assistant message entry.
+    pub fn poll_automatic_due(
+        &self,
+        now_ms: i64,
+        active_runs: usize,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<bool, DaemonError> {
+        if !self.poll_automatic_time_and_inbox_ready(
+            now_ms,
+            active_runs,
+            last_ordinary_activity_ms,
+        )? {
+            return Ok(false);
+        }
+        let state = self.load_state()?;
+
         let found = has_incremental_transcripts(&self.sessions_dir, state.last_reviewed_mtime_ms)?;
         if found {
             // Do not leave the scan throttle latched when work is found so an immediate
@@ -313,6 +341,30 @@ impl DreamingScheduler {
             self.reset_scan_throttle();
         }
         Ok(found)
+    }
+
+    /// Records a staged `pending_review` Dreaming run awaiting Owner approval.
+    pub fn record_pending_review(
+        &self,
+        now_ms: i64,
+        run_id: &str,
+        summary: Option<&str>,
+    ) -> Result<DreamingState, DaemonError> {
+        let next = self.store.with_immediate_tx(|tx| {
+            let current = load_dreaming_state_in_conn(tx)?;
+            let updated = DreamingState {
+                last_dream_at_ms: now_ms,
+                cooldown_until_ms: 0,
+                last_dream_session_id: clean_opt_string(Some(run_id.to_owned())),
+                last_reviewed_mtime_ms: current.last_reviewed_mtime_ms,
+                last_status: DreamOutcomeStatus::PendingReview.as_str().to_owned(),
+                last_summary: clean_opt_string(summary.map(str::to_owned)),
+            };
+            upsert_dreaming_state_in_conn(tx, &updated)?;
+            Ok(updated)
+        })?;
+        self.reset_scan_throttle();
+        Ok(next)
     }
 
     /// Records a successfully completed Dreaming run and clears the in-memory scan throttle.
