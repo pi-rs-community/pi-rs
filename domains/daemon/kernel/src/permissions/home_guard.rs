@@ -530,7 +530,10 @@ fn is_stateless_playbooks_fragment(raw: &str) -> bool {
         .trim()
         .replace('\\', "/");
     let lower = normalized.trim_matches('/').to_ascii_lowercase();
-    lower == "playbooks" || lower.starts_with("playbooks/") || lower.contains("/playbooks/")
+    lower == "playbooks"
+        || lower.starts_with("playbooks/")
+        || lower.contains("/playbooks/")
+        || lower.ends_with("/playbooks")
 }
 
 fn is_stateless_personal_notes_fragment(raw: &str) -> bool {
@@ -544,7 +547,10 @@ fn is_stateless_personal_notes_fragment(raw: &str) -> bool {
         .trim()
         .replace('\\', "/");
     let lower = normalized.trim_matches('/').to_ascii_lowercase();
-    lower == "notes" || lower.starts_with("notes/") || lower.contains("/notes/")
+    lower == "notes"
+        || lower.starts_with("notes/")
+        || lower.contains("/notes/")
+        || lower.ends_with("/notes")
 }
 
 fn stage_or_chain_fragments_match(
@@ -694,7 +700,11 @@ fn copy_like_stage_targets_protected(
             if scope.instructions && srcs.iter().any(|s| is_stateless_instructions_path(s)) {
                 return Some(ProtectedHomeTarget::Instructions);
             }
-            if scope.personal_notes && srcs.iter().any(|s| is_stateless_basename(s, "index.md")) {
+            if scope.playbooks && srcs.iter().any(|s| is_stateless_playbooks_fragment(s)) {
+                return Some(ProtectedHomeTarget::Playbooks);
+            }
+            if scope.personal_notes && srcs.iter().any(|s| is_stateless_personal_notes_fragment(s))
+            {
                 return Some(ProtectedHomeTarget::PersonalNotes);
             }
         }

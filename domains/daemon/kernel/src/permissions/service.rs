@@ -21,7 +21,7 @@ use crate::outbox::clean_opt_string;
 use crate::storage::classify_sqlite_error;
 use crate::{
     DaemonError, DaemonStore, DurableOutbox, OutboxEnqueueRequest, OutboxRecord, OutboxTarget,
-    PairingService, RunOutboxContext, SignalExecutionPolicy, SignalHandoffMetadata,
+    PairingService, RunOutboxContext, SignalDispatch, SignalExecutionPolicy, SignalHandoffMetadata,
     SignalOutputTarget,
 };
 
@@ -709,15 +709,20 @@ impl ApprovalService {
             run_ctx.map_or_else(|| fallback_target.clone(), |ctx| ctx.target().clone())
         };
         let thread = if let Some(sig) = signal_policy {
-            run_ctx
-                .and_then(RunOutboxContext::source_thread)
-                .cloned()
-                .or_else(|| {
-                    sig.coalesce_bucket_id
-                        .as_deref()
-                        .map(|bucket| ThreadKey::thread("signal", &sig.rule_id, bucket))
-                })
-                .or_else(|| Some(sig.source_thread.clone()))
+            if sig.dispatch == SignalDispatch::Wake
+                && let Some(bucket) = sig
+                    .coalesce_bucket_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|bucket| !bucket.is_empty())
+            {
+                Some(ThreadKey::thread("signal", &sig.rule_id, bucket))
+            } else {
+                run_ctx
+                    .and_then(RunOutboxContext::source_thread)
+                    .cloned()
+                    .or_else(|| Some(sig.source_thread.clone()))
+            }
         } else {
             match &effective_target {
                 OutboxTarget::Thread { thread } => Some(thread.clone()),
@@ -887,24 +892,37 @@ impl ApprovalService {
         }
 
         let enqueue_result = if let Some(sig) = signal_policy {
-            let signal_thread = pending
-                .thread
-                .clone()
-                .unwrap_or_else(|| sig.source_thread.clone());
-            let source_sid = run_ctx
-                .and_then(RunOutboxContext::source_session_id)
-                .unwrap_or(session_id);
-            let handoff = run_ctx
-                .and_then(RunOutboxContext::signal_handoff)
-                .cloned()
-                .unwrap_or_else(|| SignalHandoffMetadata {
-                    signal_thread,
-                    rule_id: sig.rule_id.clone(),
-                    coalesce_key: sig.coalesce_key.clone(),
+            if sig.output_target == SignalOutputTarget::OwnerDm {
+                let explicit_handoff = run_ctx
+                    .and_then(RunOutboxContext::signal_handoff)
+                    .filter(|handoff| handoff.signal_thread.channel_id == "signal")
+                    .cloned();
+                let running_on_live_non_signal_thread = run_ctx
+                    .and_then(RunOutboxContext::source_thread)
+                    .is_some_and(|source| source.channel_id != "signal");
+                let handoff = explicit_handoff.or_else(|| {
+                    if running_on_live_non_signal_thread {
+                        return None;
+                    }
+                    let signal_thread = pending
+                        .thread
+                        .clone()
+                        .unwrap_or_else(|| sig.source_thread.clone());
+                    (signal_thread.channel_id == "signal").then(|| SignalHandoffMetadata {
+                        signal_thread,
+                        rule_id: sig.rule_id.clone(),
+                        coalesce_key: sig.coalesce_key.clone(),
+                    })
                 });
-            request = request
-                .with_source_session_id(source_sid)
-                .with_signal_handoff(handoff);
+                if let Some(handoff) = handoff {
+                    let source_sid = run_ctx
+                        .and_then(RunOutboxContext::source_session_id)
+                        .unwrap_or(session_id);
+                    request = request
+                        .with_source_session_id(source_sid)
+                        .with_signal_handoff(handoff);
+                }
+            }
             let res = self.outbox.enqueue(request, now_ms);
             if res.is_ok()
                 && let Some(ctx) = run_ctx

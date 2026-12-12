@@ -1056,21 +1056,25 @@ pub(super) fn render_signal_wake_prompt(
             "\n...[truncated]",
         );
 
+        let capped_source = cap_utf8_with_marker(&env_source, 256, "...");
+        let capped_sender = cap_utf8_with_marker(&sender_display, 256, "...");
+        let capped_message_id = cap_utf8_with_marker(&message_id, 256, "...");
         let open_tag = format!(
             "<untrusted_signal rule=\"{}\" source=\"{}\" sender=\"{}\" message_id=\"{}\">",
             escape_xml_attr(&policy.rule_id),
-            escape_xml_attr(&env_source),
-            escape_xml_attr(&sender_display),
-            escape_xml_attr(&message_id),
+            escape_xml_attr(&capped_source),
+            escape_xml_attr(&capped_sender),
+            escape_xml_attr(&capped_message_id),
         );
         let close_tag = "</untrusted_signal>";
+        let sep_len = if idx > 0 { 2 } else { 0 };
         let wrapper_len = open_tag.len() + close_tag.len() + 2;
 
-        if remaining_batch_bytes <= wrapper_len + 16 {
+        if remaining_batch_bytes <= wrapper_len + sep_len + 16 {
             omitted_count = envelopes.len() - idx;
             break;
         }
-        let max_payload_for_batch = remaining_batch_bytes - wrapper_len;
+        let max_payload_for_batch = remaining_batch_bytes - wrapper_len - sep_len;
         let final_payload = if item_capped.len() > max_payload_for_batch {
             cap_utf8_with_marker(&item_capped, max_payload_for_batch, "\n...[truncated]")
         } else {
@@ -1078,7 +1082,7 @@ pub(super) fn render_signal_wake_prompt(
         };
 
         let block = format!("{open_tag}\n{final_payload}\n{close_tag}");
-        remaining_batch_bytes = remaining_batch_bytes.saturating_sub(block.len());
+        remaining_batch_bytes = remaining_batch_bytes.saturating_sub(block.len() + sep_len);
         signal_section.push(block);
     }
 

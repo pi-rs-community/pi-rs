@@ -1660,6 +1660,99 @@ mod policy_tests {
             "validate_outbound_attachment_path must reject <agent_dir>/daemon/home/playbooks/**"
         );
     }
+
+    #[test]
+    fn background_wake_blocks_copy_mv_and_interpreter_stage_ending_in_playbooks_or_notes() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let agent_dir = sandbox.path().join("agent");
+        let dir = crate::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let signal_policy = crate::SignalExecutionPolicy {
+            rule_id: "ci-signal".to_owned(),
+            source_label: Some("CI Group".to_owned()),
+            source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+            dispatch: crate::SignalDispatch::Wake,
+            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            permission_mode: OwnerPermissionMode::Auto,
+            workspace_access: crate::SignalWorkspaceAccess::IsolatedWorktree,
+            allowed_workspace: Some("repo".to_owned()),
+            extra_deny: Vec::new(),
+            extra_ask: Vec::new(),
+            reply_policy: crate::SignalReplyPolicy::SilentUnlessActionable,
+            output_target: crate::SignalOutputTarget::OwnerDm,
+            playbook: None,
+            coalesce_key: None,
+            coalesce_bucket_id: Some("b-1".to_owned()),
+        };
+
+        let bg_in_worktree = crate::AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+        let policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec!["Bash(*)".to_owned()],
+            })
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo)
+            .with_signal_policy(signal_policy);
+
+        let home_dir_str = home.home_dir().display().to_string();
+        for cmd in [
+            format!("cp -r /tmp/x/playbooks {home_dir_str}/"),
+            format!("cp -r /tmp/x/playbooks {home_dir_str}"),
+            format!("cp -r -t {home_dir_str}/ /tmp/x/playbooks"),
+            format!("mv /tmp/x/notes {home_dir_str}/"),
+            format!("cp -r /tmp/x/notes {home_dir_str}/"),
+            format!(
+                "python3 -c \"import shutil; shutil.copytree('/tmp/x/playbooks', '{home_dir_str}')\""
+            ),
+            format!(
+                "python3 -c \"import shutil; shutil.copytree('/tmp/x/notes', '{home_dir_str}')\""
+            ),
+        ] {
+            assert!(
+                policy
+                    .evaluate(&bg_in_worktree, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "protected playbooks/notes stage or interpreter chain must be blocked: `{cmd}`"
+            );
+        }
+
+        // Benign copy OUT of playbooks/notes to /tmp remains allowed when not excluded.
+        let bypass_bg = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec!["Bash(*)".to_owned()],
+            })
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo);
+        assert_eq!(
+            bypass_bg.evaluate(
+                &bg_in_worktree,
+                "bash",
+                &json!({ "command": format!("cp {} /tmp/backup.md", home.playbooks_dir().join("triage.md").display()) })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            bypass_bg.evaluate(
+                &bg_in_worktree,
+                "bash",
+                &json!({ "command": format!("cp {} /tmp/notes_backup.md", home.notes_dir().join("foo.md").display()) })
+            ),
+            PolicyDecision::Allow
+        );
+    }
 }
 
 mod approval_gate_tests {
@@ -3253,8 +3346,8 @@ mod approval_gate_tests {
             "deferred tool must not execute prior to owner approval"
         );
 
-        // 1. Outbox approval card MUST route to Owner DM (NOT source_thread!), carry handoff metadata,
-        //    and omit ApprovalAction::ApproveForSession.
+        // 1. Outbox approval card MUST route to Owner DM (NOT source_thread!), NOT emit DM handoff
+        //    metadata when output_target == SourceThread, and omit ApprovalAction::ApproveForSession.
         let outbox_records = outbox.list_records().expect("list outbox");
         assert_eq!(outbox_records.len(), 1);
         let card = &outbox_records[0];
@@ -3264,14 +3357,13 @@ mod approval_gate_tests {
             Some(&owner_dm),
             "signal approval card MUST route to Owner DM even when output_target == SourceThread"
         );
-        assert_eq!(card.source_session_id.as_deref(), Some(session_id.as_str()));
         assert_eq!(
-            card.signal_handoff.as_ref(),
-            Some(&crate::SignalHandoffMetadata {
-                signal_thread: signal_thread.clone(),
-                rule_id: "ci-autofix".to_owned(),
-                coalesce_key: Some("signal:ci-autofix:42".to_owned()),
-            })
+            card.source_session_id, None,
+            "SourceThread signal approval card must not emit DM handoff source_session_id"
+        );
+        assert_eq!(
+            card.signal_handoff, None,
+            "SourceThread signal approval card must not emit DM handoff metadata"
         );
         assert!(
             card.actions
@@ -3348,6 +3440,127 @@ mod approval_gate_tests {
 
         let _ = store;
         manager.shutdown().await.expect("shutdown manager");
+    }
+
+    #[test]
+    fn defer_and_enqueue_suppresses_handoff_post_transfer_and_on_source_thread_but_emits_on_owner_dm()
+     {
+        let (_sandbox, _agent_dir, _store, pairing, outbox, approvals) = setup_daemon_harness();
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 100)
+            .expect("bind owner DM");
+
+        let source_thread = ThreadKey::new("feishu", "oc_alert_group");
+        let signal_thread = ThreadKey::thread("signal", "ci-autofix", "bucket-1");
+        let transferred_dm_thread = ThreadKey::thread("feishu", "oc_owner_dm", "om_card_1");
+
+        let make_policy = |output_target| crate::SignalExecutionPolicy {
+            rule_id: "ci-autofix".to_owned(),
+            source_label: Some("CI Alerts".to_owned()),
+            source_thread: source_thread.clone(),
+            dispatch: crate::SignalDispatch::Wake,
+            forward_level: OutboundLevel::Digest,
+            permission_mode: OwnerPermissionMode::Default,
+            workspace_access: crate::SignalWorkspaceAccess::IsolatedWorktree,
+            allowed_workspace: Some("repo-a".to_owned()),
+            extra_deny: Vec::new(),
+            extra_ask: Vec::new(),
+            reply_policy: crate::SignalReplyPolicy::AlwaysReport,
+            output_target,
+            playbook: None,
+            coalesce_key: Some("signal:ci-autofix:42".to_owned()),
+            coalesce_bucket_id: Some("bucket-1".to_owned()),
+        };
+
+        let owner_dm_policy = make_policy(crate::SignalOutputTarget::OwnerDm);
+
+        // 1. Pre-transfer signal wake (OwnerDm) prefers `signal:<rule>:<bucket>` for pending.thread
+        //    and attaches `source_session_id` + `signal_handoff` targeting `signal_thread`.
+        let signal_ctx = RunOutboxContext::conversational(signal_thread.clone())
+            .with_source_session_id("sess-sig-1")
+            .with_signal_handoff(crate::SignalHandoffMetadata {
+                signal_thread: signal_thread.clone(),
+                rule_id: "ci-autofix".to_owned(),
+                coalesce_key: Some("signal:ci-autofix:42".to_owned()),
+            });
+        let (pending_pre, rec_pre) = approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-sig-1",
+                run_id: "run-1",
+                tool_call_id: "tc-1",
+                tool_name: "bash",
+                canonical_args_json: r#"{"command":"git push origin HEAD"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(
+                    r#"{"command":"git push origin HEAD"}"#,
+                ),
+                summary: "git push".to_owned(),
+                run_ctx: Some(&signal_ctx),
+                fallback_target: &OutboxTarget::DefaultOwner,
+                fallback_workspace: None,
+                signal_policy: Some(&owner_dm_policy),
+                now_ms: 1_000,
+            })
+            .expect("defer pre-transfer OwnerDm");
+        assert_eq!(pending_pre.thread.as_ref(), Some(&signal_thread));
+        assert_eq!(rec_pre.source_session_id.as_deref(), Some("sess-sig-1"));
+        assert_eq!(
+            rec_pre.signal_handoff,
+            Some(crate::SignalHandoffMetadata {
+                signal_thread: signal_thread.clone(),
+                rule_id: "ci-autofix".to_owned(),
+                coalesce_key: Some("signal:ci-autofix:42".to_owned()),
+            })
+        );
+
+        // 2. Post-transfer `ApprovalDecision` turn executing on `dm_thread` (channel_id != "signal",
+        //    `signal_handoff = None`) MUST NOT emit `signal_handoff` or `source_session_id`.
+        let post_transfer_ctx =
+            RunOutboxContext::conversational(transferred_dm_thread).with_now_ms(2_000);
+        let (pending_post, rec_post) = approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-sig-1",
+                run_id: "run-2",
+                tool_call_id: "tc-2",
+                tool_name: "bash",
+                canonical_args_json: r#"{"command":"git push --tags"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(r#"{"command":"git push --tags"}"#),
+                summary: "git push tags".to_owned(),
+                run_ctx: Some(&post_transfer_ctx),
+                fallback_target: &OutboxTarget::DefaultOwner,
+                fallback_workspace: None,
+                signal_policy: Some(&owner_dm_policy),
+                now_ms: 2_000,
+            })
+            .expect("defer post-transfer OwnerDm");
+        assert_eq!(pending_post.thread.as_ref(), Some(&signal_thread));
+        assert_eq!(rec_post.source_session_id, None);
+        assert_eq!(rec_post.signal_handoff, None);
+
+        // 3. `SignalOutputTarget::SourceThread` NEVER emits `signal_handoff` on approval cards.
+        let src_policy = make_policy(crate::SignalOutputTarget::SourceThread);
+        let (_pending_src, rec_src) = approvals
+            .defer_and_enqueue(DeferApprovalParams {
+                session_id: "sess-sig-2",
+                run_id: "run-3",
+                tool_call_id: "tc-3",
+                tool_name: "bash",
+                canonical_args_json: r#"{"command":"git push origin HEAD"}"#.to_owned(),
+                canonical_args_hash: canonical_args_hash_str(
+                    r#"{"command":"git push origin HEAD"}"#,
+                ),
+                summary: "git push".to_owned(),
+                run_ctx: None,
+                fallback_target: &OutboxTarget::DefaultOwner,
+                fallback_workspace: None,
+                signal_policy: Some(&src_policy),
+                now_ms: 3_000,
+            })
+            .expect("defer SourceThread");
+        assert_eq!(rec_src.target.as_ref(), Some(&owner_dm));
+        assert_eq!(rec_src.source_session_id, None);
+        assert_eq!(rec_src.signal_handoff, None);
+        assert_eq!(outbox.list_records().unwrap().len(), 3);
     }
 
     impl PolicyDecision {

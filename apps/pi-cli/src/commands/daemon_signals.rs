@@ -65,10 +65,7 @@ fn resolve_global_permission_mode_offline(
     agent_dir: &Path,
     cwd: &Path,
 ) -> Result<OwnerPermissionMode, String> {
-    let channels_mode = match load_channels_config(agent_dir) {
-        Ok(loaded) => loaded.daemon_permission_mode,
-        Err(_) => None,
-    };
+    let channels_mode = load_channels_config(agent_dir)?.daemon_permission_mode;
     let settings = SettingsManager::new(agent_dir).load(&SettingsContext::new(cwd, false));
     let settings_mode = match settings.global().permissions.default_mode.as_deref() {
         Some(raw) => Some(raw.parse::<OwnerPermissionMode>()?),
@@ -818,6 +815,47 @@ mod tests {
         assert!(
             !agent_dir.join("daemon").exists(),
             "offline test must never write daemon/ or state.db"
+        );
+
+        // Broken channels.json must surface an error instead of silently falling back.
+        write_0600(&agent_dir.join("channels.json"), "{invalid json");
+        let broken_err = super::evaluate_signal_test_offline(
+            &agent_dir,
+            &cwd,
+            "argos-p0",
+            Some("Argos P0"),
+            "alert_id=inc_42 error spike",
+            true,
+            &["cli_argos".to_owned()],
+        )
+        .expect_err("broken channels.json must propagate parse error");
+        assert!(
+            broken_err.contains("channels.json"),
+            "unexpected error for broken channels.json: {broken_err}"
+        );
+
+        // Valid channels.json daemon.permissionMode is respected cleanly.
+        write_0600(
+            &agent_dir.join("channels.json"),
+            &json!({ "daemon": { "permissionMode": "dontAsk" } }).to_string(),
+        );
+        let eval_dont_ask = super::evaluate_signal_test_offline(
+            &agent_dir,
+            &cwd,
+            "argos-p0",
+            Some("Argos P0"),
+            "alert_id=inc_42 error spike",
+            true,
+            &["cli_argos".to_owned()],
+        )
+        .expect("offline eval with channels.json");
+        assert_eq!(
+            eval_dont_ask.global_permission_mode,
+            pi_daemon::OwnerPermissionMode::DontAsk
+        );
+        assert_eq!(
+            eval_dont_ask.effective_permission_mode,
+            pi_daemon::OwnerPermissionMode::Plan
         );
     }
 }

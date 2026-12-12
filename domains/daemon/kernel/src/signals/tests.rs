@@ -1203,3 +1203,105 @@ fn dropped_wake_signals_during_cooldown_or_daily_cap_never_allocate_or_evict_buc
     );
     assert!(!after_cap.contains_key("signal:r-cap:cap-noise-0"));
 }
+
+#[test]
+fn daily_cap_reminder_propagates_fatal_storage_and_stamps_only_after_enqueue_succeeds() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .expect("bind owner");
+
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+    let cfg: SignalConfig = serde_json::from_value(json!({
+        "schema": 1,
+        "rules": [{
+            "id": "r-cap-err",
+            "enabled": true,
+            "source": { "channel": "feishu", "conversationId": "oc_ops" },
+            "match": { "keywordsAny": ["P0"] },
+            "coalesce": { "windowSeconds": 0 },
+            "dispatch": "wake",
+            "limits": { "cooldownSeconds": 0, "maxWakesPerDay": 1 }
+        }]
+    }))
+    .expect("parse config");
+
+    let router = SignalRouter::new(cfg, inbox, outbox.clone()).with_timezone(Shanghai);
+    let t0 = shanghai_ms(2026, 12, 12, 10, 0);
+
+    // 1. First wake consumes the daily quota (1/1).
+    let res1 = router
+        .route_observed_signal(
+            observed_signal("feishu", "oc_ops", "bot", true, vec![], None, "P0 first"),
+            t0,
+        )
+        .expect("first wake");
+    assert!(matches!(res1.admit_outcome, AdmitOutcome::Queued { .. }));
+
+    // 2. Corrupt `default_owner_route` in `daemon_meta` so `outbox.enqueue` returns `FatalStorage`.
+    store
+        .with_immediate_tx(|tx| {
+            tx.execute(
+                "INSERT INTO daemon_meta (key, value_json, updated_at_ms)
+                 VALUES ('default_owner_route', '{bad-json', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                rusqlite::params![t0 + 500],
+            )
+            .map_err(crate::storage::classify_sqlite_error)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let fatal_err = router
+        .route_observed_signal(
+            observed_signal("feishu", "oc_ops", "bot", true, vec![], None, "P0 cap 1"),
+            t0 + 1_000,
+        )
+        .expect_err("FatalStorage from outbox.enqueue must propagate");
+    assert!(fatal_err.is_fatal_storage());
+
+    let notified_after_err: Option<String> = store
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT cap_notified_date_local FROM signal_rule_state WHERE rule_id = 'r-cap-err'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        notified_after_err, None,
+        "cap_notified_date_local must not be stamped when outbox.enqueue fails"
+    );
+
+    // 3. Restore valid owner route -> next cap hit delivers single Digest reminder and stamps date.
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, t0 + 1_500)
+        .expect("restore owner");
+    let cap_ok = router
+        .route_observed_signal(
+            observed_signal("feishu", "oc_ops", "bot", true, vec![], None, "P0 cap 2"),
+            t0 + 2_000,
+        )
+        .expect("cap hit after restore");
+    assert!(cap_ok.admit_outcome.is_dropped());
+    assert!(cap_ok.cap_reminder_enqueued);
+    assert_eq!(outbox.list_records().unwrap().len(), 1);
+
+    let cap_repeat = router
+        .route_observed_signal(
+            observed_signal("feishu", "oc_ops", "bot", true, vec![], None, "P0 cap 3"),
+            t0 + 3_000,
+        )
+        .expect("repeat cap hit");
+    assert!(cap_repeat.admit_outcome.is_dropped());
+    assert!(!cap_repeat.cap_reminder_enqueued);
+    assert_eq!(outbox.list_records().unwrap().len(), 1);
+}

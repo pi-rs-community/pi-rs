@@ -294,9 +294,6 @@ impl SignalRouter {
                 state.last_matched_at_ms = Some(now_ms);
                 state.wake_date_local = Some(today_local.clone());
                 state.wakes_today = wakes_today;
-                if first_hit_today {
-                    state.cap_notified_date_local = Some(today_local.clone());
-                }
                 state.updated_at_ms = now_ms;
                 upsert_rule_state_in_tx(tx, &state)?;
                 return Ok(TxSignalDecision {
@@ -347,8 +344,21 @@ impl SignalRouter {
             )
             .with_title(format!("Signal limit reached: {}", rule.id))
             .with_topic_key(format!("signal-cap:{}:{today_local}", rule.id));
-            if self.outbox.enqueue(reminder, now_ms).is_ok() {
-                cap_reminder_enqueued = true;
+            match self.outbox.enqueue(reminder, now_ms) {
+                Ok(_) => {
+                    cap_reminder_enqueued = true;
+                    if let Err(err) = self.inbox.store().with_immediate_tx(|tx| {
+                        let mut state = load_rule_state_in_conn(tx, &rule.id)?;
+                        state.cap_notified_date_local = Some(today_local.clone());
+                        state.updated_at_ms = now_ms;
+                        upsert_rule_state_in_tx(tx, &state)
+                    }) && err.is_fatal_storage()
+                    {
+                        return Err(err);
+                    }
+                }
+                Err(err) if err.is_fatal_storage() => return Err(err),
+                Err(_) => {}
             }
         }
 

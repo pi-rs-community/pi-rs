@@ -206,7 +206,9 @@ impl FeishuInboundRouter {
             let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
             let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
 
-            if identity.is_own_app_id(&self.shared.options.app_id) {
+            if identity.is_own_app_id(&self.shared.options.app_id)
+                || identity.observed_sender_ids().is_empty()
+            {
                 return WsDataDispatchOutcome::ok();
             }
 
@@ -277,9 +279,12 @@ impl FeishuInboundRouter {
                 message_type: msg_type,
                 source_label: None,
             };
+            let Some(principal) = identity.principal() else {
+                return WsDataDispatchOutcome::ok();
+            };
             let env = assemble_envelope(
                 thread,
-                identity.principal(),
+                principal,
                 kind,
                 Some(dedupe_key),
                 Some(message_id),
@@ -1658,22 +1663,18 @@ impl SenderIdentity {
         ids
     }
 
-    fn principal(&self) -> ChannelPrincipal {
+    fn principal(&self) -> Option<ChannelPrincipal> {
         let primary = self
             .open_id
             .clone()
             .or_else(|| self.app_id.clone())
-            .or_else(|| self.user_id.clone())
-            .unwrap_or_else(|| "app:unknown".to_owned());
-        ChannelPrincipal::new(primary)
+            .or_else(|| self.user_id.clone())?;
+        Some(ChannelPrincipal::new(primary))
     }
 }
 
 fn extract_sender_identity(sender: &FeishuEventSender) -> SenderIdentity {
-    let is_bot = sender
-        .sender_type
-        .as_deref()
-        .is_some_and(|st| st.trim().eq_ignore_ascii_case("app"));
+    let sender_type = non_empty_trimmed(sender.sender_type.as_deref()).map(str::to_ascii_lowercase);
     let open_id = sender
         .sender_id
         .as_ref()
@@ -1692,6 +1693,11 @@ fn extract_sender_identity(sender: &FeishuEventSender) -> SenderIdentity {
     let app_id = non_empty_trimmed(sender.app_id.as_deref())
         .map(str::to_owned)
         .or_else(|| sender_id_app_id.clone());
+    // Infer bot-capability when `sender_type == "app"`, `app_id` is present, or `sender_type` is
+    // missing/unknown (anything other than explicit `"user"`) so malformed payloads fail closed.
+    let is_bot = sender_type.as_deref() == Some("app")
+        || app_id.is_some()
+        || sender_type.as_deref() != Some("user");
 
     SenderIdentity {
         is_bot,
@@ -3850,5 +3856,152 @@ mod tests {
             .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unwatched_bot, &runtime)
             .await;
         assert_eq!(inbox.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn watch_group_malformed_sender_type_and_empty_sender_ids_fail_closed() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state).await;
+        let tmp = TempTestDir::new("watch-group-malformed-sender");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_malformed".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["oc_watch_ops".to_owned()],
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        assert_eq!(
+            auth.bot_open_id().await.unwrap().as_deref(),
+            Some(BOT_OPEN_ID)
+        );
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options.clone(), auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // (a) Missing `sender_type` with third-party `app_id` -> `sender_is_bot: true`.
+        let missing_type_third_party = make_raw_sender_message_event(
+            "ev_mal_1",
+            json!({ "app_id": "cli_argos_bot" }),
+            "oc_watch_ops",
+            "group",
+            "om_mal_1",
+            None,
+            "text",
+            json!({ "text": "P0 spike" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &missing_type_third_party, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].sender.external_user_id, "cli_argos_bot");
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::ObservedSignal {
+                title: None,
+                body: "P0 spike".to_owned(),
+                sender_is_bot: true,
+                sender_ids: vec!["cli_argos_bot".to_owned()],
+                message_type: Some("text".to_owned()),
+                source_label: None,
+            }
+        );
+
+        // Missing `sender_type` with `app_id == options.app_id` -> dropped (self-loop guard).
+        let missing_type_own_app = make_raw_sender_message_event(
+            "ev_mal_2",
+            json!({ "app_id": "cli_pi_self" }),
+            "oc_watch_ops",
+            "group",
+            "om_mal_2",
+            None,
+            "text",
+            json!({ "text": "self echo" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &missing_type_own_app, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+
+        // Missing `sender_type` with `open_id == bot_open_id` -> dropped.
+        let missing_type_own_open_id = make_raw_sender_message_event(
+            "ev_mal_3",
+            json!({ "sender_id": { "open_id": BOT_OPEN_ID } }),
+            "oc_watch_ops",
+            "group",
+            "om_mal_3",
+            None,
+            "text",
+            json!({ "text": "self open_id echo" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &missing_type_own_open_id, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+
+        // Missing/unknown `sender_type` with `open_id` when `bot_open_id` cannot be resolved -> dropped.
+        let fail_state = FailBotInfoState::default();
+        let fail_base_url = spawn_failing_bot_info_server(fail_state.clone()).await;
+        let cold_options = FeishuOptions {
+            domain: fail_base_url,
+            ..options
+        };
+        let cold_auth = FeishuAuthClient::from_options(&cold_options).unwrap();
+        let cold_store = FeishuAttachmentStore::from_options(&cold_options);
+        let cold_router = FeishuInboundRouter::new(cold_options, cold_auth, cold_store);
+        let unknown_type_unresolvable = make_raw_sender_message_event(
+            "ev_mal_4",
+            json!({ "sender_type": "unknown", "sender_id": { "open_id": "ou_mystery" } }),
+            "oc_watch_ops",
+            "group",
+            "om_mal_4",
+            None,
+            "text",
+            json!({ "text": "unresolvable bot id" }),
+            Value::Null,
+        );
+        cold_router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unknown_type_unresolvable, &runtime)
+            .await;
+        assert_eq!(fail_state.bot_info_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(inbox.len().await, 0);
+
+        // (b) Missing/malformed/app/user `sender_type` with all sender IDs empty -> fail-closed drop.
+        for (idx, sender_json) in [
+            json!({}),
+            json!({ "sender_type": "unknown", "sender_id": { "open_id": "  ", "user_id": "", "app_id": "" } }),
+            json!({ "sender_type": "app", "sender_id": {} }),
+            json!({ "sender_type": "user", "sender_id": {} }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let empty_ids_ev = make_raw_sender_message_event(
+                &format!("ev_mal_empty_{idx}"),
+                sender_json,
+                "oc_watch_ops",
+                "group",
+                &format!("om_mal_empty_{idx}"),
+                None,
+                "text",
+                json!({ "text": "should be dropped" }),
+                Value::Null,
+            );
+            router
+                .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &empty_ids_ev, &runtime)
+                .await;
+        }
+        assert_eq!(
+            inbox.len().await,
+            0,
+            "payloads with all sender IDs empty must never be admitted as app:unknown"
+        );
     }
 }
