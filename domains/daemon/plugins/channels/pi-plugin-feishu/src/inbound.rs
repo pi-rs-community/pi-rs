@@ -167,28 +167,7 @@ impl FeishuInboundRouter {
             return WsDataDispatchOutcome::ok();
         };
 
-        // Ignore app/bot-originated messages to prevent self-reply loops.
-        if envelope
-            .event
-            .sender
-            .sender_type
-            .as_deref()
-            .is_some_and(|st| st.trim().eq_ignore_ascii_case("app"))
-        {
-            return WsDataDispatchOutcome::ok();
-        }
-
-        let Some(sender_open_id) = envelope
-            .event
-            .sender
-            .sender_id
-            .as_ref()
-            .and_then(|ids| non_empty_trimmed(ids.open_id.as_deref()))
-            .map(str::to_owned)
-        else {
-            return WsDataDispatchOutcome::ok();
-        };
-
+        let identity = extract_sender_identity(&envelope.event.sender);
         let message = envelope.event.message;
         let Some(message_id) = non_empty_trimmed(Some(&message.message_id)).map(str::to_owned)
         else {
@@ -199,48 +178,6 @@ impl FeishuInboundRouter {
         };
         let root_id = non_empty_trimmed(message.root_id.as_deref()).map(str::to_owned);
         let channel_id = self.shared.options.channel_id.clone();
-
-        let (thread, bot_open_id, record_active_thread) =
-            match message.chat_type.trim().to_ascii_lowercase().as_str() {
-                "p2p" => {
-                    let thread = match &root_id {
-                        Some(rid) => ThreadKey::thread(channel_id, chat_id, rid.clone()),
-                        None => ThreadKey::new(channel_id, chat_id),
-                    };
-                    let bot_id = self.shared.auth.cached_bot_open_id().await;
-                    (thread, bot_id, false)
-                }
-                "group" => {
-                    let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
-                    let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
-                    let bot_id = if message.mentions.is_empty() {
-                        self.shared.auth.cached_bot_open_id().await
-                    } else {
-                        self.resolve_bot_open_id_bounded().await
-                    };
-                    let mentioned_bot = bot_id
-                        .as_deref()
-                        .is_some_and(|id| mentions_include_open_id(&message.mentions, id));
-                    if mentioned_bot {
-                        (thread, bot_id, true)
-                    } else if self.shared.options.follow_up_without_mention
-                        && root_id.is_some()
-                        && self.is_active_bot_thread(&thread)
-                    {
-                        (thread, bot_id, false)
-                    } else {
-                        return WsDataDispatchOutcome::ok();
-                    }
-                }
-                _ => return WsDataDispatchOutcome::ok(),
-            };
-
-        let parsed_content = parse_message_content(
-            &message.message_type,
-            message.content.as_deref().unwrap_or_default(),
-            &message.mentions,
-            bot_open_id.as_deref(),
-        );
 
         let dedupe_key = envelope
             .header
@@ -256,8 +193,179 @@ impl FeishuInboundRouter {
                 .and_then(|h| parse_timestamp_ms(h.create_time.as_deref()))
         });
 
+        let chat_type = message.chat_type.trim().to_ascii_lowercase();
+        let is_watch_group = chat_type == "group"
+            && self
+                .shared
+                .options
+                .watch_groups
+                .iter()
+                .any(|group_id| !group_id.trim().is_empty() && group_id.trim() == chat_id);
+
+        if is_watch_group {
+            let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
+            let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
+
+            if identity.is_own_app_id(&self.shared.options.app_id) {
+                return WsDataDispatchOutcome::ok();
+            }
+
+            let bot_open_id = if !message.mentions.is_empty()
+                || (identity.is_bot && identity.open_id.is_some())
+            {
+                self.resolve_bot_open_id_bounded().await
+            } else {
+                self.shared.auth.cached_bot_open_id().await
+            };
+
+            if let (Some(sid), Some(bid)) = (identity.open_id.as_deref(), bot_open_id.as_deref())
+                && sid == bid
+            {
+                return WsDataDispatchOutcome::ok();
+            }
+
+            // Fail closed for `app` senders when we cannot definitively rule out self-loop.
+            if identity.is_bot
+                && identity.app_id.is_none()
+                && (identity.open_id.is_none() || bot_open_id.is_none())
+            {
+                return WsDataDispatchOutcome::ok();
+            }
+
+            let mentioned_bot = bot_open_id
+                .as_deref()
+                .is_some_and(|id| mentions_include_open_id(&message.mentions, id));
+            let is_follow_up = self.shared.options.follow_up_without_mention
+                && root_id.is_some()
+                && self.is_active_bot_thread(&thread);
+
+            if !identity.is_bot
+                && (mentioned_bot || is_follow_up)
+                && let Some(sender_open_id) = identity.open_id.clone()
+            {
+                return self
+                    .admit_interactive_message(
+                        runtime,
+                        message,
+                        message_id,
+                        thread,
+                        ChannelPrincipal::new(sender_open_id),
+                        dedupe_key,
+                        received_at_ms,
+                        bot_open_id.as_deref(),
+                        mentioned_bot,
+                    )
+                    .await;
+            }
+
+            let Some((title, body)) = extract_observed_signal_content(
+                &message.message_type,
+                message.content.as_deref().unwrap_or_default(),
+                &message.mentions,
+                bot_open_id.as_deref(),
+            ) else {
+                return WsDataDispatchOutcome::ok();
+            };
+
+            let msg_type = non_empty_trimmed(Some(&message.message_type))
+                .map(|raw_type| raw_type.to_ascii_lowercase());
+            let kind = InboundKind::ObservedSignal {
+                title,
+                body,
+                sender_is_bot: identity.is_bot,
+                sender_ids: identity.observed_sender_ids(),
+                message_type: msg_type,
+                source_label: None,
+            };
+            let env = assemble_envelope(
+                thread,
+                identity.principal(),
+                kind,
+                Some(dedupe_key),
+                Some(message_id),
+                received_at_ms,
+            );
+            let _ = runtime.admit(env).await;
+            return WsDataDispatchOutcome::ok();
+        }
+
+        // Non-watch-group path: ignore app/bot-originated messages and require sender open_id.
+        if identity.is_bot {
+            return WsDataDispatchOutcome::ok();
+        }
+        let Some(sender_open_id) = identity.open_id else {
+            return WsDataDispatchOutcome::ok();
+        };
+
+        let (thread, bot_open_id, record_active_thread) = match chat_type.as_str() {
+            "p2p" => {
+                let thread = match &root_id {
+                    Some(rid) => ThreadKey::thread(channel_id, chat_id, rid.clone()),
+                    None => ThreadKey::new(channel_id, chat_id),
+                };
+                let bot_id = self.shared.auth.cached_bot_open_id().await;
+                (thread, bot_id, false)
+            }
+            "group" => {
+                let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
+                let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
+                let bot_id = if message.mentions.is_empty() {
+                    self.shared.auth.cached_bot_open_id().await
+                } else {
+                    self.resolve_bot_open_id_bounded().await
+                };
+                let mentioned_bot = bot_id
+                    .as_deref()
+                    .is_some_and(|id| mentions_include_open_id(&message.mentions, id));
+                if mentioned_bot {
+                    (thread, bot_id, true)
+                } else if self.shared.options.follow_up_without_mention
+                    && root_id.is_some()
+                    && self.is_active_bot_thread(&thread)
+                {
+                    (thread, bot_id, false)
+                } else {
+                    return WsDataDispatchOutcome::ok();
+                }
+            }
+            _ => return WsDataDispatchOutcome::ok(),
+        };
+
         // Always construct untrusted principal; PairingService in pi-daemon is the sole authority.
-        let sender = ChannelPrincipal::new(sender_open_id.clone());
+        let sender = ChannelPrincipal::new(sender_open_id);
+        self.admit_interactive_message(
+            runtime,
+            message,
+            message_id,
+            thread,
+            sender,
+            dedupe_key,
+            received_at_ms,
+            bot_open_id.as_deref(),
+            record_active_thread,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_interactive_message(
+        &self,
+        runtime: &ChannelRuntimeContext,
+        message: FeishuMessage,
+        message_id: String,
+        thread: ThreadKey,
+        sender: ChannelPrincipal,
+        dedupe_key: String,
+        received_at_ms: Option<i64>,
+        bot_open_id: Option<&str>,
+        record_active_thread: bool,
+    ) -> WsDataDispatchOutcome {
+        let parsed_content = parse_message_content(
+            &message.message_type,
+            message.content.as_deref().unwrap_or_default(),
+            &message.mentions,
+            bot_open_id,
+        );
 
         if parsed_content.resources.is_empty() {
             let Some(kind) =
@@ -953,6 +1061,7 @@ const PANEL_SLASH_COMMANDS: &[&str] = &[
     "/dream",
     "/approvals",
     "/jobs",
+    "/signals",
     "/help",
 ];
 
@@ -1102,26 +1211,52 @@ pub(crate) fn parse_message_content(
     }
 }
 
-fn parse_post_content(
+fn extract_observed_signal_content(
+    message_type: &str,
+    raw_content: &str,
+    mentions: &[FeishuMention],
+    bot_open_id: Option<&str>,
+) -> Option<(Option<String>, String)> {
+    let msg_type = message_type.trim().to_ascii_lowercase();
+    match msg_type.as_str() {
+        "text" => {
+            let parsed_json: Value = serde_json::from_str(raw_content).ok()?;
+            let raw_text = parsed_json.get("text").and_then(Value::as_str)?;
+            let cleaned = strip_mention_placeholders(raw_text, mentions, bot_open_id);
+            (!cleaned.is_empty()).then_some((None, cleaned))
+        }
+        "post" => {
+            let parsed_json: Value = serde_json::from_str(raw_content).ok()?;
+            let (title, paragraphs, _) = parse_post_parts(&parsed_json, mentions, bot_open_id);
+            let body = paragraphs.join("\n").trim().to_owned();
+            if title.is_none() && body.is_empty() {
+                None
+            } else {
+                Some((title, body))
+            }
+        }
+        "interactive" => {
+            crate::thread_context::extract_interactive_card_title_and_body(raw_content)
+        }
+        _ => None,
+    }
+}
+
+fn parse_post_parts(
     value: &Value,
     mentions: &[FeishuMention],
     bot_open_id: Option<&str>,
-) -> ParsedMessageContent {
+) -> (Option<String>, Vec<String>, Vec<InboundResourceSpec>) {
     let post_body = select_post_body(value);
-    let mut paragraphs = Vec::new();
-    let mut resources = Vec::new();
-
-    if let Some(title) = post_body
+    let title = post_body
         .get("title")
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)))
-    {
-        let cleaned_title = strip_mention_placeholders(title, mentions, bot_open_id);
-        if !cleaned_title.is_empty() {
-            paragraphs.push(cleaned_title);
-        }
-    }
+        .map(|raw_title| strip_mention_placeholders(raw_title, mentions, bot_open_id))
+        .filter(|cleaned| !cleaned.is_empty());
 
+    let mut paragraphs = Vec::new();
+    let mut resources = Vec::new();
     if let Some(content_rows) = post_body.get("content").and_then(Value::as_array) {
         for row in content_rows {
             let mut row_text = String::new();
@@ -1132,6 +1267,20 @@ fn parse_post_content(
             }
         }
     }
+    (title, paragraphs, resources)
+}
+
+fn parse_post_content(
+    value: &Value,
+    mentions: &[FeishuMention],
+    bot_open_id: Option<&str>,
+) -> ParsedMessageContent {
+    let (title, body_paragraphs, resources) = parse_post_parts(value, mentions, bot_open_id);
+    let mut paragraphs = Vec::with_capacity(body_paragraphs.len() + usize::from(title.is_some()));
+    if let Some(title) = title {
+        paragraphs.push(title);
+    }
+    paragraphs.extend(body_paragraphs);
 
     ParsedMessageContent {
         text: paragraphs.join("\n"),
@@ -1480,24 +1629,106 @@ struct FeishuEventHeader {
     create_time: Option<String>,
 }
 
+struct SenderIdentity {
+    is_bot: bool,
+    open_id: Option<String>,
+    app_id: Option<String>,
+    sender_id_app_id: Option<String>,
+    user_id: Option<String>,
+}
+
+impl SenderIdentity {
+    fn is_own_app_id(&self, own_app_id: &str) -> bool {
+        let trimmed = own_app_id.trim();
+        !trimmed.is_empty()
+            && (self.app_id.as_deref() == Some(trimmed)
+                || self.sender_id_app_id.as_deref() == Some(trimmed))
+    }
+
+    fn observed_sender_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for candidate in [&self.open_id, &self.app_id, &self.user_id]
+            .into_iter()
+            .flatten()
+        {
+            if !ids.iter().any(|existing| existing == candidate) {
+                ids.push(candidate.clone());
+            }
+        }
+        ids
+    }
+
+    fn principal(&self) -> ChannelPrincipal {
+        let primary = self
+            .open_id
+            .clone()
+            .or_else(|| self.app_id.clone())
+            .or_else(|| self.user_id.clone())
+            .unwrap_or_else(|| "app:unknown".to_owned());
+        ChannelPrincipal::new(primary)
+    }
+}
+
+fn extract_sender_identity(sender: &FeishuEventSender) -> SenderIdentity {
+    let is_bot = sender
+        .sender_type
+        .as_deref()
+        .is_some_and(|st| st.trim().eq_ignore_ascii_case("app"));
+    let open_id = sender
+        .sender_id
+        .as_ref()
+        .and_then(|ids| non_empty_trimmed(ids.open_id.as_deref()))
+        .map(str::to_owned);
+    let user_id = sender
+        .sender_id
+        .as_ref()
+        .and_then(|ids| non_empty_trimmed(ids.user_id.as_deref()))
+        .map(str::to_owned);
+    let sender_id_app_id = sender
+        .sender_id
+        .as_ref()
+        .and_then(|ids| non_empty_trimmed(ids.app_id.as_deref()))
+        .map(str::to_owned);
+    let app_id = non_empty_trimmed(sender.app_id.as_deref())
+        .map(str::to_owned)
+        .or_else(|| sender_id_app_id.clone());
+
+    SenderIdentity {
+        is_bot,
+        open_id,
+        app_id,
+        sender_id_app_id,
+        user_id,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ImMessageReceiveEvent {
-    sender: FeishuSender,
+    sender: FeishuEventSender,
     message: FeishuMessage,
 }
 
 #[derive(Debug, Deserialize)]
-struct FeishuSender {
+struct FeishuEventSender {
     #[serde(default)]
     sender_id: Option<FeishuUserIds>,
     #[serde(default)]
     sender_type: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct FeishuUserIds {
     #[serde(default)]
     pub(crate) open_id: Option<String>,
+    #[serde(default)]
+    pub(crate) user_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) union_id: Option<String>,
+    #[serde(default)]
+    pub(crate) app_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2874,6 +3105,8 @@ mod tests {
             "/dream force",
             "/approvals",
             "/jobs",
+            "/signals",
+            "/SIGNALS",
             "/help",
         ];
         for cmd in expected_commands {
@@ -3109,5 +3342,513 @@ mod tests {
             non_owner_data.get("card").is_none(),
             "non-owner panel callback MUST omit `card` field: {non_owner_data}"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct FailBotInfoState {
+        bot_info_hits: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_failing_bot_info_server(state: FailBotInfoState) -> String {
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "msg": "ok",
+                        "tenant_access_token": "t-fail-bot-tok",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|State(state): State<FailBotInfoState>| async move {
+                    state.bot_info_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 999, "msg": "bot info unavailable" })),
+                    )
+                }),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_raw_sender_message_event(
+        event_id: &str,
+        sender: Value,
+        chat_id: &str,
+        chat_type: &str,
+        message_id: &str,
+        root_id: Option<&str>,
+        message_type: &str,
+        content: Value,
+        mentions: Value,
+    ) -> Vec<u8> {
+        let mut msg = json!({
+            "message_id": message_id,
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            "message_type": message_type,
+            "content": serde_json::to_string(&content).unwrap(),
+            "create_time": "1730000001000"
+        });
+        if let Some(root) = root_id {
+            msg["root_id"] = json!(root);
+        }
+        if !mentions.is_null() {
+            msg["mentions"] = mentions;
+        }
+        serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": event_id,
+                "event_type": "im.message.receive_v1",
+                "create_time": "1730000001000"
+            },
+            "event": {
+                "sender": sender,
+                "message": msg
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn watch_group_admits_third_party_app_bot_without_open_id_as_observed_signal() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state.clone()).await;
+        let tmp = TempTestDir::new("watch-group-app-bot");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_watch_test".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["  oc_watch_argos  ".to_owned()],
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // 1. Third-party app bot with app_id only (NO open_id) and an interactive card.
+        let card_ev = make_raw_sender_message_event(
+            "ev_wg_argos_1",
+            json!({
+                "sender_type": "app",
+                "app_id": "cli_argos_bot"
+            }),
+            "oc_watch_argos",
+            "group",
+            "om_wg_argos_1",
+            None,
+            "interactive",
+            json!({
+                "schema": "2.0",
+                "header": { "title": { "tag": "plain_text", "content": "Argos P0 Alert" } },
+                "body": {
+                    "elements": [
+                        { "tag": "markdown", "content": "5xx spike on `checkout-api`" }
+                    ]
+                }
+            }),
+            Value::Null,
+        );
+        let out = router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &card_ev, &runtime)
+            .await;
+        assert_eq!(out.code, 200);
+        assert_eq!(
+            server_state.bot_info_hits.load(Ordering::SeqCst),
+            0,
+            "app_id-only third-party bot must not force bot/v3/info probe"
+        );
+
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].thread,
+            ThreadKey::thread("feishu", "oc_watch_argos", "om_wg_argos_1")
+        );
+        assert_eq!(batch[0].sender.external_user_id, "cli_argos_bot");
+        assert!(!batch[0].sender.is_verified_owner);
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::ObservedSignal {
+                title: Some("Argos P0 Alert".to_owned()),
+                body: "5xx spike on `checkout-api`".to_owned(),
+                sender_is_bot: true,
+                sender_ids: vec!["cli_argos_bot".to_owned()],
+                message_type: Some("interactive".to_owned()),
+                source_label: None,
+            }
+        );
+
+        // 2. Post message with embedded image in watch_group must NOT download attachments.
+        let post_ev = make_raw_sender_message_event(
+            "ev_wg_post_1",
+            json!({
+                "sender_type": "app",
+                "app_id": "cli_ci_bot",
+                "sender_id": {
+                    "open_id": "ou_ci_bot",
+                    "user_id": "u_ci_1",
+                    "union_id": "on_ci_1"
+                }
+            }),
+            "oc_watch_argos",
+            "group",
+            "om_wg_post_1",
+            Some("om_wg_root_1"),
+            "post",
+            json!({
+                "title": "CI Failed",
+                "content": [
+                    [{ "tag": "text", "text": "cargo test failed in pi-core" }],
+                    [{ "tag": "img", "image_key": "img_never_download" }]
+                ]
+            }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &post_ev, &runtime)
+            .await;
+        assert_eq!(
+            server_state.resource_hits.load(Ordering::SeqCst),
+            0,
+            "watch_group passive observation must never download attachments"
+        );
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].sender.external_user_id, "ou_ci_bot");
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::ObservedSignal {
+                title: Some("CI Failed".to_owned()),
+                body: "cargo test failed in pi-core".to_owned(),
+                sender_is_bot: true,
+                sender_ids: vec![
+                    "ou_ci_bot".to_owned(),
+                    "cli_ci_bot".to_owned(),
+                    "u_ci_1".to_owned(),
+                ],
+                message_type: Some("post".to_owned()),
+                source_label: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_group_self_loop_drops_matching_app_id_matching_bot_open_id_and_unidentifiable_app_sender()
+     {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state).await;
+        let tmp = TempTestDir::new("watch-group-self-loop");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_self_loop".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["oc_watch_ops".to_owned()],
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        assert_eq!(
+            auth.bot_open_id().await.unwrap().as_deref(),
+            Some(BOT_OPEN_ID)
+        );
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options.clone(), auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // Sanity check: open_id-only third-party app bot IS admitted once bot_open_id is resolved.
+        let other_open_id_ev = make_raw_sender_message_event(
+            "ev_other_bot_open_id",
+            json!({
+                "sender_type": "app",
+                "sender_id": { "open_id": "ou_other_third_party_bot" }
+            }),
+            "oc_watch_ops",
+            "group",
+            "om_other_bot_open_id",
+            None,
+            "text",
+            json!({ "text": "P1 alert from open_id-only bot" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &other_open_id_ev, &runtime)
+            .await;
+        let admitted_other = inbox.take_all().await;
+        assert_eq!(admitted_other.len(), 1);
+        assert_eq!(
+            admitted_other[0].sender.external_user_id,
+            "ou_other_third_party_bot"
+        );
+        assert!(matches!(
+            &admitted_other[0].kind,
+            InboundKind::ObservedSignal { sender_is_bot: true, sender_ids, .. }
+                if sender_ids == &vec!["ou_other_third_party_bot".to_owned()]
+        ));
+
+        // (a) sender.app_id == options.app_id -> drop.
+        let own_app_id_ev = make_raw_sender_message_event(
+            "ev_self_a",
+            json!({
+                "sender_type": "app",
+                "app_id": "cli_pi_self"
+            }),
+            "oc_watch_ops",
+            "group",
+            "om_self_a",
+            None,
+            "text",
+            json!({ "text": "echo own app_id" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &own_app_id_ev, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+
+        // (b) sender.open_id == cached_bot_open_id -> drop.
+        let own_open_id_ev = make_raw_sender_message_event(
+            "ev_self_b",
+            json!({
+                "sender_type": "app",
+                "sender_id": { "open_id": BOT_OPEN_ID }
+            }),
+            "oc_watch_ops",
+            "group",
+            "om_self_b",
+            None,
+            "interactive",
+            json!({ "title": "Self Echo", "elements": [[{ "tag": "text", "text": "loop" }]] }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &own_open_id_ev, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+
+        // (c) sender_type == "app" with neither app_id nor open_id -> fail-closed drop.
+        let unidentifiable_ev = make_raw_sender_message_event(
+            "ev_self_c",
+            json!({
+                "sender_type": "app",
+                "sender_id": { "user_id": "u_only" }
+            }),
+            "oc_watch_ops",
+            "group",
+            "om_self_c",
+            None,
+            "text",
+            json!({ "text": "mystery app message" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unidentifiable_ev, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+
+        // (d) sender_type == "app" with only open_id when bot_open_id cannot be resolved -> fail-closed drop.
+        let fail_state = FailBotInfoState::default();
+        let fail_base_url = spawn_failing_bot_info_server(fail_state.clone()).await;
+        let cold_options = FeishuOptions {
+            domain: fail_base_url,
+            ..options
+        };
+        let cold_auth = FeishuAuthClient::from_options(&cold_options).unwrap();
+        let cold_store = FeishuAttachmentStore::from_options(&cold_options);
+        let cold_router = FeishuInboundRouter::new(cold_options, cold_auth, cold_store);
+        let open_id_only_unresolvable_ev = make_raw_sender_message_event(
+            "ev_self_d",
+            json!({
+                "sender_type": "app",
+                "sender_id": { "open_id": "ou_unknown_app_bot" }
+            }),
+            "oc_watch_ops",
+            "group",
+            "om_self_d",
+            None,
+            "text",
+            json!({ "text": "cannot confirm not self" }),
+            Value::Null,
+        );
+        cold_router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &open_id_only_unresolvable_ev, &runtime)
+            .await;
+        assert_eq!(fail_state.bot_info_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(inbox.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn watch_group_preserves_human_at_bot_interactive_routing_and_ignores_unwatched_groups() {
+        let server_state = MockInboundServerState::default();
+        let base_url = spawn_mock_inbound_server(server_state.clone()).await;
+        let tmp = TempTestDir::new("watch-group-interactive");
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_wg_interactive".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["oc_watch_ops".to_owned()],
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // 1. Human @Bot in watch_group routes to interactive 2A Prompt (not ObservedSignal).
+        let human_at_bot = make_message_event(
+            "ev_wg_human_at",
+            "user",
+            "ou_owner",
+            "oc_watch_ops",
+            "group",
+            "om_wg_human_at",
+            None,
+            "text",
+            json!({ "text": "@_user_1 summarize latest deploy" }),
+            json!([{ "key": "@_user_1", "id": { "open_id": BOT_OPEN_ID }, "name": "Pi Bot" }]),
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &human_at_bot, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(
+            &batch[0].kind,
+            InboundKind::Prompt { text, .. } if text == "summarize latest deploy"
+        ));
+
+        // 2. Human `@Bot /signals` routes to ControlAction::Command { command: "/signals" }.
+        let human_signals_cmd = make_message_event(
+            "ev_wg_human_signals",
+            "user",
+            "ou_owner",
+            "oc_watch_ops",
+            "group",
+            "om_wg_human_signals",
+            None,
+            "text",
+            json!({ "text": "@_user_1 /signals" }),
+            json!([{ "key": "@_user_1", "id": { "open_id": BOT_OPEN_ID }, "name": "Pi Bot" }]),
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &human_signals_cmd, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::Control {
+                action: ControlAction::Command {
+                    command: "/signals".to_owned()
+                }
+            }
+        );
+
+        // 3. Human non-@Bot message in watch_group emits ObservedSignal (not Prompt),
+        //    and standalone image without @Bot is ignored with zero resource downloads.
+        let human_chatter = make_message_event(
+            "ev_wg_human_plain",
+            "user",
+            "ou_colleague",
+            "oc_watch_ops",
+            "group",
+            "om_wg_human_plain",
+            None,
+            "text",
+            json!({ "text": "staging looks slow" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &human_chatter, &runtime)
+            .await;
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].kind,
+            InboundKind::ObservedSignal {
+                title: None,
+                body: "staging looks slow".to_owned(),
+                sender_is_bot: false,
+                sender_ids: vec!["ou_colleague".to_owned()],
+                message_type: Some("text".to_owned()),
+                source_label: None,
+            }
+        );
+
+        let hits_before_img = server_state.resource_hits.load(Ordering::SeqCst);
+        let human_img = make_message_event(
+            "ev_wg_human_img",
+            "user",
+            "ou_colleague",
+            "oc_watch_ops",
+            "group",
+            "om_wg_human_img",
+            None,
+            "image",
+            json!({ "image_key": "img_wg_skip" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &human_img, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
+        assert_eq!(
+            server_state.resource_hits.load(Ordering::SeqCst),
+            hits_before_img
+        );
+
+        // 4. Unwatched group: non-@Bot human message and third-party app bot card are both dropped.
+        let unwatched_human = make_message_event(
+            "ev_unwatched_human",
+            "user",
+            "ou_colleague",
+            "oc_unwatched",
+            "group",
+            "om_unwatched_1",
+            None,
+            "text",
+            json!({ "text": "unwatched chatter" }),
+            Value::Null,
+        );
+        let unwatched_bot = make_raw_sender_message_event(
+            "ev_unwatched_bot",
+            json!({ "sender_type": "app", "app_id": "cli_argos_bot" }),
+            "oc_unwatched",
+            "group",
+            "om_unwatched_2",
+            None,
+            "interactive",
+            json!({ "title": "Alert", "elements": [[{ "tag": "text", "text": "5xx" }]] }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unwatched_human, &runtime)
+            .await;
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &unwatched_bot, &runtime)
+            .await;
+        assert_eq!(inbox.len().await, 0);
     }
 }

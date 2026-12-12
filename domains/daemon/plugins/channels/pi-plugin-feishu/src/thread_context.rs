@@ -165,19 +165,20 @@ fn extract_history_item_text(item: &ImHistoryItem, bot_open_id: Option<&str>) ->
 
     match msg_type.as_str() {
         "text" | "post" => {
-            let mentions: Vec<FeishuMention> = item
-                .mentions
-                .iter()
-                .map(|m| FeishuMention {
-                    key: m.key.clone(),
-                    id: m
-                        .id
-                        .as_ref()
-                        .and_then(extract_mention_open_id)
-                        .map(|oid| FeishuUserIds { open_id: Some(oid) }),
-                    name: m.name.clone(),
-                })
-                .collect();
+            let mentions: Vec<FeishuMention> =
+                item.mentions
+                    .iter()
+                    .map(|m| FeishuMention {
+                        key: m.key.clone(),
+                        id: m.id.as_ref().and_then(extract_mention_open_id).map(|oid| {
+                            FeishuUserIds {
+                                open_id: Some(oid),
+                                ..FeishuUserIds::default()
+                            }
+                        }),
+                        name: m.name.clone(),
+                    })
+                    .collect();
             let parsed = parse_message_content(&msg_type, raw_content, &mentions, bot_open_id);
             let trimmed = parsed.text.trim();
             if !trimmed.is_empty() {
@@ -208,32 +209,79 @@ fn extract_history_item_text(item: &ImHistoryItem, bot_open_id: Option<&str>) ->
     }
 }
 
-fn extract_interactive_card_text(raw_content: &str) -> Option<String> {
+/// Extracts `(title, body)` from a Feishu `interactive` card content JSON payload,
+/// supporting both Schema 2.0 (`header.title` + `body.elements`) and Schema 1.0 / legacy
+/// simplified cards (`title` + `elements`).
+pub(crate) fn extract_interactive_card_title_and_body(
+    raw_content: &str,
+) -> Option<(Option<String>, String)> {
     let parsed: Value = serde_json::from_str(raw_content).ok()?;
-    let mut parts = Vec::new();
 
-    if let Some(title) = parsed
+    let title = parsed
         .get("header")
         .and_then(|h| h.get("title"))
-        .and_then(|t| t.get("content"))
-        .and_then(Value::as_str)
+        .and_then(|t| {
+            t.get("content")
+                .and_then(Value::as_str)
+                .or_else(|| t.as_str())
+                .or_else(|| t.get("text").and_then(Value::as_str))
+                .or_else(|| select_i18n_string(t.get("i18n")))
+        })
         .or_else(|| parsed.get("title").and_then(Value::as_str))
         .and_then(|s| non_empty_trimmed(Some(s)))
-    {
-        parts.push(title.to_owned());
-    }
+        .map(str::to_owned);
 
+    let mut body_parts = Vec::new();
     if let Some(elements) = parsed
         .get("body")
         .and_then(|b| b.get("elements"))
         .or_else(|| parsed.get("elements"))
+        .or_else(|| select_i18n_value(parsed.get("i18n_elements")))
     {
-        collect_card_text(elements, &mut parts);
+        collect_card_text(elements, &mut body_parts);
     }
 
-    let joined = parts.join("\n");
-    let trimmed = joined.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let body = body_parts.join("\n").trim().to_owned();
+    if title.is_none() && body.is_empty() {
+        return None;
+    }
+    Some((title, body))
+}
+
+fn extract_interactive_card_text(raw_content: &str) -> Option<String> {
+    let (title, body) = extract_interactive_card_title_and_body(raw_content)?;
+    match (title, body.is_empty()) {
+        (Some(title), true) => Some(title),
+        (Some(title), false) => Some(format!("{title}\n{body}")),
+        (None, false) => Some(body),
+        (None, true) => None,
+    }
+}
+
+fn select_i18n_value(raw: Option<&Value>) -> Option<&Value> {
+    let obj = raw?.as_object()?;
+    for locale in ["zh_cn", "en_us", "ja_jp"] {
+        if let Some(val) = obj.get(locale) {
+            return Some(val);
+        }
+    }
+    obj.values().next()
+}
+
+fn select_i18n_string(raw: Option<&Value>) -> Option<&str> {
+    let obj = raw?.as_object()?;
+    for locale in ["zh_cn", "en_us", "ja_jp"] {
+        if let Some(text) = obj
+            .get(locale)
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+        {
+            return Some(text);
+        }
+    }
+    obj.values()
+        .filter_map(Value::as_str)
+        .find_map(|s| non_empty_trimmed(Some(s)))
 }
 
 fn is_simplified_inline_row(items: &[Value]) -> bool {
@@ -347,6 +395,16 @@ fn collect_card_text(node: &Value, out: &mut Vec<String>) {
                 "a" => {
                     if let Some(link) = format_card_link(map) {
                         out.push(link);
+                    }
+                }
+                "at" => {
+                    if let Some(name) = map
+                        .get("user_name")
+                        .or_else(|| map.get("name"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| non_empty_trimmed(Some(s)))
+                    {
+                        out.push(format!("@{name}"));
                     }
                 }
                 "div" => {
@@ -767,5 +825,84 @@ mod tests {
             last_q.get("container_id").map(String::as_str),
             Some("omt_99")
         );
+    }
+
+    #[test]
+    fn extract_interactive_card_title_and_body_handles_schema_2_and_legacy_simplified_cards() {
+        let schema_2 = json!({
+            "schema": "2.0",
+            "header": {
+                "title": { "tag": "plain_text", "content": "Argos P0 Alert" }
+            },
+            "body": {
+                "elements": [
+                    { "tag": "markdown", "content": "5xx rate > 5% on `ad_platform_core`" },
+                    {
+                        "tag": "div",
+                        "fields": [
+                            { "text": { "tag": "lark_md", "content": "**Region**: prod-us" } }
+                        ]
+                    },
+                    {
+                        "tag": "column_set",
+                        "columns": [
+                            {
+                                "tag": "column",
+                                "elements": [
+                                    { "tag": "markdown", "content": "alert_id=argos_99" }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let (s2_title, s2_body) =
+            extract_interactive_card_title_and_body(&schema_2).expect("schema 2.0 card parses");
+        assert_eq!(s2_title.as_deref(), Some("Argos P0 Alert"));
+        assert!(s2_body.contains("5xx rate > 5% on `ad_platform_core`"));
+        assert!(s2_body.contains("**Region**: prod-us"));
+        assert!(s2_body.contains("alert_id=argos_99"));
+        assert!(!s2_body.contains("Argos P0 Alert"));
+        let s2_text = extract_interactive_card_text(&schema_2).expect("schema 2.0 combined text");
+        assert!(s2_text.starts_with("Argos P0 Alert\n"));
+        assert!(s2_text.contains("**Region**: prod-us"));
+
+        let legacy_simplified = json!({
+            "title": "P0 Alert",
+            "elements": [[
+                { "tag": "text", "text": "5xx spike" },
+                { "tag": "a", "text": "Argos", "href": "https://argos.example/1" }
+            ]]
+        })
+        .to_string();
+
+        let (legacy_title, legacy_body) =
+            extract_interactive_card_title_and_body(&legacy_simplified)
+                .expect("legacy simplified card parses");
+        assert_eq!(legacy_title.as_deref(), Some("P0 Alert"));
+        assert!(legacy_body.contains("5xx spike"));
+        assert!(legacy_body.contains("Argos (https://argos.example/1)"));
+        assert!(!legacy_body.contains("P0 Alert"));
+        let legacy_text =
+            extract_interactive_card_text(&legacy_simplified).expect("legacy combined text");
+        assert!(legacy_text.starts_with("P0 Alert\n"));
+        assert!(legacy_text.contains("Argos (https://argos.example/1)"));
+
+        let no_title = json!({
+            "elements": [
+                { "tag": "markdown", "content": "Pipeline FAILED on main" }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            extract_interactive_card_title_and_body(&no_title),
+            Some((None, "Pipeline FAILED on main".to_owned()))
+        );
+
+        assert_eq!(extract_interactive_card_title_and_body("{}"), None);
+        assert_eq!(extract_interactive_card_title_and_body("not-json"), None);
     }
 }
