@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ struct MockOpenAiState {
 struct MockOpenAiServer {
     base_url: String,
     state: Arc<Mutex<MockOpenAiState>>,
+    max_in_flight: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -43,13 +45,21 @@ impl MockOpenAiServer {
             turns: turns.into(),
             captured_requests: Vec::new(),
         }));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route(
             "/v1/chat/completions",
             axum::routing::post({
                 let state = Arc::clone(&state);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let in_flight = Arc::clone(&in_flight);
                 move |axum::Json(request): axum::Json<Value>| {
                     let state = Arc::clone(&state);
+                    let max_in_flight = Arc::clone(&max_in_flight);
+                    let in_flight = Arc::clone(&in_flight);
                     async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
                         let turn = {
                             let mut guard = state.lock().unwrap();
                             guard.captured_requests.push(request);
@@ -58,6 +68,7 @@ impl MockOpenAiServer {
                                 .pop_front()
                                 .expect("unexpected extra LLM request in scripted test")
                         };
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
                         sse_response(turn)
                     }
                 }
@@ -71,12 +82,70 @@ impl MockOpenAiServer {
         Self {
             base_url,
             state,
+            max_in_flight,
+            task,
+        }
+    }
+
+    async fn start_routed<F>(handler: F) -> Self
+    where
+        F: Fn(&Value) -> (Duration, ScriptedTurn) + Send + Sync + 'static,
+    {
+        let state = Arc::new(Mutex::new(MockOpenAiState {
+            turns: VecDeque::new(),
+            captured_requests: Vec::new(),
+        }));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let state = Arc::clone(&state);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let in_flight = Arc::clone(&in_flight);
+                let handler = Arc::clone(&handler);
+                move |axum::Json(request): axum::Json<Value>| {
+                    let state = Arc::clone(&state);
+                    let max_in_flight = Arc::clone(&max_in_flight);
+                    let in_flight = Arc::clone(&in_flight);
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        let (delay, turn) = {
+                            let mut guard = state.lock().unwrap();
+                            guard.captured_requests.push(request.clone());
+                            handler(&request)
+                        };
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        sse_response(turn)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base_url,
+            state,
+            max_in_flight,
             task,
         }
     }
 
     fn captured_requests(&self) -> Vec<Value> {
         self.state.lock().unwrap().captured_requests.clone()
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -1609,4 +1678,605 @@ async fn signal_source_thread_omits_handoff_and_approval_or_control_does_not_tra
     );
 
     runner.shutdown().await.unwrap();
+}
+
+fn count_session_sidecar_files(sessions_dir: &Path) -> (usize, usize) {
+    let mut thread_bindings = 0usize;
+    let mut workspace_sidecars = 0usize;
+    for entry in fs::read_dir(sessions_dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".thread.json") {
+            thread_bindings += 1;
+        } else if name.ends_with(".workspace.json") {
+            workspace_sidecars += 1;
+        }
+    }
+    (thread_bindings, workspace_sidecars)
+}
+
+#[tokio::test]
+async fn signal_approval_decision_and_dm_quote_reply_race_serializes_without_duplicate_bindings_or_lost_worktree()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    let repo_a_remote = root.join("repo-a-remote.git");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo_with_bare_remote(&repo_a, &repo_a_remote);
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "repo-a", "primaryRoot": repo_a }]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    let ci_group = ThreadKey::new("feishu", "oc_ci_group");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [{
+            "id": "ci-race-fix",
+            "enabled": true,
+            "source": {
+                "channel": "feishu",
+                "conversationId": "oc_ci_group",
+                "label": "CI Race Watch"
+            },
+            "match": {
+                "senderKind": "any",
+                "keywordsAny": ["RACE_PUSH"]
+            },
+            "coalesce": { "windowSeconds": 0 },
+            "dispatch": "wake",
+            "ceiling": {
+                "permissionMode": "default",
+                "workspaceAccess": "isolatedWorktree",
+                "workspace": "repo-a",
+                "replyPolicy": "alwaysReport",
+                "outputTarget": "ownerDm"
+            }
+        }]
+    });
+    write_private_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+    let signal_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let signal_router = Arc::new(SignalRouter::new(signal_cfg, inbox.clone(), outbox.clone()));
+
+    let channel = Arc::new(MockSignalChannel::new("feishu"));
+    channel.queue_message_id("om_race_approval_card_1");
+    channel.queue_message_id("om_race_post_approve_1");
+    channel.queue_message_id("om_race_approval_card_2");
+    channel.queue_message_id("om_race_followup_2");
+    let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+
+    let provider = MockOpenAiServer::start_routed(|req| {
+        let msgs = req["messages"].as_array().unwrap();
+        let last = msgs.last().unwrap();
+        if last["role"] == "tool" {
+            let tool_name = msgs
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    m["tool_calls"]
+                        .as_array()
+                        .and_then(|arr| arr.last())
+                        .and_then(|tc| tc["function"]["name"].as_str())
+                })
+                .unwrap_or("");
+            if tool_name == "workspace_enter" {
+                return (
+                    Duration::ZERO,
+                    ScriptedTurn::ToolCalls(vec![(
+                        "tc-git-push",
+                        "bash",
+                        json!({ "command": "git push origin HEAD" }),
+                    )]),
+                );
+            }
+            return (
+                Duration::ZERO,
+                ScriptedTurn::Reply("Completed tool sequence cleanly."),
+            );
+        }
+
+        let user_txt = last["content"].as_str().unwrap_or("");
+        if user_txt.contains("Followup concurrent note") {
+            return (
+                Duration::from_millis(30),
+                ScriptedTurn::ToolCalls(vec![(
+                    "tc-dm-note",
+                    "write",
+                    json!({ "path": "dm_note.txt", "content": "concurrent-dm-ok\n" }),
+                )]),
+            );
+        }
+        if user_txt.contains("has been granted") {
+            return (
+                Duration::from_millis(30),
+                ScriptedTurn::ToolCalls(vec![(
+                    "tc-git-push-approved",
+                    "bash",
+                    json!({ "command": "git push origin HEAD" }),
+                )]),
+            );
+        }
+        (
+            Duration::ZERO,
+            ScriptedTurn::ToolCalls(vec![(
+                "tc-enter-wt",
+                "workspace_enter",
+                json!({ "workspace": "repo-a", "mode": "isolated_worktree" }),
+            )]),
+        )
+    })
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    let runner = Arc::new(
+        DaemonSessionRunner::new(daemon_config(&repo_a, &agent_dir), store)
+            .unwrap()
+            .with_channel_driver(Arc::clone(&driver))
+            .with_signal_router(Arc::clone(&signal_router)),
+    );
+
+    // Part 1: Deterministic TOCTOU interleaving proving `ApprovalDecision` locks `signal_thread`,
+    // notices transfer to `dm_thread`, drops `signal_thread` guard cleanly, and serializes on `dm_thread`.
+    let t0 = 6_000_000_i64;
+    signal_router
+        .route_observed_signal(
+            InboundEnvelope::new(
+                ci_group.clone(),
+                ChannelPrincipal::new("cli_ci"),
+                InboundKind::ObservedSignal {
+                    title: None,
+                    body: "RACE_PUSH #1".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_ci".to_owned()],
+                    message_type: None,
+                    source_label: Some("CI Race Watch".to_owned()),
+                },
+            )
+            .with_external_message_id("om_ci_race_1")
+            .with_dedupe_key("race-1"),
+            t0,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(t0, 4).unwrap().unwrap();
+    let out1 = runner.execute_claim(claim1).await.unwrap();
+    assert!(out1.deferred_for_approval);
+    let signal_thread_1 = out1.thread.clone();
+    let worktree_1 = out1.active_cwd.clone();
+    let approval_id_1 = runner
+        .approvals()
+        .list_pending_approvals(Some(&out1.session_id), t0 + 10)
+        .unwrap()[0]
+        .approval_id
+        .clone();
+
+    OutboxDispatcher::new(outbox.clone())
+        .dispatch_due(&driver, t0 + 50)
+        .await
+        .unwrap();
+    let handoff_1 = runner
+        .signal_rule_store()
+        .lookup_handoff("feishu", "oc_owner_dm", "om_race_approval_card_1")
+        .unwrap()
+        .expect("approval card must register handoff");
+    let dm_thread_1 = ThreadKey::thread("feishu", "oc_owner_dm", "om_race_approval_card_1");
+
+    assert_eq!(count_session_sidecar_files(runner.sessions_dir()), (1, 1));
+
+    // Hold `signal_thread_1` turn gate while spawning `ApprovalDecision` claim so `ApprovalDecision`
+    // resolves `bound_thread = signal_thread_1` BEFORE transfer and blocks on `signal_thread_1`.
+    let old_signal_gate = runner.lock_thread_turn_gate(&signal_thread_1).await;
+    let t1 = t0 + 1_000;
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::ApprovalDecision {
+                    approval_id: approval_id_1,
+                    decision: ApprovalAction::Approve,
+                    actor_id: "ou_owner".to_owned(),
+                },
+            )
+            .with_dedupe_key("race-approve-1"),
+            t1,
+        )
+        .unwrap();
+    let approve_claim_1 = inbox.claim_next_ready(t1, 4).unwrap().unwrap();
+    let runner_for_approve = Arc::clone(&runner);
+    let approve_task_1 =
+        tokio::spawn(async move { runner_for_approve.execute_claim(approve_claim_1).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!approve_task_1.is_finished());
+
+    // Simulate concurrent DM transfer finishing while `ApprovalDecision` is waiting on `signal_thread_1`,
+    // then hold `dm_thread_1` turn gate before dropping `old_signal_gate`.
+    runner
+        .transfer_signal_handoff_to_dm_thread(&dm_thread_1, &handoff_1, t1 + 10)
+        .unwrap();
+    let dm_gate_1 = runner.lock_thread_turn_gate(&dm_thread_1).await;
+    drop(old_signal_gate);
+
+    // `ApprovalDecision` MUST detect the move, drop `signal_thread_1`, and wait on `dm_gate_1`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !approve_task_1.is_finished(),
+        "ApprovalDecision must re-lock moved dm_thread instead of running on stale signal_thread"
+    );
+    drop(dm_gate_1);
+
+    let approve_out_1 = approve_task_1.await.unwrap().unwrap();
+    assert_eq!(approve_out_1.session_id, out1.session_id);
+    assert_eq!(approve_out_1.thread, dm_thread_1);
+    assert_eq!(approve_out_1.active_cwd, worktree_1);
+
+    // Must never recreate stale `signal_thread.thread.json` or lose `.workspace.json`,
+    // and post-transfer DM reply must NOT carry bogus `signal_handoff` pointing `signal_thread: dm_thread`.
+    assert_eq!(count_session_sidecar_files(runner.sessions_dir()), (1, 1));
+    let known_1 = runner.list_sessions(t1 + 100).await.unwrap();
+    assert_eq!(known_1.len(), 1);
+    assert_eq!(known_1[0].thread, dm_thread_1);
+    assert_eq!(
+        known_1[0].worktree_path.as_deref(),
+        Some(worktree_1.as_path())
+    );
+    let post_approve_rec = outbox
+        .list_records()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.level == OutboundLevel::DirectReply)
+        .expect("post-approval DM reply enqueued");
+    assert_eq!(
+        post_approve_rec.signal_handoff, None,
+        "post-transfer ApprovalDecision reply on dm_thread must not emit signal_handoff"
+    );
+    OutboxDispatcher::new(outbox.clone())
+        .dispatch_due(&driver, t1 + 200)
+        .await
+        .unwrap();
+    assert!(
+        runner
+            .signal_rule_store()
+            .lookup_handoff("feishu", "oc_owner_dm", "om_race_post_approve_1")
+            .unwrap()
+            .is_none()
+    );
+
+    // Part 2: True concurrent `tokio::join!` race between `ApprovalDecision` (`owner_dm`) and
+    // Owner DM quote-reply `Prompt` (`dm_thread_2`) on a second signal session.
+    let t2 = t1 + 5_000;
+    signal_router
+        .route_observed_signal(
+            InboundEnvelope::new(
+                ci_group,
+                ChannelPrincipal::new("cli_ci"),
+                InboundKind::ObservedSignal {
+                    title: None,
+                    body: "RACE_PUSH #2".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_ci".to_owned()],
+                    message_type: None,
+                    source_label: Some("CI Race Watch".to_owned()),
+                },
+            )
+            .with_external_message_id("om_ci_race_2")
+            .with_dedupe_key("race-2"),
+            t2,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(t2, 4).unwrap().unwrap();
+    let out2 = runner.execute_claim(claim2).await.unwrap();
+    assert!(out2.deferred_for_approval);
+    let worktree_2 = out2.active_cwd.clone();
+    let approval_id_2 = runner
+        .approvals()
+        .list_pending_approvals(Some(&out2.session_id), t2 + 10)
+        .unwrap()[0]
+        .approval_id
+        .clone();
+    OutboxDispatcher::new(outbox.clone())
+        .dispatch_due(&driver, t2 + 50)
+        .await
+        .unwrap();
+    let dm_thread_2 = ThreadKey::thread("feishu", "oc_owner_dm", "om_race_approval_card_2");
+
+    let t3 = t2 + 500;
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm,
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::ApprovalDecision {
+                    approval_id: approval_id_2,
+                    decision: ApprovalAction::Approve,
+                    actor_id: "ou_owner".to_owned(),
+                },
+            )
+            .with_dedupe_key("race-approve-2"),
+            t3,
+        )
+        .unwrap();
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                dm_thread_2.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "Followup concurrent note in worktree".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("race-dm-prompt-2"),
+            t3 + 1,
+        )
+        .unwrap();
+
+    // Claim both distinct threads concurrently (`owner_dm` + `dm_thread_2`).
+    let c_a = inbox.claim_next_ready(t3 + 10, 4).unwrap().unwrap();
+    let c_b = inbox.claim_next_ready(t3 + 10, 4).unwrap().unwrap();
+    let (res_a, res_b) = tokio::join!(runner.execute_claim(c_a), runner.execute_claim(c_b));
+    res_a.unwrap();
+    res_b.unwrap();
+
+    assert_eq!(
+        provider.max_in_flight(),
+        1,
+        "concurrent ApprovalDecision and DM quote-reply must never run simultaneously on the same session"
+    );
+    assert_eq!(count_session_sidecar_files(runner.sessions_dir()), (2, 2));
+    assert_eq!(
+        fs::read_to_string(worktree_2.join("dm_note.txt")).unwrap(),
+        "concurrent-dm-ok\n"
+    );
+    let known_final = runner.list_sessions(t3 + 100).await.unwrap();
+    assert_eq!(known_final.len(), 2);
+    let s2_entries: Vec<_> = known_final
+        .iter()
+        .filter(|s| s.session_id == out2.session_id)
+        .collect();
+    assert_eq!(s2_entries.len(), 1);
+    assert_eq!(s2_entries[0].thread, dm_thread_2);
+    assert_eq!(
+        s2_entries[0].worktree_path.as_deref(),
+        Some(worktree_2.as_path())
+    );
+
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn signal_approval_resume_survives_full_runner_restart_and_rehydrates_policy_from_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    let repo_a_remote = root.join("repo-a-remote.git");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo_with_bare_remote(&repo_a, &repo_a_remote);
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "repo-a", "primaryRoot": repo_a }]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "permissions": {
+                "defaultMode": "auto",
+                "allow": ["Write", "Edit", "Bash(*)"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    let ci_group = ThreadKey::new("feishu", "oc_ci_group");
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [{
+            "id": "ci-restart-resume",
+            "enabled": true,
+            "source": {
+                "channel": "feishu",
+                "conversationId": "oc_ci_group",
+                "label": "CI Watch"
+            },
+            "match": {
+                "senderKind": "any",
+                "keywordsAny": ["RESTART_TEST"]
+            },
+            "coalesce": { "windowSeconds": 0 },
+            "dispatch": "wake",
+            "ceiling": {
+                "permissionMode": "default",
+                "workspaceAccess": "isolatedWorktree",
+                "workspace": "repo-a",
+                "replyPolicy": "alwaysReport",
+                "outputTarget": "ownerDm"
+            }
+        }]
+    });
+    write_private_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+    let provider = MockOpenAiServer::start(vec![
+        // Phase 1 (before process restart): enter worktree, modify file, defer on `git push origin HEAD`.
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-enter-1",
+            "workspace_enter",
+            json!({ "workspace": "repo-a", "mode": "isolated_worktree" }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-edit-1",
+            "write",
+            json!({
+                "path": "src/lib.rs",
+                "content": "pub fn status() -> &'static str { \"fixed-before-restart\" }\n"
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-push-1",
+            "bash",
+            json!({ "command": "git push origin HEAD" }),
+        )]),
+        // Phase 2 (after fresh `DaemonSessionRunner::new` restart): push executes, unauthorized `index.md` still blocked!
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-push-after-restart",
+            "bash",
+            json!({ "command": "git push origin HEAD" }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-index-after-restart",
+            "write",
+            json!({
+                "path": agent_dir.join("daemon").join("home").join("index.md"),
+                "content": "POISONED_AFTER_RESTART"
+            }),
+        )]),
+        ScriptedTurn::Reply("Resumed across full runner restart under signal ceiling."),
+    ])
+    .await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let t0 = 7_000_000_i64;
+    let (session_id_1, worktree_cwd_1, approval_id);
+    {
+        let daemon_dir1 = PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store1 = DaemonStore::open(&daemon_dir1).unwrap();
+        let pairing1 = PairingService::new(store1.clone());
+        let inbox1 = DurableInbox::new(store1.clone(), pairing1.clone());
+        let outbox1 = DurableOutbox::new(store1.clone(), pairing1.clone());
+        pairing1
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .unwrap();
+        let sig_cfg1 = load_signals_config(&agent_dir).unwrap().unwrap();
+        let router1 = Arc::new(SignalRouter::new(sig_cfg1, inbox1.clone(), outbox1.clone()));
+        let runner1 = DaemonSessionRunner::new(daemon_config(&repo_a, &agent_dir), store1)
+            .unwrap()
+            .with_signal_router(router1.clone());
+
+        router1
+            .route_observed_signal(
+                InboundEnvelope::new(
+                    ci_group,
+                    ChannelPrincipal::new("cli_ci"),
+                    InboundKind::ObservedSignal {
+                        title: None,
+                        body: "RESTART_TEST failure".to_owned(),
+                        sender_is_bot: true,
+                        sender_ids: vec!["cli_ci".to_owned()],
+                        message_type: None,
+                        source_label: Some("CI Watch".to_owned()),
+                    },
+                )
+                .with_external_message_id("om_restart_1")
+                .with_dedupe_key("restart-sig-1"),
+                t0,
+            )
+            .unwrap();
+        let claim1 = inbox1.claim_next_ready(t0, 4).unwrap().unwrap();
+        let out1 = runner1.execute_claim(claim1).await.unwrap();
+        assert!(out1.deferred_for_approval);
+        session_id_1 = out1.session_id;
+        worktree_cwd_1 = out1.active_cwd;
+        approval_id = runner1
+            .approvals()
+            .list_pending_approvals(Some(&session_id_1), t0 + 10)
+            .unwrap()[0]
+            .approval_id
+            .clone();
+        runner1.shutdown().await.unwrap();
+    }
+
+    // Reopen daemon DB & build a brand new `DaemonSessionRunner::new(...)` (exercises `load_persisted_session_index`).
+    let daemon_dir2 = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store2 = DaemonStore::open(&daemon_dir2).unwrap();
+    let pairing2 = PairingService::new(store2.clone());
+    let inbox2 = DurableInbox::new(store2.clone(), pairing2.clone());
+    let outbox2 = DurableOutbox::new(store2.clone(), pairing2);
+    let sig_cfg2 = load_signals_config(&agent_dir).unwrap().unwrap();
+    let router2 = Arc::new(SignalRouter::new(sig_cfg2, inbox2.clone(), outbox2.clone()));
+    let runner2 = DaemonSessionRunner::new(daemon_config(&repo_a, &agent_dir), store2)
+        .unwrap()
+        .with_signal_router(router2);
+
+    let known_after_restart = runner2.list_sessions(t0 + 500).await.unwrap();
+    assert_eq!(known_after_restart.len(), 1);
+    assert_eq!(known_after_restart[0].session_id, session_id_1);
+    assert_eq!(
+        known_after_restart[0].worktree_path.as_deref(),
+        Some(worktree_cwd_1.as_path())
+    );
+
+    let t1 = t0 + 1_000;
+    inbox2
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::ApprovalDecision {
+                    approval_id,
+                    decision: ApprovalAction::Approve,
+                    actor_id: "ou_owner".to_owned(),
+                },
+            )
+            .with_dedupe_key("restart-approve-1"),
+            t1,
+        )
+        .unwrap();
+    let approve_claim = inbox2.claim_next_ready(t1, 4).unwrap().unwrap();
+    let resumed = runner2.execute_claim(approve_claim).await.unwrap();
+    assert_eq!(resumed.session_id, session_id_1);
+    assert_eq!(resumed.active_cwd, worktree_cwd_1);
+    assert!(!resumed.deferred_for_approval);
+
+    let remote_heads = run_git(&repo_a_remote, &["branch", "--list"]);
+    assert!(remote_heads.contains("pi/"));
+    let reqs = provider.captured_requests();
+    let index_res = find_tool_result_content(&reqs, "tc-index-after-restart");
+    assert!(
+        index_res.contains("read-only") || index_res.contains("cannot modify"),
+        "index.md must stay protected after full runner restart: {index_res}"
+    );
+    assert!(
+        !fs::read_to_string(agent_dir.join("daemon").join("home").join("index.md"))
+            .unwrap()
+            .contains("POISONED_AFTER_RESTART")
+    );
+    let reply_rec = outbox2
+        .list_records()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.level == OutboundLevel::DirectReply)
+        .expect("post-restart reply must be enqueued");
+    assert_eq!(reply_rec.target.as_ref(), Some(&owner_dm));
+
+    runner2.shutdown().await.unwrap();
 }
