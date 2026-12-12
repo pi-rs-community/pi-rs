@@ -14,17 +14,19 @@ use pi_daemon_kernel::{
     AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamReport, DaemonError,
     DaemonHandoffReport, DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot,
     DaemonSessionSummary, DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome,
-    InboxClaim, LiveEventSink, RunOutboxContext, SessionLeaseRelease, TIMER_CHANNEL_ID,
-    TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim, is_dream_thread,
-    resume_prompt_for_approval_resolution,
+    InboxClaim, LiveEventSink, OutboxTarget, RunOutboxContext, SessionLeaseRelease,
+    SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget, SignalReplyPolicy,
+    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
+    is_dream_thread, resume_prompt_for_approval_resolution,
 };
 use pi_plugin::channel::{ControlAction, ControlReply, InboundKind, ThreadKey};
 use tokio::sync::oneshot;
 
 use super::wakeup_prompt::{
     is_background_timer_or_alert_claim, render_coalesced_alerts, render_inbound_envelope,
+    render_signal_wake_prompt,
 };
-use super::workspace_tool::read_persisted_workspace_state;
+use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
 use super::{DaemonClaimOutcome, DaemonSessionRunner, PersistedThreadBinding};
 
@@ -240,6 +242,81 @@ fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
     }
 }
 
+struct SignalRunStateGuard {
+    state: Arc<DaemonSessionState>,
+    chain_depth: u32,
+    cleared: bool,
+}
+
+impl SignalRunStateGuard {
+    fn new(state: Arc<DaemonSessionState>, chain_depth: u32) -> Self {
+        Self {
+            state,
+            chain_depth,
+            cleared: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.state.set_signal_policy(None);
+        self.state.set_run_context(None, self.chain_depth);
+        self.cleared = true;
+    }
+}
+
+impl Drop for SignalRunStateGuard {
+    fn drop(&mut self) {
+        if !self.cleared {
+            self.state.set_signal_policy(None);
+            self.state.set_run_context(None, self.chain_depth);
+        }
+    }
+}
+
+fn build_signal_run_context(
+    policy: &SignalExecutionPolicy,
+    signal_thread: &ThreadKey,
+    target: OutboxTarget,
+    reply_to_message_id: Option<String>,
+    now_ms: i64,
+) -> RunOutboxContext {
+    let mut ctx = match policy.reply_policy {
+        SignalReplyPolicy::AlwaysReport => RunOutboxContext::conversational(signal_thread.clone()),
+        SignalReplyPolicy::SilentUnlessActionable => {
+            RunOutboxContext::silent_unless_actionable().with_source_thread(signal_thread.clone())
+        }
+    };
+    ctx = ctx
+        .with_target(target)
+        .with_access_profile(AccessProfile::owner_background())
+        .with_now_ms(now_ms);
+    if let Some(msg_id) = reply_to_message_id {
+        ctx = ctx.with_reply_to_message_id(msg_id);
+    }
+    ctx
+}
+
+fn resolve_signal_approval_outbox_target(
+    persisted_target: Option<&OutboxTarget>,
+    policy: &SignalExecutionPolicy,
+) -> OutboxTarget {
+    let candidate = persisted_target
+        .cloned()
+        .unwrap_or_else(|| match policy.output_target {
+            SignalOutputTarget::OwnerDm => OutboxTarget::DefaultOwner,
+            SignalOutputTarget::SourceThread => OutboxTarget::thread(policy.source_thread.clone()),
+        });
+    match candidate {
+        OutboxTarget::Thread { ref thread }
+            if matches!(thread.channel_id.as_str(), "signal" | "signal-forward")
+                || thread.channel_id == TIMER_CHANNEL_ID =>
+        {
+            OutboxTarget::DefaultOwner
+        }
+        other => other,
+    }
+}
+
 struct ActiveClaimGuard {
     counter: Option<Arc<AtomicUsize>>,
 }
@@ -373,10 +450,60 @@ impl DaemonSessionRunner {
             }
         }
 
+        // Pre-turn Owner DM quote-reply Transfer & Detach hook:
+        // Only trigger on verified Owner `InboundKind::Prompt` replies targeting an unconsumed
+        // signal card (`thread_id == Some(card_msg_id)`), NEVER on `ApprovalDecision` or `Control`.
+        // Serialize on the old signal thread's turn gate first and drop it before locking the DM
+        // thread gate so two `thread_turn_gate` locks are never held simultaneously.
+        if claim.signal_policy.is_none()
+            && !claim.envelopes.is_empty()
+            && !claim.envelopes.iter().any(|env| {
+                matches!(
+                    env.kind,
+                    InboundKind::ApprovalDecision { .. } | InboundKind::Control { .. }
+                )
+            })
+            && claim.envelopes.iter().any(|env| {
+                matches!(env.kind, InboundKind::Prompt { .. })
+                    && (env.sender.is_verified_owner
+                        || self
+                            .pairing
+                            .is_owner(&claim.thread.channel_id, &env.sender.external_user_id)
+                            .unwrap_or(false))
+            })
+            && let Some(card_msg_id) = claim
+                .thread
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            && let Some(initial_handoff) = self.signal_rules.lookup_handoff(
+                &claim.thread.channel_id,
+                &claim.thread.conversation_id,
+                card_msg_id,
+            )?
+        {
+            let old_turn_guard = self
+                .thread_turn_gate(&initial_handoff.signal_thread)
+                .lock_owned()
+                .await;
+            if let Some(fresh_handoff) = self.signal_rules.lookup_handoff(
+                &claim.thread.channel_id,
+                &claim.thread.conversation_id,
+                card_msg_id,
+            )? {
+                self.transfer_signal_handoff_to_dm_thread(&claim.thread, &fresh_handoff, now_ms)?;
+            }
+            drop(old_turn_guard);
+        }
+
         // Resolve any `ApprovalDecision` envelopes, minting `ApprovalGrant`s and locating the
-        // exact target session thread (supporting both same-thread and cross-thread Owner DM approvals).
+        // exact target session thread (supporting both same-thread and cross-thread Owner DM
+        // approvals as well as signal-ceiling re-hydration).
         let mut target_thread = claim.thread.clone();
         let mut target_access_profile = claim.access_profile.clone();
+        let mut active_signal_policy = claim.signal_policy.clone();
+        let mut has_approval_decision = false;
         let claim_reply_to_message_id = claim.envelopes.iter().rev().find_map(|env| {
             env.external_message_id
                 .as_deref()
@@ -384,7 +511,25 @@ impl DaemonSessionRunner {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
-        let mut run_ctx = RunOutboxContext::from_claim(claim).with_now_ms(now_ms);
+        let mut run_ctx = if let Some(ref sig_policy) = active_signal_policy {
+            target_access_profile = AccessProfile::owner_background();
+            let (resolved_target, reply_to_id) = match sig_policy.output_target {
+                SignalOutputTarget::OwnerDm => (OutboxTarget::DefaultOwner, None),
+                SignalOutputTarget::SourceThread => (
+                    OutboxTarget::thread(sig_policy.source_thread.clone()),
+                    claim_reply_to_message_id.clone(),
+                ),
+            };
+            build_signal_run_context(
+                sig_policy,
+                &target_thread,
+                resolved_target,
+                reply_to_id,
+                now_ms,
+            )
+        } else {
+            RunOutboxContext::from_claim(claim).with_now_ms(now_ms)
+        };
         let mut resolved_approval_prompts: Vec<Option<String>> = vec![None; claim.envelopes.len()];
 
         for (idx, envelope) in claim.envelopes.iter().enumerate() {
@@ -394,6 +539,7 @@ impl DaemonSessionRunner {
                 actor_id,
             } = &envelope.kind
             {
+                has_approval_decision = true;
                 let resolution = self.approvals.resolve_or_load_for_claim(
                     approval_id,
                     decision.clone(),
@@ -407,15 +553,45 @@ impl DaemonSessionRunner {
                     .or_else(|| resolution.approval.thread.clone())
                 {
                     target_thread = bound_thread.clone();
-                    target_access_profile = AccessProfile::owner();
-                    if bound_thread.channel_id == TIMER_CHANNEL_ID {
-                        run_ctx = RunOutboxContext::silent_unless_actionable()
-                            .with_source_thread(bound_thread)
-                            .with_now_ms(now_ms);
+                    if let Some(ref sig_policy) = resolution.approval.signal_policy {
+                        active_signal_policy = Some(sig_policy.clone());
+                        target_access_profile = AccessProfile::owner_background();
+                        let resolved_target = resolve_signal_approval_outbox_target(
+                            resolution.approval.output_target.as_ref(),
+                            sig_policy,
+                        );
+                        run_ctx = build_signal_run_context(
+                            sig_policy,
+                            &bound_thread,
+                            resolved_target,
+                            None,
+                            now_ms,
+                        );
                     } else {
-                        run_ctx =
-                            RunOutboxContext::conversational(bound_thread).with_now_ms(now_ms);
+                        target_access_profile = AccessProfile::owner();
+                        if bound_thread.channel_id == TIMER_CHANNEL_ID {
+                            run_ctx = RunOutboxContext::silent_unless_actionable()
+                                .with_source_thread(bound_thread)
+                                .with_now_ms(now_ms);
+                        } else {
+                            run_ctx =
+                                RunOutboxContext::conversational(bound_thread).with_now_ms(now_ms);
+                        }
                     }
+                } else if let Some(ref sig_policy) = resolution.approval.signal_policy {
+                    active_signal_policy = Some(sig_policy.clone());
+                    target_access_profile = AccessProfile::owner_background();
+                    let resolved_target = resolve_signal_approval_outbox_target(
+                        resolution.approval.output_target.as_ref(),
+                        sig_policy,
+                    );
+                    run_ctx = build_signal_run_context(
+                        sig_policy,
+                        &claim.thread,
+                        resolved_target,
+                        None,
+                        now_ms,
+                    );
                 } else if claim.thread.channel_id != TIMER_CHANNEL_ID {
                     run_ctx =
                         RunOutboxContext::conversational(claim.thread.clone()).with_now_ms(now_ms);
@@ -433,19 +609,40 @@ impl DaemonSessionRunner {
         // cannot race with cold-boot, pending overrides, or `reload()`.
         let _thread_turn_guard = self.thread_turn_gate(&target_thread).lock_owned().await;
 
+        let is_pure_signal_batch = !claim.envelopes.is_empty()
+            && claim
+                .envelopes
+                .iter()
+                .all(|env| matches!(env.kind, InboundKind::ObservedSignal { .. }));
+
         let mut prompt_sections = Vec::new();
         let mut inbound_images: Vec<ImageContent> = Vec::new();
-        for (idx, envelope) in claim.envelopes.iter().enumerate() {
-            if let Some(approval_prompt) = resolved_approval_prompts[idx].take() {
-                prompt_sections.push(approval_prompt);
-            } else {
-                let (rendered, mut images) = render_inbound_envelope(envelope).await;
-                prompt_sections.push(rendered);
-                inbound_images.append(&mut images);
+        if !has_approval_decision
+            && is_pure_signal_batch
+            && let Some(ref sig_policy) = active_signal_policy
+        {
+            prompt_sections.push(render_signal_wake_prompt(
+                sig_policy,
+                &claim.envelopes,
+                &self.base_config.agent_dir,
+            )?);
+        } else {
+            for (idx, envelope) in claim.envelopes.iter().enumerate() {
+                if let Some(approval_prompt) = resolved_approval_prompts[idx].take() {
+                    prompt_sections.push(approval_prompt);
+                } else {
+                    let (rendered, mut images) = render_inbound_envelope(envelope).await;
+                    prompt_sections.push(rendered);
+                    inbound_images.append(&mut images);
+                }
             }
         }
 
-        if run_ctx.reply_to_message_id().is_none()
+        let allow_claim_reply_to = active_signal_policy.as_ref().is_none_or(|sig| {
+            !has_approval_decision && sig.output_target == SignalOutputTarget::SourceThread
+        });
+        if allow_claim_reply_to
+            && run_ctx.reply_to_message_id().is_none()
             && target_thread == claim.thread
             && let Some(ref msg_id) = claim_reply_to_message_id
         {
@@ -472,7 +669,8 @@ impl DaemonSessionRunner {
         }
 
         let prompt_text = prompt_sections.join("\n\n");
-        let use_subagent_origin = is_background_timer_or_alert_claim(claim);
+        let use_subagent_origin =
+            is_background_timer_or_alert_claim(claim) || active_signal_policy.is_some();
 
         let mut cached = self
             .acquire_session_for_thread(
@@ -481,17 +679,34 @@ impl DaemonSessionRunner {
                 &run_ctx,
                 chain_depth,
                 use_subagent_origin,
+                active_signal_policy.clone(),
             )
             .await?;
 
+        let session_id = cached.session.id();
+        cached.state.set_session_id_hint(session_id.clone());
         run_ctx = run_ctx
             .with_allowed_attachment_roots(cached.state.allowed_attachment_roots())
             .with_agent_dir(self.base_config.agent_dir.clone());
+        if let Some(ref sig_policy) = active_signal_policy
+            && sig_policy.output_target == SignalOutputTarget::OwnerDm
+        {
+            run_ctx = run_ctx
+                .with_source_session_id(session_id.clone())
+                .with_signal_handoff(SignalHandoffMetadata {
+                    signal_thread: target_thread.clone(),
+                    rule_id: sig_policy.rule_id.clone(),
+                    coalesce_key: sig_policy.coalesce_key.clone(),
+                });
+        }
 
+        cached.state.set_signal_policy(active_signal_policy.clone());
         cached.state.set_background_wake(use_subagent_origin);
         cached
             .state
             .set_run_context(Some(run_ctx.clone()), chain_depth);
+        let mut state_cleanup_guard =
+            SignalRunStateGuard::new(Arc::clone(&cached.state), chain_depth);
         if cached.last_target != *run_ctx.target() {
             cached
                 .session
@@ -501,9 +716,6 @@ impl DaemonSessionRunner {
             cached.last_target = run_ctx.target().clone();
             self.update_cached_target(&target_thread, run_ctx.target().clone());
         }
-
-        let session_id = cached.session.id();
-        cached.state.set_session_id_hint(session_id.clone());
 
         let approvals_before = self.approvals.list_approvals(Some(&session_id))?.len();
         let active_live_sink = self
@@ -627,7 +839,7 @@ impl DaemonSessionRunner {
             finalize_now_ms,
         )?;
 
-        cached.state.set_run_context(None, chain_depth);
+        state_cleanup_guard.clear();
         self.touch_cached_session(&target_thread, &session_id, &cached.jsonl_path);
 
         let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {

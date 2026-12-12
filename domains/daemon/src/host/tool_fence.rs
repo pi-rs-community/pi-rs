@@ -3,7 +3,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
-use pi_daemon_kernel::{DaemonHomeMemory, DaemonHomePathKind, apply_chain_depth_to_environment};
+use pi_daemon_kernel::{
+    ChannelThreadContextTool, DaemonHomeMemory, DaemonHomePathKind, RunOutboxContext,
+    SIGNALS_CONFIG_FILE_NAME, apply_chain_depth_to_environment,
+};
+use pi_plugin::channel::{ChannelPluginDriver, ThreadKey};
 use pi_plugin::{
     CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
     ToolUpdateSink,
@@ -44,10 +48,33 @@ pub(super) fn is_personal_notes_args(
     home_memory.classify_tool_path(cwd, requested) == DaemonHomePathKind::PersonalNotes
 }
 
+fn is_signals_config_path(
+    home_memory: &DaemonHomeMemory,
+    base_cwd: &Path,
+    requested: &str,
+) -> bool {
+    let Some(expected) = home_memory.signals_config_path() else {
+        return false;
+    };
+    let expected_resolved = std::fs::canonicalize(&expected).unwrap_or_else(|_| {
+        expected
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .map_or_else(
+                || expected.clone(),
+                |canon_parent| canon_parent.join(SIGNALS_CONFIG_FILE_NAME),
+            )
+    });
+    home_memory
+        .resolve_tool_physical_path(base_cwd, requested)
+        .is_some_and(|resolved| resolved == expected_resolved)
+}
+
 pub(super) fn check_daemon_tool_confinement(
     ws_state: &DaemonWorkspaceState,
     home_memory: &DaemonHomeMemory,
     is_background_wake: bool,
+    has_signal_policy: bool,
     tool_name: &str,
     path_mode: PathArgMode,
     raw_args: &str,
@@ -58,6 +85,7 @@ pub(super) fn check_daemon_tool_confinement(
     let parsed: Value = serde_json::from_str(raw_args)
         .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
+    let effective_bg = is_background_wake || has_signal_policy;
     let requested_for_home = match path_mode {
         PathArgMode::None => None,
         PathArgMode::OptionalDefaultCwd => Some(extract_requested_path(&parsed).unwrap_or(".")),
@@ -67,14 +95,32 @@ pub(super) fn check_daemon_tool_confinement(
     };
     if let Some(requested) = requested_for_home {
         let kind = home_memory.classify_tool_path(ws_state.snapshot.cwd(), requested);
-        if kind == DaemonHomePathKind::Instructions
-            && path_mode == PathArgMode::MutatingRequired
-            && is_background_wake
-        {
-            return Err(ToolError::Execution(format!(
-                "Tool `{tool_name}` cannot modify protected daemon instructions `{}` during a background wake.",
-                home_memory.instructions_path().display()
-            )));
+        if path_mode == PathArgMode::MutatingRequired {
+            if effective_bg && kind == DaemonHomePathKind::Instructions {
+                return Err(ToolError::Execution(format!(
+                    "Tool `{tool_name}` cannot modify protected daemon instructions `{}` during a background wake.",
+                    home_memory.instructions_path().display()
+                )));
+            }
+            if effective_bg && kind == DaemonHomePathKind::Playbooks {
+                return Err(ToolError::Execution(format!(
+                    "Tool `{tool_name}` cannot modify protected daemon playbooks `{}` during a background wake.",
+                    home_memory.playbooks_dir().display()
+                )));
+            }
+            if effective_bg
+                && is_signals_config_path(home_memory, ws_state.snapshot.cwd(), requested)
+            {
+                return Err(ToolError::Execution(
+                    "Modifying protected daemon signals configuration `signals.json` is denied during background wakes."
+                        .to_owned(),
+                ));
+            }
+            if has_signal_policy && kind == DaemonHomePathKind::PersonalNotes {
+                return Err(ToolError::Execution(format!(
+                    "Tool `{tool_name}` cannot modify personal notes (`index.md`/`notes/**`) during signal wakes (read-only)."
+                )));
+            }
         }
         if kind == DaemonHomePathKind::PersonalNotes {
             return Ok(());
@@ -82,6 +128,11 @@ pub(super) fn check_daemon_tool_confinement(
     }
 
     if path_mode == PathArgMode::MutatingRequired {
+        if has_signal_policy && ws_state.mode != Some(WorkspaceEnterMode::IsolatedWorktree) {
+            return Err(ToolError::Execution(format!(
+                "Tool `{tool_name}` is blocked because signal wakes may only modify files inside an `isolated_worktree` workspace."
+            )));
+        }
         match ws_state.mode {
             Some(WorkspaceEnterMode::ReadOnly) => {
                 let ws_label = ws_state.workspace_name.as_deref().unwrap_or("current");
@@ -192,6 +243,7 @@ impl DaemonBoundTool {
             ws_state,
             &self.state.home_memory,
             self.state.is_background_wake(),
+            self.state.has_signal_policy(),
             &self.tool_name,
             self.path_mode,
             input.get(),
@@ -385,5 +437,73 @@ impl Tool for DaemonDynamicScheduleTool {
         )
         .map_err(|err| ToolError::Execution(err.to_string()))?;
         tool.execute(context, tool_call_id, input, updates).await
+    }
+}
+
+/// Delegates `channel_thread_context` to [`ChannelThreadContextTool`], dynamically locking
+/// `must_lock = true` to `signal_policy.source_thread` when a signal wake policy is active.
+pub(super) struct DaemonDynamicThreadContextTool {
+    prototype: Arc<dyn Tool>,
+    driver: Arc<ChannelPluginDriver>,
+    bound_thread: ThreadKey,
+    state: Arc<DaemonSessionState>,
+}
+
+impl DaemonDynamicThreadContextTool {
+    pub(super) fn new(
+        driver: Arc<ChannelPluginDriver>,
+        bound_thread: ThreadKey,
+        state: Arc<DaemonSessionState>,
+    ) -> Self {
+        let prototype = Arc::new(
+            ChannelThreadContextTool::new(Arc::clone(&driver))
+                .with_default_thread(bound_thread.clone()),
+        );
+        Self {
+            prototype,
+            driver,
+            bound_thread,
+            state,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DaemonDynamicThreadContextTool {
+    fn spec(&self) -> ToolSpec {
+        self.prototype.spec()
+    }
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        self.prototype.validate_arguments(input)
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        tool_call_id: ToolCallId,
+        input: Arc<RawValue>,
+        updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let mut env_builder = context.env().to_builder();
+        let tool = if let Some(sig) = self.state.current_signal_policy() {
+            let rebound_ctx = self
+                .state
+                .effective_run_context()
+                .unwrap_or_else(RunOutboxContext::silent_unless_actionable)
+                .with_source_thread(sig.source_thread.clone());
+            env_builder = env_builder.extension(rebound_ctx);
+            ChannelThreadContextTool::new(Arc::clone(&self.driver))
+                .with_locked_thread(sig.source_thread)
+        } else {
+            if let Some(run_ctx) = self.state.effective_run_context() {
+                env_builder = env_builder.extension(run_ctx);
+            }
+            ChannelThreadContextTool::new(Arc::clone(&self.driver))
+                .with_default_thread(self.bound_thread.clone())
+        };
+        let rebound = context.with_env(env_builder.build());
+        tool.execute(rebound, tool_call_id, input, updates).await
     }
 }

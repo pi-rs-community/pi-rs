@@ -32,7 +32,8 @@ use pi_daemon_kernel::{
     DaemonHomeMemory, DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
     FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, OutboxEnqueueRequest, OutboxTarget,
     OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
-    RunOutboxContext, UnattendedPolicy, is_dream_thread,
+    RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter, SignalRuleStore,
+    UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
@@ -155,6 +156,8 @@ pub struct DaemonSessionRunner {
     extra_readonly_tools: BTreeSet<String>,
     base_allowlisted_build_commands: Vec<String>,
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
+    signal_router: Option<Arc<SignalRouter>>,
+    signal_rules: SignalRuleStore,
     cache: Mutex<HashMap<ThreadKey, CachedDaemonSession>>,
     thread_turn_gates: Mutex<HashMap<ThreadKey, Arc<tokio::sync::Mutex<()>>>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
@@ -250,6 +253,7 @@ impl DaemonSessionRunner {
         let worktrees = ManagedWorktreeService::new(&config.agent_dir);
 
         let persisted_index = load_persisted_session_index(&sessions_dir);
+        let signal_rules = SignalRuleStore::new(store.clone());
         let dreaming_config = Arc::new(std::sync::RwLock::new(DreamingConfig::default()));
         let dreaming_scheduler = DreamingScheduler::new(
             store.clone(),
@@ -299,6 +303,8 @@ impl DaemonSessionRunner {
             extra_readonly_tools: BTreeSet::new(),
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
+            signal_router: None,
+            signal_rules,
             cache: Mutex::new(HashMap::new()),
             thread_turn_gates: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
@@ -322,6 +328,20 @@ impl DaemonSessionRunner {
     pub fn with_channel_driver(mut self, driver: Arc<ChannelPluginDriver>) -> Self {
         self.channel_driver = Some(driver);
         self
+    }
+
+    pub fn with_signal_router(mut self, router: Arc<SignalRouter>) -> Self {
+        self.signal_rules = router.rule_store().clone();
+        self.signal_router = Some(router);
+        self
+    }
+
+    pub fn signal_router(&self) -> Option<&Arc<SignalRouter>> {
+        self.signal_router.as_ref()
+    }
+
+    pub fn signal_rule_store(&self) -> &SignalRuleStore {
+        &self.signal_rules
     }
 
     pub fn with_js_plugin_host(mut self, host: Arc<dyn JsPluginHost>) -> Self {
@@ -730,6 +750,7 @@ impl DaemonSessionRunner {
         run_ctx: &RunOutboxContext,
         chain_depth: u32,
         use_subagent_origin: bool,
+        initial_signal_policy: Option<SignalExecutionPolicy>,
     ) -> Result<CachedDaemonSession, DaemonError> {
         let stale_origin_entry = {
             let mut guard = self
@@ -795,22 +816,26 @@ impl DaemonSessionRunner {
                 .remove(thread);
         }
 
-        let state = Arc::new(DaemonSessionState::new(
-            self.base_config.agent_dir.clone(),
-            self.home_memory.clone(),
-            self.project_trust.clone(),
-            false,
-            initial_ws_state,
-            initial_profile,
-            self.base_allowlisted_build_commands.clone(),
-            state_sidecar_path.clone(),
-        ));
+        let state = Arc::new(
+            DaemonSessionState::new(
+                self.base_config.agent_dir.clone(),
+                self.home_memory.clone(),
+                self.project_trust.clone(),
+                false,
+                initial_ws_state,
+                initial_profile,
+                self.base_allowlisted_build_commands.clone(),
+                state_sidecar_path.clone(),
+            )
+            .with_permission_config(Arc::clone(&self.permission_config)),
+        );
         if let Some(ref sidecar) = state_sidecar_path
             && let Some(persisted) =
                 read_persisted_workspace_state(sidecar).map_err(DaemonError::FatalStorage)?
         {
             state.apply_persisted(&persisted);
         }
+        state.set_signal_policy(initial_signal_policy);
         state.set_run_context(Some(run_ctx.clone()), chain_depth);
 
         let overlay =
@@ -1114,6 +1139,29 @@ impl DaemonSessionRunner {
             .join(format!("{}.thread.json", self.thread_file_stem(thread)))
     }
 
+    fn write_thread_binding_file(
+        &self,
+        binding: &PersistedThreadBinding,
+    ) -> Result<(), DaemonError> {
+        let path = self.thread_binding_path_for_thread(&binding.thread);
+        let bytes = serde_json::to_vec_pretty(binding).map_err(|err| {
+            DaemonError::FatalStorage(format!("failed to serialize thread binding: {err}"))
+        })?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.sessions_dir)?;
+        temp.write_all(&bytes)?;
+        temp.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = temp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        temp.persist(path)
+            .map_err(|err| DaemonError::Io(err.error))?;
+        Ok(())
+    }
+
     fn record_thread_binding(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
         if is_dream_thread(thread)
             || jsonl_path.file_name().and_then(|n| n.to_str()) == Some(DREAM_SESSION_FILENAME)
@@ -1131,21 +1179,136 @@ impl DaemonSessionRunner {
             session_id: session_id.to_owned(),
             jsonl_path: jsonl_path.to_path_buf(),
         };
-        let path = self.thread_binding_path_for_thread(thread);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&binding)
-            && let Ok(mut temp) = tempfile::NamedTempFile::new_in(&self.sessions_dir)
-            && temp.write_all(&bytes).is_ok()
-            && temp.flush().is_ok()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = temp
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o600));
+        let _ = self.write_thread_binding_file(&binding);
+    }
+
+    /// Atomically transfers an isolated signal session (`cache` entry, `session_id_to_thread`,
+    /// `.thread.json`, `.workspace.json`, and managed worktree ownership) to an Owner DM
+    /// quote-reply thread while consuming the handoff and rotating the signal rule's
+    /// `coalesce_bucket_id`.
+    ///
+    /// Callers running concurrently with active turns MUST serialize on
+    /// `self.thread_turn_gate(&handoff.signal_thread)` first and drop that guard before acquiring
+    /// `self.thread_turn_gate(dm_thread)`.
+    pub fn transfer_signal_handoff_to_dm_thread(
+        &self,
+        dm_thread: &ThreadKey,
+        handoff: &SignalCardHandoff,
+        now_ms: i64,
+    ) -> Result<(), DaemonError> {
+        let old_thread = &handoff.signal_thread;
+        let old_binding_path = self.thread_binding_path_for_thread(old_thread);
+        let new_binding_path = self.thread_binding_path_for_thread(dm_thread);
+        let old_sidecar_path = self.workspace_sidecar_path_for_thread(old_thread);
+        let new_sidecar_path = self.workspace_sidecar_path_for_thread(dm_thread);
+
+        let (cached_sid, cached_jsonl) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.get(old_thread) {
+                Some(entry) => (
+                    Some(entry.session.id()),
+                    Some(
+                        entry
+                            .session
+                            .session_file()
+                            .unwrap_or_else(|| entry.jsonl_path.clone()),
+                    ),
+                ),
+                None => (None, None),
             }
-            let _ = temp.persist(path);
+        };
+
+        let old_binding: Option<PersistedThreadBinding> =
+            match fs::read_to_string(&old_binding_path) {
+                Ok(raw) => serde_json::from_str::<PersistedThreadBinding>(&raw)
+                    .map(Some)
+                    .map_err(|err| {
+                        DaemonError::FatalStorage(format!(
+                            "corrupt thread binding {}: {err}",
+                            old_binding_path.display()
+                        ))
+                    })?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(DaemonError::Io(err)),
+            };
+
+        let session_id = cached_sid
+            .or_else(|| old_binding.as_ref().map(|b| b.session_id.clone()))
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| handoff.source_session_id.clone());
+        let jsonl_path = cached_jsonl
+            .or_else(|| old_binding.as_ref().map(|b| b.jsonl_path.clone()))
+            .unwrap_or_else(|| self.jsonl_path_for_thread(old_thread));
+
+        let persisted_ws =
+            read_persisted_workspace_state(&old_sidecar_path).map_err(DaemonError::FatalStorage)?;
+
+        let consumed = self.signal_rules.consume_handoff_and_rotate_bucket(
+            &dm_thread.channel_id,
+            &dm_thread.conversation_id,
+            &handoff.card_message_id,
+            now_ms,
+        )?;
+        if consumed.is_none() || old_thread == dm_thread {
+            return Ok(());
         }
+
+        if let Some(ref ws) = persisted_ws {
+            write_persisted_workspace_state(&new_sidecar_path, ws)
+                .map_err(DaemonError::FatalStorage)?;
+            if old_sidecar_path != new_sidecar_path {
+                remove_regular_file_if_exists(&old_sidecar_path)?;
+            }
+        }
+
+        let new_binding = PersistedThreadBinding {
+            thread: dm_thread.clone(),
+            session_id: session_id.clone(),
+            jsonl_path,
+        };
+        self.write_thread_binding_file(&new_binding)?;
+        if !session_id.trim().is_empty() {
+            self.session_id_to_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id, dm_thread.clone());
+        }
+        if old_binding_path != new_binding_path {
+            remove_regular_file_if_exists(&old_binding_path)?;
+        }
+
+        self.adopted_locators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(old_thread);
+        self.pending_model_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(old_thread);
+        self.pending_workspace_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(old_thread);
+
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut entry) = guard.remove(old_thread) {
+                entry.thread = dm_thread.clone();
+                entry.state.set_signal_policy(None);
+                entry.state.set_background_wake(false);
+                entry.state.set_state_sidecar_path(Some(new_sidecar_path));
+                entry.last_active_at = Instant::now();
+                guard.insert(dm_thread.clone(), entry);
+            }
+        }
+
+        Ok(())
     }
 
     fn lookup_thread_for_session_id(&self, session_id: &str) -> Option<ThreadKey> {
@@ -1331,6 +1494,7 @@ fn build_generation_overlay_from_parts(
                 .with_policy(policy.clone())
                 .with_shared_permission_config(Arc::clone(&shared_permission_config))
                 .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
+                .with_shared_signal_policy(Arc::clone(&state_for_approval_gate.signal_policy))
                 .with_clock(move || clock_state.effective_now_ms());
             if let Some(sid) = state_for_approval_gate.session_id_hint() {
                 gate = gate.with_session_id(sid);
@@ -1421,4 +1585,23 @@ fn build_rule_persister(
             .add_allow_rule(rule);
         Ok(())
     })
+}
+
+fn remove_regular_file_if_exists(path: &Path) -> Result<(), DaemonError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DaemonError::InsecurePath(format!(
+                    "refusing to remove symlinked daemon state file {}",
+                    path.display()
+                )));
+            }
+            if meta.is_file() {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DaemonError::Io(err)),
+    }
 }
