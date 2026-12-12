@@ -2209,5 +2209,39 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
         overflow_reply.summary_markdown
     );
 
+    // Pausing an enabled zero-match rule in top 6 keeps it visible in top 6 so user can immediately click Resume.
+    let overflow_pause_panel = runner
+        .handle_control_action(
+            &owner_dm,
+            ControlAction::PanelAction {
+                action_id: "panel:signal_toggle".to_owned(),
+                value: Some("rule-1".to_owned()),
+            },
+            &control_ctx(&owner_dm),
+            12_000,
+        )
+        .await
+        .unwrap()
+        .updated_panel
+        .unwrap();
+    let toggle_buttons_after_pause: Vec<(&str, &str)> = overflow_pause_panel
+        .rows
+        .iter()
+        .flat_map(|row| match row {
+            ControlPanelRow::Buttons { buttons, .. } => buttons
+                .iter()
+                .filter(|b| b.action_id == "panel:signal_toggle")
+                .filter_map(|b| b.value.as_deref().map(|v| (v, b.label.as_str())))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        toggle_buttons_after_pause
+            .iter()
+            .any(|(id, label)| *id == "rule-1" && label.contains("恢复")),
+        "pausing zero-match rule-1 must keep its Resume button in top 6: {toggle_buttons_after_pause:?}"
+    );
+
     spawned.stop_and_join().await.unwrap();
 }
