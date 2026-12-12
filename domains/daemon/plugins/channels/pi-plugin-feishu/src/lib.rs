@@ -14,7 +14,7 @@ pub(crate) mod ws_proto;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pi_plugin::channel::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::attachments::FeishuAttachmentStore;
-use crate::auth::FeishuAuthClient;
+use crate::auth::{FeishuApiError, FeishuAuthClient, redact_secrets_in_text};
 use crate::inbound::FeishuInboundRouter;
 use crate::outbound::FeishuOutbound;
-use crate::ws_client::run_feishu_ws_loop;
+use crate::ws_client::{fetch_ws_endpoint, run_feishu_ws_loop};
 
 /// Canonical plugin identifier for `pi-plugin-feishu`.
 pub const FEISHU_PLUGIN_ID: &str = "pi-plugin-feishu";
@@ -272,6 +272,224 @@ impl FeishuOptions {
     }
 }
 
+/// Outcome of a single connectivity check step executed by [`probe_connectivity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeishuProbeStep {
+    pub name: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Redacted online connectivity diagnostic report produced by [`probe_connectivity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeishuProbeReport {
+    pub ok: bool,
+    pub base_url: String,
+    pub bot_open_id: Option<String>,
+    pub steps: Vec<FeishuProbeStep>,
+}
+
+/// Probes Feishu Open Platform connectivity (`tenant_access_token`, `bot/v3/info`, and
+/// `/callback/ws/endpoint`) with all secrets and bearer tokens redacted from outputs.
+pub async fn probe_connectivity(options: &FeishuOptions, cancel: AbortSignal) -> FeishuProbeReport {
+    let base_url = options
+        .resolve_base_url()
+        .unwrap_or_else(|_| options.domain.trim().to_owned());
+
+    let auth = match FeishuAuthClient::from_options(options) {
+        Ok(client) => client,
+        Err(err) => {
+            let inline_secret = options.app_secret.as_deref().unwrap_or_default();
+            let resolved_secret = options.resolve_app_secret().unwrap_or_default();
+            let detail = redact_secrets_in_text(
+                &err.to_string(),
+                &[inline_secret, resolved_secret.as_str()],
+            );
+            return FeishuProbeReport {
+                ok: false,
+                base_url,
+                bot_open_id: None,
+                steps: vec![FeishuProbeStep {
+                    name: "tenant_access_token".to_owned(),
+                    ok: false,
+                    latency_ms: 0,
+                    detail,
+                }],
+            };
+        }
+    };
+
+    let mut steps = Vec::with_capacity(3);
+
+    // Step 1: Acquire tenant_access_token.
+    let token_started = Instant::now();
+    let obtained_token = match auth.tenant_access_token_with_cancel(Some(&cancel)).await {
+        Ok(token) => {
+            let latency_ms = elapsed_ms(&token_started);
+            steps.push(FeishuProbeStep {
+                name: "tenant_access_token".to_owned(),
+                ok: true,
+                latency_ms,
+                detail: "acquired tenant_access_token".to_owned(),
+            });
+            token
+        }
+        Err(err) => {
+            let latency_ms = elapsed_ms(&token_started);
+            steps.push(FeishuProbeStep {
+                name: "tenant_access_token".to_owned(),
+                ok: false,
+                latency_ms,
+                detail: format_probe_api_error(&auth, None, "tenant_access_token", &err),
+            });
+            return FeishuProbeReport {
+                ok: false,
+                base_url,
+                bot_open_id: None,
+                steps,
+            };
+        }
+    };
+
+    // Step 2: Query GET /open-apis/bot/v3/info to extract bot_open_id and check bot permissions.
+    let bot_started = Instant::now();
+    let mut bot_open_id = None;
+    if cancel.is_aborted() {
+        steps.push(FeishuProbeStep {
+            name: "bot_info".to_owned(),
+            ok: false,
+            latency_ms: 0,
+            detail: "probe cancelled".to_owned(),
+        });
+    } else {
+        match auth.bot_open_id_with_cancel(Some(&cancel)).await {
+            Ok(Some(open_id)) => {
+                let latency_ms = elapsed_ms(&bot_started);
+                bot_open_id = Some(open_id.clone());
+                steps.push(FeishuProbeStep {
+                    name: "bot_info".to_owned(),
+                    ok: true,
+                    latency_ms,
+                    detail: auth
+                        .redact_text(&format!("bot_open_id={open_id}"), Some(&obtained_token)),
+                });
+            }
+            Ok(None) => {
+                let latency_ms = elapsed_ms(&bot_started);
+                steps.push(FeishuProbeStep {
+                    name: "bot_info".to_owned(),
+                    ok: false,
+                    latency_ms,
+                    detail: "bot/v3/info response missing bot.open_id; verify Bot capability is enabled on the Feishu app".to_owned(),
+                });
+            }
+            Err(err) => {
+                let latency_ms = elapsed_ms(&bot_started);
+                steps.push(FeishuProbeStep {
+                    name: "bot_info".to_owned(),
+                    ok: false,
+                    latency_ms,
+                    detail: format_probe_api_error(&auth, Some(&obtained_token), "bot_info", &err),
+                });
+            }
+        }
+    }
+
+    // Step 3: Probe POST /callback/ws/endpoint for long-connection handshake readiness.
+    let ws_started = Instant::now();
+    if cancel.is_aborted() {
+        steps.push(FeishuProbeStep {
+            name: "ws_endpoint".to_owned(),
+            ok: false,
+            latency_ms: 0,
+            detail: "probe cancelled".to_owned(),
+        });
+    } else {
+        match fetch_ws_endpoint(&auth, &cancel).await {
+            Ok(endpoint) => {
+                let latency_ms = elapsed_ms(&ws_started);
+                steps.push(FeishuProbeStep {
+                    name: "ws_endpoint".to_owned(),
+                    ok: true,
+                    latency_ms,
+                    detail: auth.redact_text(
+                        &format!("ws endpoint ready (service_id={})", endpoint.service_id),
+                        Some(&obtained_token),
+                    ),
+                });
+            }
+            Err(err) => {
+                let latency_ms = elapsed_ms(&ws_started);
+                steps.push(FeishuProbeStep {
+                    name: "ws_endpoint".to_owned(),
+                    ok: false,
+                    latency_ms,
+                    detail: format_probe_api_error(
+                        &auth,
+                        Some(&obtained_token),
+                        "ws_endpoint",
+                        &err,
+                    ),
+                });
+            }
+        }
+    }
+
+    let ok = !steps.is_empty() && steps.iter().all(|step| step.ok);
+    FeishuProbeReport {
+        ok,
+        base_url,
+        bot_open_id,
+        steps,
+    }
+}
+
+fn elapsed_ms(started: &Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn format_probe_api_error(
+    auth: &FeishuAuthClient,
+    token: Option<&str>,
+    step: &str,
+    err: &FeishuApiError,
+) -> String {
+    if matches!(err, FeishuApiError::Aborted) {
+        return "probe cancelled".to_owned();
+    }
+    let base = auth.redact_text(&err.to_string(), token);
+    let is_scope_error = err.http_status() == Some(403)
+        || err
+            .api_code()
+            .is_some_and(|code| matches!(code, 99_991_671 | 99_991_672 | 99_991_679))
+        || base.to_ascii_lowercase().contains("scope")
+        || base.to_ascii_lowercase().contains("permission");
+
+    let hint = if is_scope_error {
+        " — verify missing Feishu app scope/permission and Bot capability in Open Platform"
+    } else if step == "tenant_access_token"
+        && matches!(
+            err,
+            FeishuApiError::Api { .. }
+                | FeishuApiError::Http {
+                    status: Some(400 | 401),
+                    ..
+                }
+        )
+    {
+        " — verify Feishu appId and appSecret/appSecretEnv"
+    } else if matches!(err, FeishuApiError::Http { status: None, .. }) {
+        " — check network connectivity and Feishu domain/base URL"
+    } else {
+        ""
+    };
+
+    auth.redact_text(&format!("{base}{hint}"), token)
+}
+
 /// First-party pure-Rust Feishu / Lark [`ChannelPlugin`] implementation for `pi-daemon`.
 pub struct FeishuChannelPlugin {
     options: FeishuOptions,
@@ -351,6 +569,8 @@ impl ChannelPlugin for FeishuChannelPlugin {
         runtime: ChannelRuntimeContext,
         cancel: AbortSignal,
     ) -> std::result::Result<(), PluginError> {
+        self.outbound.set_log_sink(runtime.log_sink());
+
         // 1. Best-effort startup 7-day attachment staging GC.
         let gc_store = self.attachments.clone();
         let now_ms = current_unix_ms();
@@ -400,7 +620,8 @@ impl ChannelPlugin for FeishuChannelPlugin {
 
         // 4. Run the persistent Feishu outbound WebSocket long-connection loop until cancelled.
         let inbound = self.inbound.clone();
-        let ws_result = run_feishu_ws_loop(self.auth.clone(), cancel, move |frame| {
+        let ws_log_sink = runtime.log_sink();
+        let ws_result = run_feishu_ws_loop(self.auth.clone(), ws_log_sink, cancel, move |frame| {
             let inbound = inbound.clone();
             let runtime = runtime.clone();
             async move {
@@ -759,12 +980,30 @@ mod tests {
         assert!(expired_dir.exists());
 
         let inbox = Arc::new(TestInbox::default());
-        let runtime = ChannelRuntimeContext::new(inbox.clone());
+        let log_entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct PluginLogSink(
+            Arc<std::sync::Mutex<Vec<(pi_plugin::channel::ChannelLogLevel, String, String)>>>,
+        );
+        impl pi_plugin::channel::ChannelLogSink for PluginLogSink {
+            fn log(
+                &self,
+                level: pi_plugin::channel::ChannelLogLevel,
+                component: &str,
+                message: &str,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((level, component.to_owned(), message.to_owned()));
+            }
+        }
+        let runtime = ChannelRuntimeContext::new(inbox.clone())
+            .with_log_sink(Arc::new(PluginLogSink(Arc::clone(&log_entries))));
         let (abort, cancel) = AbortHandle::new();
 
         let plugin = Arc::new(plugin);
         let run_plugin = Arc::clone(&plugin);
-        let handle = tokio::spawn(async move { run_plugin.start(runtime, cancel).await });
+        let handle = tokio::spawn(async move { run_plugin.start(runtime, cancel.clone()).await });
 
         // Wait until WS inbound event arrives in Inbox.
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -794,11 +1033,280 @@ mod tests {
             InboundKind::Prompt { text, .. } if text == "hello from ws"
         ));
 
+        // Trigger a permanent outbound error (404 on unmocked /open-apis/im/v1/messages)
+        // to verify `start()` wired `runtime.log_sink()` into `self.outbound`.
+        let (_, deliver_sig) = AbortHandle::new();
+        let _ = plugin
+            .deliver(
+                OutboundDelivery::new(
+                    "del-wire-log",
+                    ThreadKey::new("feishu", "oc_p2p_boot"),
+                    pi_plugin::channel::OutboundLevel::Urgent,
+                    "log sink check",
+                ),
+                deliver_sig,
+            )
+            .await
+            .expect_err("unmocked im/v1/messages returns 404");
+
         abort.abort();
         tokio::time::timeout(Duration::from_secs(3), handle)
             .await
             .expect("start() should exit promptly on cancel")
             .expect("start task join")
             .expect("start() clean exit");
+
+        let captured = log_entries.lock().unwrap().clone();
+        assert!(
+            captured
+                .iter()
+                .any(|(_, comp, msg)| comp == "feishu.ws" && msg.contains("connected")),
+            "start() must wire runtime.log_sink() into ws_client: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|(_, comp, _)| comp == "feishu.outbound"),
+            "start() must wire runtime.log_sink() into outbound: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_connectivity_reports_token_bot_info_and_ws_endpoint_without_leaking_secrets() {
+        const PROBE_SECRET: &str = "sec_probe_super_secret_42";
+        const PROBE_TOKEN: &str = "t-mock-token";
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["app_id"], "cli_probe_ok");
+                    assert_eq!(body["app_secret"], PROBE_SECRET);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "tenant_access_token": PROBE_TOKEN,
+                            "expire": 7200
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "bot": {
+                                "open_id": "ou_bot_probe",
+                                "app_name": "Probe Bot"
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/callback/ws/endpoint",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["AppID"], "cli_probe_ok");
+                    assert_eq!(body["AppSecret"], PROBE_SECRET);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": "wss://mock.feishu.local/ws/v2?service_id=101",
+                                "ClientConfig": {
+                                    "ReconnectCount": -1,
+                                    "ReconnectInterval": 120,
+                                    "ReconnectNonce": 30,
+                                    "PingInterval": 120
+                                }
+                            }
+                        })),
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: base_url.clone(),
+            app_id: "cli_probe_ok".to_owned(),
+            app_secret: Some(PROBE_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let (_abort, cancel) = AbortHandle::new();
+        let report: FeishuProbeReport = probe_connectivity(&options, cancel).await;
+
+        assert!(report.ok, "expected probe ok=true, got {report:?}");
+        assert_eq!(report.base_url, base_url);
+        assert_eq!(report.bot_open_id.as_deref(), Some("ou_bot_probe"));
+        assert_eq!(report.steps.len(), 3);
+        let step_names: Vec<&str> = report.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            step_names,
+            vec!["tenant_access_token", "bot_info", "ws_endpoint"]
+        );
+        assert!(report.steps.iter().all(|s| s.ok));
+        // Latency field exists and is bounded on localhost.
+        assert!(report.steps.iter().all(|s| s.latency_ms < 5_000));
+
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(
+            !serialized.contains(PROBE_SECRET),
+            "FeishuProbeReport leaked app_secret: {serialized}"
+        );
+        assert!(
+            !serialized.contains(PROBE_TOKEN),
+            "FeishuProbeReport leaked tenant_access_token: {serialized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_connectivity_reports_missing_scope_or_auth_failure_cleanly() {
+        const PROBE_SECRET: &str = "sec_probe_fail_secret_99";
+        const PROBE_TOKEN: &str = "t-mock-token";
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "tenant_access_token": PROBE_TOKEN,
+                            "expire": 7200
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "code": 99991672,
+                            "msg": format!(
+                                "Access denied. One of the following scopes is required: [bot:info] secret={PROBE_SECRET} token={PROBE_TOKEN}"
+                            )
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/callback/ws/endpoint",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": "wss://mock.feishu.local/ws/v2?service_id=88"
+                            }
+                        })),
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: "cli_probe_scope_fail".to_owned(),
+            app_secret: Some(PROBE_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let (_abort, cancel) = AbortHandle::new();
+        let report: FeishuProbeReport = probe_connectivity(&options, cancel).await;
+
+        assert!(!report.ok);
+        assert!(report.bot_open_id.is_none());
+        let bot_step = report
+            .steps
+            .iter()
+            .find(|s| s.name == "bot_info")
+            .expect("bot_info step present");
+        assert!(!bot_step.ok);
+        assert!(
+            bot_step.detail.contains("99991672") && bot_step.detail.contains("scope"),
+            "bot_info error detail should be actionable: {}",
+            bot_step.detail
+        );
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(
+            !serialized.contains(PROBE_SECRET),
+            "failed probe leaked app_secret: {serialized}"
+        );
+        assert!(
+            !serialized.contains(PROBE_TOKEN),
+            "failed probe leaked tenant_access_token: {serialized}"
+        );
+
+        // Also test invalid auth credentials on /tenant_access_token/internal.
+        let auth_fail_app = Router::new().route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "code": 10003,
+                        "msg": format!("invalid app_secret={PROBE_SECRET}")
+                    })),
+                )
+            }),
+        );
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(auth_listener, auth_fail_app).await;
+        });
+        let auth_fail_opts = FeishuOptions {
+            domain: format!("http://{auth_addr}"),
+            app_id: "cli_bad_auth".to_owned(),
+            app_secret: Some(PROBE_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let (_a2, cancel2) = AbortHandle::new();
+        let auth_fail_report = probe_connectivity(&auth_fail_opts, cancel2).await;
+        assert!(!auth_fail_report.ok);
+        assert_eq!(auth_fail_report.steps.len(), 1);
+        assert_eq!(auth_fail_report.steps[0].name, "tenant_access_token");
+        assert!(!auth_fail_report.steps[0].ok);
+        assert!(auth_fail_report.steps[0].detail.contains("appSecret"));
+        let auth_fail_json = serde_json::to_string(&auth_fail_report).unwrap();
+        assert!(!auth_fail_json.contains(PROBE_SECRET));
+
+        // Also test invalid FeishuOptions (empty app_id with inline secret) redacts secret.
+        let invalid_opts = FeishuOptions {
+            domain: "feishu".to_owned(),
+            app_id: String::new(),
+            app_secret: Some(PROBE_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let (_a3, cancel3) = AbortHandle::new();
+        let invalid_report = probe_connectivity(&invalid_opts, cancel3).await;
+        assert!(!invalid_report.ok);
+        let invalid_json = serde_json::to_string(&invalid_report).unwrap();
+        assert!(!invalid_json.contains(PROBE_SECRET));
     }
 }

@@ -1,12 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pi_plugin::AbortSignal;
 use pi_plugin::channel::{
-    ChannelDeliveryError, LiveProgressTarget, OutboundAttachment, OutboundAttachmentKind,
-    OutboundDelivery, OutboundLevel, OutboundReceipt, RunProgressStage, RunProgressView, ThreadKey,
+    ChannelDeliveryError, ChannelLogLevel, ChannelLogSink, LiveProgressTarget, OutboundAttachment,
+    OutboundAttachmentKind, OutboundDelivery, OutboundLevel, OutboundReceipt, RunProgressStage,
+    RunProgressView, ThreadKey,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -115,6 +116,7 @@ struct OutboundShared {
     attachments: FeishuAttachmentStore,
     inbound: FeishuInboundRouter,
     fallback_to_patch: AtomicBool,
+    log_sink: StdRwLock<Option<Arc<dyn ChannelLogSink>>>,
     thread_slots: StdMutex<HashMap<ThreadKey, Arc<AsyncMutex<ThreadProgressSlot>>>>,
     #[cfg(test)]
     completed_slot_ttl: StdMutex<Duration>,
@@ -140,10 +142,96 @@ impl FeishuOutbound {
                 attachments,
                 inbound,
                 fallback_to_patch: AtomicBool::new(false),
+                log_sink: StdRwLock::new(None),
                 thread_slots: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
                 completed_slot_ttl: StdMutex::new(COMPLETED_SLOT_REUSE_TTL),
             }),
+        }
+    }
+
+    pub(crate) fn set_log_sink(&self, sink: Option<Arc<dyn ChannelLogSink>>) {
+        let mut guard = self
+            .shared
+            .log_sink
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = sink;
+    }
+
+    fn log_event(&self, level: ChannelLogLevel, message: &str) {
+        let sink = self
+            .shared
+            .log_sink
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            let redacted = self.shared.auth.redact_text(message, None);
+            sink.log(level, "feishu.outbound", &redacted);
+        }
+    }
+
+    fn map_api_error(&self, operation: &str, err: &FeishuApiError) -> ChannelDeliveryError {
+        let delivery_err = err.to_delivery_error();
+        if err.is_rate_limited() {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                &format!(
+                    "{operation}: rate-limited retry (code={:?}, status={:?}, retry_after_ms={:?}): {err}",
+                    err.api_code(),
+                    err.http_status(),
+                    err.retry_after_ms(),
+                ),
+            );
+        } else {
+            match &delivery_err {
+                ChannelDeliveryError::Permanent { .. } => {
+                    self.log_event(
+                        ChannelLogLevel::Error,
+                        &format!(
+                            "{operation}: permanent error (code={:?}, status={:?}): {err}",
+                            err.api_code(),
+                            err.http_status(),
+                        ),
+                    );
+                }
+                ChannelDeliveryError::Retryable { retry_after_ms, .. } => {
+                    self.log_event(
+                        ChannelLogLevel::Warn,
+                        &format!(
+                            "{operation}: retryable error (code={:?}, status={:?}, retry_after_ms={retry_after_ms:?}): {err}",
+                            err.api_code(),
+                            err.http_status(),
+                        ),
+                    );
+                }
+                ChannelDeliveryError::Aborted | ChannelDeliveryError::UnknownChannel { .. } => {}
+            }
+        }
+        delivery_err
+    }
+
+    fn log_delivery_error(&self, operation: &str, err: &ChannelDeliveryError) {
+        match err {
+            ChannelDeliveryError::Permanent { message } => {
+                self.log_event(
+                    ChannelLogLevel::Error,
+                    &format!("{operation}: permanent error: {message}"),
+                );
+            }
+            ChannelDeliveryError::Retryable {
+                message,
+                retry_after_ms,
+            } => {
+                self.log_event(
+                    ChannelLogLevel::Warn,
+                    &format!(
+                        "{operation}: retryable error (retry_after_ms={retry_after_ms:?}): {message}"
+                    ),
+                );
+            }
+            ChannelDeliveryError::Aborted | ChannelDeliveryError::UnknownChannel { .. } => {}
         }
     }
 
@@ -284,7 +372,13 @@ impl FeishuOutbound {
             }
             let img_key = tokio::select! {
                 _ = signal.wait() => return Err(ChannelDeliveryError::Aborted),
-                res = self.shared.attachments.upload_outbound_image(&self.shared.auth, img) => res?,
+                res = self.shared.attachments.upload_outbound_image(&self.shared.auth, img) => match res {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.log_delivery_error("upload_outbound_image", &err);
+                        return Err(err);
+                    }
+                },
             };
             embedded_images.push(EmbeddedCardImage {
                 img_key,
@@ -353,13 +447,19 @@ impl FeishuOutbound {
             }
             let file_key = tokio::select! {
                 _ = signal.wait() => return Err(ChannelDeliveryError::Aborted),
-                res = self.shared.attachments.upload_outbound_file(&self.shared.auth, file) => res?,
+                res = self.shared.attachments.upload_outbound_file(&self.shared.auth, file) => match res {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.log_delivery_error("upload_outbound_file", &err);
+                        return Err(err);
+                    }
+                },
             };
             let content = json!({ "file_key": file_key }).to_string();
             let _ = self
                 .send_im_message(&dest, "file", &content, &signal)
                 .await
-                .map_err(|err| err.to_delivery_error())?;
+                .map_err(|err| self.map_api_error("send_file_message", &err))?;
         }
 
         if delivery.target.thread_id.is_some() {
@@ -435,8 +535,15 @@ impl FeishuOutbound {
 
                 let replace_ok = replace_res.is_ok();
                 let combined = match (replace_res, close_res) {
-                    (Err(err), _) => Err(err.to_delivery_error()),
-                    (Ok(()), Err(err)) => Err(err.to_delivery_error()),
+                    (Err(err), close) => {
+                        if let Err(close_err) = close {
+                            let _ = self.map_api_error("cardkit_close_streaming_mode", &close_err);
+                        }
+                        Err(self.map_api_error("cardkit_replace_card", &err))
+                    }
+                    (Ok(()), Err(err)) => {
+                        Err(self.map_api_error("cardkit_close_streaming_mode", &err))
+                    }
                     (Ok(()), Ok(())) => Ok(()),
                 };
                 (replace_ok, combined)
@@ -449,7 +556,10 @@ impl FeishuOutbound {
                 if replace_ok {
                     active.streaming_closed = true;
                 }
-                (replace_ok, patch_res.map_err(|err| err.to_delivery_error()))
+                (
+                    replace_ok,
+                    patch_res.map_err(|err| self.map_api_error("patch_im_message_card", &err)),
+                )
             }
         };
 
@@ -524,7 +634,7 @@ impl FeishuOutbound {
                             signal,
                         )
                         .await
-                        .map_err(|err| err.to_delivery_error())?;
+                        .map_err(|err| self.map_api_error("cardkit_update_status", &err))?;
                         active.last_status_md = new_status_md;
                     }
                     if new_body_md != active.last_body_md {
@@ -537,7 +647,7 @@ impl FeishuOutbound {
                             signal,
                         )
                         .await
-                        .map_err(|err| err.to_delivery_error())?;
+                        .map_err(|err| self.map_api_error("cardkit_update_body", &err))?;
                         active.last_body_md = new_body_md;
                     }
                     active.last_update_at = Instant::now();
@@ -546,7 +656,7 @@ impl FeishuOutbound {
                     let updated_card = build_streaming_progress_card_json(target, snapshot, false);
                     self.patch_im_message_card(&active.message_id, &updated_card, signal)
                         .await
-                        .map_err(|err| err.to_delivery_error())?;
+                        .map_err(|err| self.map_api_error("patch_im_message_card", &err))?;
                     active.last_status_md = new_status_md;
                     active.last_body_md = new_body_md;
                     active.last_update_at = Instant::now();
@@ -594,7 +704,7 @@ impl FeishuOutbound {
                             let _ = self
                                 .cardkit_close_streaming_mode_guaranteed(&card_id, 1)
                                 .await;
-                            return Err(err.to_delivery_error());
+                            return Err(self.map_api_error("send_cardkit_message", &err));
                         }
                     }
                 }
@@ -602,10 +712,19 @@ impl FeishuOutbound {
                     if self.shared.options.card_mode == FeishuCardMode::Auto
                         && is_cardkit_permission_error(&err) =>
                 {
-                    self.shared.fallback_to_patch.store(true, Ordering::Release);
+                    if !self.shared.fallback_to_patch.swap(true, Ordering::AcqRel) {
+                        self.log_event(
+                            ChannelLogLevel::Warn,
+                            &format!(
+                                "CardKit permission unavailable (code={:?}, status={:?}); falling back to PATCH mode: {err}",
+                                err.api_code(),
+                                err.http_status(),
+                            ),
+                        );
+                    }
                     // Fall through to PATCH mode seamlessly!
                 }
-                Err(err) => return Err(err.to_delivery_error()),
+                Err(err) => return Err(self.map_api_error("cardkit_create_card", &err)),
             }
         }
 
@@ -615,7 +734,7 @@ impl FeishuOutbound {
         let message_id = self
             .send_im_message(&dest, "interactive", &card_str, signal)
             .await
-            .map_err(|err| err.to_delivery_error())?;
+            .map_err(|err| self.map_api_error("send_patch_initial_card", &err))?;
 
         slot.active = Some(ActiveProgressCard {
             run_id: target.run_id.clone(),
@@ -694,8 +813,12 @@ impl FeishuOutbound {
                     };
 
                     match (replace_res, close_res) {
-                        (Err(err), _) => {
-                            let delivery_err = err.to_delivery_error();
+                        (Err(err), close) => {
+                            if let Err(close_err) = close {
+                                let _ =
+                                    self.map_api_error("cardkit_close_streaming_mode", &close_err);
+                            }
+                            let delivery_err = self.map_api_error("cardkit_replace_card", &err);
                             if !active.streaming_closed
                                 || matches!(
                                     delivery_err,
@@ -713,7 +836,7 @@ impl FeishuOutbound {
                             active.completed = true;
                             active.last_update_at = Instant::now();
                             slot.active = Some(active);
-                            return Err(err.to_delivery_error());
+                            return Err(self.map_api_error("cardkit_close_streaming_mode", &err));
                         }
                         (Ok(()), Ok(())) => {
                             slot.record_retired_run(active.run_id);
@@ -726,7 +849,7 @@ impl FeishuOutbound {
                         .patch_im_message_card(&active.message_id, &first_card, signal)
                         .await
                     {
-                        let delivery_err = err.to_delivery_error();
+                        let delivery_err = self.map_api_error("patch_im_message_card", &err);
                         if !active.streaming_closed
                             || matches!(
                                 delivery_err,
@@ -748,7 +871,7 @@ impl FeishuOutbound {
             let card_str = serialize_card_json(&first_card)?;
             self.send_im_message(dest, "interactive", &card_str, signal)
                 .await
-                .map_err(|err| err.to_delivery_error())?
+                .map_err(|err| self.map_api_error("send_direct_reply_card", &err))?
         };
 
         self.send_overflow_chunks(delivery, chunks, dest, signal)
@@ -781,7 +904,7 @@ impl FeishuOutbound {
             let _ = self
                 .send_im_message(dest, "interactive", &cont_str, signal)
                 .await
-                .map_err(|err| err.to_delivery_error())?;
+                .map_err(|err| self.map_api_error("send_approval_continuation", &err))?;
         }
 
         let last_chunk = chunks.last().map(String::as_str).unwrap_or_default();
@@ -790,7 +913,7 @@ impl FeishuOutbound {
         let message_id = self
             .send_im_message(dest, "interactive", &card_str, signal)
             .await
-            .map_err(|err| err.to_delivery_error())?;
+            .map_err(|err| self.map_api_error("send_approval_card", &err))?;
 
         if !images.is_empty() {
             let img_card = build_final_reply_card_json(delivery, "", images);
@@ -798,7 +921,7 @@ impl FeishuOutbound {
             let _ = self
                 .send_im_message(dest, "interactive", &img_str, signal)
                 .await
-                .map_err(|err| err.to_delivery_error())?;
+                .map_err(|err| self.map_api_error("send_approval_image_card", &err))?;
         }
 
         Ok(message_id)
@@ -818,7 +941,7 @@ impl FeishuOutbound {
         let primary_message_id = self
             .send_im_message(dest, "interactive", &card_str, signal)
             .await
-            .map_err(|err| err.to_delivery_error())?;
+            .map_err(|err| self.map_api_error("send_standalone_card", &err))?;
 
         self.send_overflow_chunks(delivery, chunks, dest, signal)
             .await?;
@@ -849,7 +972,7 @@ impl FeishuOutbound {
             let _ = self
                 .send_im_message(dest, "interactive", &cont_str, signal)
                 .await
-                .map_err(|err| err.to_delivery_error())?;
+                .map_err(|err| self.map_api_error("send_overflow_card", &err))?;
         }
         Ok(())
     }
@@ -1031,6 +1154,13 @@ impl FeishuOutbound {
                             REPLY_IN_THREAD_UNSUPPORTED_CODES.contains(&code)
                         }) =>
                     {
+                        self.log_event(
+                            ChannelLogLevel::Warn,
+                            &format!(
+                                "reply_in_thread unsupported (code={:?}) for message_id={root_msg_id}; retrying with reply_in_thread=false",
+                                err.api_code(),
+                            ),
+                        );
                         let fallback_body = json!({
                             "msg_type": msg_type,
                             "content": content,
@@ -3115,5 +3245,151 @@ mod tests {
             2,
             "a fresh subsequent run must still create its own progress card"
         );
+    }
+
+    #[tokio::test]
+    async fn outbound_logs_fallbacks_rate_limits_and_permanent_errors_with_redaction() {
+        use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+
+        #[derive(Clone, Default)]
+        struct CaptureOutboundLogs {
+            entries: Arc<StdMutex<Vec<(ChannelLogLevel, String, String)>>>,
+        }
+
+        impl ChannelLogSink for CaptureOutboundLogs {
+            fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+                self.entries.lock().unwrap().push((
+                    level,
+                    component.to_owned(),
+                    message.to_owned(),
+                ));
+            }
+        }
+
+        let state = MockOutboundState::default();
+        state
+            .cardkit_permission_denied
+            .store(true, Ordering::SeqCst);
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("outbound-logs");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::Auto, 0);
+        let sink = Arc::new(CaptureOutboundLogs::default());
+        outbound.set_log_sink(Some(Arc::clone(&sink) as Arc<dyn ChannelLogSink>));
+        let (_abort, signal) = AbortHandle::new();
+
+        // 1. CardKit 99991672 -> PATCH fallback (with TEST_SECRET in error msg).
+        let thread = ThreadKey::new("feishu", "oc_log_test");
+        outbound
+            .update_live_progress(
+                &LiveProgressTarget {
+                    thread: thread.clone(),
+                    external_message_id: None,
+                    run_id: "run-log-1".to_owned(),
+                },
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Thinking...".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .expect("CardKit fallback to PATCH");
+
+        // 2. 230071 reply_in_thread fallback.
+        *state.next_send_error.lock().await = Some(MockSendError {
+            status: StatusCode::BAD_REQUEST,
+            retry_after: None,
+            payload: json!({
+                "code": 230_071,
+                "msg": format!("reply_in_thread unsupported {TEST_SECRET} {TEST_TOKEN}")
+            }),
+        });
+        outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-log-230071",
+                    ThreadKey::thread("feishu", "oc_log_test", "om_root_log"),
+                    OutboundLevel::DirectReply,
+                    "fallback reply",
+                ),
+                signal.clone(),
+            )
+            .await
+            .expect("230071 retry succeeds");
+
+        // 3. Rate limit 429 / 99991400.
+        *state.next_send_error.lock().await = Some(MockSendError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some("2".to_owned()),
+            payload: json!({
+                "code": 99_991_400,
+                "msg": format!("rate limited {TEST_SECRET} {TEST_TOKEN}")
+            }),
+        });
+        let _ = outbound
+            .deliver(
+                OutboundDelivery::new(
+                    "del-log-429",
+                    thread.clone(),
+                    OutboundLevel::Urgent,
+                    "alert",
+                ),
+                signal.clone(),
+            )
+            .await
+            .expect_err("rate limit maps to Retryable");
+
+        // 4. Permanent error 230002.
+        *state.next_send_error.lock().await = Some(MockSendError {
+            status: StatusCode::BAD_REQUEST,
+            retry_after: None,
+            payload: json!({
+                "code": 230_002,
+                "msg": format!("invalid chat {TEST_SECRET} {TEST_TOKEN}")
+            }),
+        });
+        let _ = outbound
+            .deliver(
+                OutboundDelivery::new("del-log-perm", thread, OutboundLevel::Urgent, "alert"),
+                signal,
+            )
+            .await
+            .expect_err("230002 maps to Permanent");
+
+        let entries = sink.entries.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|(lvl, comp, msg)| {
+                *lvl == ChannelLogLevel::Warn && comp == "feishu.outbound" && msg.contains("PATCH")
+            }),
+            "expected CardKit->PATCH fallback Warn log, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|(lvl, comp, msg)| {
+                *lvl == ChannelLogLevel::Warn && comp == "feishu.outbound" && msg.contains("230071")
+            }),
+            "expected 230071 fallback Warn log, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|(lvl, comp, msg)| {
+                *lvl == ChannelLogLevel::Warn
+                    && comp == "feishu.outbound"
+                    && msg.contains("99991400")
+            }),
+            "expected rate-limit Warn log, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|(lvl, comp, msg)| {
+                *lvl == ChannelLogLevel::Error
+                    && comp == "feishu.outbound"
+                    && msg.contains("230002")
+            }),
+            "expected permanent Error log, got: {entries:?}"
+        );
+        for (_, comp, msg) in &entries {
+            assert_eq!(comp, "feishu.outbound");
+            assert!(!msg.contains(TEST_SECRET), "log leaked app_secret: {msg}");
+            assert!(!msg.contains(TEST_TOKEN), "log leaked token: {msg}");
+        }
     }
 }

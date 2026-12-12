@@ -1,11 +1,13 @@
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
+use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
 use pi_plugin::{AbortSignal, PluginError};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +36,44 @@ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const MAX_IN_FLIGHT_HANDLERS: usize = 128;
+
+const DEFAULT_WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) type WallClockFn = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// Crate-internal heartbeat & sleep/network wake detection parameters for the Feishu WS session.
+#[derive(Clone)]
+pub(crate) struct FeishuWsHeartbeatOptions {
+    pub wake_check_interval: Duration,
+    pub wake_jump_threshold: Duration,
+    pub pong_timeout: Duration,
+    pub wall_clock: WallClockFn,
+}
+
+impl Default for FeishuWsHeartbeatOptions {
+    fn default() -> Self {
+        Self {
+            wake_check_interval: DEFAULT_WAKE_CHECK_INTERVAL,
+            wake_jump_threshold: DEFAULT_WAKE_JUMP_THRESHOLD,
+            pong_timeout: DEFAULT_PONG_TIMEOUT,
+            wall_clock: Arc::new(SystemTime::now),
+        }
+    }
+}
+
+impl fmt::Debug for FeishuWsHeartbeatOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FeishuWsHeartbeatOptions")
+            .field("wake_check_interval", &self.wake_check_interval)
+            .field("wake_jump_threshold", &self.wake_jump_threshold)
+            .field("pong_timeout", &self.pong_timeout)
+            .field("wall_clock", &"<fn>")
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WsDataFrame {
@@ -92,7 +132,7 @@ impl Default for WsClientConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct WsClientConfigPatch {
+pub(crate) struct WsClientConfigPatch {
     #[serde(rename = "ReconnectCount")]
     reconnect_count: Option<i32>,
     #[serde(rename = "ReconnectInterval")]
@@ -155,10 +195,10 @@ impl WsClientConfig {
     }
 }
 
-struct WsEndpoint {
-    url: String,
-    service_id: i32,
-    client_config: Option<WsClientConfigPatch>,
+pub(crate) struct WsEndpoint {
+    pub url: String,
+    pub service_id: i32,
+    pub client_config: Option<WsClientConfigPatch>,
 }
 
 enum SessionExit {
@@ -166,9 +206,55 @@ enum SessionExit {
     Reconnect,
 }
 
+fn log_ws(
+    log_sink: Option<&Arc<dyn ChannelLogSink>>,
+    client: &FeishuAuthClient,
+    level: ChannelLogLevel,
+    message: &str,
+) {
+    if let Some(sink) = log_sink {
+        let redacted = client.redact_text(message, None);
+        sink.log(level, "feishu.ws", &redacted);
+    }
+}
+
+fn format_duration_compact(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs >= 1.0 && secs.fract().abs() < 1e-6 {
+        format!("{:.0}s", secs)
+    } else if secs >= 1.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
 /// Runs the Feishu outbound WebSocket long-connection loop until `cancel` is signalled.
 pub(crate) async fn run_feishu_ws_loop<H, Fut>(
     client: FeishuAuthClient,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
+    cancel: AbortSignal,
+    handler: H,
+) -> Result<(), PluginError>
+where
+    H: Fn(WsDataFrame) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = WsDataDispatchOutcome> + Send + 'static,
+{
+    run_feishu_ws_loop_with_options(
+        client,
+        log_sink,
+        FeishuWsHeartbeatOptions::default(),
+        cancel,
+        handler,
+    )
+    .await
+}
+
+/// Runs the Feishu outbound WebSocket loop with explicit heartbeat & wake-detection options.
+pub(crate) async fn run_feishu_ws_loop_with_options<H, Fut>(
+    client: FeishuAuthClient,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
+    heartbeat: FeishuWsHeartbeatOptions,
     cancel: AbortSignal,
     handler: H,
 ) -> Result<(), PluginError>
@@ -193,14 +279,32 @@ where
             Err(FeishuApiError::Aborted) => return Ok(()),
             Err(error) => {
                 consecutive_reconnects = consecutive_reconnects.saturating_add(1);
+                let redacted_err = client.redact_text(&error.to_string(), None);
                 if reconnect_limit_exceeded(&config, consecutive_reconnects) {
-                    return Err(PluginError::Failure(error.to_string()));
+                    log_ws(
+                        log_sink.as_ref(),
+                        &client,
+                        ChannelLogLevel::Error,
+                        &format!(
+                            "endpoint handshake failed; reconnect limit exceeded: {redacted_err}"
+                        ),
+                    );
+                    return Err(PluginError::Failure(redacted_err));
                 }
                 let delay = if has_server_config {
                     config.reconnect_delay()
                 } else {
                     Duration::from_secs_f64(INITIAL_HANDSHAKE_RETRY_SECS)
                 };
+                log_ws(
+                    log_sink.as_ref(),
+                    &client,
+                    ChannelLogLevel::Warn,
+                    &format!(
+                        "endpoint handshake failed; retrying in {}ms: {redacted_err}",
+                        delay.as_millis()
+                    ),
+                );
                 if sleep_or_cancel(delay, &cancel).await {
                     return Ok(());
                 }
@@ -222,13 +326,31 @@ where
             Ok(pair) => pair,
             Err(error) => {
                 consecutive_reconnects = consecutive_reconnects.saturating_add(1);
+                let redacted_err = client.redact_text(&error.to_string(), None);
                 if reconnect_limit_exceeded(&config, consecutive_reconnects) {
+                    log_ws(
+                        log_sink.as_ref(),
+                        &client,
+                        ChannelLogLevel::Error,
+                        &format!(
+                            "websocket connect failed; reconnect limit exceeded: {redacted_err}"
+                        ),
+                    );
                     return Err(PluginError::Failure(format!(
-                        "Feishu WebSocket connect failed: {}",
-                        client.redact_text(&error.to_string(), None)
+                        "Feishu WebSocket connect failed: {redacted_err}"
                     )));
                 }
-                if sleep_or_cancel(config.reconnect_delay(), &cancel).await {
+                let delay = config.reconnect_delay();
+                log_ws(
+                    log_sink.as_ref(),
+                    &client,
+                    ChannelLogLevel::Warn,
+                    &format!(
+                        "websocket connect failed; retrying in {}ms: {redacted_err}",
+                        delay.as_millis()
+                    ),
+                );
+                if sleep_or_cancel(delay, &cancel).await {
                     return Ok(());
                 }
                 continue;
@@ -236,10 +358,23 @@ where
         };
 
         consecutive_reconnects = 0;
+        log_ws(
+            log_sink.as_ref(),
+            &client,
+            ChannelLogLevel::Info,
+            &format!(
+                "connected (service_id={}, ping={})",
+                endpoint.service_id,
+                format_duration_compact(config.ping_interval())
+            ),
+        );
         match run_ws_session(
             ws_stream,
             endpoint.service_id,
             &mut config,
+            &client,
+            log_sink.as_ref(),
+            &heartbeat,
             &cancel,
             &handler,
         )
@@ -249,11 +384,21 @@ where
             SessionExit::Reconnect => {
                 consecutive_reconnects = consecutive_reconnects.saturating_add(1);
                 if reconnect_limit_exceeded(&config, consecutive_reconnects) {
-                    return Err(PluginError::Failure(
-                        "Feishu WebSocket reconnect limit exceeded".to_owned(),
-                    ));
+                    let msg = "Feishu WebSocket reconnect limit exceeded";
+                    log_ws(log_sink.as_ref(), &client, ChannelLogLevel::Error, msg);
+                    return Err(PluginError::Failure(msg.to_owned()));
                 }
-                if sleep_or_cancel(config.reconnect_delay(), &cancel).await {
+                let delay = config.reconnect_delay();
+                log_ws(
+                    log_sink.as_ref(),
+                    &client,
+                    ChannelLogLevel::Info,
+                    &format!(
+                        "reconnecting via /callback/ws/endpoint after {}ms (attempt={consecutive_reconnects})",
+                        delay.as_millis()
+                    ),
+                );
+                if sleep_or_cancel(delay, &cancel).await {
                     return Ok(());
                 }
             }
@@ -261,10 +406,51 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_frame_or_exit<S>(
+    ws_sink: &mut S,
+    msg: WsMessage,
+    unsent_on_cancel: bool,
+    cancel: &AbortSignal,
+    out_tx: &mut Option<mpsc::Sender<WsMessage>>,
+    out_rx: &mut mpsc::Receiver<WsMessage>,
+    in_flight: &mut JoinSet<()>,
+    log_sink: Option<&Arc<dyn ChannelLogSink>>,
+    client: &FeishuAuthClient,
+    fail_msg: &str,
+) -> Result<(), SessionExit>
+where
+    S: futures::Sink<WsMessage> + Unpin,
+{
+    match send_ws_or_cancel(ws_sink, msg, WS_SEND_TIMEOUT, cancel).await {
+        SendOutcome::Sent => Ok(()),
+        SendOutcome::Failed => {
+            log_ws(log_sink, client, ChannelLogLevel::Warn, fail_msg);
+            Err(SessionExit::Reconnect)
+        }
+        SendOutcome::Cancelled { unsent } => {
+            log_ws(
+                log_sink,
+                client,
+                ChannelLogLevel::Info,
+                "draining and closing websocket on shutdown",
+            );
+            drop(out_tx.take());
+            let pending = if unsent_on_cancel { unsent } else { None };
+            drain_and_close(ws_sink, pending, out_rx, in_flight, CANCEL_DRAIN_TIMEOUT).await;
+            Err(SessionExit::Cancelled)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_session<H, Fut>(
     ws_stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     service_id: i32,
     config: &mut WsClientConfig,
+    client: &FeishuAuthClient,
+    log_sink: Option<&Arc<dyn ChannelLogSink>>,
+    heartbeat: &FeishuWsHeartbeatOptions,
     cancel: &AbortSignal,
     handler: &Arc<H>,
 ) -> SessionExit
@@ -273,23 +459,68 @@ where
     Fut: Future<Output = WsDataDispatchOutcome> + Send + 'static,
 {
     let (mut ws_sink, mut ws_source) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(OUTBOUND_QUEUE_CAPACITY);
+    let (tx, mut out_rx) = mpsc::channel::<WsMessage>(OUTBOUND_QUEUE_CAPACITY);
+    let mut out_tx = Some(tx);
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let handler_permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT_HANDLERS));
     let mut fragments = FragmentAssembler::default();
 
+    if cancel.is_aborted() {
+        log_ws(
+            log_sink,
+            client,
+            ChannelLogLevel::Info,
+            "draining and closing websocket on shutdown",
+        );
+        drop(out_tx.take());
+        drain_and_close(
+            &mut ws_sink,
+            None,
+            &mut out_rx,
+            &mut in_flight,
+            CANCEL_DRAIN_TIMEOUT,
+        )
+        .await;
+        return SessionExit::Cancelled;
+    }
+
     let mut ping_interval = config.ping_interval();
     let mut last_pong_at = Instant::now();
-    let mut next_ping_at = last_pong_at + ping_interval;
+    // Send an initial ping immediately upon connect so blackholed sockets fail fast via `pong_timeout`.
+    let mut next_ping_at = last_pong_at;
     let mut stale_deadline = last_pong_at + ping_interval.saturating_mul(2);
+    let mut pong_deadline: Option<Instant> = None;
+
+    let mut last_wall_clock = (heartbeat.wall_clock)();
+    let wake_check_interval = heartbeat.wake_check_interval.max(Duration::from_millis(1));
+    let pong_timeout = heartbeat.pong_timeout.max(Duration::from_millis(1));
+    let mut wake_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + wake_check_interval,
+        wake_check_interval,
+    );
+    wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let ping_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping_at));
         let stale_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(stale_deadline));
+        let pong_timeout_sleep = async {
+            match pong_deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = cancel.wait() => {
-                drop(out_tx);
+                log_ws(
+                    log_sink,
+                    client,
+                    ChannelLogLevel::Info,
+                    "draining and closing websocket on shutdown",
+                );
+                drop(out_tx.take());
                 drain_and_close(
                     &mut ws_sink,
                     None,
@@ -300,54 +531,105 @@ where
                 .await;
                 return SessionExit::Cancelled;
             }
-            () = stale_sleep => {
+            () = pong_timeout_sleep => {
+                log_ws(
+                    log_sink,
+                    client,
+                    ChannelLogLevel::Warn,
+                    "ping pong timeout; reconnecting",
+                );
                 let _ = send_ws_message(&mut ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
                 let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
                 return SessionExit::Reconnect;
             }
+            () = stale_sleep => {
+                log_ws(
+                    log_sink,
+                    client,
+                    ChannelLogLevel::Warn,
+                    "connection stale (2 * PingInterval elapsed without pong); reconnecting",
+                );
+                let _ = send_ws_message(&mut ws_sink, WsMessage::Close(None), WS_CLOSE_TIMEOUT).await;
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.flush()).await;
+                return SessionExit::Reconnect;
+            }
+            _ = wake_tick.tick() => {
+                let now_wall = (heartbeat.wall_clock)();
+                let jumped = now_wall
+                    .duration_since(last_wall_clock)
+                    .is_ok_and(|elapsed| elapsed > heartbeat.wake_jump_threshold);
+                last_wall_clock = now_wall;
+                if jumped {
+                    log_ws(
+                        log_sink,
+                        client,
+                        ChannelLogLevel::Warn,
+                        "wall-clock jump detected; probing connection",
+                    );
+                    let ping_frame = build_ping_frame(service_id);
+                    if let Err(exit) = send_frame_or_exit(
+                        &mut ws_sink,
+                        WsMessage::Binary(ping_frame.encode().into()),
+                        false,
+                        cancel,
+                        &mut out_tx,
+                        &mut out_rx,
+                        &mut in_flight,
+                        log_sink,
+                        client,
+                        "websocket probe ping failed; reconnecting",
+                    )
+                    .await
+                    {
+                        return exit;
+                    }
+                    next_ping_at = arm_pong_deadline(
+                        &mut pong_deadline,
+                        pong_timeout,
+                        ping_interval,
+                    );
+                }
+            }
             () = ping_sleep => {
                 let ping_frame = build_ping_frame(service_id);
-                match send_ws_or_cancel(
+                if let Err(exit) = send_frame_or_exit(
                     &mut ws_sink,
                     WsMessage::Binary(ping_frame.encode().into()),
-                    WS_SEND_TIMEOUT,
+                    false,
                     cancel,
+                    &mut out_tx,
+                    &mut out_rx,
+                    &mut in_flight,
+                    log_sink,
+                    client,
+                    "websocket ping send failed; reconnecting",
                 )
                 .await
                 {
-                    SendOutcome::Sent => {}
-                    SendOutcome::Failed => return SessionExit::Reconnect,
-                    SendOutcome::Cancelled { .. } => {
-                        drop(out_tx);
-                        drain_and_close(
-                            &mut ws_sink,
-                            None,
-                            &mut out_rx,
-                            &mut in_flight,
-                            CANCEL_DRAIN_TIMEOUT,
-                        )
-                        .await;
-                        return SessionExit::Cancelled;
-                    }
+                    return exit;
                 }
-                next_ping_at = Instant::now() + ping_interval;
+                next_ping_at = arm_pong_deadline(
+                    &mut pong_deadline,
+                    pong_timeout,
+                    ping_interval,
+                );
             }
             Some(outgoing) = out_rx.recv() => {
-                match send_ws_or_cancel(&mut ws_sink, outgoing, WS_SEND_TIMEOUT, cancel).await {
-                    SendOutcome::Sent => {}
-                    SendOutcome::Failed => return SessionExit::Reconnect,
-                    SendOutcome::Cancelled { unsent } => {
-                        drop(out_tx);
-                        drain_and_close(
-                            &mut ws_sink,
-                            unsent,
-                            &mut out_rx,
-                            &mut in_flight,
-                            CANCEL_DRAIN_TIMEOUT,
-                        )
-                        .await;
-                        return SessionExit::Cancelled;
-                    }
+                if let Err(exit) = send_frame_or_exit(
+                    &mut ws_sink,
+                    outgoing,
+                    true,
+                    cancel,
+                    &mut out_tx,
+                    &mut out_rx,
+                    &mut in_flight,
+                    log_sink,
+                    client,
+                    "websocket outbound ACK send failed; reconnecting",
+                )
+                .await
+                {
+                    return exit;
                 }
             }
             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
@@ -362,6 +644,7 @@ where
                                 match frame.header(HEADER_TYPE) {
                                     Some(MESSAGE_TYPE_PONG) => {
                                         last_pong_at = Instant::now();
+                                        pong_deadline = None;
                                         if !frame.payload.is_empty()
                                             && let Ok(patch) = serde_json::from_slice::<WsClientConfigPatch>(&frame.payload)
                                         {
@@ -374,34 +657,31 @@ where
                                     Some(MESSAGE_TYPE_PING) => {
                                         let mut pong = frame;
                                         pong.set_header(HEADER_TYPE, MESSAGE_TYPE_PONG);
-                                        match send_ws_or_cancel(
+                                        if let Err(exit) = send_frame_or_exit(
                                             &mut ws_sink,
                                             WsMessage::Binary(pong.encode().into()),
-                                            WS_SEND_TIMEOUT,
+                                            false,
                                             cancel,
+                                            &mut out_tx,
+                                            &mut out_rx,
+                                            &mut in_flight,
+                                            log_sink,
+                                            client,
+                                            "websocket pong reply failed; reconnecting",
                                         )
                                         .await
                                         {
-                                            SendOutcome::Sent => {}
-                                            SendOutcome::Failed => return SessionExit::Reconnect,
-                                            SendOutcome::Cancelled { .. } => {
-                                                drop(out_tx);
-                                                drain_and_close(
-                                                    &mut ws_sink,
-                                                    None,
-                                                    &mut out_rx,
-                                                    &mut in_flight,
-                                                    CANCEL_DRAIN_TIMEOUT,
-                                                )
-                                                .await;
-                                                return SessionExit::Cancelled;
-                                            }
+                                            return exit;
                                         }
                                     }
                                     _ => {}
                                 }
                             }
                             FRAME_METHOD_DATA => {
+                                let now = Instant::now();
+                                pong_deadline = None;
+                                stale_deadline = now + ping_interval.saturating_mul(2);
+
                                 let frame_type = frame.header(HEADER_TYPE).unwrap_or_default().to_owned();
                                 let message_id = frame.header(HEADER_MESSAGE_ID).map(str::to_owned);
                                 let trace_id = frame.header(HEADER_TRACE_ID).map(str::to_owned);
@@ -413,7 +693,7 @@ where
                                     sum,
                                     seq,
                                     frame.payload,
-                                    Instant::now(),
+                                    now,
                                 );
                                 let Some(payload) = assembled else {
                                     continue;
@@ -430,16 +710,18 @@ where
                                     payload: Vec::new(),
                                     log_id_new: frame.log_id_new,
                                 };
+                                let Some(tx) = out_tx.as_ref().cloned() else {
+                                    continue;
+                                };
                                 let Ok(permit) = Arc::clone(&handler_permits).try_acquire_owned() else {
                                     reply_template.set_header(HEADER_BIZ_RT, "0");
                                     reply_template.payload =
                                         encode_ack_payload(&WsDataDispatchOutcome::error(503));
-                                    let _ = out_tx.try_send(WsMessage::Binary(
+                                    let _ = tx.try_send(WsMessage::Binary(
                                         reply_template.encode().into(),
                                     ));
                                     continue;
                                 };
-                                let tx = out_tx.clone();
                                 let handler = Arc::clone(handler);
                                 in_flight.spawn(async move {
                                     let _permit = permit;
@@ -468,32 +750,51 @@ where
                         }
                     }
                     Some(Ok(WsMessage::Ping(data))) => {
-                        match send_ws_or_cancel(
+                        if let Err(exit) = send_frame_or_exit(
                             &mut ws_sink,
                             WsMessage::Pong(data),
-                            WS_SEND_TIMEOUT,
+                            false,
                             cancel,
+                            &mut out_tx,
+                            &mut out_rx,
+                            &mut in_flight,
+                            log_sink,
+                            client,
+                            "websocket protocol pong failed; reconnecting",
                         )
                         .await
                         {
-                            SendOutcome::Sent => {}
-                            SendOutcome::Failed => return SessionExit::Reconnect,
-                            SendOutcome::Cancelled { .. } => {
-                                drop(out_tx);
-                                drain_and_close(
-                                    &mut ws_sink,
-                                    None,
-                                    &mut out_rx,
-                                    &mut in_flight,
-                                    CANCEL_DRAIN_TIMEOUT,
-                                )
-                                .await;
-                                return SessionExit::Cancelled;
-                            }
+                            return exit;
                         }
                     }
                     Some(Ok(WsMessage::Pong(_) | WsMessage::Text(_) | WsMessage::Frame(_))) => {}
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                    Some(Ok(WsMessage::Close(_))) => {
+                        log_ws(
+                            log_sink,
+                            client,
+                            ChannelLogLevel::Info,
+                            "websocket closed by peer; reconnecting",
+                        );
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.close()).await;
+                        return SessionExit::Reconnect;
+                    }
+                    Some(Err(err)) => {
+                        log_ws(
+                            log_sink,
+                            client,
+                            ChannelLogLevel::Warn,
+                            &format!("websocket read error; reconnecting: {err}"),
+                        );
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.close()).await;
+                        return SessionExit::Reconnect;
+                    }
+                    None => {
+                        log_ws(
+                            log_sink,
+                            client,
+                            ChannelLogLevel::Warn,
+                            "websocket stream ended; reconnecting",
+                        );
                         let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_sink.close()).await;
                         return SessionExit::Reconnect;
                     }
@@ -501,6 +802,20 @@ where
             }
         }
     }
+}
+
+fn arm_pong_deadline(
+    pong_deadline: &mut Option<Instant>,
+    pong_timeout: Duration,
+    ping_interval: Duration,
+) -> Instant {
+    let now = Instant::now();
+    let effective_timeout = pong_timeout
+        .min(ping_interval)
+        .max(Duration::from_millis(1));
+    let candidate = now + effective_timeout;
+    *pong_deadline = Some(pong_deadline.map_or(candidate, |prev| prev.min(candidate)));
+    now + ping_interval
 }
 
 enum SendOutcome {
@@ -635,7 +950,7 @@ async fn drain_and_close<S>(
     }
 }
 
-async fn fetch_ws_endpoint(
+pub(crate) async fn fetch_ws_endpoint(
     client: &FeishuAuthClient,
     cancel: &AbortSignal,
 ) -> Result<WsEndpoint, FeishuApiError> {
@@ -775,8 +1090,9 @@ fn jitter_duration(max_nonce: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
     use axum::extract::{Query, State};
@@ -785,6 +1101,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use pi_plugin::AbortHandle;
+    use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -1185,7 +1502,7 @@ mod tests {
         let drain_started = Arc::clone(&state.conn2_ready);
 
         let loop_task = tokio::spawn(async move {
-            run_feishu_ws_loop(auth, cancel, move |frame| {
+            run_feishu_ws_loop(auth, None, cancel, move |frame| {
                 let dispatched = Arc::clone(&dispatched_clone);
                 let drain_started = Arc::clone(&drain_started);
                 async move {
@@ -1553,5 +1870,549 @@ mod tests {
                 "mid-loop stalled sink must terminate strictly at drain_timeout ({drain_timeout:?}), took {elapsed:?}"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWsLogSink {
+        entries: Arc<StdMutex<Vec<(ChannelLogLevel, String, String)>>>,
+    }
+
+    impl CaptureWsLogSink {
+        fn snapshot(&self) -> Vec<(ChannelLogLevel, String, String)> {
+            self.entries.lock().unwrap().clone()
+        }
+    }
+
+    impl ChannelLogSink for CaptureWsLogSink {
+        fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .push((level, component.to_owned(), message.to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn pong_timeout_triggers_early_reconnect_and_refetches_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let ws_base_url = format!("ws://{addr}");
+        let endpoint_hits = Arc::new(AtomicUsize::new(0));
+        let conn2_ready = Arc::new(Notify::new());
+        let pings_seen = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct PongTimeoutState {
+            ws_base_url: String,
+            endpoint_hits: Arc<AtomicUsize>,
+            conn2_ready: Arc<Notify>,
+            pings_seen: Arc<AtomicUsize>,
+        }
+
+        let state = PongTimeoutState {
+            ws_base_url,
+            endpoint_hits: Arc::clone(&endpoint_hits),
+            conn2_ready: Arc::clone(&conn2_ready),
+            pings_seen: Arc::clone(&pings_seen),
+        };
+
+        let app = Router::new()
+            .route(
+                "/callback/ws/endpoint",
+                post(|State(st): State<PongTimeoutState>| async move {
+                    let hit = st.endpoint_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": format!("{}/ws?service_id=7&conn={hit}", st.ws_base_url),
+                                "ClientConfig": {
+                                    "ReconnectCount": -1,
+                                    "ReconnectInterval": 0,
+                                    "ReconnectNonce": 0,
+                                    "PingInterval": 10.0
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/ws",
+                get(
+                    |ws: WebSocketUpgrade,
+                     Query(q): Query<WsQuery>,
+                     State(st): State<PongTimeoutState>| async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            if q.conn >= 2 {
+                                st.conn2_ready.notify_one();
+                            }
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                match msg {
+                                    AxumWsMessage::Binary(bytes) => {
+                                        if let Ok(frame) = Pbbp2Frame::decode(&bytes)
+                                            && frame.method == FRAME_METHOD_CONTROL
+                                            && frame.header(HEADER_TYPE) == Some(MESSAGE_TYPE_PING)
+                                        {
+                                            // Drop ping without sending pong!
+                                            st.pings_seen.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                    AxumWsMessage::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(state);
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: WS_APP_ID.to_owned(),
+            app_secret: Some(WS_APP_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let sink = Arc::new(CaptureWsLogSink::default());
+        let log_sink: Arc<dyn ChannelLogSink> = Arc::clone(&sink) as Arc<dyn ChannelLogSink>;
+        let heartbeat = FeishuWsHeartbeatOptions {
+            pong_timeout: Duration::from_millis(80),
+            ..FeishuWsHeartbeatOptions::default()
+        };
+        let (abort_handle, cancel) = AbortHandle::new();
+
+        let started = Instant::now();
+        let loop_task = tokio::spawn(run_feishu_ws_loop_with_options(
+            auth,
+            Some(log_sink),
+            heartbeat,
+            cancel,
+            |_| async { WsDataDispatchOutcome::ok() },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), conn2_ready.notified())
+            .await
+            .expect("client must reconnect and refetch /callback/ws/endpoint in < 1s");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "early pong timeout must reconnect in < 1s instead of waiting 20s, took {elapsed:?}"
+        );
+        assert!(endpoint_hits.load(Ordering::SeqCst) >= 2);
+        assert!(pings_seen.load(Ordering::SeqCst) >= 1);
+
+        abort_handle.abort();
+        let exit = tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("loop shutdown")
+            .expect("join");
+        assert!(exit.is_ok());
+
+        let logs = sink.snapshot();
+        assert!(
+            logs.iter()
+                .any(|(_, comp, msg)| { comp == "feishu.ws" && msg.contains("ping pong timeout") }),
+            "expected [feishu.ws] ping pong timeout log, got: {logs:?}"
+        );
+        assert!(
+            logs.iter().all(|(_, _, msg)| !msg.contains(WS_APP_SECRET)),
+            "logs must never leak app_secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn wall_clock_jump_triggers_immediate_probe_ping_and_reconnect_when_unanswered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let ws_base_url = format!("ws://{addr}");
+        let endpoint_hits = Arc::new(AtomicUsize::new(0));
+        let conn1_pings = Arc::new(AtomicUsize::new(0));
+        let conn2_ready = Arc::new(Notify::new());
+
+        #[derive(Clone)]
+        struct WakeJumpState {
+            ws_base_url: String,
+            endpoint_hits: Arc<AtomicUsize>,
+            conn1_pings: Arc<AtomicUsize>,
+            conn2_ready: Arc<Notify>,
+        }
+
+        let state = WakeJumpState {
+            ws_base_url,
+            endpoint_hits: Arc::clone(&endpoint_hits),
+            conn1_pings: Arc::clone(&conn1_pings),
+            conn2_ready: Arc::clone(&conn2_ready),
+        };
+
+        let app = Router::new()
+            .route(
+                "/callback/ws/endpoint",
+                post(|State(st): State<WakeJumpState>| async move {
+                    let hit = st.endpoint_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": format!("{}/ws?service_id=9&conn={hit}", st.ws_base_url),
+                                "ClientConfig": {
+                                    "ReconnectCount": -1,
+                                    "ReconnectInterval": 0,
+                                    "ReconnectNonce": 0,
+                                    "PingInterval": 60.0
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/ws",
+                get(
+                    |ws: WebSocketUpgrade,
+                     Query(q): Query<WsQuery>,
+                     State(st): State<WakeJumpState>| async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            if q.conn >= 2 {
+                                st.conn2_ready.notify_one();
+                            }
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                match msg {
+                                    AxumWsMessage::Binary(bytes) => {
+                                        if let Ok(frame) = Pbbp2Frame::decode(&bytes)
+                                            && frame.method == FRAME_METHOD_CONTROL
+                                            && frame.header(HEADER_TYPE) == Some(MESSAGE_TYPE_PING)
+                                        {
+                                            let ping_idx = if q.conn == 1 {
+                                                st.conn1_pings.fetch_add(1, Ordering::SeqCst) + 1
+                                            } else {
+                                                1
+                                            };
+                                            // Answer only the initial ping on conn 1 (and conn 2);
+                                            // drop the wake-jump probe ping so pong_timeout fires.
+                                            if ping_idx == 1 {
+                                                let pong = Pbbp2Frame {
+                                                    seq_id: frame.seq_id,
+                                                    log_id: frame.log_id,
+                                                    service: frame.service,
+                                                    method: FRAME_METHOD_CONTROL,
+                                                    headers: vec![Pbbp2Header {
+                                                        key: HEADER_TYPE.to_owned(),
+                                                        value: MESSAGE_TYPE_PONG.to_owned(),
+                                                    }],
+                                                    ..Pbbp2Frame::default()
+                                                };
+                                                let _ = socket
+                                                    .send(AxumWsMessage::Binary(
+                                                        pong.encode().into(),
+                                                    ))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    AxumWsMessage::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(state);
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: WS_APP_ID.to_owned(),
+            app_secret: Some(WS_APP_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let sink = Arc::new(CaptureWsLogSink::default());
+        let log_sink: Arc<dyn ChannelLogSink> = Arc::clone(&sink) as Arc<dyn ChannelLogSink>;
+
+        let base_clock = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let clock_checks = Arc::new(AtomicUsize::new(0));
+        let clock_checks_clone = Arc::clone(&clock_checks);
+        let heartbeat = FeishuWsHeartbeatOptions {
+            wake_check_interval: Duration::from_millis(20),
+            wake_jump_threshold: Duration::from_secs(15),
+            pong_timeout: Duration::from_millis(80),
+            wall_clock: Arc::new(move || {
+                let n = clock_checks_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    base_clock
+                } else {
+                    base_clock + Duration::from_secs(30)
+                }
+            }),
+        };
+
+        let (abort_handle, cancel) = AbortHandle::new();
+        let started = Instant::now();
+        let loop_task = tokio::spawn(run_feishu_ws_loop_with_options(
+            auth,
+            Some(log_sink),
+            heartbeat,
+            cancel,
+            |_| async { WsDataDispatchOutcome::ok() },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), conn2_ready.notified())
+            .await
+            .expect("wall-clock jump probe must reconnect within < 1s when unanswered");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            conn1_pings.load(Ordering::SeqCst) >= 2,
+            "wall-clock jump must trigger an immediate probe ping even with PingInterval=60s"
+        );
+        assert!(endpoint_hits.load(Ordering::SeqCst) >= 2);
+
+        abort_handle.abort();
+        let exit = tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("loop shutdown")
+            .expect("join");
+        assert!(exit.is_ok());
+
+        let logs = sink.snapshot();
+        assert!(
+            logs.iter().any(|(lvl, comp, msg)| {
+                *lvl == ChannelLogLevel::Warn
+                    && comp == "feishu.ws"
+                    && msg.contains("wall-clock jump detected; probing connection")
+            }),
+            "expected Warn wall-clock jump log, got: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_data_frame_clears_pending_pong_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let ws_base_url = format!("ws://{addr}");
+        let endpoint_hits = Arc::new(AtomicUsize::new(0));
+        let saw_data_ack = Arc::new(Notify::new());
+        let saw_probe_pong = Arc::new(Notify::new());
+
+        #[derive(Clone)]
+        struct ClearDeadlineState {
+            ws_base_url: String,
+            endpoint_hits: Arc<AtomicUsize>,
+            saw_data_ack: Arc<Notify>,
+            saw_probe_pong: Arc<Notify>,
+        }
+
+        let state = ClearDeadlineState {
+            ws_base_url,
+            endpoint_hits: Arc::clone(&endpoint_hits),
+            saw_data_ack: Arc::clone(&saw_data_ack),
+            saw_probe_pong: Arc::clone(&saw_probe_pong),
+        };
+
+        let app = Router::new()
+            .route(
+                "/callback/ws/endpoint",
+                post(|State(st): State<ClearDeadlineState>| async move {
+                    let hit = st.endpoint_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "URL": format!("{}/ws?service_id=11&conn={hit}", st.ws_base_url),
+                                "ClientConfig": {
+                                    "ReconnectCount": -1,
+                                    "ReconnectInterval": 0,
+                                    "ReconnectNonce": 0,
+                                    "PingInterval": 10.0
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/ws",
+                get(
+                    |ws: WebSocketUpgrade, State(st): State<ClearDeadlineState>| async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            // 1. Wait for initial ping (arms pong_deadline = 80ms),
+                            // DO NOT send pong — instead send a valid FRAME_METHOD_DATA frame!
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if let AxumWsMessage::Binary(bytes) = msg
+                                    && let Ok(frame) = Pbbp2Frame::decode(&bytes)
+                                    && frame.method == FRAME_METHOD_CONTROL
+                                    && frame.header(HEADER_TYPE) == Some(MESSAGE_TYPE_PING)
+                                {
+                                    break;
+                                }
+                            }
+
+                            let data_frame = Pbbp2Frame {
+                                seq_id: 501,
+                                log_id: 601,
+                                service: 11,
+                                method: FRAME_METHOD_DATA,
+                                headers: vec![
+                                    Pbbp2Header {
+                                        key: HEADER_TYPE.to_owned(),
+                                        value: MESSAGE_TYPE_EVENT.to_owned(),
+                                    },
+                                    Pbbp2Header {
+                                        key: HEADER_MESSAGE_ID.to_owned(),
+                                        value: "msg-clear-deadline".to_owned(),
+                                    },
+                                    Pbbp2Header {
+                                        key: HEADER_SUM.to_owned(),
+                                        value: "1".to_owned(),
+                                    },
+                                    Pbbp2Header {
+                                        key: HEADER_SEQ.to_owned(),
+                                        value: "0".to_owned(),
+                                    },
+                                ],
+                                payload: br#"{"event":{"text":"alive"}}"#.to_vec(),
+                                ..Pbbp2Frame::default()
+                            };
+                            socket
+                                .send(AxumWsMessage::Binary(data_frame.encode().into()))
+                                .await
+                                .unwrap();
+
+                            // 2. Acknowledge the data frame, then answer any subsequent probe ping with PONG.
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                match msg {
+                                    AxumWsMessage::Binary(bytes) => {
+                                        if let Ok(frame) = Pbbp2Frame::decode(&bytes) {
+                                            if frame.method == FRAME_METHOD_DATA
+                                                && frame.seq_id == 501
+                                            {
+                                                st.saw_data_ack.notify_one();
+                                            } else if frame.method == FRAME_METHOD_CONTROL
+                                                && frame.header(HEADER_TYPE)
+                                                    == Some(MESSAGE_TYPE_PING)
+                                            {
+                                                let pong = Pbbp2Frame {
+                                                    seq_id: frame.seq_id,
+                                                    log_id: frame.log_id,
+                                                    service: frame.service,
+                                                    method: FRAME_METHOD_CONTROL,
+                                                    headers: vec![Pbbp2Header {
+                                                        key: HEADER_TYPE.to_owned(),
+                                                        value: MESSAGE_TYPE_PONG.to_owned(),
+                                                    }],
+                                                    ..Pbbp2Frame::default()
+                                                };
+                                                let _ = socket
+                                                    .send(AxumWsMessage::Binary(
+                                                        pong.encode().into(),
+                                                    ))
+                                                    .await;
+                                                st.saw_probe_pong.notify_one();
+                                            }
+                                        }
+                                    }
+                                    AxumWsMessage::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(state);
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: base_url,
+            app_id: WS_APP_ID.to_owned(),
+            app_secret: Some(WS_APP_SECRET.to_owned()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let base_clock = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let allow_jump = Arc::new(AtomicBool::new(false));
+        let jumped_once = Arc::new(AtomicBool::new(false));
+        let allow_jump_clock = Arc::clone(&allow_jump);
+        let jumped_once_clock = Arc::clone(&jumped_once);
+        let heartbeat = FeishuWsHeartbeatOptions {
+            wake_check_interval: Duration::from_millis(20),
+            wake_jump_threshold: Duration::from_secs(15),
+            pong_timeout: Duration::from_millis(80),
+            wall_clock: Arc::new(move || {
+                if allow_jump_clock.load(Ordering::SeqCst)
+                    || jumped_once_clock.load(Ordering::SeqCst)
+                {
+                    jumped_once_clock.store(true, Ordering::SeqCst);
+                    base_clock + Duration::from_secs(30)
+                } else {
+                    base_clock
+                }
+            }),
+        };
+        let (abort_handle, cancel) = AbortHandle::new();
+
+        let loop_task = tokio::spawn(run_feishu_ws_loop_with_options(
+            auth,
+            None,
+            heartbeat,
+            cancel,
+            |_| async { WsDataDispatchOutcome::ok() },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), saw_data_ack.notified())
+            .await
+            .expect("data frame ACK must arrive");
+
+        // Wait longer than 2 * pong_timeout (80ms) -> valid data frame cleared pong_deadline.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(
+            endpoint_hits.load(Ordering::SeqCst),
+            1,
+            "valid data frame must clear pending pong_deadline and keep connection alive"
+        );
+
+        // Now trigger a wake-jump probe ping and reply with PONG -> must also clear pong_deadline.
+        allow_jump.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(1), saw_probe_pong.notified())
+            .await
+            .expect("probe ping must be sent and answered with pong");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            endpoint_hits.load(Ordering::SeqCst),
+            1,
+            "pong must clear pending pong_deadline and keep connection alive"
+        );
+
+        abort_handle.abort();
+        let exit = tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("loop shutdown")
+            .expect("join");
+        assert!(exit.is_ok());
     }
 }
