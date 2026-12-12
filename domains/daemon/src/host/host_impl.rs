@@ -11,13 +11,14 @@ use pi::session::{
 };
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
 use pi_daemon_kernel::{
-    AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamReport, DaemonError,
-    DaemonHandoffReport, DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot,
-    DaemonSessionSummary, DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome,
-    InboxClaim, LiveEventSink, MidRunPromptMode, OutboxTarget, RunOutboxContext,
-    SessionLeaseRelease, SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget,
-    SignalReplyPolicy, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
-    effective_chain_depth_for_claim, is_dream_thread, resume_prompt_for_approval_resolution,
+    AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamActionReport,
+    DaemonDreamReport, DaemonDreamStatusReport, DaemonError, DaemonHandoffReport, DaemonLiveEvent,
+    DaemonSessionHost, DaemonSessionSnapshot, DaemonSessionSummary, DaemonWikiRevisionSummary,
+    DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome, InboxClaim,
+    LiveEventSink, MidRunPromptMode, OutboxTarget, RunOutboxContext, SessionLeaseRelease,
+    SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget, SignalReplyPolicy,
+    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
+    is_dream_thread, resume_prompt_for_approval_resolution,
 };
 use pi_plugin::channel::{ControlAction, ControlReply, InboundEnvelope, InboundKind, ThreadKey};
 use tokio::sync::oneshot;
@@ -28,7 +29,9 @@ use super::wakeup_prompt::{
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
-use super::{DaemonClaimOutcome, DaemonSessionRunner, PersistedThreadBinding};
+use super::{
+    DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest, PersistedThreadBinding,
+};
 
 const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
 
@@ -1441,6 +1444,97 @@ impl DaemonSessionHost for DaemonSessionRunner {
 
     async fn run_dream(&self, force: bool, now_ms: i64) -> Result<DaemonDreamReport, DaemonError> {
         DaemonSessionRunner::run_dream(self, force, now_ms).await
+    }
+
+    async fn run_dream_with_options(
+        &self,
+        force: bool,
+        focus: Option<String>,
+        dry_run: bool,
+        now_ms: i64,
+    ) -> Result<DaemonDreamReport, DaemonError> {
+        DaemonSessionRunner::run_dream_with_request(
+            self,
+            DreamRunRequest {
+                force,
+                focus,
+                dry_run,
+            },
+            now_ms,
+        )
+        .await
+    }
+
+    fn dream_status(&self) -> Result<DaemonDreamStatusReport, DaemonError> {
+        let snap = DaemonSessionRunner::wiki_dream_status(self)?;
+        Ok(DaemonDreamStatusReport {
+            current_revision: snap.current_revision,
+            page_count: snap.page_count,
+            pending_inbox_notes: snap.pending_inbox_notes,
+            pending_review_run_id: snap.pending_review_run_id,
+            pending_review_summary: snap.pending_review_summary,
+            unanalyzed_sessions: snap.unanalyzed_sessions,
+            analyzed_pending_reduce_sessions: snap.analyzed_pending_reduce_sessions,
+            publish_mode: snap.publish_mode.as_str().to_owned(),
+            dreaming: snap.dreaming_state,
+        })
+    }
+
+    async fn dream_apply(
+        &self,
+        run_id: &str,
+        now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        let res = DaemonSessionRunner::apply_dream_run(self, run_id, now_ms).await?;
+        Ok(DaemonDreamActionReport {
+            action: res.action,
+            run_id: res.run_id,
+            revision: res.revision,
+            message: res.message,
+        })
+    }
+
+    async fn dream_discard(
+        &self,
+        run_id: &str,
+        now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        let res = DaemonSessionRunner::discard_dream_run(self, run_id, now_ms).await?;
+        Ok(DaemonDreamActionReport {
+            action: res.action,
+            run_id: res.run_id,
+            revision: res.revision,
+            message: res.message,
+        })
+    }
+
+    fn dream_history(&self) -> Result<Vec<DaemonWikiRevisionSummary>, DaemonError> {
+        let manifests = DaemonSessionRunner::wiki_dream_history(self)?;
+        Ok(manifests
+            .into_iter()
+            .map(|m| DaemonWikiRevisionSummary {
+                revision: m.revision,
+                parent_revision: m.parent_revision,
+                run_id: m.run_id,
+                page_count: m.page_count,
+                published_at_ms: m.published_at_ms,
+                sha256: m.sha256,
+            })
+            .collect())
+    }
+
+    async fn dream_rollback(
+        &self,
+        target_revision: Option<u64>,
+        now_ms: i64,
+    ) -> Result<DaemonDreamActionReport, DaemonError> {
+        let res = DaemonSessionRunner::rollback_wiki(self, target_revision, now_ms).await?;
+        Ok(DaemonDreamActionReport {
+            action: res.action,
+            run_id: res.run_id,
+            revision: res.revision,
+            message: res.message,
+        })
     }
 
     fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {

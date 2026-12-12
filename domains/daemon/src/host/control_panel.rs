@@ -51,7 +51,7 @@ enum ParsedSlashCommand {
     Model { target: Option<String> },
     Workspace { target: Option<String> },
     Budget,
-    Dream { force: bool },
+    Dream { force: bool, focus: Option<String> },
     JobsApprovals,
     Signals,
     Help,
@@ -75,21 +75,60 @@ fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
         "/model" => ParsedSlashCommand::Model { target: rest },
         "/workspace" => ParsedSlashCommand::Workspace { target: rest },
         "/budget" => ParsedSlashCommand::Budget,
-        "/dream" => match rest.as_deref() {
-            None => ParsedSlashCommand::Dream { force: false },
-            Some(arg) if arg.eq_ignore_ascii_case("force") => {
-                ParsedSlashCommand::Dream { force: true }
-            }
-            Some(_) => ParsedSlashCommand::Unknown {
-                raw: trimmed.to_owned(),
-            },
-        },
+        "/dream" => parse_dream_command_args(trimmed, rest.as_deref()),
         "/approvals" | "/jobs" => ParsedSlashCommand::JobsApprovals,
         "/signals" => ParsedSlashCommand::Signals,
         "/help" => ParsedSlashCommand::Help,
         _ => ParsedSlashCommand::Unknown {
             raw: trimmed.to_owned(),
         },
+    }
+}
+
+fn parse_dream_command_args(raw: &str, rest: Option<&str>) -> ParsedSlashCommand {
+    let Some(arg) = rest.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ParsedSlashCommand::Dream {
+            force: false,
+            focus: None,
+        };
+    };
+    if arg.eq_ignore_ascii_case("force") {
+        return ParsedSlashCommand::Dream {
+            force: true,
+            focus: None,
+        };
+    }
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    let tail = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    if first.eq_ignore_ascii_case("focus") {
+        if let Some(focus_text) = tail {
+            return ParsedSlashCommand::Dream {
+                force: false,
+                focus: Some(focus_text.to_owned()),
+            };
+        }
+        return ParsedSlashCommand::Unknown {
+            raw: raw.to_owned(),
+        };
+    }
+    if first.eq_ignore_ascii_case("force")
+        && let Some(after_force) = tail
+    {
+        let mut sub = after_force.splitn(2, char::is_whitespace);
+        let second = sub.next().unwrap_or("");
+        let focus_tail = sub.next().map(str::trim).filter(|s| !s.is_empty());
+        if second.eq_ignore_ascii_case("focus")
+            && let Some(focus_text) = focus_tail
+        {
+            return ParsedSlashCommand::Dream {
+                force: true,
+                focus: Some(focus_text.to_owned()),
+            };
+        }
+    }
+    ParsedSlashCommand::Unknown {
+        raw: raw.to_owned(),
     }
 }
 
@@ -433,8 +472,8 @@ impl DaemonSessionRunner {
                 self.switch_thread_workspace(thread, target, ctx, now_ms)
             }
             ParsedSlashCommand::Budget => self.build_budget_reply(thread, None),
-            ParsedSlashCommand::Dream { force } => {
-                self.trigger_dream_action(thread, force, ctx, now_ms)
+            ParsedSlashCommand::Dream { force, focus } => {
+                self.trigger_dream_action(thread, force, focus, ctx, now_ms)
             }
             ParsedSlashCommand::JobsApprovals => self.build_jobs_approvals_reply(now_ms, None),
             ParsedSlashCommand::Signals => self.build_signals_reply(now_ms, None),
@@ -514,7 +553,117 @@ impl DaemonSessionRunner {
                         return Ok(warning_reply(format!("未知 Dreaming 模式: {other}")));
                     }
                 };
-                self.trigger_dream_action(thread, force, ctx, now_ms)
+                self.trigger_dream_action(thread, force, None, ctx, now_ms)
+            }
+            action if action == "panel:dream_apply" || action.starts_with("panel:dream_apply:") => {
+                let suffix = action.strip_prefix("panel:dream_apply:");
+                let run_id = value
+                    .or(suffix)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.wiki_dream_status()
+                            .ok()
+                            .and_then(|s| s.pending_review_run_id)
+                    });
+                let Some(run_id) = run_id else {
+                    return Ok(warning_reply("当前没有待审阅的 Dreaming 记忆提案"));
+                };
+                match self.apply_dream_run(&run_id, now_ms).await {
+                    Ok(res) => {
+                        let rev_str = res
+                            .revision
+                            .map(|r| format!("rev-{r}"))
+                            .unwrap_or_else(|| "最新版本".to_owned());
+                        self.build_main_reply(
+                            thread,
+                            ctx,
+                            now_ms,
+                            Some(ControlToast {
+                                level: ControlToastLevel::Success,
+                                message: format!("✅ 已应用记忆提案并发布 Wiki {rev_str}"),
+                            }),
+                        )
+                    }
+                    Err(err) => Ok(warning_reply(format!(
+                        "应用 Dreaming 提案失败: {}",
+                        redact_sensitive_text(&err.to_string(), &[])
+                    ))),
+                }
+            }
+            action
+                if action == "panel:dream_discard" || action.starts_with("panel:dream_discard:") =>
+            {
+                let suffix = action.strip_prefix("panel:dream_discard:");
+                let run_id = value
+                    .or(suffix)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.wiki_dream_status()
+                            .ok()
+                            .and_then(|s| s.pending_review_run_id)
+                    });
+                let Some(run_id) = run_id else {
+                    return Ok(warning_reply("当前没有待审阅的 Dreaming 记忆提案"));
+                };
+                match self.discard_dream_run(&run_id, now_ms).await {
+                    Ok(_) => self.build_main_reply(
+                        thread,
+                        ctx,
+                        now_ms,
+                        Some(ControlToast {
+                            level: ControlToastLevel::Info,
+                            message: format!("已丢弃待审阅提案 `{run_id}`"),
+                        }),
+                    ),
+                    Err(err) => Ok(warning_reply(format!(
+                        "丢弃 Dreaming 提案失败: {}",
+                        redact_sensitive_text(&err.to_string(), &[])
+                    ))),
+                }
+            }
+            action
+                if action == "panel:dream_rollback"
+                    || action.starts_with("panel:dream_rollback:") =>
+            {
+                let suffix = action.strip_prefix("panel:dream_rollback:");
+                let raw_target = value.or(suffix).map(str::trim).filter(|s| !s.is_empty());
+                let target_rev = match raw_target {
+                    None => None,
+                    Some(raw) => {
+                        let digits = raw.strip_prefix("rev-").unwrap_or(raw);
+                        match digits.parse::<u64>() {
+                            Ok(rev) => Some(rev),
+                            Err(_) => {
+                                return Ok(warning_reply(format!("无效的目标版本号: {raw}")));
+                            }
+                        }
+                    }
+                };
+                match self.rollback_wiki(target_rev, now_ms).await {
+                    Ok(res) => {
+                        let rev_str = res
+                            .revision
+                            .map(|r| format!("rev-{r}"))
+                            .unwrap_or_else(|| "上一版本".to_owned());
+                        self.build_main_reply(
+                            thread,
+                            ctx,
+                            now_ms,
+                            Some(ControlToast {
+                                level: ControlToastLevel::Success,
+                                message: format!("↩ 已回滚 Wiki 至 {rev_str}"),
+                            }),
+                        )
+                    }
+                    Err(err) => Ok(warning_reply(format!(
+                        "回滚 Wiki 失败: {}",
+                        redact_sensitive_text(&err.to_string(), &[])
+                    ))),
+                }
             }
             other => Ok(warning_reply(format!("不支持的面板操作: {other}"))),
         }
@@ -843,6 +992,7 @@ impl DaemonSessionRunner {
         &self,
         thread: &ThreadKey,
         force: bool,
+        focus: Option<String>,
         ctx: &DaemonControlContext,
         now_ms: i64,
     ) -> Result<ControlReply, DaemonError> {
@@ -883,7 +1033,7 @@ impl DaemonSessionRunner {
 
         let dream_req = DreamRunRequest {
             force,
-            focus: None,
+            focus,
             dry_run: false,
         };
         tokio::spawn(async move {
@@ -1102,7 +1252,22 @@ impl DaemonSessionRunner {
 
         let dream_running = self.dream_lock.try_lock().is_err();
         let dream_state = self.dreaming_scheduler.load_state()?;
-        let dream_display = if dream_running {
+        let wiki_status = self.wiki_dream_status().ok();
+        let wiki_label = match wiki_status.as_ref() {
+            Some(ws) => {
+                let rev = ws.current_revision.unwrap_or(0);
+                let mut label = format!("Wiki rev-{rev} · {} 页", ws.page_count);
+                if ws.pending_inbox_notes > 0 {
+                    label.push_str(&format!(" · 待合并便签 {}", ws.pending_inbox_notes));
+                }
+                if let Some(ref rid) = ws.pending_review_run_id {
+                    label.push_str(&format!(" · ⏳ 待审阅提案 `{rid}`"));
+                }
+                label
+            }
+            None => "Wiki rev-0 · 0 页".to_owned(),
+        };
+        let dream_status_text = if dream_running {
             "运行中".to_owned()
         } else if dream_state.last_dream_at_ms > 0 {
             format!(
@@ -1113,6 +1278,7 @@ impl DaemonSessionRunner {
         } else {
             dream_state.last_status.clone()
         };
+        let dream_display = format!("{wiki_label} · {dream_status_text}");
 
         let pending_count = self.approvals.list_pending_approvals(None, now_ms)?.len();
         let jobs = self.timer_source().list_all_jobs()?;
@@ -1239,38 +1405,63 @@ impl DaemonSessionRunner {
         ];
 
         let summary_markdown = summary_lines.join("\n");
+        let mut rows = vec![
+            ControlPanelRow::Buttons {
+                label: Some("权限模式".to_owned()),
+                buttons: mode_buttons,
+            },
+            ControlPanelRow::Buttons {
+                label: Some("运行中消息".to_owned()),
+                buttons: prompt_mode_buttons,
+            },
+            ControlPanelRow::Select {
+                action_id: "panel:model".to_owned(),
+                label: Some("切换模型".to_owned()),
+                placeholder: "选择会话模型".to_owned(),
+                selected_value: current_model,
+                options: model_options,
+            },
+            ControlPanelRow::Select {
+                action_id: "panel:workspace".to_owned(),
+                label: Some("切换工作区（只读进入）".to_owned()),
+                placeholder: "选择工作区或恢复个人主页".to_owned(),
+                selected_value: current_workspace,
+                options: workspace_options,
+            },
+        ];
+        if let Some(ref rid) = wiki_status
+            .as_ref()
+            .and_then(|s| s.pending_review_run_id.clone())
+        {
+            rows.push(ControlPanelRow::Buttons {
+                label: Some("待审阅记忆提案".to_owned()),
+                buttons: vec![
+                    ControlPanelButton {
+                        action_id: "panel:dream_apply".to_owned(),
+                        value: Some(rid.clone()),
+                        label: "✅ 应用更新".to_owned(),
+                        style: OutboundButtonStyle::Primary,
+                        active: false,
+                    },
+                    ControlPanelButton {
+                        action_id: "panel:dream_discard".to_owned(),
+                        value: Some(rid.clone()),
+                        label: "❌ 丢弃".to_owned(),
+                        style: OutboundButtonStyle::Danger,
+                        active: false,
+                    },
+                ],
+            });
+        }
+        rows.push(ControlPanelRow::Buttons {
+            label: Some("快捷操作".to_owned()),
+            buttons: utility_buttons,
+        });
         let panel = ControlPanel {
             title: "🎛️ Pi 控制面板".to_owned(),
             badge,
             summary_markdown: summary_markdown.clone(),
-            rows: vec![
-                ControlPanelRow::Buttons {
-                    label: Some("权限模式".to_owned()),
-                    buttons: mode_buttons,
-                },
-                ControlPanelRow::Buttons {
-                    label: Some("运行中消息".to_owned()),
-                    buttons: prompt_mode_buttons,
-                },
-                ControlPanelRow::Select {
-                    action_id: "panel:model".to_owned(),
-                    label: Some("切换模型".to_owned()),
-                    placeholder: "选择会话模型".to_owned(),
-                    selected_value: current_model,
-                    options: model_options,
-                },
-                ControlPanelRow::Select {
-                    action_id: "panel:workspace".to_owned(),
-                    label: Some("切换工作区（只读进入）".to_owned()),
-                    placeholder: "选择工作区或恢复个人主页".to_owned(),
-                    selected_value: current_workspace,
-                    options: workspace_options,
-                },
-                ControlPanelRow::Buttons {
-                    label: Some("快捷操作".to_owned()),
-                    buttons: utility_buttons,
-                },
-            ],
+            rows,
         };
 
         Ok(ControlReply {

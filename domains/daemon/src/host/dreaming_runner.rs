@@ -703,6 +703,12 @@ async fn run_orchestrated_dream(
             pruned_checkpoints: 0,
             summary: None,
             state: current_state,
+            run_id: None,
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -719,6 +725,12 @@ async fn run_orchestrated_dream(
             pruned_checkpoints: 0,
             summary: Some(rejection_reason),
             state: next_state,
+            run_id: None,
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -1029,11 +1041,17 @@ async fn run_orchestrated_dream(
         };
         return Ok(DaemonDreamReport {
             status: DreamOutcomeStatus::SkippedBudget,
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints: 0,
             summary: Some(budget_reason),
             state: next_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -1058,11 +1076,17 @@ async fn run_orchestrated_dream(
         };
         return Ok(DaemonDreamReport {
             status: DreamOutcomeStatus::Failed,
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints: 0,
             summary: Some(err_msg),
             state: next_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -1107,11 +1131,17 @@ async fn run_orchestrated_dream(
             } else {
                 DreamOutcomeStatus::Completed
             },
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints,
             summary: Some(summary),
             state: next_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -1200,11 +1230,17 @@ async fn run_orchestrated_dream(
         };
         return Ok(DaemonDreamReport {
             status: DreamOutcomeStatus::SkippedBudget,
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints: 0,
             summary: Some(budget_reason),
             state: next_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: None,
+            added_pages: Vec::new(),
+            modified_pages: Vec::new(),
+            removed_pages: Vec::new(),
         });
     }
 
@@ -1252,11 +1288,17 @@ async fn run_orchestrated_dream(
                     };
                     return Ok(DaemonDreamReport {
                         status: DreamOutcomeStatus::SkippedBudget,
-                        session_id: Some(run_id),
+                        session_id: Some(run_id.clone()),
                         reviewed_sessions,
                         pruned_checkpoints: 0,
                         summary: Some(budget_reason),
                         state: next_state,
+                        run_id: Some(run_id),
+                        published_revision: None,
+                        diff_preview: None,
+                        added_pages: Vec::new(),
+                        modified_pages: Vec::new(),
+                        removed_pages: Vec::new(),
                     });
                 }
                 if let Some(repair_text) = extract_assistant_text(&repair_out, false) {
@@ -1320,11 +1362,17 @@ async fn run_orchestrated_dream(
         save_staging_report(&store_dir, &report).map_err(map_wiki_err)?;
         return Ok(DaemonDreamReport {
             status: DreamOutcomeStatus::DryRun,
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints: 0,
             summary: Some(combined_summary),
             state: current_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: Some(diff.diff_markdown),
+            added_pages: diff.added_pages,
+            modified_pages: diff.modified_pages,
+            removed_pages: diff.removed_pages,
         });
     }
 
@@ -1354,11 +1402,17 @@ async fn run_orchestrated_dream(
 
         return Ok(DaemonDreamReport {
             status: DreamOutcomeStatus::PendingReview,
-            session_id: Some(run_id),
+            session_id: Some(run_id.clone()),
             reviewed_sessions,
             pruned_checkpoints: 0,
             summary: Some(combined_summary),
             state: next_state,
+            run_id: Some(run_id),
+            published_revision: None,
+            diff_preview: Some(diff.diff_markdown),
+            added_pages: diff.added_pages,
+            modified_pages: diff.modified_pages,
+            removed_pages: diff.removed_pages,
         });
     }
 
@@ -1415,11 +1469,17 @@ async fn run_orchestrated_dream(
 
     Ok(DaemonDreamReport {
         status: DreamOutcomeStatus::Completed,
-        session_id: Some(run_id),
+        session_id: Some(run_id.clone()),
         reviewed_sessions,
         pruned_checkpoints,
         summary: Some(combined_summary),
         state: next_state,
+        run_id: Some(run_id),
+        published_revision: Some(ptr.revision),
+        diff_preview: Some(diff.diff_markdown),
+        added_pages: diff.added_pages,
+        modified_pages: diff.modified_pages,
+        removed_pages: diff.removed_pages,
     })
 }
 
@@ -1466,6 +1526,12 @@ fn fail_staging_run(
         pruned_checkpoints: 0,
         summary: Some(err_msg),
         state: next_state,
+        run_id: Some(report.run_id.clone()),
+        published_revision: None,
+        diff_preview: None,
+        added_pages: Vec::new(),
+        modified_pages: Vec::new(),
+        removed_pages: Vec::new(),
     })
 }
 

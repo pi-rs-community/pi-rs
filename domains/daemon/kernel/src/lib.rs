@@ -66,10 +66,11 @@ pub use runtime::{
     PermissionRulesProbe, ReloadCommitFn, SignalConfigReloadFn, SpawnedDaemonEngine,
     WebhookAddrProbe,
     ipc::{
-        DaemonDreamReport, DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport,
-        DaemonReloadReport, DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary,
-        DaemonStatusReport, DaemonSteerReport, DaemonWorktreeInfo, InboxQueueCounts, IpcRequest,
-        IpcResponse, OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,
+        DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
+        DaemonIpcClient, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
+        DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport,
+        DaemonSteerReport, DaemonWikiRevisionSummary, DaemonWorktreeInfo, InboxQueueCounts,
+        IpcRequest, IpcResponse, OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,
     },
     supervisor::{
         DEFAULT_HEALTHY_RESET_WINDOW, EXIT_ALREADY_RUNNING, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH,

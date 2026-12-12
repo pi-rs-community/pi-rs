@@ -2081,9 +2081,20 @@ async fn thinking_delta_updates_live_progress_stage_and_resets_per_thinking_bloc
 async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
     // 1. Wire JSON roundtrip for TriggerDream, DreamReport, and DaemonStatusReport.dreaming.
     let trigger_default: IpcRequest = serde_json::from_str(r#"{"type":"triggerDream"}"#).unwrap();
-    assert_eq!(trigger_default, IpcRequest::TriggerDream { force: false });
+    assert_eq!(
+        trigger_default,
+        IpcRequest::TriggerDream {
+            force: false,
+            focus: None,
+            dry_run: false,
+        }
+    );
 
-    let trigger_force = IpcRequest::TriggerDream { force: true };
+    let trigger_force = IpcRequest::TriggerDream {
+        force: true,
+        focus: None,
+        dry_run: false,
+    };
     let trigger_json = serde_json::to_string(&trigger_force).unwrap();
     assert_eq!(
         serde_json::from_str::<IpcRequest>(&trigger_json).unwrap(),
@@ -2105,6 +2116,12 @@ async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
         pruned_checkpoints: 1,
         summary: Some("Updated notes/payments.md".to_owned()),
         state: seeded_state.clone(),
+        run_id: Some("dream-sess-9".to_owned()),
+        published_revision: Some(1),
+        diff_preview: None,
+        added_pages: Vec::new(),
+        modified_pages: Vec::new(),
+        removed_pages: Vec::new(),
     };
     let resp_frame = IpcResponse::DreamReport(report.clone());
     let resp_encoded = serde_json::to_vec(&resp_frame).unwrap();
@@ -2300,6 +2317,121 @@ async fn ipc_list_signals_set_paused_and_atomic_signal_reload_rollback() {
     let after = client.list_signals().await.unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].rule_id, "r-reloaded");
+
+    client.stop().await.unwrap();
+    running.stop_and_join().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ipc_dream_extended_requests_and_legacy_trigger_dream_backward_compat() {
+    // 1. Legacy wire format `{"type":"triggerDream","force":true}` deserializes with focus=None, dry_run=false.
+    let legacy: IpcRequest =
+        serde_json::from_str(r#"{"type":"triggerDream","force":true}"#).unwrap();
+    assert_eq!(
+        legacy,
+        IpcRequest::TriggerDream {
+            force: true,
+            focus: None,
+            dry_run: false,
+        }
+    );
+
+    // 2. Round-trip all new Dreaming IPC requests and responses.
+    for req in [
+        IpcRequest::TriggerDream {
+            force: true,
+            focus: Some("redis".to_owned()),
+            dry_run: true,
+        },
+        IpcRequest::DreamStatus,
+        IpcRequest::DreamApply {
+            run_id: "dream-run-1".to_owned(),
+        },
+        IpcRequest::DreamDiscard {
+            run_id: "dream-run-2".to_owned(),
+        },
+        IpcRequest::DreamHistory,
+        IpcRequest::DreamRollback {
+            target_revision: Some(2),
+        },
+        IpcRequest::DreamRollback {
+            target_revision: None,
+        },
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(serde_json::from_str::<IpcRequest>(&encoded).unwrap(), req);
+    }
+
+    let status_resp = IpcResponse::DreamStatus(crate::DaemonDreamStatusReport {
+        current_revision: Some(3),
+        page_count: 5,
+        pending_inbox_notes: 1,
+        pending_review_run_id: Some("dream-run-4".to_owned()),
+        pending_review_summary: Some("+ pages/ops.md".to_owned()),
+        unanalyzed_sessions: 2,
+        analyzed_pending_reduce_sessions: 1,
+        publish_mode: "review".to_owned(),
+        dreaming: crate::DreamingState::default(),
+    });
+    assert_eq!(
+        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&status_resp).unwrap()).unwrap(),
+        status_resp
+    );
+
+    let action_resp = IpcResponse::DreamAction(crate::DaemonDreamActionReport {
+        action: "apply".to_owned(),
+        run_id: Some("dream-run-4".to_owned()),
+        revision: Some(4),
+        message: "Applied run".to_owned(),
+    });
+    assert_eq!(
+        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&action_resp).unwrap()).unwrap(),
+        action_resp
+    );
+
+    let history_resp = IpcResponse::DreamHistory {
+        revisions: vec![crate::DaemonWikiRevisionSummary {
+            revision: 3,
+            parent_revision: Some(2),
+            run_id: "dream-run-3".to_owned(),
+            page_count: 5,
+            published_at_ms: 1_750_000_000_000,
+            sha256: "abc123".to_owned(),
+        }],
+    };
+    assert_eq!(
+        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&history_resp).unwrap()).unwrap(),
+        history_resp
+    );
+
+    // 3. Live IPC client round-trip against DaemonEngine.
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let agent_dir = sandbox.path().join("agent");
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host = Arc::new(RecordingHost::default());
+    let bound = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        host,
+        None,
+        DaemonEngineOptions::default(),
+    )
+    .unwrap();
+    let running = bound.spawn();
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    let ds = client.dream_status().await.unwrap();
+    assert_eq!(ds.current_revision, None);
+    let hist = client.dream_history().await.unwrap();
+    assert!(hist.is_empty());
+    let dry = client
+        .trigger_dream_with_options(false, Some("ci".to_owned()), true)
+        .await
+        .unwrap();
+    assert_eq!(dry.status, crate::DreamOutcomeStatus::SkippedNoActivity);
 
     client.stop().await.unwrap();
     running.stop_and_join().await.unwrap();

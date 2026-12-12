@@ -412,8 +412,15 @@ async fn dispatch_ipc_request(
             let release = state.host.release_session_lease(&target).await?;
             Ok(IpcResponse::LeaseReleased { release })
         }
-        IpcRequest::TriggerDream { force } => {
-            let mut report = state.host.run_dream(force, now_ms).await?;
+        IpcRequest::TriggerDream {
+            force,
+            focus,
+            dry_run,
+        } => {
+            let mut report = state
+                .host
+                .run_dream_with_options(force, focus, dry_run, now_ms)
+                .await?;
             if state.host.dreaming_state()?.is_none() && report.state == DreamingState::default() {
                 report.state = load_dreaming_state(state.inbox.store())?;
             }
@@ -422,11 +429,35 @@ async fn dispatch_ipc_request(
                 ChannelLogLevel::Info,
                 "daemon.dream",
                 &format!(
-                    "manual dream finished (force={force}, status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
+                    "manual dream finished (force={force}, dry_run={dry_run}, status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
                     report.status, report.reviewed_sessions, report.pruned_checkpoints
                 ),
             );
             Ok(IpcResponse::DreamReport(report))
+        }
+        IpcRequest::DreamStatus => {
+            let mut status = state.host.dream_status()?;
+            if state.host.dreaming_state()?.is_none() && status.dreaming == DreamingState::default()
+            {
+                status.dreaming = load_dreaming_state(state.inbox.store())?;
+            }
+            Ok(IpcResponse::DreamStatus(status))
+        }
+        IpcRequest::DreamApply { run_id } => {
+            let report = state.host.dream_apply(&run_id, now_ms).await?;
+            Ok(IpcResponse::DreamAction(report))
+        }
+        IpcRequest::DreamDiscard { run_id } => {
+            let report = state.host.dream_discard(&run_id, now_ms).await?;
+            Ok(IpcResponse::DreamAction(report))
+        }
+        IpcRequest::DreamHistory => {
+            let revisions = state.host.dream_history()?;
+            Ok(IpcResponse::DreamHistory { revisions })
+        }
+        IpcRequest::DreamRollback { target_revision } => {
+            let report = state.host.dream_rollback(target_revision, now_ms).await?;
+            Ok(IpcResponse::DreamAction(report))
         }
         IpcRequest::ListSignals => {
             let signals = match state.options.signal_router {
