@@ -13,6 +13,7 @@ pub mod memory;
 pub mod outbox;
 pub mod permissions;
 pub mod runtime;
+pub mod signals;
 pub mod storage;
 pub mod timers;
 
@@ -75,9 +76,19 @@ pub use runtime::{
         WebhookInboundRequest,
     },
 };
+pub use signals::{
+    DEFAULT_SIGNAL_COALESCE_WINDOW_SECONDS, DEFAULT_SIGNAL_MAX_WAKES_PER_DAY,
+    MAX_SIGNAL_REGEX_BYTES, MAX_SIGNALS_CONFIG_BYTES, SIGNAL_COALESCE_BUCKET_TTL_MS,
+    SIGNALS_CONFIG_FILE_NAME, SignalCardHandoff, SignalCeiling, SignalCeilingOverlay,
+    SignalCoalesce, SignalCoalesceOverlay, SignalConfig, SignalDispatch, SignalExecutionPolicy,
+    SignalHandoffMetadata, SignalLimits, SignalLimitsOverlay, SignalMatch, SignalOutputTarget,
+    SignalPlaybook, SignalPreset, SignalReplyPolicy, SignalRouteOutcome, SignalRouter, SignalRule,
+    SignalRuleStatusSnapshot, SignalRuleStore, SignalSenderKind, SignalSource, SignalTestInput,
+    SignalTestResult, SignalWorkspaceAccess, load_signals_config,
+};
 pub use storage::{
     DaemonLogOptions, DaemonLogWriter, DaemonStateDbInspection, DaemonStore, PrivateDaemonDir,
-    SCHEMA_VERSION, redact_sensitive_text,
+    SCHEMA_VERSION, read_private_file_bounded, redact_sensitive_text,
 };
 pub use timers::{
     DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,

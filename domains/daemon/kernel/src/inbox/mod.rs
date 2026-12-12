@@ -12,6 +12,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::signals::{SignalDispatch, SignalExecutionPolicy};
 use crate::storage::classify_sqlite_error;
 use crate::{DaemonError, DaemonStore};
 use pairing::{is_owner_in_conn, is_six_digit_code, redeem_code_in_tx, require_non_empty};
@@ -109,6 +110,8 @@ pub struct InboxClaim {
     pub claimed_at_ms: i64,
     pub attempt_count: u32,
     pub recovered_from_crash: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_policy: Option<SignalExecutionPolicy>,
 }
 
 impl InboxClaim {
@@ -244,6 +247,61 @@ impl DurableInbox {
             .with_immediate_tx(|tx| admit_trusted_in_tx(tx, envelope, now_ms))
     }
 
+    /// Enqueues a matched `dispatch: wake` signal batch onto the isolated `signal:<rule_id>:<bucket_id>` thread.
+    pub fn enqueue_signal_wake(
+        &self,
+        envelope: InboundEnvelope,
+        policy: &SignalExecutionPolicy,
+        window_ms: u64,
+        now_ms: i64,
+    ) -> Result<AdmitOutcome, DaemonError> {
+        if policy.dispatch != SignalDispatch::Wake {
+            return Err(DaemonError::InvalidInput(
+                "enqueue_signal_wake requires SignalDispatch::Wake policy".to_owned(),
+            ));
+        }
+        let bucket_id = policy
+            .coalesce_bucket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DaemonError::InvalidInput(
+                    "enqueue_signal_wake requires non-empty coalesce_bucket_id".to_owned(),
+                )
+            })?;
+        let signal_thread = ThreadKey::thread("signal", &policy.rule_id, bucket_id);
+        self.store.with_immediate_tx(|tx| {
+            enqueue_signal_in_tx(tx, envelope, &signal_thread, policy, window_ms, now_ms)
+        })
+    }
+
+    /// Enqueues a matched `dispatch: forward` signal batch onto `signal-forward:<rule_id>:<coalesce_key>`.
+    pub fn enqueue_signal_forward(
+        &self,
+        envelope: InboundEnvelope,
+        policy: &SignalExecutionPolicy,
+        window_ms: u64,
+        now_ms: i64,
+    ) -> Result<AdmitOutcome, DaemonError> {
+        if policy.dispatch != SignalDispatch::Forward {
+            return Err(DaemonError::InvalidInput(
+                "enqueue_signal_forward requires SignalDispatch::Forward policy".to_owned(),
+            ));
+        }
+        let default_key = format!("signal:{}", policy.rule_id);
+        let ckey = policy
+            .coalesce_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_key);
+        let signal_thread = ThreadKey::thread("signal-forward", &policy.rule_id, ckey);
+        self.store.with_immediate_tx(|tx| {
+            enqueue_signal_in_tx(tx, envelope, &signal_thread, policy, window_ms, now_ms)
+        })
+    }
+
     /// Claims the oldest ready pending Inbox batch whose `ThreadKey` has no active lease,
     /// provided total active claims across all threads is strictly below `max_active`.
     pub fn claim_next_ready(
@@ -272,7 +330,7 @@ impl DurableInbox {
                 .query_row(
                     "SELECT seq, event_id, thread_json, access_profile_json, coalesce_key,
                             envelopes_json, created_at_ms, ready_at_ms, attempt_count,
-                            recovered_from_crash
+                            recovered_from_crash, signal_policy_json
                      FROM inbox_events AS candidate
                      WHERE candidate.status = 'pending'
                        AND candidate.ready_at_ms <= ?1
@@ -297,6 +355,7 @@ impl DurableInbox {
                             row.get::<_, i64>(7)?,
                             row.get::<_, i64>(8)?,
                             row.get::<_, i64>(9)?,
+                            row.get::<_, Option<String>>(10)?,
                         ))
                     },
                 )
@@ -314,6 +373,7 @@ impl DurableInbox {
                 ready_at_ms,
                 prev_attempts,
                 recovered_flag,
+                signal_policy_json,
             )) = candidate
             else {
                 return Ok(None);
@@ -350,6 +410,14 @@ impl DurableInbox {
                         "corrupt inbox_events.envelopes_json for {event_id}: {error}"
                     ))
                 })?;
+            let signal_policy: Option<SignalExecutionPolicy> = match signal_policy_json {
+                Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
+                    DaemonError::FatalStorage(format!(
+                        "corrupt inbox_events.signal_policy_json for {event_id}: {error}"
+                    ))
+                })?),
+                None => None,
+            };
 
             Ok(Some(InboxClaim {
                 claim_id,
@@ -363,6 +431,7 @@ impl DurableInbox {
                 claimed_at_ms: now_ms,
                 attempt_count: u32::try_from(attempt_count_i64).unwrap_or(u32::MAX),
                 recovered_from_crash: recovered_flag != 0,
+                signal_policy,
             }))
         })
     }
@@ -507,7 +576,7 @@ pub(crate) fn admit_trusted_in_tx(
     )
 }
 
-fn canonical_thread_key(thread: &ThreadKey) -> Result<String, DaemonError> {
+pub(crate) fn canonical_thread_key(thread: &ThreadKey) -> Result<String, DaemonError> {
     serde_json::to_string(&(
         &thread.channel_id,
         &thread.conversation_id,
@@ -516,6 +585,89 @@ fn canonical_thread_key(thread: &ThreadKey) -> Result<String, DaemonError> {
     .map_err(|error| {
         DaemonError::FatalStorage(format!("failed to serialize canonical ThreadKey: {error}"))
     })
+}
+
+pub(crate) fn lookup_active_dedupe_in_tx(
+    tx: &Transaction<'_>,
+    channel_id: &str,
+    dedupe_key: &str,
+    now_ms: i64,
+) -> Result<Option<String>, DaemonError> {
+    lookup_active_dedupe(tx, channel_id, dedupe_key, now_ms)
+}
+
+pub(crate) fn has_active_signal_coalesce_batch_in_tx(
+    tx: &Transaction<'_>,
+    signal_thread: &ThreadKey,
+    coalesce_key: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let thread_key = canonical_thread_key(signal_thread)?;
+    let access_profile_json =
+        serde_json::to_string(&AccessProfile::owner_background()).map_err(|error| {
+            DaemonError::FatalStorage(format!("failed to serialize AccessProfile: {error}"))
+        })?;
+    Ok(find_active_coalesce_batch_in_tx(
+        tx,
+        &thread_key,
+        coalesce_key,
+        &access_profile_json,
+        true,
+        now_ms,
+    )?
+    .is_some())
+}
+
+pub(crate) fn enqueue_signal_in_tx(
+    tx: &Transaction<'_>,
+    mut envelope: InboundEnvelope,
+    signal_thread: &ThreadKey,
+    policy: &SignalExecutionPolicy,
+    window_ms: u64,
+    now_ms: i64,
+) -> Result<AdmitOutcome, DaemonError> {
+    let source_channel_id =
+        require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
+    let source_conversation_id =
+        require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?.to_owned();
+    let sender_id =
+        require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?.to_owned();
+    envelope.thread.channel_id = source_channel_id.clone();
+    envelope.thread.conversation_id = source_conversation_id;
+    envelope.sender.external_user_id = sender_id;
+    envelope.sender.is_verified_owner = false;
+    envelope.received_at_ms.get_or_insert(now_ms);
+
+    let dedupe_key = envelope
+        .dedupe_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+
+    let default_coalesce = format!("signal:{}", policy.rule_id);
+    let coalesce_key = policy
+        .coalesce_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_coalesce)
+        .to_owned();
+    let delay_ms = i64::try_from(window_ms).unwrap_or(i64::MAX);
+
+    persist_inbox_batch_in_tx(
+        tx,
+        envelope,
+        signal_thread,
+        AccessProfile::owner_background(),
+        &source_channel_id,
+        dedupe_key.as_deref(),
+        Some(coalesce_key),
+        window_ms > 0,
+        delay_ms,
+        Some(policy),
+        now_ms,
+    )
 }
 
 fn lookup_active_dedupe(
@@ -567,15 +719,7 @@ fn persist_authorized_envelope_in_tx(
     now_ms: i64,
 ) -> Result<AdmitOutcome, DaemonError> {
     let channel_id = envelope.thread.channel_id.clone();
-    if let Some(key) = dedupe_key
-        && let Some(existing_receipt_id) = lookup_active_dedupe(tx, &channel_id, key, now_ms)?
-    {
-        return Ok(AdmitOutcome::Deduplicated {
-            receipt_id: existing_receipt_id,
-        });
-    }
-
-    let thread_key = canonical_thread_key(&envelope.thread)?;
+    let target_thread = envelope.thread.clone();
     let coalesce_key = envelope
         .kind
         .coalesce_key()
@@ -588,77 +732,153 @@ fn persist_authorized_envelope_in_tx(
         None => 0,
     };
 
+    persist_inbox_batch_in_tx(
+        tx,
+        envelope,
+        &target_thread,
+        access_profile,
+        &channel_id,
+        dedupe_key,
+        coalesce_key.clone(),
+        coalesce_key.is_some(),
+        debounce_delay_ms,
+        None,
+        now_ms,
+    )
+}
+
+fn find_active_coalesce_batch_in_tx(
+    tx: &Transaction<'_>,
+    target_thread_key: &str,
+    coalesce_key: &str,
+    access_profile_json: &str,
+    require_signal_policy: bool,
+    now_ms: i64,
+) -> Result<Option<(i64, String, String, i64)>, DaemonError> {
+    let sql = if require_signal_policy {
+        "SELECT seq, event_id, envelopes_json, ready_at_ms
+         FROM inbox_events
+         WHERE thread_key = ?1
+           AND coalesce_key = ?2
+           AND status = 'pending'
+           AND access_profile_json = ?3
+           AND signal_policy_json IS NOT NULL
+           AND ?4 <= ready_at_ms
+         ORDER BY seq DESC
+         LIMIT 1"
+    } else {
+        "SELECT seq, event_id, envelopes_json, ready_at_ms
+         FROM inbox_events
+         WHERE thread_key = ?1
+           AND coalesce_key = ?2
+           AND status = 'pending'
+           AND access_profile_json = ?3
+           AND signal_policy_json IS NULL
+           AND ?4 <= ready_at_ms
+         ORDER BY seq DESC
+         LIMIT 1"
+    };
+    tx.query_row(
+        sql,
+        params![target_thread_key, coalesce_key, access_profile_json, now_ms],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(classify_sqlite_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_inbox_batch_in_tx(
+    tx: &Transaction<'_>,
+    envelope: InboundEnvelope,
+    target_thread: &ThreadKey,
+    access_profile: AccessProfile,
+    dedupe_channel_id: &str,
+    dedupe_key: Option<&str>,
+    coalesce_key: Option<String>,
+    attempt_coalesce_merge: bool,
+    debounce_delay_ms: i64,
+    signal_policy: Option<&SignalExecutionPolicy>,
+    now_ms: i64,
+) -> Result<AdmitOutcome, DaemonError> {
+    if let Some(key) = dedupe_key
+        && let Some(existing_receipt_id) = lookup_active_dedupe(tx, dedupe_channel_id, key, now_ms)?
+    {
+        return Ok(AdmitOutcome::Deduplicated {
+            receipt_id: existing_receipt_id,
+        });
+    }
+
+    let target_thread_key = canonical_thread_key(target_thread)?;
     let access_profile_json = serde_json::to_string(&access_profile).map_err(|error| {
         DaemonError::FatalStorage(format!("failed to serialize AccessProfile: {error}"))
     })?;
+    let signal_policy_json = match signal_policy {
+        Some(policy) => Some(serde_json::to_string(policy).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "failed to serialize SignalExecutionPolicy: {error}"
+            ))
+        })?),
+        None => None,
+    };
 
-    if let Some(ref ckey) = coalesce_key {
-        let existing = tx
-            .query_row(
-                "SELECT seq, event_id, envelopes_json, ready_at_ms
-                 FROM inbox_events
-                 WHERE thread_key = ?1
-                   AND coalesce_key = ?2
-                   AND status = 'pending'
-                   AND access_profile_json = ?3
-                   AND ?4 <= ready_at_ms
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![thread_key, ckey, access_profile_json, now_ms],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(classify_sqlite_error)?;
-
-        if let Some((seq, existing_event_id, existing_envelopes_json, existing_ready_at_ms)) =
-            existing
-        {
-            let mut batch: Vec<InboundEnvelope> = serde_json::from_str(&existing_envelopes_json)
-                .map_err(|error| {
-                    DaemonError::FatalStorage(format!(
-                        "corrupt inbox_events.envelopes_json for {existing_event_id}: {error}"
-                    ))
-                })?;
-            batch.push(envelope);
-            let batch_len = batch.len();
-            let updated_envelopes_json = serde_json::to_string(&batch).map_err(|error| {
+    if attempt_coalesce_merge
+        && let Some(ref ckey) = coalesce_key
+        && let Some((seq, existing_event_id, existing_envelopes_json, existing_ready_at_ms)) =
+            find_active_coalesce_batch_in_tx(
+                tx,
+                &target_thread_key,
+                ckey,
+                &access_profile_json,
+                signal_policy.is_some(),
+                now_ms,
+            )?
+    {
+        let mut batch: Vec<InboundEnvelope> = serde_json::from_str(&existing_envelopes_json)
+            .map_err(|error| {
                 DaemonError::FatalStorage(format!(
-                    "failed to serialize coalesced envelope batch: {error}"
+                    "corrupt inbox_events.envelopes_json for {existing_event_id}: {error}"
                 ))
             })?;
+        batch.push(envelope);
+        let batch_len = batch.len();
+        let updated_envelopes_json = serde_json::to_string(&batch).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "failed to serialize coalesced envelope batch: {error}"
+            ))
+        })?;
 
-            tx.execute(
-                "UPDATE inbox_events
-                 SET envelopes_json = ?1,
-                     updated_at_ms = ?2
-                 WHERE seq = ?3 AND status = 'pending'",
-                params![updated_envelopes_json, now_ms, seq],
-            )
-            .map_err(classify_sqlite_error)?;
+        tx.execute(
+            "UPDATE inbox_events
+             SET envelopes_json = ?1,
+                 updated_at_ms = ?2
+             WHERE seq = ?3 AND status = 'pending'",
+            params![updated_envelopes_json, now_ms, seq],
+        )
+        .map_err(classify_sqlite_error)?;
 
-            if let Some(key) = dedupe_key {
-                record_dedupe_key(tx, &channel_id, key, &existing_event_id, now_ms)?;
-            }
-
-            return Ok(AdmitOutcome::Coalesced {
-                receipt_id: existing_event_id,
-                access_profile,
-                batch_len,
-                ready_at_ms: existing_ready_at_ms,
-            });
+        if let Some(key) = dedupe_key {
+            record_dedupe_key(tx, dedupe_channel_id, key, &existing_event_id, now_ms)?;
         }
+
+        return Ok(AdmitOutcome::Coalesced {
+            receipt_id: existing_event_id,
+            access_profile,
+            batch_len,
+            ready_at_ms: existing_ready_at_ms,
+        });
     }
 
     let event_id = Uuid::now_v7().to_string();
     let ready_at_ms = now_ms.saturating_add(debounce_delay_ms);
-    let thread_json = serde_json::to_string(&envelope.thread).map_err(|error| {
+    let thread_json = serde_json::to_string(target_thread).map_err(|error| {
         DaemonError::FatalStorage(format!("failed to serialize ThreadKey: {error}"))
     })?;
     let envelopes_json = serde_json::to_string(&vec![envelope]).map_err(|error| {
@@ -669,23 +889,25 @@ fn persist_authorized_envelope_in_tx(
         "INSERT INTO inbox_events (
             event_id, claim_id, thread_key, thread_json, access_profile_json, coalesce_key,
             envelopes_json, status, created_at_ms, updated_at_ms, ready_at_ms,
-            claimed_at_ms, completed_at_ms, attempt_count, recovered_from_crash
-         ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?8, NULL, NULL, 0, 0)",
+            claimed_at_ms, completed_at_ms, attempt_count, recovered_from_crash,
+            signal_policy_json
+         ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?8, NULL, NULL, 0, 0, ?9)",
         params![
             event_id,
-            thread_key,
+            target_thread_key,
             thread_json,
             access_profile_json,
             coalesce_key,
             envelopes_json,
             now_ms,
-            ready_at_ms
+            ready_at_ms,
+            signal_policy_json,
         ],
     )
     .map_err(classify_sqlite_error)?;
 
     if let Some(key) = dedupe_key {
-        record_dedupe_key(tx, &channel_id, key, &event_id, now_ms)?;
+        record_dedupe_key(tx, dedupe_channel_id, key, &event_id, now_ms)?;
     }
 
     Ok(AdmitOutcome::Queued {

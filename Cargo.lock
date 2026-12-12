@@ -3417,6 +3417,7 @@ dependencies = [
  "pi-session-jsonl",
  "pi-test-support",
  "pi-utils",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

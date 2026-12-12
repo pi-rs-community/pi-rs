@@ -3,7 +3,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use crate::DaemonError;
 
 /// Current `PRAGMA user_version` for `state.db`.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 const SCHEMA_V1_DDL: &str = "
 CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     claimed_at_ms INTEGER,
     completed_at_ms INTEGER,
     attempt_count INTEGER NOT NULL DEFAULT 0,
-    recovered_from_crash INTEGER NOT NULL DEFAULT 0
+    recovered_from_crash INTEGER NOT NULL DEFAULT 0,
+    signal_policy_json TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_one_active_claim_per_thread
@@ -105,7 +106,9 @@ CREATE TABLE IF NOT EXISTS outbox_items (
     last_error TEXT,
     merged_into_delivery_id TEXT,
     claim_token TEXT,
-    lease_until_ms INTEGER
+    lease_until_ms INTEGER,
+    source_session_id TEXT,
+    signal_handoff_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_dispatch_due
@@ -161,7 +164,9 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     expires_at_ms INTEGER NOT NULL,
     resolved_at_ms INTEGER,
     resolved_by TEXT,
-    resolution_note TEXT
+    resolution_note TEXT,
+    signal_policy_json TEXT,
+    output_target_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_created
@@ -198,6 +203,37 @@ CREATE TABLE IF NOT EXISTS dreaming_state (
 );
 ";
 
+const SCHEMA_V5_DDL: &str = "
+CREATE TABLE IF NOT EXISTS signal_rule_state (
+    rule_id TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0,
+    last_matched_at_ms INTEGER,
+    last_triggered_at_ms INTEGER,
+    wake_date_local TEXT,
+    wakes_today INTEGER NOT NULL DEFAULT 0,
+    cap_notified_date_local TEXT,
+    coalesce_buckets_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS signal_card_handoffs (
+    channel_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    card_message_id TEXT NOT NULL,
+    signal_thread_key TEXT NOT NULL,
+    signal_thread_json TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    coalesce_key TEXT,
+    created_at_ms INTEGER NOT NULL,
+    consumed_at_ms INTEGER,
+    PRIMARY KEY (channel_id, conversation_id, card_message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_signal_card_handoffs_thread
+    ON signal_card_handoffs(signal_thread_key, consumed_at_ms);
+";
+
 pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -227,6 +263,22 @@ pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonE
     if user_version < 4 && !table_has_column(&tx, "outbox_items", "control_panel_json")? {
         tx.execute_batch("ALTER TABLE outbox_items ADD COLUMN control_panel_json TEXT;")
             .map_err(classify_sqlite_error)?;
+    }
+    if user_version < 5 {
+        tx.execute_batch(SCHEMA_V5_DDL)
+            .map_err(classify_sqlite_error)?;
+        for (table, column) in [
+            ("inbox_events", "signal_policy_json"),
+            ("pending_approvals", "signal_policy_json"),
+            ("pending_approvals", "output_target_json"),
+            ("outbox_items", "source_session_id"),
+            ("outbox_items", "signal_handoff_json"),
+        ] {
+            if !table_has_column(&tx, table, column)? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"))
+                    .map_err(classify_sqlite_error)?;
+            }
+        }
     }
     if user_version < SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))

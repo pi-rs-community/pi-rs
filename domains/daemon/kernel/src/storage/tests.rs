@@ -279,7 +279,10 @@ fn migrate_v3_to_v4_adds_control_panel_json_idempotently() {
     }
 
     let store = DaemonStore::open(&dir).expect("migrate v3 state.db to v4");
-    assert_eq!(store.schema_version().expect("read schema version"), 4);
+    assert_eq!(
+        store.schema_version().expect("read schema version"),
+        SCHEMA_VERSION
+    );
 
     let has_control_panel_col: bool = store
         .with_conn(|conn| {
@@ -323,7 +326,10 @@ fn migrate_v3_to_v4_adds_control_panel_json_idempotently() {
     drop(store);
 
     let reopened = DaemonStore::open(&dir).expect("idempotent v3->v4 migration");
-    assert_eq!(reopened.schema_version().expect("schema version"), 4);
+    assert_eq!(
+        reopened.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
 
     let outbox = crate::DurableOutbox::new(reopened.clone(), crate::PairingService::new(reopened));
     let migrated = outbox
@@ -332,6 +338,213 @@ fn migrate_v3_to_v4_adds_control_panel_json_idempotently() {
         .expect("migrated v3 row must exist");
     assert_eq!(migrated.body, "Existing v3 body");
     assert_eq!(migrated.control_panel, None);
+}
+
+#[test]
+fn migrate_v4_to_v5_adds_signal_tables_and_columns_idempotently() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let db_path = dir.state_db_path();
+    {
+        let precreated = dir
+            .ensure_private_file(&db_path)
+            .expect("precreate private state.db");
+        drop(precreated);
+
+        let conn = Connection::open(&db_path).expect("open raw v4 sqlite connection");
+        conn.execute_batch(
+            "CREATE TABLE daemon_meta (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE inbox_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                claim_id TEXT UNIQUE,
+                thread_key TEXT NOT NULL,
+                thread_json TEXT NOT NULL,
+                access_profile_json TEXT NOT NULL,
+                coalesce_key TEXT,
+                envelopes_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'completed')),
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                ready_at_ms INTEGER NOT NULL,
+                claimed_at_ms INTEGER,
+                completed_at_ms INTEGER,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                recovered_from_crash INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE outbox_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                delivery_id TEXT NOT NULL UNIQUE,
+                target_thread_key TEXT,
+                target_json TEXT,
+                level TEXT NOT NULL,
+                title TEXT,
+                body TEXT NOT NULL,
+                reply_to_message_id TEXT,
+                approval_id TEXT,
+                actions_json TEXT NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                control_panel_json TEXT,
+                topic_key TEXT,
+                workspace TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending',
+                        'held_for_quiet_hours',
+                        'delivered',
+                        'merged',
+                        'local_retained',
+                        'dead_letter'
+                    )
+                ),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                delivered_at_ms INTEGER,
+                external_message_id TEXT,
+                last_error TEXT,
+                merged_into_delivery_id TEXT,
+                claim_token TEXT,
+                lease_until_ms INTEGER
+            );
+            CREATE TABLE pending_approvals (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                approval_id TEXT NOT NULL UNIQUE,
+                session_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                tool_call_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                canonical_args_json TEXT NOT NULL,
+                canonical_args_hash TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                thread_json TEXT,
+                workspace TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'approved', 'rejected', 'revised', 'expired')
+                ),
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER,
+                resolved_by TEXT,
+                resolution_note TEXT
+            );
+            CREATE TABLE dreaming_state (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                last_dream_at_ms INTEGER NOT NULL DEFAULT 0,
+                cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+                last_dream_session_id TEXT,
+                last_reviewed_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                last_status TEXT NOT NULL DEFAULT 'never',
+                last_summary TEXT
+            );
+            INSERT INTO inbox_events (
+                event_id, thread_key, thread_json, access_profile_json, coalesce_key,
+                envelopes_json, status, created_at_ms, updated_at_ms, ready_at_ms
+            ) VALUES (
+                'v4-evt-1', '[\"feishu\",\"oc_1\",null]',
+                '{\"channelId\":\"feishu\",\"conversationId\":\"oc_1\"}',
+                '{\"type\":\"owner\"}', NULL, '[]', 'pending', 1000, 1000, 1000
+            );
+            INSERT INTO outbox_items (
+                delivery_id, target_thread_key, target_json, level, title, body,
+                reply_to_message_id, approval_id, actions_json, attachments_json,
+                control_panel_json, topic_key, workspace, status, attempt_count,
+                next_attempt_at_ms, created_at_ms, updated_at_ms
+            ) VALUES (
+                'v4-out-1', NULL, NULL, '\"digest\"', 'Legacy v4', 'Existing v4 body',
+                NULL, NULL, '[]', '[]', NULL, NULL, 'ws-v4', 'local_retained', 0,
+                1000, 1000, 1000
+            );
+            INSERT INTO pending_approvals (
+                approval_id, session_id, run_id, tool_call_id, tool_name,
+                canonical_args_json, canonical_args_hash, summary, thread_json,
+                workspace, status, created_at_ms, expires_at_ms
+            ) VALUES (
+                'v4-appr-1', 'sess-v4', 'run-v4', 'call-v4', 'bash',
+                '{\"command\":\"ls\"}', 'hash-v4', 'Run ls', NULL,
+                'ws-v4', 'pending', 1000, 999999
+            );
+            PRAGMA user_version = 4;",
+        )
+        .expect("seed v4 schema and rows");
+    }
+
+    let store = DaemonStore::open(&dir).expect("migrate v4 state.db to v5");
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(
+        store
+            .schema_version()
+            .expect("read migrated schema version"),
+        5
+    );
+
+    let assert_table_and_cols = |conn: &mut Connection| -> Result<(), DaemonError> {
+        for table in ["signal_rule_state", "signal_card_handoffs"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .map_err(classify_sqlite_error)?;
+            assert!(exists, "v4->v5 migration must create table `{table}`");
+        }
+        for (table, column) in [
+            ("inbox_events", "signal_policy_json"),
+            ("pending_approvals", "signal_policy_json"),
+            ("pending_approvals", "output_target_json"),
+            ("outbox_items", "source_session_id"),
+            ("outbox_items", "signal_handoff_json"),
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table});"))
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            let mut found = false;
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                let name: String = row.get(1).map_err(classify_sqlite_error)?;
+                if name == column {
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found, "v4->v5 migration must add `{table}.{column}`");
+        }
+        Ok(())
+    };
+
+    store
+        .with_conn(assert_table_and_cols)
+        .expect("verify v5 tables and columns");
+
+    // Rewind user_version to 4 to verify v4->v5 migration is strictly idempotent.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("PRAGMA user_version = 4;")
+                .map_err(classify_sqlite_error)
+        })
+        .expect("rewind user_version to 4");
+    drop(store);
+
+    let reopened = DaemonStore::open(&dir).expect("idempotent v4->v5 migration");
+    assert_eq!(reopened.schema_version().expect("schema version"), 5);
+    reopened
+        .with_conn(assert_table_and_cols)
+        .expect("verify idempotent v5 tables and columns");
+
+    let outbox = crate::DurableOutbox::new(reopened.clone(), crate::PairingService::new(reopened));
+    let migrated_out = outbox
+        .get_record("v4-out-1")
+        .expect("decode migrated v4 outbox row")
+        .expect("v4 outbox row must exist");
+    assert_eq!(migrated_out.body, "Existing v4 body");
+    assert_eq!(migrated_out.source_session_id, None);
+    assert_eq!(migrated_out.signal_handoff, None);
 }
 
 #[test]
