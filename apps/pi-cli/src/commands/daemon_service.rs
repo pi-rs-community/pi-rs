@@ -267,6 +267,19 @@ pub(crate) fn render_systemd_unit(params: &ServiceInstallParams) -> String {
 }
 
 pub(crate) fn write_private_service_file(path: &Path, contents: &str) -> Result<(), String> {
+    let raw_path = path.as_os_str().to_string_lossy();
+    if raw_path.ends_with('/') || (cfg!(windows) && raw_path.ends_with('\\')) {
+        return Err(format!(
+            "service file path {} must not end with a directory separator",
+            path.display()
+        ));
+    }
+    if matches!(path.components().next_back(), Some(Component::CurDir)) {
+        return Err(format!(
+            "service file path {} must name a regular file",
+            path.display()
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -333,8 +346,8 @@ pub(crate) fn write_service_error(
     message: &str,
     secrets: &[String],
 ) -> Result<(), String> {
-    validate_safe_service_error_agent_dir(agent_dir)?;
-    let daemon_dir = agent_dir.join("daemon");
+    let normalized_agent = validate_safe_service_error_agent_dir(agent_dir)?;
+    let daemon_dir = normalized_agent.join("daemon");
     ensure_private_dir_0700(&daemon_dir)?;
 
     let redacted = redact_sensitive_text(message.trim(), secrets);
@@ -343,11 +356,12 @@ pub(crate) fn write_service_error(
     } else {
         format!("{redacted}\n")
     };
-    write_private_service_file(&service_error_path(agent_dir), &body)
+    write_private_service_file(&service_error_path(&normalized_agent), &body)
 }
 
 pub(crate) fn read_service_error(agent_dir: &Path) -> Option<String> {
-    let path = service_error_path(agent_dir);
+    let normalized_agent = validate_safe_service_error_agent_dir(agent_dir).ok()?;
+    let path = service_error_path(&normalized_agent);
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -375,7 +389,8 @@ pub(crate) fn read_service_error(agent_dir: &Path) -> Option<String> {
 }
 
 pub(crate) fn clear_service_error(agent_dir: &Path) -> Result<(), String> {
-    let path = service_error_path(agent_dir);
+    let normalized_agent = validate_safe_service_error_agent_dir(agent_dir)?;
+    let path = service_error_path(&normalized_agent);
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -646,9 +661,6 @@ pub(crate) async fn run_service_install(
                 "systemctl",
                 &["--user", "enable", "--now", &spec.systemd_unit_name],
             )?;
-            // If the service was already running with an older unit file, restart it cleanly.
-            let _ =
-                run_command_checked("systemctl", &["--user", "restart", &spec.systemd_unit_name]);
 
             linger_status = query_linux_linger_status();
             if let Some(ref linger) = linger_status
@@ -1292,33 +1304,42 @@ fn validate_no_symlink_target(path: &Path) -> Result<(), String> {
 }
 
 fn ensure_service_parent_dir(parent: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(parent) {
+    let normalized_parent = normalize_agent_dir_lexically(parent)?;
+    validate_non_top_level_ancestors(&normalized_parent)?;
+    match fs::symlink_metadata(&normalized_parent) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing to write service file inside symlinked directory {}",
-                    parent.display()
+                    normalized_parent.display()
                 ));
             }
             if !meta.is_dir() {
                 return Err(format!(
                     "service parent path {} is not a directory",
-                    parent.display()
+                    normalized_parent.display()
                 ));
             }
             Ok(())
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            validate_nearest_non_top_level_ancestors(parent)?;
-            fs::create_dir_all(parent)
-                .map_err(|create_err| format!("failed creating {}: {create_err}", parent.display()))
-        }
-        Err(err) => Err(format!("failed inspecting {}: {err}", parent.display())),
+        Err(err) if err.kind() == ErrorKind::NotFound => fs::create_dir_all(&normalized_parent)
+            .map_err(|create_err| {
+                format!(
+                    "failed creating {}: {create_err}",
+                    normalized_parent.display()
+                )
+            }),
+        Err(err) => Err(format!(
+            "failed inspecting {}: {err}",
+            normalized_parent.display()
+        )),
     }
 }
 
-fn validate_nearest_non_top_level_ancestors(target: &Path) -> Result<(), String> {
-    for ancestor in target.ancestors() {
+/// Validates all strict ancestors of `target` (`target.ancestors().skip(1)`) against
+/// symlink traversal (skipping top-level OS entries like `/var` or `/tmp` on macOS).
+fn validate_non_top_level_ancestors(target: &Path) -> Result<(), String> {
+    for ancestor in target.ancestors().skip(1) {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 let is_top_level = ancestor
@@ -1326,7 +1347,7 @@ fn validate_nearest_non_top_level_ancestors(target: &Path) -> Result<(), String>
                     .is_some_and(|parent| parent.parent().is_none());
                 if meta.file_type().is_symlink() && !is_top_level {
                     return Err(format!(
-                        "refusing to create directory under symlinked ancestor {}",
+                        "refusing to traverse symlinked ancestor {}",
                         ancestor.display()
                     ));
                 }
@@ -1344,55 +1365,113 @@ fn validate_nearest_non_top_level_ancestors(target: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn validate_safe_service_error_agent_dir(agent_dir: &Path) -> Result<(), String> {
-    if agent_dir.as_os_str().is_empty() {
+/// Resolves `path` from current directory, strips `.` (`Component::CurDir`) and trailing
+/// slashes by rebuilding a `PathBuf` from components (so `symlink_metadata` inspects any
+/// leaf symlink itself rather than dereferencing `symlink/` or `symlink/.`), and rejects `..`.
+fn normalize_agent_dir_lexically(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
         return Err("agent_dir must not be empty".to_owned());
     }
-    if agent_dir
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(format!(
-            "refusing to write service-error.txt under `..` path {}",
-            agent_dir.display()
-        ));
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(format!(
+                "refusing service-error access under `..` path {}",
+                path.display()
+            ));
+        }
     }
-    let normalized = normalize_service_path(agent_dir);
+
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in resolved.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "refusing service-error access under `..` path {}",
+                    path.display()
+                ));
+            }
+            Component::Normal(segment) => normalized.push(segment),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err("agent_dir normalized to empty".to_owned());
+    }
+    Ok(normalized)
+}
+
+fn validate_safe_service_error_agent_dir(agent_dir: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_agent_dir_lexically(agent_dir)?;
+
     if normalized.parent().is_none() {
         return Err(format!(
-            "refusing to write service-error.txt at filesystem root {}",
+            "refusing service-error access at filesystem root {}",
+            normalized.display()
+        ));
+    }
+    let projected_canonical = canonicalize_existing_prefix_with_tail(&normalized);
+    if projected_canonical
+        .as_ref()
+        .is_some_and(|canon| canon.parent().is_none())
+    {
+        return Err(format!(
+            "refusing service-error access at filesystem root {}",
             normalized.display()
         ));
     }
     if let Some(home) = user_home_dir() {
-        let normalized_home = normalize_service_path(&home);
-        if normalized == normalized_home {
+        if let Ok(lex_home) = normalize_agent_dir_lexically(&home)
+            && normalized == lex_home
+        {
             return Err(format!(
-                "refusing to write service-error.txt directly under $HOME ({})",
+                "refusing service-error access directly under $HOME ({})",
                 normalized.display()
             ));
         }
-    }
-    if let Ok(meta) = fs::symlink_metadata(agent_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let canon_home = fs::canonicalize(&home)
+            .ok()
+            .or_else(|| canonicalize_existing_prefix_with_tail(&home));
+        if let (Some(projected), Some(canon_home)) = (&projected_canonical, canon_home)
+            && *projected == canon_home
+        {
             return Err(format!(
-                "refusing to write service-error.txt under non-directory/symlink {}",
-                agent_dir.display()
+                "refusing service-error access directly under $HOME ({})",
+                canon_home.display()
             ));
         }
-    } else {
-        validate_nearest_non_top_level_ancestors(agent_dir)?;
     }
-    let daemon_dir = agent_dir.join("daemon");
+
+    validate_non_top_level_ancestors(&normalized)?;
+
+    if let Ok(meta) = fs::symlink_metadata(&normalized)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "refusing service-error access under non-directory/symlink {}",
+            normalized.display()
+        ));
+    }
+
+    let daemon_dir = normalized.join("daemon");
     if let Ok(meta) = fs::symlink_metadata(&daemon_dir)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         return Err(format!(
-            "refusing to write service-error.txt under symlinked daemon directory {}",
+            "refusing service-error access under symlinked daemon directory {}",
             daemon_dir.display()
         ));
     }
-    Ok(())
+
+    Ok(normalized)
 }
 
 fn ensure_private_dir_0700(path: &Path) -> Result<(), String> {
@@ -2227,6 +2306,84 @@ mod tests {
             assert!(err.contains("symlink"), "{err}");
             assert!(!real_dir.join("service-error.txt").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_read_clear_service_error_refuses_trailing_slash_leaf_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let real_target = root.join("real-agent-target");
+        fs::create_dir_all(&real_target).unwrap();
+
+        let link_agent = root.join("link-agent");
+        symlink(&real_target, &link_agent).unwrap();
+        let trailing_slash_link = PathBuf::from(format!("{}/", link_agent.display()));
+        let dot_link = link_agent.join(".");
+
+        for candidate in [&trailing_slash_link, &dot_link] {
+            let err = write_service_error(candidate, "should not traverse", &[])
+                .expect_err("trailing-slash or `.` leaf symlink must be refused");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(
+                !real_target.join("daemon").exists(),
+                "must not create daemon/ inside symlink target for {}",
+                candidate.display()
+            );
+
+            let clear_err = clear_service_error(candidate)
+                .expect_err("clear_service_error must refuse trailing-slash leaf symlink");
+            assert!(clear_err.contains("symlink"), "{clear_err}");
+            assert!(read_service_error(candidate).is_none());
+        }
+
+        // Even if the target legitimately has `daemon/service-error.txt`, reading/clearing
+        // through the symlink with trailing `/` must refuse.
+        write_service_error(&real_target, "real error", &[]).unwrap();
+        assert!(read_service_error(&trailing_slash_link).is_none());
+        let clear_err = clear_service_error(&trailing_slash_link)
+            .expect_err("clear_service_error must not remove through trailing-slash symlink");
+        assert!(clear_err.contains("symlink"), "{clear_err}");
+        assert!(
+            service_error_path(&real_target).exists(),
+            "target service-error.txt must remain intact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_read_clear_service_error_refuses_existing_dir_under_symlinked_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let real_parent = root.join("real-parent");
+        let existing_agent = real_parent.join("agent");
+        fs::create_dir_all(&existing_agent).unwrap();
+
+        let sym_parent = root.join("sym-parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+
+        let existing_under_symlink = sym_parent.join("agent");
+        assert!(existing_under_symlink.is_dir());
+
+        let err = write_service_error(&existing_under_symlink, "should not traverse", &[])
+            .expect_err("existing agent_dir under symlinked ancestor must be refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            !existing_agent.join("daemon").exists(),
+            "must not create daemon/ inside symlinked ancestor target"
+        );
+
+        let clear_err = clear_service_error(&existing_under_symlink)
+            .expect_err("clear_service_error must refuse existing dir under symlinked ancestor");
+        assert!(clear_err.contains("symlink"), "{clear_err}");
+
+        write_service_error(&existing_agent, "real error", &[]).unwrap();
+        assert!(read_service_error(&existing_under_symlink).is_none());
+        assert!(service_error_path(&existing_agent).exists());
     }
 
     #[test]

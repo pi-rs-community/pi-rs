@@ -1156,13 +1156,14 @@ async fn run_foreground(
 
     let run_one_attempt = {
         let config = config.clone();
+        let webhook_secret_for_worker = webhook_secret_owned.clone();
         let eng_stop = Arc::clone(&active_engine_stop);
         let sup_sig = supervisor_signal.clone();
         let log_slot = Arc::clone(&shared_log_writer);
         let secrets = known_secrets.clone();
         move |attempt: usize| {
             let config = config.clone();
-            let webhook_secret_owned = webhook_secret_owned.clone();
+            let webhook_secret_owned = webhook_secret_for_worker.clone();
             let eng_stop = Arc::clone(&eng_stop);
             let sup_sig = sup_sig.clone();
             let log_slot = Arc::clone(&log_slot);
@@ -1227,7 +1228,17 @@ async fn run_foreground(
     match result {
         Ok(()) => Ok(0),
         Err(err) => {
-            let redacted = redact_sensitive_text(&err.to_string(), &known_secrets);
+            let mut final_secrets = known_secrets;
+            for fresh in collect_known_secrets(
+                &config.agent_dir,
+                webhook_secret_owned.as_deref(),
+                config.api_key.as_deref(),
+            ) {
+                if !final_secrets.iter().any(|s| s == &fresh) {
+                    final_secrets.push(fresh);
+                }
+            }
+            let redacted = redact_sensitive_text(&err.to_string(), &final_secrets);
             if let Some(ref writer) = *shared_log_writer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1239,7 +1250,7 @@ async fn run_foreground(
                 Ok(super::daemon_service::handle_service_managed_exit(
                     &config.agent_dir,
                     &err,
-                    &known_secrets,
+                    &final_secrets,
                 ))
             } else {
                 Ok(exit_code_for_daemon_error(&err))
