@@ -1,22 +1,26 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
 use pi_core::Environment;
 use pi_daemon::{
-    DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
-    DaemonSessionRunner, DaemonStore, DreamOutcomeStatus, DreamingConfig, EXIT_FATAL_STORAGE,
-    EXIT_INVALID_INPUT, GlobalTimerTicker, LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin,
-    LocalWebhookOptions, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
-    PrivateDaemonDir, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
-    run_supervisor_with_options,
+    DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonLogOptions,
+    DaemonLogWriter, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DreamOutcomeStatus,
+    DreamingConfig, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH, EXIT_INVALID_INPUT, GlobalTimerTicker,
+    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode,
+    PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir, SupervisorOptions,
+    WorkerExit, exit_code_for_daemon_error, redact_sensitive_text, run_supervisor_with_options,
 };
-use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
+use pi_plugin::channel::{
+    ChannelLogLevel, ChannelLogSink, ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory,
+    ThreadKey,
+};
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
@@ -30,6 +34,7 @@ use crate::cli::{
 
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_STDERR_MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32, String> {
     match command {
@@ -38,6 +43,7 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             webhook_secret,
             idle_ttl_ms,
             permission_mode,
+            direct,
             json,
         } => {
             let parsed_mode = parse_optional_permission_mode(permission_mode.as_deref())?;
@@ -47,12 +53,14 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
                 parsed_mode,
+                *direct,
                 *json,
             )
             .await
         }
         DaemonCommand::Run {
             no_supervisor,
+            service_managed,
             webhook_addr,
             webhook_secret,
             idle_ttl_ms,
@@ -62,12 +70,16 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             run_foreground(
                 cli,
                 *no_supervisor,
+                *service_managed,
                 *webhook_addr,
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
                 parsed_mode,
             )
             .await
+        }
+        DaemonCommand::Service { command } => {
+            super::daemon_service::run_daemon_service(cli, command).await
         }
         DaemonCommand::Status { json } => run_status(cli, *json).await,
         DaemonCommand::Stop { json } => run_stop(cli, *json).await,
@@ -199,7 +211,7 @@ pub(crate) async fn run_reject(
     Ok(0)
 }
 
-fn resolve_agent_dir_only(cli: &Cli) -> Result<PathBuf, String> {
+pub(super) fn resolve_agent_dir_only(cli: &Cli) -> Result<PathBuf, String> {
     cli.agent_dir
         .clone()
         .or_else(pi_coding::default_agent_dir)
@@ -254,7 +266,7 @@ pub(crate) fn parse_thread_key(raw: &str) -> Result<ThreadKey, String> {
     })
 }
 
-fn resolve_spawn_executable() -> Result<(PathBuf, Vec<String>), String> {
+pub(super) fn resolve_spawn_executable() -> Result<(PathBuf, Vec<String>), String> {
     if let Ok(explicit_bin) = std::env::var("PI_RS_NATIVE_BIN") {
         let trimmed = explicit_bin.trim();
         if !trimmed.is_empty() {
@@ -281,20 +293,109 @@ fn resolve_spawn_executable() -> Result<(PathBuf, Vec<String>), String> {
     Ok((current_exe, Vec::new()))
 }
 
+struct StartupStderrCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartupStderrCapture {
+    fn spawn(mut stderr: std::process::ChildStderr) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let buf_bg = Arc::clone(&buf);
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = buf_bg
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.len() < STARTUP_STDERR_MAX_BYTES {
+                            let remaining = STARTUP_STDERR_MAX_BYTES - guard.len();
+                            let take = n.min(remaining);
+                            guard.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+        Self {
+            buf,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish_and_read(mut self, wait_limit: Duration) -> String {
+        let deadline = Instant::now() + wait_limit;
+        while !self.done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.done.load(Ordering::Acquire)
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
+        let guard = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        String::from_utf8_lossy(&guard).trim().to_owned()
+    }
+}
+
+fn format_startup_failure_diagnostic(captured_stderr: String, log_path: &Path) -> String {
+    if !captured_stderr.is_empty() {
+        return captured_stderr;
+    }
+    fs::read_to_string(log_path)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .take(15)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn run_start(
     cli: &Cli,
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
     permission_mode: Option<OwnerPermissionMode>,
+    direct: bool,
     json_output: bool,
 ) -> Result<i32, String> {
     let config = resolve_app_config(cli)?;
+    if !direct && super::daemon_service::is_service_installed(&config.agent_dir) {
+        if !json_output
+            && (webhook_addr.is_some()
+                || webhook_secret.is_some()
+                || idle_ttl_ms.is_some()
+                || permission_mode.is_some())
+        {
+            eprintln!(
+                "note: delegating to installed OS service; pass `--direct` to start with one-off CLI overrides"
+            );
+        }
+        return super::daemon_service::run_service_start(cli, json_output).await;
+    }
+
     let client = DaemonIpcClient::for_agent_dir(&config.agent_dir);
 
-    // Validate `<agent_dir>` (`/` / `$HOME` / `..` / ancestor symlinks / `0700` permissions),
-    // verify `daemon.lock` is unheld, and open/harden `<agent_dir>/daemon/daemon.log` (`0600`)
-    // before probing sockets, creating files, or spawning any subprocess.
+    // Validate `<agent_dir>` (`/` / `$HOME` / `..` / ancestor symlinks / `0700` permissions) and
+    // verify `daemon.lock` is unheld BEFORE probing sockets or spawning any subprocess.
+    // `DaemonLogWriter` inside `run_single_daemon_worker` exclusively owns opening and rotating `daemon.log`.
     let dir = match PrivateDaemonDir::open(&config.agent_dir) {
         Ok(dir) => dir,
         Err(DaemonError::AlreadyRunning { lock_path }) => {
@@ -313,12 +414,6 @@ async fn run_start(
         Err(other) => return Err(other.to_string()),
     };
     let log_path = dir.log_path();
-    let log_file = dir
-        .open_private_append_file(&log_path)
-        .map_err(|err| err.to_string())?;
-    let log_file_err = log_file
-        .try_clone()
-        .map_err(|err| format!("failed cloning daemon log file handle: {err}"))?;
 
     let (exe, prefix_args) = resolve_spawn_executable()?;
     let mut cmd = Command::new(&exe);
@@ -378,8 +473,8 @@ async fn run_start(
     }
 
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_file_err));
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -387,8 +482,8 @@ async fn run_start(
         cmd.process_group(0);
     }
 
-    // Release `daemon.lock` immediately before spawning the child supervisor while keeping
-    // the hardened `0600` `daemon.log` append file descriptors open for child stdout/stderr.
+    // Release `daemon.lock` immediately before spawning the child supervisor; the child's
+    // `DaemonLogWriter` is the sole writer/rotator of `daemon.log`.
     drop(dir);
 
     let mut child = cmd.spawn().map_err(|err| {
@@ -397,6 +492,7 @@ async fn run_start(
             exe.display()
         )
     })?;
+    let stderr_capture = child.stderr.take().map(StartupStderrCapture::spawn);
 
     let expect_webhook = webhook_secret.is_some_and(|s| !s.trim().is_empty());
     let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
@@ -406,21 +502,15 @@ async fn run_start(
             .try_wait()
             .map_err(|err| format!("failed checking background daemon status: {err}"))?
         {
-            let log_tail = fs::read_to_string(&log_path)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(15)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let captured = stderr_capture
+                .map(|cap| cap.finish_and_read(Duration::from_millis(200)))
+                .unwrap_or_default();
+            let detail = format_startup_failure_diagnostic(captured, &log_path);
             if exit_status.code() == Some(EXIT_FATAL_STORAGE) {
                 eprintln!(
                     "pi: daemon halted on fatal storage error ({}):\n{}",
                     log_path.display(),
-                    log_tail
+                    detail
                 );
                 return Ok(EXIT_FATAL_STORAGE);
             }
@@ -428,12 +518,20 @@ async fn run_start(
                 eprintln!(
                     "pi: daemon halted on invalid configuration ({}):\n{}",
                     log_path.display(),
-                    log_tail
+                    detail
                 );
                 return Ok(EXIT_INVALID_INPUT);
             }
+            if exit_status.code() == Some(EXIT_INSECURE_PATH) {
+                eprintln!(
+                    "pi: daemon halted on insecure state path ({}):\n{}",
+                    log_path.display(),
+                    detail
+                );
+                return Ok(EXIT_INSECURE_PATH);
+            }
             return Err(format!(
-                "background daemon exited prematurely with {exit_status} (log {}):\n{log_tail}",
+                "background daemon exited prematurely with {exit_status} (log {}):\n{detail}",
                 log_path.display()
             ));
         }
@@ -441,6 +539,7 @@ async fn run_start(
         if let Ok(status) = client.status().await
             && (!expect_webhook || status.webhook_listen_addr.is_some())
         {
+            drop(stderr_capture);
             if json_output {
                 println!(
                     "{}",
@@ -459,24 +558,19 @@ async fn run_start(
 
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let log_tail = fs::read_to_string(&log_path)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(15)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if log_tail.trim().is_empty() {
+            let _ = child.wait();
+            let captured = stderr_capture
+                .map(|cap| cap.finish_and_read(Duration::from_millis(200)))
+                .unwrap_or_default();
+            let detail = format_startup_failure_diagnostic(captured, &log_path);
+            if detail.trim().is_empty() {
                 return Err(format!(
                     "timed out waiting for daemon.sock readiness (check {})",
                     log_path.display()
                 ));
             }
             return Err(format!(
-                "timed out waiting for daemon.sock readiness (log {}):\n{log_tail}",
+                "timed out waiting for daemon.sock readiness (log {}):\n{detail}",
                 log_path.display()
             ));
         }
@@ -556,7 +650,7 @@ where
     Ok(())
 }
 
-fn parse_optional_permission_mode(
+pub(super) fn parse_optional_permission_mode(
     raw: Option<&str>,
 ) -> Result<Option<OwnerPermissionMode>, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -838,6 +932,74 @@ where
     })
 }
 
+fn collect_known_secrets(
+    agent_dir: &Path,
+    webhook_secret: Option<&str>,
+    api_key: Option<&str>,
+) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut push_secret = |candidate: Option<&str>| {
+        if let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty())
+            && !secrets.iter().any(|existing| existing == trimmed)
+        {
+            secrets.push(trimmed.to_owned());
+        }
+    };
+
+    push_secret(webhook_secret);
+    push_secret(api_key);
+    for env_key in [
+        "FEISHU_APP_SECRET",
+        "PI_DAEMON_WEBHOOK_SECRET",
+        "OPENAI_API_KEY",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            push_secret(Some(&val));
+        }
+    }
+
+    let channels_path = agent_dir.join(CHANNELS_CONFIG_FILE_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&channels_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() <= MAX_CHANNELS_CONFIG_BYTES
+        && let Ok(file) = open_private_channels_file(&channels_path)
+    {
+        let mut raw = String::new();
+        if file
+            .take(MAX_CHANNELS_CONFIG_BYTES + 1)
+            .read_to_string(&mut raw)
+            .is_ok()
+            && raw.len() as u64 <= MAX_CHANNELS_CONFIG_BYTES
+            && let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(feishu) = root
+                .get(FEISHU_CHANNEL_ID)
+                .and_then(serde_json::Value::as_object)
+        {
+            if let Some(inline_secret) = feishu.get("appSecret").and_then(serde_json::Value::as_str)
+            {
+                push_secret(Some(inline_secret));
+            }
+            if let Some(env_name) = feishu
+                .get("appSecretEnv")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Ok(val) = std::env::var(env_name)
+            {
+                push_secret(Some(&val));
+            }
+        }
+    }
+
+    secrets
+}
+
+fn write_stderr_line(line: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+}
+
 #[derive(Clone)]
 struct ChannelDiscoveryConfig {
     cwd: PathBuf,
@@ -850,6 +1012,7 @@ struct ChannelDiscoveryConfig {
     shared_permission_config: Arc<RwLock<PermissionConfig>>,
     shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
     tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
+    log_writer: Option<Arc<DaemonLogWriter>>,
 }
 
 impl ChannelDiscoveryConfig {
@@ -880,6 +1043,13 @@ impl ChannelDiscoveryConfig {
         // Load and prepare Feishu + daemon config BEFORE touching live handles so invalid
         // `channels.json` or env configuration fails atomically without disturbing live state.
         let loaded_channels = load_channels_config(&self.agent_dir)?;
+        if let Some(ref writer) = self.log_writer {
+            for secret in
+                collect_known_secrets(&self.agent_dir, self.webhook_secret.as_deref(), None)
+            {
+                writer.register_secret(secret);
+            }
+        }
         if let Some(feishu_options) = loaded_channels.feishu
             && let Some(feishu_plugin) =
                 <FeishuChannelPlugin as ChannelPlugin>::prepare(ctx, feishu_options)
@@ -946,6 +1116,7 @@ impl ChannelDiscoveryConfig {
 async fn run_foreground(
     cli: &Cli,
     no_supervisor: bool,
+    service_managed: bool,
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
@@ -956,9 +1127,15 @@ async fn run_foreground(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let known_secrets = collect_known_secrets(
+        &config.agent_dir,
+        webhook_secret_owned.as_deref(),
+        config.api_key.as_deref(),
+    );
 
     let (supervisor_abort, supervisor_signal) = AbortHandle::new();
     let active_engine_stop: Arc<Mutex<Option<AbortHandle>>> = Arc::new(Mutex::new(None));
+    let shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>> = Arc::new(Mutex::new(None));
 
     // Forward OS SIGINT / SIGTERM into graceful engine & supervisor cancellation.
     {
@@ -981,11 +1158,15 @@ async fn run_foreground(
         let config = config.clone();
         let eng_stop = Arc::clone(&active_engine_stop);
         let sup_sig = supervisor_signal.clone();
+        let log_slot = Arc::clone(&shared_log_writer);
+        let secrets = known_secrets.clone();
         move |attempt: usize| {
             let config = config.clone();
             let webhook_secret_owned = webhook_secret_owned.clone();
             let eng_stop = Arc::clone(&eng_stop);
             let sup_sig = sup_sig.clone();
+            let log_slot = Arc::clone(&log_slot);
+            let secrets = secrets.clone();
             async move {
                 let exit = WorkerExit::from_result(
                     run_single_daemon_worker(
@@ -996,11 +1177,25 @@ async fn run_foreground(
                         permission_mode,
                         eng_stop,
                         sup_sig,
+                        Arc::clone(&log_slot),
                     )
                     .await,
                 );
                 if let WorkerExit::TransientFailure { ref reason, .. } = exit {
-                    eprintln!("pi: daemon worker attempt {attempt} failed: {reason}");
+                    let redacted = redact_sensitive_text(reason, &secrets);
+                    if let Some(ref writer) = *log_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    {
+                        writer.write_entry(
+                            ChannelLogLevel::Warn,
+                            "daemon.lifecycle",
+                            &format!("daemon worker attempt {attempt} failed: {redacted}"),
+                        );
+                    }
+                    write_stderr_line(&format!(
+                        "pi: daemon worker attempt {attempt} failed: {redacted}"
+                    ));
                 }
                 exit
             }
@@ -1032,13 +1227,28 @@ async fn run_foreground(
     match result {
         Ok(()) => Ok(0),
         Err(err) => {
-            let code = exit_code_for_daemon_error(&err);
-            eprintln!("pi: {err}");
-            Ok(code)
+            let redacted = redact_sensitive_text(&err.to_string(), &known_secrets);
+            if let Some(ref writer) = *shared_log_writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                writer.write_entry(ChannelLogLevel::Error, "daemon.lifecycle", &redacted);
+            }
+            write_stderr_line(&format!("pi: {redacted}"));
+            if service_managed && cfg!(target_os = "macos") {
+                Ok(super::daemon_service::handle_service_managed_exit(
+                    &config.agent_dir,
+                    &err,
+                    &known_secrets,
+                ))
+            } else {
+                Ok(exit_code_for_daemon_error(&err))
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_daemon_worker(
     config: pi_coding::Config,
     webhook_addr: Option<SocketAddr>,
@@ -1047,8 +1257,25 @@ async fn run_single_daemon_worker(
     permission_mode_override: Option<OwnerPermissionMode>,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
     supervisor_signal: pi_plugin::AbortSignal,
+    shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>>,
 ) -> Result<(), DaemonError> {
+    let agent_dir = config.agent_dir.clone();
     let daemon_dir = PrivateDaemonDir::open(&config.agent_dir)?;
+    let log_writer = Arc::new(DaemonLogWriter::open(
+        &daemon_dir,
+        DaemonLogOptions::default(),
+    )?);
+    for secret in collect_known_secrets(
+        &agent_dir,
+        webhook_secret.as_deref(),
+        config.api_key.as_deref(),
+    ) {
+        log_writer.register_secret(secret);
+    }
+    *shared_log_writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&log_writer));
+
     let store = DaemonStore::open(&daemon_dir)?;
 
     let settings = SettingsManager::new(&config.agent_dir);
@@ -1086,6 +1313,7 @@ async fn run_single_daemon_worker(
         shared_permission_config: Arc::clone(&shared_permission_config),
         shared_dreaming_config: Arc::clone(&shared_dreaming_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
+        log_writer: Some(Arc::clone(&log_writer)),
     };
 
     if webhook_secret.is_some() {
@@ -1116,7 +1344,8 @@ async fn run_single_daemon_worker(
     let mut runner = DaemonSessionRunner::new(config, store.clone())?
         .with_channel_driver(Arc::clone(&channel_driver))
         .with_shared_permission_config(Arc::clone(&shared_permission_config))
-        .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config));
+        .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config))
+        .with_log_sink(Arc::clone(&log_writer) as Arc<dyn ChannelLogSink>);
     let rule_persister = runner.rule_persister();
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
@@ -1158,6 +1387,7 @@ async fn run_single_daemon_worker(
             }
         })),
         rule_persister: Some(rule_persister),
+        log_writer: Some(Arc::clone(&log_writer)),
         ..DaemonEngineOptions::default()
     };
 
@@ -1180,6 +1410,7 @@ async fn run_single_daemon_worker(
         Some(ticker),
         engine_options,
     )?;
+    let _ = super::daemon_service::clear_service_error(&agent_dir);
 
     let stop_handle = bound.stop_handle();
     *active_engine_stop
@@ -1890,6 +2121,7 @@ mod tests {
             shared_permission_config: Arc::clone(&shared_perm),
             shared_dreaming_config: Arc::clone(&shared_dream),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
+            log_writer: None,
         };
         discovery
             .build_factories(&PrepareContext::default())
