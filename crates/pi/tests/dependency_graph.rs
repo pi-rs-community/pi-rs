@@ -729,3 +729,32 @@ fn synthetic_mutual_decoupling_detects_kernel_and_coding_leaks() {
         ]
     );
 }
+
+#[test]
+fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
+    let metadata = load_workspace_metadata();
+    let wiki = named_workspace_packages(&metadata, &["pi-plugin-memory-wiki"])
+        .expect("pi-plugin-memory-wiki must be a workspace member");
+    let forbidden = named_workspace_packages(
+        &metadata,
+        &[
+            "pi-coding",
+            "pi-daemon",
+            "pi-daemon-kernel",
+            "pi-plugin-feishu",
+            "pi-plugin-memory-hermes",
+        ],
+    )
+    .expect("forbidden packages must exist in workspace")
+    .into_iter()
+    .map(|package| package.id.as_str())
+    .collect::<HashSet<_>>();
+    let violations = trace_dependency_violations(&metadata, &wiki, true, |package| {
+        forbidden.contains(package.id.as_str())
+    })
+    .expect("dependency traversal should succeed");
+    assert!(
+        violations.is_empty(),
+        "pi-plugin-memory-wiki must remain domain-neutral without coding/daemon/hermes/feishu deps: {violations:#?}"
+    );
+}
