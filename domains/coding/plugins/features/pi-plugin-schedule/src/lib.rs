@@ -8,7 +8,7 @@ mod store;
 
 pub use presentation::SchedulePresenter;
 pub use schedule::Schedule;
-pub use store::{Claim, Job, Run, Status, claim_due_jobs};
+pub use store::{Claim, Job, Run, Status, claim_due_jobs, list_jobs};
 
 pub const FOLLOW_UP_DEPTH_METADATA_KEY: &str = "pi-rs.followup-depth";
 

@@ -11,7 +11,8 @@ pub(crate) mod trust;
 pub use config::expand_tilde_path;
 pub use config::{Config, default_agent_dir};
 pub use disk_bridge::{
-    AGENT_SCHEMAS_DIR_NAME, ResolvedCodingWorkspace, load_coding_workspace, mcp_client_auth,
+    AGENT_SCHEMAS_DIR_NAME, OfflineModelCatalogEntry, OfflineModelCatalogSnapshot,
+    ResolvedCodingWorkspace, load_coding_workspace, load_offline_model_catalog, mcp_client_auth,
     resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
     resolve_workspace_preset_name, sync_agent_schemas, workspace_settings_context,
 };

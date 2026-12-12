@@ -19,9 +19,10 @@ pub use auth::{check_auth, modify_credentials, read_credentials, read_stored_cre
 pub use generation::ProductSessionFactory;
 pub use host::expand_tilde_path;
 pub use host::{
-    AGENT_SCHEMAS_DIR_NAME, Config, Features, Pi, PiBuilder, ProjectTrustError,
-    ProjectTrustEvaluation, ProjectTrustOption, ProjectTrustPromptRequest, ProjectTrustService,
-    ResolvedCodingWorkspace, default_agent_dir, load_coding_workspace, mcp_client_auth,
+    AGENT_SCHEMAS_DIR_NAME, Config, Features, OfflineModelCatalogEntry,
+    OfflineModelCatalogSnapshot, Pi, PiBuilder, ProjectTrustError, ProjectTrustEvaluation,
+    ProjectTrustOption, ProjectTrustPromptRequest, ProjectTrustService, ResolvedCodingWorkspace,
+    default_agent_dir, load_coding_workspace, load_offline_model_catalog, mcp_client_auth,
     resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
     resolve_workspace_preset_name, sync_agent_schemas, workspace_settings_context,
 };

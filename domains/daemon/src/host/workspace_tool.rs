@@ -263,6 +263,15 @@ impl DaemonSessionState {
     }
 
     pub(super) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
+        let instructions = self.load_preset_instructions_best_effort(&persisted.workspace_name);
+        self.apply_persisted_with_instructions(persisted, instructions);
+    }
+
+    pub(super) fn apply_persisted_with_instructions(
+        &self,
+        persisted: &PersistedDaemonWorkspaceState,
+        workspace_instructions: Option<WorkspaceContextFile>,
+    ) {
         let source_root = persisted
             .source_repo_root
             .as_deref()
@@ -274,8 +283,6 @@ impl DaemonSessionState {
         ));
 
         let context_files = discover_workspace_context_files(&persisted.spec);
-        let workspace_instructions =
-            self.load_preset_instructions_best_effort(&persisted.workspace_name);
         {
             let mut ws = self
                 .workspace
@@ -307,6 +314,35 @@ impl DaemonSessionState {
         };
     }
 
+    pub(super) fn reset_to_home(&self, home_dir: &Path) {
+        self.set_project_trusted(false);
+        {
+            let mut ws = self
+                .workspace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *ws = DaemonWorkspaceState {
+                workspace_name: None,
+                mode: None,
+                snapshot: WorkspaceSpec::from_cwd(home_dir).snapshot(),
+                confine_to_roots: false,
+                worktree: None,
+                workspace_instructions: None,
+                context_files: Vec::new(),
+            };
+        }
+        let mut profile = self
+            .access_profile
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_background_wake = profile.is_background_wake();
+        *profile = AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: self.base_allowlisted_build_commands.clone(),
+            is_background_wake,
+        };
+    }
+
     fn load_preset_instructions_best_effort(
         &self,
         workspace_name: &str,
@@ -330,7 +366,7 @@ pub(super) fn read_persisted_workspace_state(
     }
 }
 
-fn write_persisted_workspace_state(
+pub(super) fn write_persisted_workspace_state(
     path: &Path,
     state: &PersistedDaemonWorkspaceState,
 ) -> Result<(), String> {

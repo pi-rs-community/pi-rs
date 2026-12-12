@@ -1,0 +1,1491 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::response::IntoResponse;
+use pi_coding::{Config, Features};
+use pi_daemon::{
+    DaemonControlContext, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DreamOutcomeStatus,
+    DurableInbox, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
+    PrivateDaemonDir, WorkspaceEnterMode,
+};
+use pi_plugin::channel::{
+    ChannelLogLevel, ChannelLogSink, ChannelPrincipal, ControlAction, ControlPanelRow,
+    ControlToastLevel, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+};
+use pi_plugin_workspace::NamedWorkspacePreset;
+use pi_session_jsonl::read_jsonl;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
+
+#[derive(Debug, Clone)]
+enum ScriptedTurn {
+    ToolCalls(Vec<(&'static str, &'static str, Value)>),
+    Reply(&'static str),
+    DelayedReply {
+        delay: Duration,
+        content: &'static str,
+    },
+    BarrierReply {
+        entered: Arc<Notify>,
+        release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        content: &'static str,
+    },
+}
+
+struct MockOpenAiState {
+    turns: VecDeque<ScriptedTurn>,
+    captured_requests: Vec<Value>,
+}
+
+struct MockOpenAiServer {
+    base_url: String,
+    state: Arc<Mutex<MockOpenAiState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockOpenAiServer {
+    async fn start(turns: Vec<ScriptedTurn>) -> Self {
+        let state = Arc::new(Mutex::new(MockOpenAiState {
+            turns: turns.into(),
+            captured_requests: Vec::new(),
+        }));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let state = Arc::clone(&state);
+                move |axum::Json(request): axum::Json<Value>| {
+                    let state = Arc::clone(&state);
+                    async move {
+                        let turn = {
+                            let mut guard = state.lock().unwrap();
+                            guard.captured_requests.push(request);
+                            guard
+                                .turns
+                                .pop_front()
+                                .expect("unexpected extra LLM request in control panel test")
+                        };
+                        match turn {
+                            ScriptedTurn::DelayedReply { delay, content } => {
+                                tokio::time::sleep(delay).await;
+                                sse_response(ScriptedTurn::Reply(content))
+                            }
+                            ScriptedTurn::BarrierReply {
+                                entered,
+                                release,
+                                content,
+                            } => {
+                                entered.notify_waiters();
+                                let rx = release.lock().unwrap().take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                                sse_response(ScriptedTurn::Reply(content))
+                            }
+                            other => sse_response(other),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base_url,
+            state,
+            task,
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.state.lock().unwrap().captured_requests.len()
+    }
+
+    fn captured_requests(&self) -> Vec<Value> {
+        self.state.lock().unwrap().captured_requests.clone()
+    }
+}
+
+impl Drop for MockOpenAiServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn sse_response(turn: ScriptedTurn) -> impl IntoResponse {
+    let (delta, finish_reason) = match turn {
+        ScriptedTurn::ToolCalls(calls) => {
+            let tool_calls: Vec<Value> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, (call_id, name, args))| {
+                    json!({
+                        "index": index,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "role": "assistant",
+                    "tool_calls": tool_calls,
+                }),
+                "tool_calls",
+            )
+        }
+        ScriptedTurn::Reply(content) => (
+            json!({
+                "role": "assistant",
+                "content": content,
+            }),
+            "stop",
+        ),
+        ScriptedTurn::DelayedReply { .. } | ScriptedTurn::BarrierReply { .. } => unreachable!(),
+    };
+    let chunk = json!({
+        "id": "panel-test",
+        "object": "chat.completion.chunk",
+        "model": "test-model",
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
+    });
+    let end = json!({
+        "id": "panel-test",
+        "object": "chat.completion.chunk",
+        "model": "test-model",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
+    });
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+fn write_models_json(agent_dir: &Path, base_url: &str, model_ids: &[&str]) {
+    fs::create_dir_all(agent_dir).unwrap();
+    let models: Vec<Value> = model_ids
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "name": id,
+                "contextWindow": 100000,
+                "maxTokens": 1024,
+                "cost": {
+                    "input": 1000.0,
+                    "output": 1000.0,
+                    "cacheRead": 0.0,
+                    "cacheWrite": 0.0
+                }
+            })
+        })
+        .collect();
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-fixture": {
+                    "baseUrl": base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-secret-key",
+                    "models": models,
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn base_coding_config(cwd: &Path, agent_dir: &Path, model: &str) -> Config {
+    let mut cfg = Config::new(cwd.to_path_buf(), agent_dir.to_path_buf());
+    cfg.provider = "daemon-fixture".to_owned();
+    cfg.model = Some(model.to_owned());
+    cfg.offline = true;
+    cfg.trust_override = Some(true);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::default();
+    cfg
+}
+
+fn setup_daemon(
+    cwd: &Path,
+    agent_dir: &Path,
+    model: &str,
+) -> (
+    DaemonStore,
+    PairingService,
+    DurableInbox,
+    DaemonSessionRunner,
+) {
+    let dir = PrivateDaemonDir::open(agent_dir).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let thread = ThreadKey::new("feishu", "chat-1");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread, true, 1_000)
+        .unwrap();
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let cfg = base_coding_config(cwd, agent_dir, model);
+    let runner = DaemonSessionRunner::new(cfg, store.clone()).unwrap();
+    (store, pairing, inbox, runner)
+}
+
+fn control_ctx(thread: &ThreadKey) -> DaemonControlContext {
+    DaemonControlContext {
+        started_at_ms: 1_000,
+        channel_generation: 3,
+        active_channels: vec!["feishu".to_owned()],
+        default_owner_route: Some(thread.clone()),
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct CaptureLogSink {
+    entries: Mutex<Vec<(ChannelLogLevel, String, String)>>,
+}
+
+impl ChannelLogSink for CaptureLogSink {
+    fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+        self.entries
+            .lock()
+            .unwrap()
+            .push((level, component.to_owned(), message.to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn panel_and_mode_buttons_switch_runtime_mode_and_reset_on_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    write_models_json(&agent_dir, "http://127.0.0.1:9/v1", &["model-a"]);
+
+    let sink = Arc::new(CaptureLogSink::default());
+    let (_, _, _, runner) = setup_daemon(&cwd, &agent_dir, "model-a");
+    let runner = runner
+        .with_permission_mode(OwnerPermissionMode::Auto)
+        .with_log_sink(Arc::clone(&sink) as Arc<dyn ChannelLogSink>);
+
+    let thread = ThreadKey::new("feishu", "chat-1");
+    let ctx = control_ctx(&thread);
+
+    let reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/panel".to_owned(),
+            },
+            &ctx,
+            5_000,
+        )
+        .await
+        .unwrap();
+    let panel = reply.updated_panel.expect("main panel");
+    assert!(!runner.is_permission_mode_runtime_override());
+    assert!(
+        !panel
+            .badge
+            .as_deref()
+            .unwrap_or_default()
+            .contains("（运行时）")
+    );
+
+    let mode_row = panel
+        .rows
+        .iter()
+        .find_map(|row| match row {
+            ControlPanelRow::Buttons { buttons, .. }
+                if buttons.iter().any(|b| b.action_id == "panel:mode") =>
+            {
+                Some(buttons)
+            }
+            _ => None,
+        })
+        .expect("permission mode button row");
+    assert_eq!(mode_row.len(), 6);
+    let mode_values: Vec<Option<&str>> = mode_row.iter().map(|b| b.value.as_deref()).collect();
+    assert_eq!(
+        mode_values,
+        vec![
+            Some("plan"),
+            Some("default"),
+            Some("acceptEdits"),
+            Some("auto"),
+            Some("dontAsk"),
+            Some("bypass")
+        ]
+    );
+    assert!(
+        mode_row
+            .iter()
+            .find(|b| b.value.as_deref() == Some("auto"))
+            .unwrap()
+            .active
+    );
+
+    // Must include model & workspace select rows and utility buttons.
+    assert!(panel.rows.iter().any(|r| matches!(
+        r,
+        ControlPanelRow::Select { action_id, .. } if action_id == "panel:model"
+    )));
+    assert!(panel.rows.iter().any(|r| matches!(
+        r,
+        ControlPanelRow::Select { action_id, .. } if action_id == "panel:workspace"
+    )));
+    assert!(panel.rows.iter().any(|r| match r {
+        ControlPanelRow::Buttons { buttons, .. } => {
+            buttons.iter().any(|b| b.action_id == "panel:refresh")
+                && buttons.iter().any(|b| b.action_id == "panel:dream")
+                && buttons
+                    .iter()
+                    .any(|b| b.action_id == "panel:view" && b.value.as_deref() == Some("budget"))
+                && buttons.iter().any(|b| {
+                    b.action_id == "panel:view" && b.value.as_deref() == Some("jobs_approvals")
+                })
+        }
+        _ => false,
+    }));
+
+    // Click `panel:mode` -> `bypass`.
+    let bypass_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:mode".to_owned(),
+                value: Some("bypass".to_owned()),
+            },
+            &ctx,
+            6_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Bypass);
+    assert!(runner.is_permission_mode_runtime_override());
+    let bypass_panel = bypass_reply.updated_panel.unwrap();
+    assert!(
+        bypass_panel
+            .badge
+            .as_deref()
+            .unwrap_or_default()
+            .contains("（运行时）")
+    );
+    assert!(bypass_panel.summary_markdown.contains("（运行时）"));
+
+    // Click `panel:mode` -> `plan`.
+    let plan_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:mode".to_owned(),
+                value: Some("plan".to_owned()),
+            },
+            &ctx,
+            7_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Plan);
+    assert!(runner.is_permission_mode_runtime_override());
+    assert!(
+        plan_reply
+            .updated_panel
+            .unwrap()
+            .badge
+            .as_deref()
+            .unwrap_or_default()
+            .contains("（运行时）")
+    );
+
+    // Reload resets runtime override back to configured default (`Auto`).
+    runner.reload_host().await.unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Auto);
+    assert!(!runner.is_permission_mode_runtime_override());
+
+    let refreshed = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:refresh".to_owned(),
+                value: None,
+            },
+            &ctx,
+            8_000,
+        )
+        .await
+        .unwrap()
+        .updated_panel
+        .unwrap();
+    assert!(
+        !refreshed
+            .badge
+            .as_deref()
+            .unwrap_or_default()
+            .contains("（运行时）")
+    );
+    assert!(
+        sink.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, component, _)| component == "daemon.control")
+    );
+}
+
+#[tokio::test]
+async fn model_switch_handles_idle_cached_evicted_new_and_busy_threads() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let release_holder = Arc::new(Mutex::new(Some(release_rx)));
+
+    let server = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("from model-b on new thread"),
+        ScriptedTurn::Reply("from model-b after eviction"),
+        ScriptedTurn::BarrierReply {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release_holder),
+            content: "finished busy turn",
+        },
+    ])
+    .await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a", "model-b"]);
+
+    let dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let thread_new = ThreadKey::new("feishu", "thread-new");
+    let thread_busy = ThreadKey::new("feishu", "thread-busy");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread_new, true, 1_000)
+        .unwrap();
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let runner = Arc::new(
+        DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "model-a"), store)
+            .unwrap()
+            .with_idle_ttl(Duration::from_millis(10)),
+    );
+    let ctx = control_ctx(&thread_new);
+
+    // 1. Brand-new thread: switching model does NOT cold-boot a session and applies on first wake.
+    let new_reply = runner
+        .handle_control_action(
+            &thread_new,
+            ControlAction::PanelAction {
+                action_id: "panel:model".to_owned(),
+                value: Some("daemon-fixture/model-b".to_owned()),
+            },
+            &ctx,
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        new_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert!(runner.active_sessions().is_empty());
+    assert!(
+        new_reply
+            .updated_panel
+            .as_ref()
+            .unwrap()
+            .summary_markdown
+            .contains("daemon-fixture/model-b")
+    );
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread_new.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "hello on model-b".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("msg-new-1"),
+            2_100,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_100, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert_eq!(
+        server.captured_requests()[0]["model"].as_str(),
+        Some("model-b")
+    );
+    let jsonl_path = outcome1.session_file.expect("materialized jsonl");
+    let doc1 = read_jsonl(&jsonl_path).unwrap();
+    assert_eq!(
+        doc1.context()
+            .unwrap()
+            .model
+            .map(|m| format!("{}/{}", m.provider, m.model_id)),
+        Some("daemon-fixture/model-b".to_owned())
+    );
+
+    // 2. Idle cached thread: switching model updates `.jsonl` immediately via `set_model_with_hooks`.
+    assert_eq!(runner.active_sessions().len(), 1);
+    let idle_reply = runner
+        .handle_control_action(
+            &thread_new,
+            ControlAction::PanelAction {
+                action_id: "panel:model".to_owned(),
+                value: Some("daemon-fixture/model-a".to_owned()),
+            },
+            &ctx,
+            2_200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idle_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    let doc2 = read_jsonl(&jsonl_path).unwrap();
+    assert_eq!(
+        doc2.context()
+            .unwrap()
+            .model
+            .map(|m| format!("{}/{}", m.provider, m.model_id)),
+        Some("daemon-fixture/model-a".to_owned())
+    );
+
+    // 3. Evicted thread: after idle TTL eviction, switching stores pending override without cold-booting,
+    //    and applies via `set_model_with_hooks` on next wake.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(runner.evict_idle_sessions().await, 1);
+    assert!(runner.active_sessions().is_empty());
+
+    let evicted_reply = runner
+        .handle_control_action(
+            &thread_new,
+            ControlAction::Command {
+                command: "/model daemon-fixture/model-b".to_owned(),
+            },
+            &ctx,
+            2_300,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        evicted_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert!(runner.active_sessions().is_empty());
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread_new.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "wake after eviction".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("msg-evict-2"),
+            2_400,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(2_400, 4).unwrap().unwrap();
+    runner.execute_claim(claim2).await.unwrap();
+    assert_eq!(
+        server.captured_requests()[1]["model"].as_str(),
+        Some("model-b")
+    );
+    let doc3 = read_jsonl(&jsonl_path).unwrap();
+    assert_eq!(
+        doc3.context()
+            .unwrap()
+            .model
+            .map(|m| format!("{}/{}", m.provider, m.model_id)),
+        Some("daemon-fixture/model-b".to_owned())
+    );
+
+    // 4. Busy thread: rejects with warning toast and `updated_panel: None` without disrupting active run.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread_busy.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "long running prompt".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("msg-busy-1"),
+            2_500,
+        )
+        .unwrap();
+    let busy_claim = inbox.claim_next_ready(2_500, 4).unwrap().unwrap();
+    let runner_bg = Arc::clone(&runner);
+    let busy_handle = tokio::spawn(async move { runner_bg.execute_claim(busy_claim).await });
+    entered.notified().await;
+
+    let busy_reply = runner
+        .handle_control_action(
+            &thread_busy,
+            ControlAction::PanelAction {
+                action_id: "panel:model".to_owned(),
+                value: Some("daemon-fixture/model-b".to_owned()),
+            },
+            &ctx,
+            2_600,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        busy_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(busy_reply.updated_panel.is_none());
+
+    let _ = release_tx.send(());
+    let busy_outcome = busy_handle.await.unwrap().unwrap();
+    assert_eq!(
+        busy_outcome.assistant_text.as_deref(),
+        Some("finished busy turn")
+    );
+    assert_eq!(
+        server.captured_requests()[2]["model"].as_str(),
+        Some("model-a")
+    );
+
+    // 5. Unknown model returns Warning toast.
+    let unknown_reply = runner
+        .handle_control_action(
+            &thread_new,
+            ControlAction::PanelAction {
+                action_id: "panel:model".to_owned(),
+                value: Some("daemon-fixture/nonexistent".to_owned()),
+            },
+            &ctx,
+            2_700,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(unknown_reply.updated_panel.is_none());
+}
+
+#[tokio::test]
+async fn workspace_switch_updates_idle_and_cold_threads_and_rejects_busy_thread() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    let ws_alpha = root.join("ws-alpha");
+    let ws_beta = root.join("ws-beta");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&ws_alpha).unwrap();
+    fs::create_dir_all(&ws_beta).unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let release_holder = Arc::new(Mutex::new(Some(release_rx)));
+
+    let server = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("alpha ready"),
+        ScriptedTurn::BarrierReply {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release_holder),
+            content: "busy ws turn done",
+        },
+    ])
+    .await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            { "name": "alpha", "primaryRoot": ws_alpha },
+            { "name": "beta", "primaryRoot": ws_beta }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let thread_cold = ThreadKey::new("feishu", "ws-cold");
+    let thread_busy = ThreadKey::new("feishu", "ws-busy");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread_cold, true, 1_000)
+        .unwrap();
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let runner = Arc::new(
+        DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "model-a"), store).unwrap(),
+    );
+    let ctx = control_ctx(&thread_cold);
+
+    // 1. Cold thread: sets pending override without booting a session; applies ReadOnly on first wake.
+    let cold_reply = runner
+        .handle_control_action(
+            &thread_cold,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("alpha".to_owned()),
+            },
+            &ctx,
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cold_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert!(runner.active_sessions().is_empty());
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread_cold.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "check alpha".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("ws-msg-1"),
+            2_100,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_100, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert_eq!(outcome1.active_workspace.as_deref(), Some("alpha"));
+    assert_eq!(
+        fs::canonicalize(&outcome1.active_cwd).unwrap(),
+        fs::canonicalize(&ws_alpha).unwrap()
+    );
+
+    // Verify persisted sidecar uses ReadOnly mode.
+    let sidecar = fs::read_dir(runner.sessions_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".workspace.json"))
+        })
+        .expect("workspace sidecar persisted");
+    let sidecar_json: Value = serde_json::from_str(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<WorkspaceEnterMode>(sidecar_json["mode"].clone()).unwrap(),
+        WorkspaceEnterMode::ReadOnly
+    );
+
+    // 2. Idle cached thread: switch to `beta`, then clear with `__clear__`.
+    let beta_reply = runner
+        .handle_control_action(
+            &thread_cold,
+            ControlAction::Command {
+                command: "/workspace beta".to_owned(),
+            },
+            &ctx,
+            2_200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        beta_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert_eq!(
+        runner.active_sessions()[0].active_workspace.as_deref(),
+        Some("beta")
+    );
+    assert_eq!(
+        fs::canonicalize(&runner.active_sessions()[0].active_cwd).unwrap(),
+        fs::canonicalize(&ws_beta).unwrap()
+    );
+
+    let clear_reply = runner
+        .handle_control_action(
+            &thread_cold,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("__clear__".to_owned()),
+            },
+            &ctx,
+            2_300,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        clear_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert_eq!(runner.active_sessions()[0].active_workspace, None);
+    assert_eq!(
+        runner.active_sessions()[0].active_cwd,
+        runner.home_dir().to_path_buf()
+    );
+    assert!(!sidecar.exists());
+
+    // 3. Unknown preset is rejected.
+    let unknown_reply = runner
+        .handle_control_action(
+            &thread_cold,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("no-such-ws".to_owned()),
+            },
+            &ctx,
+            2_400,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(unknown_reply.updated_panel.is_none());
+
+    // 4. Busy thread rejects workspace switch.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread_busy.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "stay busy".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("ws-busy-1"),
+            2_500,
+        )
+        .unwrap();
+    let busy_claim = inbox.claim_next_ready(2_500, 4).unwrap().unwrap();
+    let runner_bg = Arc::clone(&runner);
+    let busy_handle = tokio::spawn(async move { runner_bg.execute_claim(busy_claim).await });
+    entered.notified().await;
+
+    let busy_reply = runner
+        .handle_control_action(
+            &thread_busy,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("alpha".to_owned()),
+            },
+            &ctx,
+            2_600,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        busy_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(busy_reply.updated_panel.is_none());
+
+    let _ = release_tx.send(());
+    let _ = busy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn budget_view_and_panel_work_at_100_percent_budget_exhaustion() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Seed an active budget cycle and exhaust it via 1 scripted turn with high token usage.
+    let server = MockOpenAiServer::start(vec![ScriptedTurn::Reply("turn 1")]).await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+    fs::write(
+        agent_dir.join("budget.json"),
+        json!({
+            "enabled": true,
+            "warnAt": 0.8,
+            "global": {
+                "start": "2025-01-01",
+                "end": "2025-01-31",
+                "autoRenew": true,
+                "limitUsd": 0.01
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (_, _, _, runner) = setup_daemon(&cwd, &agent_dir, "model-a");
+    let budget = pi_plugin_budget::BudgetService::from_agent_dir(&agent_dir);
+    let sync_msg = budget.sync_cycle_spend(None, 0.02).unwrap();
+    assert!(sync_msg.contains("$0.02"));
+
+    let thread = ThreadKey::new("feishu", "chat-1");
+    let ctx = control_ctx(&thread);
+
+    assert_eq!(server.request_count(), 0);
+    let panel_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/panel".to_owned(),
+            },
+            &ctx,
+            3_000,
+        )
+        .await
+        .unwrap();
+    let panel = panel_reply.updated_panel.unwrap();
+    assert!(panel.summary_markdown.contains("[BLOCKED]"));
+    assert!(!panel.summary_markdown.contains("fixture-secret-key"));
+
+    let budget_cmd = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/budget".to_owned(),
+            },
+            &ctx,
+            3_100,
+        )
+        .await
+        .unwrap();
+    let budget_view = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:view".to_owned(),
+                value: Some("budget".to_owned()),
+            },
+            &ctx,
+            3_200,
+        )
+        .await
+        .unwrap();
+
+    for reply in [budget_cmd, budget_view] {
+        let p = reply.updated_panel.unwrap();
+        assert!(p.summary_markdown.contains("Budget gate"));
+        assert!(p.summary_markdown.contains("$0.02"));
+        assert!(!p.summary_markdown.contains("fixture-secret-key"));
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn jobs_approvals_view_lists_schedule_jobs_and_pending_approvals() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockOpenAiServer::start(vec![ScriptedTurn::ToolCalls(vec![(
+        "call-bash-1",
+        "bash",
+        json!({ "command": "touch danger.txt" }),
+    )])])
+    .await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+
+    // Seed a schedule job directly into `<agent_dir>/schedule/jobs.json`.
+    fs::create_dir_all(agent_dir.join("schedule")).unwrap();
+    fs::write(
+        agent_dir.join("schedule/jobs.json"),
+        json!({
+            "version": 1,
+            "jobs": [{
+                "id": "0194f0a1-7b2c-7000-8000-111122223333",
+                "name": "nightly-ci-watch",
+                "cwd": cwd,
+                "prompt": "check CI status",
+                "schedule": { "kind": "interval", "milliseconds": 60000 },
+                "options": {},
+                "enabled": true,
+                "next_run_at": 10000,
+                "manual_requested": false,
+                "timeout_seconds": 60,
+                "max_runs": null,
+                "runs": 0,
+                "notify": true,
+                "chain_depth": 0
+            }],
+            "runs": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (_, _, inbox, runner) = setup_daemon(&cwd, &agent_dir, "model-a");
+    let runner = runner.with_permission_mode(OwnerPermissionMode::Default);
+    let thread = ThreadKey::new("feishu", "chat-1");
+
+    // Trigger one deferred tool approval in `Default` mode.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "create danger.txt".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("appr-seed-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    assert!(outcome.deferred_for_approval);
+
+    let ctx = control_ctx(&thread);
+    let view = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:view".to_owned(),
+                value: Some("jobs_approvals".to_owned()),
+            },
+            &ctx,
+            3_000,
+        )
+        .await
+        .unwrap();
+
+    let panel = view.updated_panel.unwrap();
+    assert!(panel.summary_markdown.contains("nightly-ci-watch"));
+    assert!(panel.summary_markdown.contains("bash"));
+    assert!(panel.rows.iter().any(|row| match row {
+        ControlPanelRow::Buttons { buttons, .. } => buttons.iter().any(|btn| {
+            btn.action_id == "panel:view"
+                && btn.value.as_deref() == Some("main")
+                && btn.label.contains("← 返回主面板")
+        }),
+        _ => false,
+    }));
+}
+
+#[tokio::test]
+async fn dream_action_returns_synchronously_under_100ms_and_handles_no_activity_and_force() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockOpenAiServer::start(vec![ScriptedTurn::DelayedReply {
+        delay: Duration::from_millis(250),
+        content: "Dreaming consolidated 0 sessions.",
+    }])
+    .await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+
+    let (_, _, _, runner) = setup_daemon(&cwd, &agent_dir, "model-a");
+    let thread = ThreadKey::new("feishu", "chat-1");
+    let ctx = control_ctx(&thread);
+
+    // 1. Auto dream with no incremental activity -> instant 0-Token skip toast under 100ms.
+    let t0 = Instant::now();
+    let auto_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:dream".to_owned(),
+                value: Some("auto".to_owned()),
+            },
+            &ctx,
+            5_000,
+        )
+        .await
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert_eq!(
+        auto_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Info)
+    );
+    assert!(auto_reply.updated_panel.is_none());
+    assert_eq!(server.request_count(), 0);
+
+    // 2. Force dream spawns background `run_dream` and returns sync toast immediately under 100ms.
+    let t1 = Instant::now();
+    let force_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:dream".to_owned(),
+                value: Some("force".to_owned()),
+            },
+            &ctx,
+            6_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        t1.elapsed() < Duration::from_millis(100),
+        "panel:dream force took too long: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(
+        force_reply
+            .toast
+            .as_ref()
+            .map(|t| (t.level, t.message.as_str())),
+        Some((ControlToastLevel::Success, "🧠 已启动后台 Dreaming 整理"))
+    );
+
+    // While background Dreaming holds `dream_lock`, a second trigger gets an instant running toast.
+    let concurrent_reply = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/dream force".to_owned(),
+            },
+            &ctx,
+            6_010,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        concurrent_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Info)
+    );
+    assert!(concurrent_reply.updated_panel.is_none());
+
+    // Wait for background Dreaming to finish and emit Outbox completion summary.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let records = runner.outbox().list_records().unwrap();
+        if records
+            .iter()
+            .any(|rec| rec.target.as_ref() == Some(&thread) && rec.body.contains("Dreaming"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for dream outbox summary"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(server.request_count(), 1);
+    let dream_state = runner.dreaming_state().unwrap().unwrap();
+    assert_eq!(
+        dream_state.last_status,
+        DreamOutcomeStatus::Completed.as_str()
+    );
+}
+
+#[tokio::test]
+async fn model_and_workspace_dropdowns_sort_and_cap_at_60_items() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let model_names: Vec<String> = (0..70).map(|i| format!("m-{i:03}")).collect();
+    let model_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+    write_models_json(&agent_dir, "http://127.0.0.1:9/v1", &model_refs);
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-fixture",
+            "defaultModel": "m-055",
+            "enabledModels": ["daemon-fixture/m-042", "daemon-fixture/m-017"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (_, _, _, mut runner) = setup_daemon(&cwd, &agent_dir, "m-055");
+    for i in 0..70 {
+        runner = runner.with_workspace_preset(NamedWorkspacePreset {
+            name: format!("ws-{i:03}"),
+            cwd: cwd.clone(),
+            roots: Vec::new(),
+            confine_to_roots: false,
+            default: false,
+            description: None,
+            instructions: None,
+            instructions_file: None,
+            base_ref: None,
+            allowlisted_build_commands: Vec::new(),
+            settings: None,
+        });
+    }
+
+    let thread = ThreadKey::new("feishu", "chat-1");
+    let ctx = control_ctx(&thread);
+
+    // Select a high-index workspace so we verify current workspace is kept inside the 60-item cap.
+    runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("ws-065".to_owned()),
+            },
+            &ctx,
+            2_000,
+        )
+        .await
+        .unwrap();
+
+    let panel = runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/panel".to_owned(),
+            },
+            &ctx,
+            2_100,
+        )
+        .await
+        .unwrap()
+        .updated_panel
+        .unwrap();
+
+    let (model_selected, model_opts) = panel
+        .rows
+        .iter()
+        .find_map(|row| match row {
+            ControlPanelRow::Select {
+                action_id,
+                selected_value,
+                options,
+                ..
+            } if action_id == "panel:model" => Some((selected_value.clone(), options)),
+            _ => None,
+        })
+        .expect("model select");
+    assert_eq!(model_selected.as_deref(), Some("daemon-fixture/m-055"));
+    assert_eq!(model_opts.len(), 60);
+    assert_eq!(model_opts[0].value, "daemon-fixture/m-055");
+    assert_eq!(model_opts[1].value, "daemon-fixture/m-042");
+    assert_eq!(model_opts[2].value, "daemon-fixture/m-017");
+
+    let (ws_selected, ws_opts) = panel
+        .rows
+        .iter()
+        .find_map(|row| match row {
+            ControlPanelRow::Select {
+                action_id,
+                selected_value,
+                options,
+                ..
+            } if action_id == "panel:workspace" => Some((selected_value.clone(), options)),
+            _ => None,
+        })
+        .expect("workspace select");
+    assert_eq!(ws_selected.as_deref(), Some("ws-065"));
+    assert_eq!(ws_opts.len(), 60);
+    assert_eq!(ws_opts[0].value, "ws-065");
+    assert_eq!(ws_opts.last().unwrap().value, "__clear__");
+}
+
+#[tokio::test]
+async fn shared_permission_config_reload_and_slash_shortcuts_work_via_host_trait() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![(
+            "call-write-1",
+            "write",
+            json!({ "path": "notes/blocked.md", "content": "x" }),
+        )]),
+        ScriptedTurn::Reply("denied in plan"),
+        ScriptedTurn::ToolCalls(vec![(
+            "call-write-2",
+            "write",
+            json!({ "path": "notes/allowed.md", "content": "y" }),
+        )]),
+        ScriptedTurn::Reply("wrote in bypass"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+
+    let dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let thread = ThreadKey::new("feishu", "chat-1");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread, true, 1_000)
+        .unwrap();
+    let inbox = DurableInbox::new(store.clone(), pairing);
+
+    let shared_cfg = Arc::new(std::sync::RwLock::new(PermissionConfig::new(
+        OwnerPermissionMode::Plan,
+        PermissionRuleSet::default(),
+    )));
+    let runner = DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "model-a"), store)
+        .unwrap()
+        .with_shared_permission_config(Arc::clone(&shared_cfg));
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
+    let ctx = control_ctx(&thread);
+
+    // 1. In `Plan` mode, `write` is denied.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "try write in plan".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("perm-1"),
+            2_000,
+        )
+        .unwrap();
+    let c1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    host.execute_claim(c1).await.unwrap();
+
+    // Switch cached session live to `Bypass` via `DaemonSessionHost::handle_control_action`.
+    host.handle_control_action(
+        &thread,
+        ControlAction::PanelAction {
+            action_id: "panel:mode".to_owned(),
+            value: Some("bypass".to_owned()),
+        },
+        &ctx,
+        2_100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_cfg.read().unwrap().mode, OwnerPermissionMode::Bypass);
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "write in bypass".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("perm-2"),
+            2_200,
+        )
+        .unwrap();
+    let c2 = inbox.claim_next_ready(2_200, 4).unwrap().unwrap();
+    let out2 = host.execute_claim(c2).await.unwrap();
+    assert!(!out2.deferred_for_approval);
+    assert!(
+        server.captured_requests()[3]
+            .to_string()
+            .contains("Successfully wrote")
+            || out2.active_cwd.join("notes/allowed.md").is_file()
+    );
+
+    // Simulate `ChannelDiscoveryConfig::build_factories` updating `shared_cfg` from disk to `Default`
+    // right before `reload_host()` runs (Pre-flight Ruling #2).
+    shared_cfg.write().unwrap().mode = OwnerPermissionMode::Default;
+    host.reload_host().await.unwrap();
+    assert_eq!(
+        shared_cfg.read().unwrap().mode,
+        OwnerPermissionMode::Default
+    );
+
+    // Subsequent runtime override + standalone `reload_host()` must now restore `Default` (new baseline).
+    host.handle_control_action(
+        &thread,
+        ControlAction::Command {
+            command: "/mode bypass".to_owned(),
+        },
+        &ctx,
+        2_300,
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_cfg.read().unwrap().mode, OwnerPermissionMode::Bypass);
+    host.reload_host().await.unwrap();
+    assert_eq!(
+        shared_cfg.read().unwrap().mode,
+        OwnerPermissionMode::Default
+    );
+
+    // 2. Verify remaining slash shortcuts (`/help`, `/status`, `/jobs`, `/approvals`, no-arg `/mode`/`/model`/`/workspace`).
+    let help = host
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/help".to_owned(),
+            },
+            &ctx,
+            2_400,
+        )
+        .await
+        .unwrap();
+    assert!(
+        help.updated_panel
+            .as_ref()
+            .unwrap()
+            .summary_markdown
+            .contains("/panel")
+    );
+    assert!(
+        help.updated_panel
+            .as_ref()
+            .unwrap()
+            .summary_markdown
+            .contains("/dream")
+    );
+
+    for cmd in [
+        "/status",
+        "/mode",
+        "/model",
+        "/workspace",
+        "/jobs",
+        "/approvals",
+    ] {
+        let reply = host
+            .handle_control_action(
+                &thread,
+                ControlAction::Command {
+                    command: cmd.to_owned(),
+                },
+                &ctx,
+                2_500,
+            )
+            .await
+            .unwrap();
+        assert!(reply.updated_panel.is_some(), "expected panel for {cmd}");
+    }
+}
