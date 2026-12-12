@@ -577,6 +577,11 @@ impl FeishuChannelPlugin {
             outbound,
         })
     }
+
+    /// Returns a read-only view of the resolved [`FeishuOptions`] for this channel generation.
+    pub fn options(&self) -> &FeishuOptions {
+        &self.options
+    }
 }
 
 #[pi_plugin::channel_plugin]

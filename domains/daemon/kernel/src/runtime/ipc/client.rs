@@ -10,7 +10,7 @@ use super::protocol::{
     DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, map_ipc_error,
     read_ndjson_frame, write_ndjson_frame,
 };
-use crate::{ApprovalResolution, DaemonError};
+use crate::{ApprovalResolution, DaemonError, SignalRuleStatusSnapshot};
 
 /// Live NDJSON subscription stream returned by [`DaemonIpcClient::subscribe_session`].
 ///
@@ -380,6 +380,34 @@ impl DaemonIpcClient {
             IpcResponse::DreamReport(report) => Ok(report),
             other => Err(DaemonError::InvalidInput(format!(
                 "unexpected IPC response for TriggerDream: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_signals(&self) -> Result<Vec<SignalRuleStatusSnapshot>, DaemonError> {
+        match self.request(&IpcRequest::ListSignals).await? {
+            IpcResponse::Signals { signals } => Ok(signals),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for ListSignals: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn set_signal_paused(
+        &self,
+        rule_id: impl Into<String>,
+        paused: bool,
+    ) -> Result<SignalRuleStatusSnapshot, DaemonError> {
+        match self
+            .request(&IpcRequest::SetSignalPaused {
+                rule_id: rule_id.into(),
+                paused,
+            })
+            .await?
+        {
+            IpcResponse::SignalUpdated { signal } => Ok(signal),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for SetSignalPaused: {other:?}"
             ))),
         }
     }

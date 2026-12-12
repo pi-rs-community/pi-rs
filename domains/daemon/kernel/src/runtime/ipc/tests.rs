@@ -2135,3 +2135,138 @@ async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
     client.stop().await.unwrap();
     running.stop_and_join().await.unwrap();
 }
+
+#[tokio::test]
+async fn ipc_list_signals_set_paused_and_atomic_signal_reload_rollback() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let agent_dir = sandbox.path().join("agent");
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = crate::DurableOutbox::new(store.clone(), pairing);
+
+    let initial_cfg = crate::SignalConfig::from_json_str(
+        r#"{
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "r-initial",
+                    "enabled": true,
+                    "source": { "channel": "local-webhook", "conversationId": "ci" },
+                    "match": { "keywordsAny": ["FAIL"] },
+                    "dispatch": "forward"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let next_cfg = crate::SignalConfig::from_json_str(
+        r#"{
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "r-reloaded",
+                    "enabled": true,
+                    "source": { "channel": "local-webhook", "conversationId": "ci" },
+                    "match": { "keywordsAny": ["WARN"] },
+                    "dispatch": "forward"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let router = Arc::new(crate::SignalRouter::new(initial_cfg, inbox, outbox));
+
+    let channel_should_fail = Arc::new(AtomicBool::new(true));
+    let commit_calls = Arc::new(AtomicUsize::new(0));
+    let flag_for_channel = Arc::clone(&channel_should_fail);
+    let commit_for_hook = Arc::clone(&commit_calls);
+    let next_cfg_for_hook = next_cfg.clone();
+
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host = Arc::new(RecordingHost::default());
+    let bound = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        host,
+        None,
+        DaemonEngineOptions {
+            channel_reload_fn: Some(Arc::new(move |_ctx| {
+                if flag_for_channel.load(Ordering::Acquire) {
+                    Ok(vec![ChannelPluginFactory::new(|_ctx| {
+                        Err(PrepareError::InvalidOptions(
+                            "simulated channel swap failure".to_owned(),
+                        ))
+                    })])
+                } else {
+                    Ok(Vec::new())
+                }
+            })),
+            signal_reload_fn: Some(Arc::new(move || Ok(next_cfg_for_hook.clone()))),
+            reload_commit_fn: Some(Arc::new(move || {
+                commit_for_hook.fetch_add(1, Ordering::AcqRel);
+            })),
+            signal_router: Some(Arc::clone(&router)),
+            ..DaemonEngineOptions::default()
+        },
+    )
+    .unwrap();
+    let running = bound.spawn();
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    // 1. ListSignals returns initial rule.
+    let listed = client.list_signals().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].rule_id, "r-initial");
+    assert!(!listed[0].paused);
+
+    // 2. SetSignalPaused toggles pause state and rejects unknown rules.
+    let paused = client.set_signal_paused("r-initial", true).await.unwrap();
+    assert!(paused.paused);
+    assert!(router.rule_store().is_paused("r-initial").unwrap());
+    let unknown_err = client
+        .set_signal_paused("does-not-exist", true)
+        .await
+        .expect_err("unknown rule must fail");
+    assert!(unknown_err.to_string().contains("unknown signal rule"));
+    let resumed = client.set_signal_paused("r-initial", false).await.unwrap();
+    assert!(!resumed.paused);
+
+    // 3. When channel swap fails AFTER signal_reload_fn stages `next_cfg`, `SignalRouter`
+    //    and `reload_commit_fn` MUST NOT mutate (no split-brain).
+    let failed_reload = client
+        .reload()
+        .await
+        .expect_err("channel failure must fail reload");
+    assert!(
+        failed_reload
+            .to_string()
+            .contains("simulated channel swap failure")
+    );
+    assert_eq!(commit_calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        router
+            .config_snapshot()
+            .rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["r-initial"]
+    );
+
+    // 4. Once channel reload succeeds, both `SignalRouter` and `reload_commit_fn` commit atomically.
+    channel_should_fail.store(false, Ordering::Release);
+    let report = client.reload().await.unwrap();
+    assert_eq!(report.channel_generation, 2);
+    assert_eq!(commit_calls.load(Ordering::Acquire), 1);
+    let after = client.list_signals().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].rule_id, "r-reloaded");
+
+    client.stop().await.unwrap();
+    running.stop_and_join().await.unwrap();
+}

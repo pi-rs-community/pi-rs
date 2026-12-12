@@ -1719,3 +1719,495 @@ async fn control_panel_rejects_model_and_workspace_switches_while_thread_turn_ga
         Some("model-a")
     );
 }
+
+#[tokio::test]
+async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_mutating_signals_json()
+{
+    use pi_daemon::{DaemonEngine, DaemonEngineOptions, DurableOutbox, SignalConfig, SignalRouter};
+    use pi_plugin::AbortSignal;
+    use pi_plugin::channel::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
+        OutboundDelivery, OutboundReceipt,
+    };
+
+    struct PanelSignalChannel {
+        runtime: Mutex<Option<ChannelRuntimeContext>>,
+        started: Arc<Notify>,
+        delivered: Mutex<Vec<OutboundDelivery>>,
+        delivered_notify: Arc<Notify>,
+    }
+
+    impl PanelSignalChannel {
+        fn new() -> Self {
+            Self {
+                runtime: Mutex::new(None),
+                started: Arc::new(Notify::new()),
+                delivered: Mutex::new(Vec::new()),
+                delivered_notify: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelPlugin for PanelSignalChannel {
+        type Options = ();
+
+        fn channel_id(&self) -> &str {
+            "feishu"
+        }
+
+        async fn start(
+            &self,
+            runtime: ChannelRuntimeContext,
+            cancel: AbortSignal,
+        ) -> Result<(), pi_plugin::PluginError> {
+            *self.runtime.lock().unwrap() = Some(runtime);
+            self.started.notify_waiters();
+            cancel.wait().await;
+            Ok(())
+        }
+
+        async fn deliver(
+            &self,
+            item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            self.delivered.lock().unwrap().push(item);
+            self.delivered_notify.notify_waiters();
+            Ok(OutboundReceipt::with_message_id("om_panel_card_1"))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockOpenAiServer::start(vec![ScriptedTurn::Reply("signal triage complete")]).await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a"]);
+
+    let signals_path = agent_dir.join("signals.json");
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [
+            {
+                "id": "rule-1",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_alert_group",
+                    "label": "Argos Alerts"
+                },
+                "match": {
+                    "senderKind": "botOnly",
+                    "keywordsAny": ["P0"]
+                },
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "none",
+                    "replyPolicy": "alwaysReport",
+                    "outputTarget": "ownerDm"
+                },
+                "limits": {
+                    "cooldownSeconds": 0,
+                    "maxWakesPerDay": 10
+                }
+            },
+            {
+                "id": "rule-2",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_release_group",
+                    "label": "Release Broadcast"
+                },
+                "match": {
+                    "keywordsAny": ["RELEASE"]
+                },
+                "dispatch": "forward",
+                "limits": {
+                    "cooldownSeconds": 0,
+                    "maxWakesPerDay": 25
+                }
+            }
+        ]
+    });
+    fs::write(
+        &signals_path,
+        serde_json::to_string_pretty(&signals_json).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&signals_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let original_signals_bytes = fs::read(&signals_path).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing);
+    let sig_cfg = pi_daemon::load_signals_config(&agent_dir).unwrap().unwrap();
+    let signal_router = Arc::new(
+        SignalRouter::new(sig_cfg, inbox.clone(), outbox).with_coalesce_window_override_ms(0),
+    );
+
+    let runner = Arc::new(
+        DaemonSessionRunner::new(
+            base_coding_config(&cwd, &agent_dir, "model-a"),
+            store.clone(),
+        )
+        .unwrap()
+        .with_signal_router(Arc::clone(&signal_router)),
+    );
+    let channel = Arc::new(PanelSignalChannel::new());
+    let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+    let started_wait = channel.started.notified();
+    tokio::pin!(started_wait);
+    started_wait.as_mut().enable();
+
+    let bound = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
+        None,
+        DaemonEngineOptions {
+            idle_check_interval: Duration::from_millis(20),
+            outbox_dispatch_interval: Duration::from_millis(20),
+            signal_router: Some(Arc::clone(&signal_router)),
+            ..DaemonEngineOptions::default()
+        },
+    )
+    .unwrap();
+    let spawned = bound.spawn();
+    tokio::time::timeout(Duration::from_secs(2), started_wait)
+        .await
+        .expect("channel started");
+    let runtime = channel.runtime.lock().unwrap().clone().unwrap();
+
+    // 1. Open main `/panel` and verify `[📡 值守规则]` button exists.
+    let delivered_wait = channel.delivered_notify.notified();
+    tokio::pin!(delivered_wait);
+    delivered_wait.as_mut().enable();
+    let panel_cmd_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::Command {
+                        command: "/panel".to_owned(),
+                    },
+                },
+            )
+            .with_dedupe_key("panel-main-1"),
+        )
+        .await
+        .unwrap();
+    assert!(!panel_cmd_receipt.ignored);
+    tokio::time::timeout(Duration::from_secs(2), delivered_wait)
+        .await
+        .expect("main panel delivered");
+    let main_panel = channel
+        .delivered
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|d| d.control_panel.clone())
+        .expect("main panel payload");
+    let has_signals_view_btn = main_panel.rows.iter().any(|row| match row {
+        ControlPanelRow::Buttons { buttons, .. } => buttons.iter().any(|b| {
+            b.action_id == "panel:view"
+                && b.value.as_deref() == Some("signals")
+                && b.label.contains("值守规则")
+        }),
+        _ => false,
+    });
+    assert!(
+        has_signals_view_btn,
+        "main /panel must include `[📡 值守规则]` button: {main_panel:?}"
+    );
+
+    // 2. Click `panel:view("signals")` -> lists rules with toggle buttons.
+    let view_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:view".to_owned(),
+                        value: Some("signals".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("panel-view-signals-1"),
+        )
+        .await
+        .unwrap();
+    let signals_panel = view_receipt
+        .sync_reply
+        .expect("sync reply for signals view")
+        .updated_panel
+        .expect("signals panel");
+    assert!(signals_panel.summary_markdown.contains("rule-1"));
+    assert!(signals_panel.summary_markdown.contains("rule-2"));
+    assert!(signals_panel.summary_markdown.contains("0/10"));
+    assert!(signals_panel.rows.iter().any(|row| match row {
+        ControlPanelRow::Buttons { buttons, .. } => buttons.iter().any(|b| {
+            b.action_id == "panel:signal_toggle" && b.value.as_deref() == Some("rule-1")
+        }),
+        _ => false,
+    }));
+
+    // 3. Non-Owner click on `panel:signal_toggle("rule-1")` is ignored (`receipt.ignored`) and leaves pause unchanged.
+    let non_owner_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_attacker"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:signal_toggle".to_owned(),
+                        value: Some("rule-1".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("non-owner-toggle-1"),
+        )
+        .await
+        .unwrap();
+    assert!(non_owner_receipt.ignored);
+    assert!(non_owner_receipt.sync_reply.is_none());
+    assert!(!signal_router.rule_store().is_paused("rule-1").unwrap());
+
+    // 4. Owner clicks `panel:signal_toggle("rule-1")` -> pauses in SQLite without mutating `signals.json`.
+    let pause_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:signal_toggle".to_owned(),
+                        value: Some("rule-1".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("owner-toggle-pause-1"),
+        )
+        .await
+        .unwrap();
+    let pause_reply = pause_receipt.sync_reply.expect("pause sync reply");
+    assert_eq!(
+        pause_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    let paused_panel = pause_reply
+        .updated_panel
+        .expect("updated panel after pause");
+    assert!(paused_panel.summary_markdown.contains("已暂停"));
+    assert!(signal_router.rule_store().is_paused("rule-1").unwrap());
+    assert_eq!(fs::read(&signals_path).unwrap(), original_signals_bytes);
+
+    // Matching signal while paused is dropped at 0 LLM calls.
+    let skipped_sig = runtime
+        .admit(
+            InboundEnvelope::new(
+                ThreadKey::new("feishu", "oc_alert_group"),
+                ChannelPrincipal::new("cli_argos"),
+                InboundKind::ObservedSignal {
+                    title: Some("P0 Error".to_owned()),
+                    body: "P0 database timeout".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_argos".to_owned()],
+                    message_type: Some("interactive".to_owned()),
+                    source_label: None,
+                },
+            )
+            .with_dedupe_key("sig-while-paused"),
+        )
+        .await
+        .unwrap();
+    assert!(skipped_sig.ignored);
+    assert_eq!(server.request_count(), 0);
+
+    // 5. Owner clicks `panel:signal_toggle("rule-1")` again -> resumes in SQLite and signal triggers LLM.
+    let resume_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::PanelAction {
+                        action_id: "panel:signal_toggle".to_owned(),
+                        value: Some("rule-1".to_owned()),
+                    },
+                },
+            )
+            .with_dedupe_key("owner-toggle-resume-1"),
+        )
+        .await
+        .unwrap();
+    let resume_reply = resume_receipt.sync_reply.expect("resume sync reply");
+    assert_eq!(
+        resume_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Success)
+    );
+    assert!(!signal_router.rule_store().is_paused("rule-1").unwrap());
+    assert_eq!(fs::read(&signals_path).unwrap(), original_signals_bytes);
+
+    let delivered_sig_wait = channel.delivered_notify.notified();
+    tokio::pin!(delivered_sig_wait);
+    delivered_sig_wait.as_mut().enable();
+    let resumed_sig = runtime
+        .admit(
+            InboundEnvelope::new(
+                ThreadKey::new("feishu", "oc_alert_group"),
+                ChannelPrincipal::new("cli_argos"),
+                InboundKind::ObservedSignal {
+                    title: Some("P0 Error".to_owned()),
+                    body: "P0 database timeout".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_argos".to_owned()],
+                    message_type: Some("interactive".to_owned()),
+                    source_label: None,
+                },
+            )
+            .with_dedupe_key("sig-after-resume"),
+        )
+        .await
+        .unwrap();
+    assert!(!resumed_sig.ignored);
+    tokio::time::timeout(Duration::from_secs(5), delivered_sig_wait)
+        .await
+        .expect("resumed signal wake delivered");
+    assert_eq!(server.request_count(), 1);
+
+    // 6. `/signals` slash shortcut opens signals panel.
+    let delivered_slash_wait = channel.delivered_notify.notified();
+    tokio::pin!(delivered_slash_wait);
+    delivered_slash_wait.as_mut().enable();
+    let slash_sig_receipt = runtime
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Control {
+                    action: ControlAction::Command {
+                        command: "/signals".to_owned(),
+                    },
+                },
+            )
+            .with_dedupe_key("cmd-signals-1"),
+        )
+        .await
+        .unwrap();
+    assert!(!slash_sig_receipt.ignored);
+    tokio::time::timeout(Duration::from_secs(2), delivered_slash_wait)
+        .await
+        .expect("/signals panel delivered");
+    let slash_panel = channel
+        .delivered
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|d| d.control_panel.clone())
+        .expect("/signals control panel");
+    assert!(slash_panel.summary_markdown.contains("rule-1"));
+
+    // 7. Reload with > 6 rules (8 rules): toggle buttons cap cleanly at 6, prioritize recent match, and emit CLI hint.
+    let many_rules: Vec<Value> = (1..=8)
+        .map(|i| {
+            json!({
+                "id": format!("rule-{i}"),
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": format!("oc_group_{i}")
+                },
+                "match": {
+                    "keywordsAny": [format!("KW_{i}")]
+                },
+                "dispatch": "forward"
+            })
+        })
+        .collect();
+    signal_router.reload(
+        SignalConfig::from_json_str(&json!({ "schema": 1, "rules": many_rules }).to_string())
+            .unwrap(),
+    );
+    // Match rule-8 so it has the freshest `last_matched_at_ms` and enters the top 6 buttons.
+    let _ = signal_router
+        .route_observed_signal(
+            InboundEnvelope::new(
+                ThreadKey::new("feishu", "oc_group_8"),
+                ChannelPrincipal::new("cli_bot"),
+                InboundKind::ObservedSignal {
+                    title: None,
+                    body: "KW_8".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec![],
+                    message_type: Some("text".to_owned()),
+                    source_label: None,
+                },
+            )
+            .with_dedupe_key("many-rules-hit-8"),
+            10_000,
+        )
+        .unwrap();
+
+    let overflow_reply = runner
+        .handle_control_action(
+            &owner_dm,
+            ControlAction::PanelAction {
+                action_id: "panel:view".to_owned(),
+                value: Some("signals".to_owned()),
+            },
+            &control_ctx(&owner_dm),
+            11_000,
+        )
+        .await
+        .unwrap()
+        .updated_panel
+        .unwrap();
+    let toggle_buttons: Vec<&str> = overflow_reply
+        .rows
+        .iter()
+        .flat_map(|row| match row {
+            ControlPanelRow::Buttons { buttons, .. } => buttons
+                .iter()
+                .filter(|b| b.action_id == "panel:signal_toggle")
+                .filter_map(|b| b.value.as_deref())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(
+        toggle_buttons.len(),
+        6,
+        "must cap signal toggle buttons at 6, got {toggle_buttons:?}"
+    );
+    assert!(
+        toggle_buttons.contains(&"rule-8"),
+        "recently matched rule-8 must be prioritized in top 6 buttons: {toggle_buttons:?}"
+    );
+    assert!(
+        overflow_reply
+            .summary_markdown
+            .contains("pi daemon signals"),
+        "overflow view must display CLI hint: {}",
+        overflow_reply.summary_markdown
+    );
+
+    spawned.stop_and_join().await.unwrap();
+}

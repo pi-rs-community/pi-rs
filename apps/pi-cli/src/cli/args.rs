@@ -427,12 +427,63 @@ pub(crate) enum DaemonCommand {
         #[arg(short = 'f', long)]
         follow: bool,
     },
-    /// Diagnose daemon permissions, channels.json, SQLite state.db, budget, models, OS service, and runtime status.
+    /// Diagnose daemon permissions, channels.json, signals.json, SQLite state.db, budget, models, OS service, and runtime status.
     Doctor {
         /// Run live online Feishu/Lark API and WebSocket endpoint connectivity probes.
         #[arg(long)]
         online: bool,
         /// Render the diagnostic report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, offline-test, pause, or resume proactive signal routing rules (`<agent-dir>/signals.json`).
+    Signals {
+        #[command(subcommand)]
+        command: DaemonSignalsCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonSignalsCommand {
+    /// List loaded signal rules and their runtime trigger/pause status over `daemon.sock`.
+    List {
+        /// Render rule statuses as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline-evaluate a rule in `<agent-dir>/signals.json` without network, DB writes, or LLM calls.
+    Test {
+        /// Rule ID in `<agent-dir>/signals.json`.
+        rule_id: String,
+        /// Sample message body text to evaluate.
+        #[arg(long)]
+        text: String,
+        /// Optional sample card/post title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Simulate a bot/application sender (`senderKind: botOnly`).
+        #[arg(long)]
+        sender_bot: bool,
+        /// Simulate one or more sender identifiers (`sender.open_id` / `app_id`). May be repeated.
+        #[arg(long = "sender-id", value_name = "ID")]
+        sender_ids: Vec<String>,
+        /// Render evaluation outcome as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist pause for a signal rule in SQLite via `daemon.sock` (without modifying `signals.json`).
+    Pause {
+        /// Rule ID to pause.
+        rule_id: String,
+        /// Render updated rule state as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume a paused signal rule via `daemon.sock`.
+    Resume {
+        /// Rule ID to resume.
+        rule_id: String,
+        /// Render updated rule state as machine-readable JSON.
         #[arg(long)]
         json: bool,
     },

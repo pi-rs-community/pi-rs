@@ -500,6 +500,11 @@ pub enum IpcRequest {
         #[serde(default)]
         force: bool,
     },
+    ListSignals,
+    SetSignalPaused {
+        rule_id: String,
+        paused: bool,
+    },
 }
 
 /// NDJSON response or stream frame emitted over `<agent_dir>/daemon/daemon.sock`.
@@ -558,6 +563,12 @@ pub enum IpcResponse {
         release: SessionLeaseRelease,
     },
     DreamReport(DaemonDreamReport),
+    Signals {
+        signals: Vec<crate::SignalRuleStatusSnapshot>,
+    },
+    SignalUpdated {
+        signal: crate::SignalRuleStatusSnapshot,
+    },
 }
 
 impl<'de> Deserialize<'de> for IpcResponse {
@@ -626,6 +637,12 @@ impl<'de> Deserialize<'de> for IpcResponse {
                 release: SessionLeaseRelease,
             },
             DreamReport(DaemonDreamReport),
+            Signals {
+                signals: Vec<crate::SignalRuleStatusSnapshot>,
+            },
+            SignalUpdated {
+                signal: crate::SignalRuleStatusSnapshot,
+            },
         }
 
         let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
@@ -677,6 +694,8 @@ impl<'de> Deserialize<'de> for IpcResponse {
                     },
                     NonStreamResponse::LeaseReleased { release } => Self::LeaseReleased { release },
                     NonStreamResponse::DreamReport(report) => Self::DreamReport(report),
+                    NonStreamResponse::Signals { signals } => Self::Signals { signals },
+                    NonStreamResponse::SignalUpdated { signal } => Self::SignalUpdated { signal },
                 })
             }
         }

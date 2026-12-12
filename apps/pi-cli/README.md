@@ -1179,8 +1179,77 @@ or escalate `defaultMode`):
    - `im:resource` (outbound image/file uploads)
    - `cardkit:card:write` (CardKit v1 streaming typewriter cards; `cardMode: "auto"` falls back
      automatically to `PATCH /im/v1/messages/:id` if not granted)
-4. Use one dedicated `App ID` per running `pi daemon` instance so Feishu WebSocket delivery does
+4. **Additional permissions for passive group signal monitoring (`signals.json`):**
+   If you configure passive Feishu group rules in `<agent-dir>/signals.json`, invite the bot to
+   each target group and also grant **both** event permissions:
+   - `im:message.group_msg` (receive non-`@Bot` human messages in watched groups)
+   - `im:message.group_msg.include_bot:read` (receive third-party app bot alerts/cards via
+     `im.message.receive_v1` in watched groups)
+   *(Note: legacy custom Feishu group webhook bots do not emit `im.message.receive_v1` events; route
+   them via `POST /v1/signals/{source}` or an enterprise app bot instead.)*
+5. Use one dedicated `App ID` per running `pi daemon` instance so Feishu WebSocket delivery does
    not split events across machines.
+
+### Proactive signal router (`signals.json`, `pi daemon signals`, and webhooks)
+
+Configure zero-Token passive event matching and fail-closed background investigations in
+`<agent-dir>/signals.json` (`0600` strict private permissions, no symlinks). Enabled Feishu
+conversations automatically populate `FeishuOptions.watch_groups` on startup and `pi daemon reload`
+(with atomic rollback on invalid regex, `0644` permissions, or empty filters lacking `allowMatchAll`):
+
+```json
+{
+  "schema": 1,
+  "presets": {
+    "readonly-triage": {
+      "dispatch": "wake",
+      "ceiling": {
+        "permissionMode": "plan",
+        "workspaceAccess": "readOnly",
+        "extraDeny": ["codemode"],
+        "extraAsk": ["Bash(curl:*)"],
+        "replyPolicy": "silentUnlessActionable",
+        "outputTarget": "ownerDm"
+      },
+      "limits": {
+        "cooldownSeconds": 600,
+        "maxWakesPerDay": 20
+      }
+    }
+  },
+  "rules": [
+    {
+      "id": "argos-p0",
+      "enabled": true,
+      "preset": "readonly-triage",
+      "source": { "channel": "feishu", "conversationId": "oc_alert_group", "label": "Prod Alerts" },
+      "match": {
+        "senderKind": "botOnly",
+        "keywordsAny": ["P0", "CRITICAL"],
+        "excludeRegex": "(?i)RESOLVED"
+      },
+      "coalesce": { "windowSeconds": 15, "keyRegex": "alert_id=([A-Za-z0-9_-]+)" },
+      "playbook": { "skill": "argos", "file": "playbooks/argos.md" }
+    }
+  ]
+}
+```
+
+- **Permission ceilings & prompt isolation:** Signal wakes never exceed `intersect(globalMode, rule.ceiling.permissionMode)` (clamped below `bypass`), bypass global `settings.json` `permissions.allow`, block all non-home file writes prior to `workspace_enter(isolated_worktree)` even under `accept-edits`, keep `<agent-dir>/signals.json` and `daemon/home/{index.md, notes/**, playbooks/**}` read-only, suppress `"📌 记住规则"` (`ApproveForSession`), and fence external alert payloads inside `<untrusted_signal>`.
+- **DM quote-reply Transfer & Detach:** Replying (quoting) a signal result or approval card in your Owner DM atomically transfers ownership of that isolated session, workspace sidecar, and managed worktree into your DM thread as an interactive Owner turn while rotating the signal's coalesce bucket so subsequent alerts remain isolated.
+- **Custom webhook bots & `POST /v1/signals/{source}`:** Start with `--webhook-addr 127.0.0.1:0 --webhook-secret <token>` and `POST` JSON payloads (`{"text":"...", "title":"...", "sender":{"id":"ci-bot","isBot":true}}`) with `Authorization: Bearer <token>` to `http://<addr>/v1/signals/<source>`. Unmatched or paused rules are dropped fail-closed (`POST /v1/inbox/{source}` remains available for direct owner prompts).
+
+```bash
+chmod 600 ~/.pi/agent/signals.json
+
+# Offline rule & ceiling evaluation (0 network, 0 SQLite writes, 0 LLM calls)
+pi daemon signals test argos-p0 --title "Argos P0" --text "alert_id=inc_42 spike" --sender-bot
+
+# Inspect active rules, daily wake counts, and pause/resume in SQLite over daemon.sock
+pi daemon signals list
+pi daemon signals pause argos-p0
+pi daemon signals resume argos-p0
+```
 
 ### Start, service lifecycle, logs, diagnostics, and approvals
 
@@ -1227,7 +1296,7 @@ pi daemon stop
   spin-loops; on Linux, `service status` and `doctor` also check `loginctl` `Linger` status so user
   services survive logout.
 - **Diagnostics and logs (`pi daemon doctor` & `pi daemon logs`):** `pi daemon doctor` inspects
-  `permissions` (`0700`/`0600`), `channels_config`, `state_db` (`PRAGMA quick_check`, schema v4,
+  `permissions` (`0700`/`0600` including optional `signals.json` & `daemon/home/playbooks`), `channels_config` (plus `signals.json` schema/regex validation), `state_db` (`PRAGMA quick_check`, schema v5,
   paired owners), `budget`, `models`, `os_service`, and `runtime_process` read-only in `<1s` (working
   concurrently while the daemon holds `daemon.lock`) and exits `0` when no check fails or `1` when any
   check fails. Add `--online` to run a live redacted Feishu probe (`tenant_access_token`, `bot/v3/info`,
@@ -1249,6 +1318,7 @@ tokens** (working immediately even when models are queued or budget-blocked):
 | `/budget` | Inspect budget rules, cycle spend, and circuit-breaker status |
 | `/dream [force]` | Trigger a background Dreaming memory consolidation pass |
 | `/approvals` / `/jobs` | List pending tool approvals and scheduled jobs |
+| `/signals` | Open `[📡 值守规则]` view to inspect and one-tap pause/resume signal rules (SQLite state) |
 | `/stop` | Interrupt the currently running turn |
 | `/adopt <session_id>` | Adopt an existing local Pi v4 session onto the current thread |
 | `/help` | Show available zero-Token control shortcuts |

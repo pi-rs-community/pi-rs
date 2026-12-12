@@ -60,7 +60,8 @@ pub use permissions::{
 pub use runtime::{
     BoundDaemonEngine, ChannelFactoryReloadFn, DaemonControlContext, DaemonEngine,
     DaemonEngineOptions, DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe,
-    PermissionRulesProbe, SpawnedDaemonEngine, WebhookAddrProbe,
+    PermissionRulesProbe, ReloadCommitFn, SignalConfigReloadFn, SpawnedDaemonEngine,
+    WebhookAddrProbe,
     ipc::{
         DaemonDreamReport, DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport,
         DaemonReloadReport, DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary,

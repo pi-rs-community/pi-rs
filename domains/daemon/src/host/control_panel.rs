@@ -5,7 +5,8 @@ use std::sync::Arc;
 use pi_coding::{OfflineModelCatalogSnapshot, load_offline_model_catalog};
 use pi_daemon_kernel::{
     DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, OutboxEnqueueRequest,
-    OwnerPermissionMode, collect_incremental_transcripts, redact_sensitive_text,
+    OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot, collect_incremental_transcripts,
+    redact_sensitive_text,
 };
 use pi_plugin::channel::{
     ChannelLogLevel, ControlAction, ControlPanel, ControlPanelButton, ControlPanelRow,
@@ -21,6 +22,7 @@ use super::workspace_tool::read_persisted_workspace_state;
 const MAX_SELECT_OPTIONS: usize = 60;
 const WORKSPACE_CLEAR_VALUE: &str = "__clear__";
 const MAX_LISTED_ITEMS: usize = 20;
+const MAX_SIGNAL_TOGGLE_BUTTONS: usize = 6;
 
 const MODE_BUTTON_SPECS: [(&str, &str, OwnerPermissionMode); 6] = [
     ("plan", "Plan", OwnerPermissionMode::Plan),
@@ -44,6 +46,7 @@ enum ParsedSlashCommand {
     Budget,
     Dream { force: bool },
     JobsApprovals,
+    Signals,
     Help,
     Unknown { raw: String },
 }
@@ -74,6 +77,7 @@ fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
             },
         },
         "/approvals" | "/jobs" => ParsedSlashCommand::JobsApprovals,
+        "/signals" => ParsedSlashCommand::Signals,
         "/help" => ParsedSlashCommand::Help,
         _ => ParsedSlashCommand::Unknown {
             raw: trimmed.to_owned(),
@@ -360,6 +364,7 @@ impl DaemonSessionRunner {
                 Some("jobs") | Some("approvals") | Some("jobs_approvals") => {
                     self.build_jobs_approvals_reply(now_ms, None)
                 }
+                Some("signals") => self.build_signals_reply(now_ms, None),
                 _ => self.build_main_reply(thread, ctx, now_ms, None),
             },
             ParsedSlashCommand::Mode { mode: None } => self.build_main_reply(
@@ -410,6 +415,7 @@ impl DaemonSessionRunner {
                 self.trigger_dream_action(thread, force, ctx, now_ms)
             }
             ParsedSlashCommand::JobsApprovals => self.build_jobs_approvals_reply(now_ms, None),
+            ParsedSlashCommand::Signals => self.build_signals_reply(now_ms, None),
             ParsedSlashCommand::Help => Ok(self.build_help_reply()),
             ParsedSlashCommand::Unknown { raw } => Ok(warning_reply(format!(
                 "未知控制指令 `{raw}`；发送 `/help` 查看可用指令。"
@@ -439,8 +445,15 @@ impl DaemonSessionRunner {
                 "main" => self.build_main_reply(thread, ctx, now_ms, None),
                 "budget" => self.build_budget_reply(thread, None),
                 "jobs_approvals" => self.build_jobs_approvals_reply(now_ms, None),
+                "signals" => self.build_signals_reply(now_ms, None),
                 other => Ok(warning_reply(format!("未知面板视图: {other}"))),
             },
+            "panel:signal_toggle" => {
+                let Some(rule_id) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(warning_reply("缺少目标值守规则 ID"));
+                };
+                self.toggle_signal_rule_pause(thread, rule_id, now_ms)
+            }
             "panel:mode" => {
                 let Some(raw_mode) = value.map(str::trim).filter(|s| !s.is_empty()) else {
                     return Ok(warning_reply("缺少目标权限模式参数"));
@@ -993,6 +1006,14 @@ impl DaemonSessionRunner {
         let pending_count = self.approvals.list_pending_approvals(None, now_ms)?.len();
         let jobs = self.timer_source().list_all_jobs()?;
         let enabled_jobs = jobs.iter().filter(|job| job.enabled).count();
+        let signal_statuses = match self.signal_router {
+            Some(ref router) => router.list_rule_statuses(now_ms)?,
+            None => Vec::new(),
+        };
+        let active_signals = signal_statuses
+            .iter()
+            .filter(|rule| rule.enabled && !rule.paused)
+            .count();
 
         let mut summary_lines = vec![
             format!(
@@ -1007,6 +1028,10 @@ impl DaemonSessionRunner {
             format!(
                 "- **待审批 / 定时任务**：待审批 `{pending_count}` 项 · 定时任务 `{}` 项（启用 `{enabled_jobs}`）",
                 jobs.len()
+            ),
+            format!(
+                "- **值守规则**：共 `{}` 条（活跃 `{active_signals}`）",
+                signal_statuses.len()
             ),
             format!(
                 "- **队列**：Inbox 待处理 `{}` / 处理中 `{}` · Outbox 待投递 `{}` / 死信 `{}`",
@@ -1070,6 +1095,13 @@ impl DaemonSessionRunner {
                 action_id: "panel:view".to_owned(),
                 value: Some("jobs_approvals".to_owned()),
                 label: "📋 任务与审批".to_owned(),
+                style: OutboundButtonStyle::Secondary,
+                active: false,
+            },
+            ControlPanelButton {
+                action_id: "panel:view".to_owned(),
+                value: Some("signals".to_owned()),
+                label: "📡 值守规则".to_owned(),
                 style: OutboundButtonStyle::Secondary,
                 active: false,
             },
@@ -1265,6 +1297,229 @@ impl DaemonSessionRunner {
         })
     }
 
+    fn toggle_signal_rule_pause(
+        &self,
+        thread: &ThreadKey,
+        rule_id: &str,
+        now_ms: i64,
+    ) -> Result<ControlReply, DaemonError> {
+        let Some(ref router) = self.signal_router else {
+            return Ok(warning_reply("当前守护进程未启用主动信号路由"));
+        };
+        let cfg = router.config_snapshot();
+        if cfg.rule(rule_id).is_none() {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.control",
+                &format!("rejected signal toggle for unknown rule `{rule_id}` on thread={thread}"),
+            );
+            return Ok(warning_reply(format!(
+                "未找到值守规则 `{rule_id}`（可能已在 signals.json 中移除）"
+            )));
+        }
+
+        let currently_paused = self.signal_rules.is_paused(rule_id)?;
+        let next_paused = !currently_paused;
+        self.signal_rules.set_paused(rule_id, next_paused, now_ms)?;
+        self.log_event(
+            ChannelLogLevel::Info,
+            "daemon.control",
+            &format!(
+                "{} signal rule `{rule_id}` via control panel on thread={thread}",
+                if next_paused { "paused" } else { "resumed" }
+            ),
+        );
+        let action_label = if next_paused {
+            "已暂停"
+        } else {
+            "已恢复"
+        };
+        self.build_signals_reply(
+            now_ms,
+            Some(ControlToast {
+                level: ControlToastLevel::Success,
+                message: format!(
+                    "{action_label}值守规则 `{rule_id}`（持久化于 SQLite，未修改 signals.json）"
+                ),
+            }),
+        )
+    }
+
+    fn build_signals_reply(
+        &self,
+        now_ms: i64,
+        toast: Option<ControlToast>,
+    ) -> Result<ControlReply, DaemonError> {
+        let statuses: Vec<SignalRuleStatusSnapshot> = match self.signal_router {
+            Some(ref router) => router.list_rule_statuses(now_ms)?,
+            None => Vec::new(),
+        };
+
+        let active_count = statuses
+            .iter()
+            .filter(|rule| rule.enabled && !rule.paused)
+            .count();
+        let paused_count = statuses.iter().filter(|rule| rule.paused).count();
+
+        let mut lines = vec![format!(
+            "### 主动信号值守规则（共 {} 条 · 运行中 {active_count} · 已暂停 {paused_count}）",
+            statuses.len()
+        )];
+
+        if statuses.is_empty() {
+            lines.push("- 暂未加载值守规则（可在 `<agent_dir>/signals.json` 配置后执行 `pi daemon reload`）".to_owned());
+        } else {
+            for rule in statuses.iter().take(MAX_LISTED_ITEMS) {
+                let status_label = if !rule.enabled {
+                    "已禁用"
+                } else if rule.paused {
+                    "已暂停"
+                } else {
+                    "运行中"
+                };
+                let dispatch_label = match rule.dispatch {
+                    SignalDispatch::Forward => "forward (0-Token)",
+                    SignalDispatch::Wake => "wake",
+                };
+                let clean_id = redact_sensitive_text(&rule.rule_id, &[]);
+                let source_display = match rule.source.label.as_deref() {
+                    Some(lbl) => format!(
+                        "{}:{} ({})",
+                        redact_sensitive_text(&rule.source.channel, &[]),
+                        redact_sensitive_text(&rule.source.conversation_id, &[]),
+                        truncate_chars(&redact_sensitive_text(lbl, &[]), 32)
+                    ),
+                    None => format!(
+                        "{}:{}",
+                        redact_sensitive_text(&rule.source.channel, &[]),
+                        redact_sensitive_text(&rule.source.conversation_id, &[])
+                    ),
+                };
+                let cooldown_display = if rule.cooldown_remaining_ms > 0 {
+                    format!(
+                        "冷却剩 {}",
+                        format_duration_secs((rule.cooldown_remaining_ms + 999) / 1000)
+                    )
+                } else if rule.limits.cooldown_seconds > 0 {
+                    format!("冷却 {}s（就绪）", rule.limits.cooldown_seconds)
+                } else {
+                    "无冷却".to_owned()
+                };
+                let last_activity = rule
+                    .last_matched_at_ms
+                    .into_iter()
+                    .chain(rule.last_triggered_at_ms)
+                    .max()
+                    .map(|ts| format_relative_ms(ts, now_ms))
+                    .unwrap_or_else(|| "暂无命中".to_owned());
+
+                lines.push(format!(
+                    "- `{clean_id}` · {status_label} · `{dispatch_label}` · 上限 `{}` · 今日触发 `{}/{}` · {cooldown_display} · 最近 `{last_activity}`\n  来源：`{source_display}`",
+                    rule.ceiling.permission_mode.as_str(),
+                    rule.wakes_today,
+                    rule.limits.max_wakes_per_day,
+                ));
+            }
+            if statuses.len() > MAX_LISTED_ITEMS {
+                lines.push(format!(
+                    "- *另有 {} 条规则未展示，请使用 `pi daemon signals list` 查看全部*",
+                    statuses.len() - MAX_LISTED_ITEMS
+                ));
+            }
+        }
+
+        let mut prioritized_indices: Vec<usize> = (0..statuses.len()).collect();
+        prioritized_indices.sort_by_key(|&idx| {
+            let rule = &statuses[idx];
+            let latest_activity = rule
+                .last_matched_at_ms
+                .into_iter()
+                .chain(rule.last_triggered_at_ms)
+                .max()
+                .unwrap_or(i64::MIN);
+            (
+                std::cmp::Reverse(rule.enabled),
+                std::cmp::Reverse(latest_activity),
+                std::cmp::Reverse(!rule.paused),
+                idx,
+            )
+        });
+
+        let toggle_buttons: Vec<ControlPanelButton> = prioritized_indices
+            .into_iter()
+            .take(MAX_SIGNAL_TOGGLE_BUTTONS)
+            .map(|idx| {
+                let rule = &statuses[idx];
+                let short_id = truncate_chars(&redact_sensitive_text(&rule.rule_id, &[]), 20);
+                if rule.paused {
+                    ControlPanelButton {
+                        action_id: "panel:signal_toggle".to_owned(),
+                        value: Some(rule.rule_id.clone()),
+                        label: format!("▶️ 恢复 {short_id}"),
+                        style: OutboundButtonStyle::Primary,
+                        active: true,
+                    }
+                } else {
+                    ControlPanelButton {
+                        action_id: "panel:signal_toggle".to_owned(),
+                        value: Some(rule.rule_id.clone()),
+                        label: format!("⏸ 暂停 {short_id}"),
+                        style: OutboundButtonStyle::Secondary,
+                        active: false,
+                    }
+                }
+            })
+            .collect();
+
+        if statuses.len() > MAX_SIGNAL_TOGGLE_BUTTONS {
+            lines.push(format!(
+                "\n- *提示*：卡片快捷开关仅展示前 {MAX_SIGNAL_TOGGLE_BUTTONS} 条活跃/最近命中规则（共 {} 条）；管理全部规则请运行 `pi daemon signals list` / `pause` / `resume`。",
+                statuses.len()
+            ));
+        }
+
+        let mut rows = Vec::new();
+        if !toggle_buttons.is_empty() {
+            rows.push(ControlPanelRow::Buttons {
+                label: Some("值守规则快速暂停/恢复".to_owned()),
+                buttons: toggle_buttons,
+            });
+        }
+        rows.push(ControlPanelRow::Buttons {
+            label: None,
+            buttons: vec![
+                ControlPanelButton {
+                    action_id: "panel:view".to_owned(),
+                    value: Some("main".to_owned()),
+                    label: "← 返回主面板".to_owned(),
+                    style: OutboundButtonStyle::Primary,
+                    active: false,
+                },
+                ControlPanelButton {
+                    action_id: "panel:view".to_owned(),
+                    value: Some("signals".to_owned()),
+                    label: "🔄 刷新规则".to_owned(),
+                    style: OutboundButtonStyle::Secondary,
+                    active: false,
+                },
+            ],
+        });
+
+        let summary = lines.join("\n");
+        let panel = ControlPanel {
+            title: "📡 主动信号值守规则".to_owned(),
+            badge: Some(format!("活跃 {active_count} · 暂停 {paused_count}")),
+            summary_markdown: summary.clone(),
+            rows,
+        };
+
+        Ok(ControlReply {
+            toast,
+            fallback_markdown: Some(summary),
+            updated_panel: Some(panel),
+        })
+    }
+
     fn build_help_reply(&self) -> ControlReply {
         let help_markdown = [
             "零 Token 宿主控制指令（预算熔断或模型排队时仍可立即响应）：",
@@ -1275,6 +1530,7 @@ impl DaemonSessionRunner {
             "- `/budget` — 查看预算使用详情",
             "- `/dream [force]` — 触发后台 Dreaming 记忆整理",
             "- `/approvals` / `/jobs` — 查看待审批事项与定时任务",
+            "- `/signals` — 查看并暂停/恢复主动信号值守规则",
             "- `/stop` — 中断当前正在执行的任务",
             "- `/adopt <session_id>` — 接管已有本机会话",
             "- `/help` — 显示本帮助信息",
