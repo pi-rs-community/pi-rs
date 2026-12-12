@@ -8,6 +8,7 @@ pub mod cursors;
 pub mod error;
 pub mod fs_guard;
 pub mod inbox_notes;
+pub mod plugin;
 pub mod prompts;
 pub mod store;
 pub mod transcripts;
@@ -32,6 +33,9 @@ pub use fs_guard::{
 pub use inbox_notes::{
     InboxSnapshot, InboxSnapshotEntry, consume_unchanged_inbox_notes, count_inbox_notes,
     render_inbox_notes_prompt_section, save_inbox_note, snapshot_inbox_notes,
+};
+pub use plugin::{
+    WIKI_MEMORY_PLUGIN_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiNoteSaveTool,
 };
 pub use prompts::{build_analyzer_prompt, build_organizer_prompt, build_repair_prompt};
 pub use store::{CurrentRevisionPointer, RevisionManifest, WikiMemoryStore, WikiPathKind};

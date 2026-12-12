@@ -31,6 +31,10 @@ use pi_plugin_hashline_edit::HashlineEditPlugin;
 use pi_plugin_ls::LsPlugin;
 use pi_plugin_manager::loader::NativePlugins;
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
+use pi_plugin_memory_wiki::{
+    HERMES_MEMORY_PROVIDER_ID, WIKI_MEMORY_PROVIDER_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
+    WikiMemoryStore, load_memory_profile_for_terminal,
+};
 use pi_plugin_models::ModelsPlugin;
 use pi_plugin_powershell::PowerShellPlugin;
 use pi_plugin_read::ConfiguredReadPlugin;
@@ -67,22 +71,30 @@ const OPTIONAL_BASE_TOOLS: [&str; 6] = [
 enum FeatureToolActivation {
     Hashline,
     Subagents,
-    Memory,
+    HermesMemory,
+    WikiMemory,
     Schedule,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ActiveMemoryFlags {
+    hermes: bool,
+    wiki_note_save: bool,
+}
+
 impl FeatureToolActivation {
-    fn is_active(self, features: Features, memory_enabled: bool) -> bool {
+    fn is_active(self, features: Features, memory: ActiveMemoryFlags) -> bool {
         match self {
             Self::Hashline => features.hashline,
             Self::Subagents => features.subagents,
-            Self::Memory => memory_enabled,
+            Self::HermesMemory => memory.hermes,
+            Self::WikiMemory => memory.wiki_note_save,
             Self::Schedule => features.schedule,
         }
     }
 }
 
-const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 14] = [
+const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 15] = [
     ("hashline_edit", FeatureToolActivation::Hashline),
     ("spawn_agent", FeatureToolActivation::Subagents),
     ("send_message", FeatureToolActivation::Subagents),
@@ -90,12 +102,13 @@ const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 14] = [
     ("wait_agent", FeatureToolActivation::Subagents),
     ("interrupt_agent", FeatureToolActivation::Subagents),
     ("list_agents", FeatureToolActivation::Subagents),
-    ("memory", FeatureToolActivation::Memory),
-    ("memory_search", FeatureToolActivation::Memory),
-    ("session_search", FeatureToolActivation::Memory),
-    ("skill_view", FeatureToolActivation::Memory),
-    ("skills_list", FeatureToolActivation::Memory),
-    ("skill_manage", FeatureToolActivation::Memory),
+    ("memory", FeatureToolActivation::HermesMemory),
+    ("memory_search", FeatureToolActivation::HermesMemory),
+    ("session_search", FeatureToolActivation::HermesMemory),
+    ("skill_view", FeatureToolActivation::HermesMemory),
+    ("skills_list", FeatureToolActivation::HermesMemory),
+    ("skill_manage", FeatureToolActivation::HermesMemory),
+    (WIKI_NOTE_SAVE_TOOL_NAME, FeatureToolActivation::WikiMemory),
     ("schedule", FeatureToolActivation::Schedule),
 ];
 
@@ -111,6 +124,34 @@ fn is_first_party_builtin_tool(name: &str) -> bool {
     is_ordinary_builtin_tool(name) || is_feature_tool_name(name)
 }
 
+/// Selected first-party memory plugin for a Coding candidate generation.
+pub(super) enum ActiveMemoryPlugin {
+    Hermes(Arc<HermesMemoryPlugin>),
+    Wiki(Arc<WikiMemoryPlugin>),
+}
+
+impl ActiveMemoryPlugin {
+    pub(super) fn as_plugin_arc(&self) -> Arc<dyn Plugin> {
+        match self {
+            Self::Hermes(plugin) => Arc::clone(plugin) as Arc<dyn Plugin>,
+            Self::Wiki(plugin) => Arc::clone(plugin) as Arc<dyn Plugin>,
+        }
+    }
+
+    fn flags(&self) -> ActiveMemoryFlags {
+        match self {
+            Self::Hermes(_) => ActiveMemoryFlags {
+                hermes: true,
+                wiki_note_save: false,
+            },
+            Self::Wiki(plugin) => ActiveMemoryFlags {
+                hermes: false,
+                wiki_note_save: plugin.store().config().allow_online_inbox_notes,
+            },
+        }
+    }
+}
+
 /// Borrowed, already-prepared components for unified runtime registration.
 /// Configuration, runtime capabilities and activation guards are deliberately separate.
 pub(super) struct GenerationComponents<'a> {
@@ -119,7 +160,7 @@ pub(super) struct GenerationComponents<'a> {
     pub native: &'a NativePlugins,
     pub javascript: Option<&'a JsPluginGeneration>,
     pub mcp: Option<&'a Arc<dyn Plugin>>,
-    pub memory: Option<&'a Arc<HermesMemoryPlugin>>,
+    pub memory: Option<&'a ActiveMemoryPlugin>,
     pub subagents: &'a SubagentRuntime,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
@@ -191,13 +232,17 @@ impl GenerationComponents<'_> {
         } = input;
 
         let features = config.effective_features(&settings.values);
-        let memory_enabled = self.memory.is_some();
+        let memory_flags = self
+            .memory
+            .map(ActiveMemoryPlugin::flags)
+            .unwrap_or_default();
+        let hermes_enabled = memory_flags.hermes;
         let mut skill_activity_observer = None;
         let models_snapshot = builtin_providers.models_snapshot();
         let transport = builtin_providers.transport();
         let skill_options =
-            crate::skills::runtime_skill_options(config, settings, project_trusted, memory_enabled);
-        if features.skills && memory_enabled {
+            crate::skills::runtime_skill_options(config, settings, project_trusted, hermes_enabled);
+        if features.skills && hermes_enabled {
             skill_activity_observer = Some(pi_plugin_memory_hermes::curator::activity_observer(
                 managed_skill_roots(&config.agent_dir, &config.cwd, project_trusted),
             ));
@@ -397,7 +442,7 @@ impl GenerationComponents<'_> {
         }
         let builder = match self.memory {
             Some(memory) => {
-                let plugin: Arc<dyn Plugin> = memory.clone();
+                let plugin: Arc<dyn Plugin> = memory.as_plugin_arc();
                 builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)))
             }
             None => builder,
@@ -507,7 +552,7 @@ impl GenerationComponents<'_> {
         let mut resources = ResourceLoaderOptions::new(&config.cwd, &config.agent_dir);
         resources.project_trusted = project_trusted;
 
-        let active_tools = initial_configured_tools(config, settings, features, memory_enabled);
+        let active_tools = initial_configured_tools(config, settings, features, memory_flags);
 
         let runtime = builder
             .thinking_level(settings_thinking_level(
@@ -532,7 +577,7 @@ impl GenerationComponents<'_> {
             .build()?;
 
         let resolved_base_tools =
-            resolve_active_tools(&runtime, config, settings, features, memory_enabled)?;
+            resolve_active_tools(&runtime, config, settings, features, memory_flags)?;
 
         let selection = initial_model_request(
             config.requested_provider.as_deref(),
@@ -611,11 +656,11 @@ fn append_enabled_feature_tools(
     active_tools: &mut Vec<String>,
     seen: &mut HashSet<String>,
     features: Features,
-    memory_enabled: bool,
+    memory: ActiveMemoryFlags,
     registered_tools: Option<&HashSet<String>>,
 ) {
     for (name, activation) in FEATURE_DEFAULT_TOOLS {
-        if activation.is_active(features, memory_enabled)
+        if activation.is_active(features, memory)
             && registered_tools.is_none_or(|registered| registered.contains(name))
             && seen.insert(name.to_string())
         {
@@ -627,11 +672,11 @@ fn append_enabled_feature_tools(
 fn is_known_registered_first_party_tool(
     name: &str,
     features: Features,
-    memory_enabled: bool,
+    memory: ActiveMemoryFlags,
 ) -> bool {
     is_ordinary_builtin_tool(name)
         || FEATURE_DEFAULT_TOOLS.iter().any(|(tool, activation)| {
-            *tool == name && activation.is_active(features, memory_enabled)
+            *tool == name && activation.is_active(features, memory)
         })
 }
 
@@ -639,7 +684,7 @@ fn initial_configured_tools(
     config: &Config,
     settings: &GenerationSettings,
     features: Features,
-    memory_enabled: bool,
+    memory: ActiveMemoryFlags,
 ) -> Vec<String> {
     if config.disable_tools {
         return Vec::new();
@@ -649,7 +694,7 @@ fn initial_configured_tools(
         return selected
             .iter()
             .filter(|name| {
-                is_known_registered_first_party_tool(name, features, memory_enabled)
+                is_known_registered_first_party_tool(name, features, memory)
                     && seen.insert((*name).clone())
             })
             .cloned()
@@ -660,7 +705,7 @@ fn initial_configured_tools(
         .filter(|name| is_ordinary_builtin_tool(name))
         .collect::<Vec<_>>();
     let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
-    append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory_enabled, None);
+    append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory, None);
     active_tools
 }
 
@@ -669,7 +714,7 @@ fn resolve_active_tools(
     config: &Config,
     settings: &GenerationSettings,
     features: Features,
-    memory_enabled: bool,
+    memory: ActiveMemoryFlags,
 ) -> Result<Option<Vec<String>>, RuntimeError> {
     let registered_tools = runtime
         .tool_specs()
@@ -694,7 +739,7 @@ fn resolve_active_tools(
             &mut active_tools,
             &mut seen,
             features,
-            memory_enabled,
+            memory,
             Some(&registered_tools),
         );
         for spec in runtime.default_tool_specs() {
@@ -736,24 +781,43 @@ pub(super) fn prepare_memory(
     config: &Config,
     settings: &GenerationSettings,
     project_trusted: bool,
-) -> Result<Option<Arc<HermesMemoryPlugin>>, String> {
+) -> Result<Option<ActiveMemoryPlugin>, String> {
     if !config.effective_features(&settings.values).memory {
         return Ok(None);
     }
-    let workspace = config
-        .workspace
-        .clone()
-        .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
-    let context = coding_prepare_context(workspace, &config.agent_dir, project_trusted);
-    HermesMemoryPlugin::prepare(&context, Default::default())
-        .map(|plugin| plugin.map(Arc::new))
-        // Keep the product's existing memory diagnostics when adapting the
-        // ordinary factory error, which otherwise adds a generic plugin prefix.
-        .map_err(|error| match error {
-            PrepareError::InvalidOptions(message) | PrepareError::Initialization(message) => {
-                message
-            }
-        })
+    let profile = load_memory_profile_for_terminal(&config.agent_dir).map_err(|e| e.to_string())?;
+    if !profile.terminal_enabled {
+        return Ok(None);
+    }
+    match profile.provider.as_str() {
+        HERMES_MEMORY_PROVIDER_ID => {
+            let workspace = config
+                .workspace
+                .clone()
+                .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
+            let context = coding_prepare_context(workspace, &config.agent_dir, project_trusted);
+            HermesMemoryPlugin::prepare(&context, Default::default())
+                .map(|plugin| plugin.map(|p| ActiveMemoryPlugin::Hermes(Arc::new(p))))
+                // Keep the product's existing memory diagnostics when adapting the
+                // ordinary factory error, which otherwise adds a generic plugin prefix.
+                .map_err(|error| match error {
+                    PrepareError::InvalidOptions(message)
+                    | PrepareError::Initialization(message) => message,
+                })
+        }
+        WIKI_MEMORY_PROVIDER_ID => {
+            let wiki_cfg = profile.wiki.ok_or_else(|| {
+                "memory.json selects provider wiki without a resolved WikiMemoryConfig".to_owned()
+            })?;
+            let store = WikiMemoryStore::open(wiki_cfg).map_err(|err| err.to_string())?;
+            Ok(Some(ActiveMemoryPlugin::Wiki(Arc::new(
+                WikiMemoryPlugin::new(Arc::new(store)),
+            ))))
+        }
+        unknown => Err(format!(
+            "memory.json selects unknown provider {unknown}; registered providers: {HERMES_MEMORY_PROVIDER_ID}, {WIKI_MEMORY_PROVIDER_ID}"
+        )),
+    }
 }
 
 fn build_prompt_template_loader_options(

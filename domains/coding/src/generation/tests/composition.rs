@@ -150,7 +150,9 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
         settings.values.features.memory = true;
         let (runtime, session_plugins, provider) = {
             let memory = prepare_memory(&config, &settings, false).unwrap().unwrap();
-            let provider = Arc::downgrade(&memory);
+            let memory_arc = memory.as_plugin_arc();
+            let provider = Arc::downgrade(&memory_arc);
+            drop(memory_arc);
             let components = GenerationComponents {
                 features: FeaturesPlugin::new(
                     pi_settings::SettingsManager::new(&config.agent_dir),
@@ -493,7 +495,7 @@ async fn removed_local_memory_provider_is_rejected() {
 
     assert_eq!(
         error.to_string(),
-        "runtime build failed: memory.json selects unknown provider local; registered providers: hermes"
+        "runtime build failed: memory.json selects unknown provider local; registered providers: hermes, wiki"
     );
 }
 
@@ -1357,4 +1359,98 @@ fn projects_skill_collision_as_startup_warning() {
     assert_eq!(projected_warning.message, "description is required");
     assert_eq!(projected_warning.winner, None);
     assert_eq!(projected_warning.loser.as_deref(), Some("/broken/SKILL.md"));
+}
+
+#[tokio::test]
+async fn test_coding_provider_wiki_mounts_wiki_plugin_and_excludes_hermes_tools_and_skill_roots() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), None);
+    config.features = crate::Features {
+        memory: true,
+        skills: true,
+        ..crate::Features::none()
+    };
+    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    std::fs::write(
+        config.agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":true,"provider":"wiki"}"#,
+    )
+    .unwrap();
+    // Place a skill inside Hermes managed global skill dir to confirm Wiki mode does NOT load it
+    let hermes_skill_dir = config
+        .agent_dir
+        .join("pi-hermes-memory")
+        .join("skills")
+        .join("hermes-only-skill");
+    std::fs::create_dir_all(&hermes_skill_dir).unwrap();
+    std::fs::write(
+        hermes_skill_dir.join("SKILL.md"),
+        "---\nname: hermes-only-skill\ndescription: Hermes managed skill\n---\n# Body\n",
+    )
+    .unwrap();
+
+    let mut settings = GenerationSettings::default();
+    settings.values.features.memory = true;
+    settings.values.features.skills = true;
+
+    let runtime = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .expect("wiki provider runtime should build cleanly");
+    let active = runtime.active_tools();
+    assert!(
+        active.iter().any(|t| t == "wiki_note_save"),
+        "wiki_note_save should be active; got {active:?}"
+    );
+    let registered: Vec<String> = runtime.tool_specs().into_iter().map(|s| s.name).collect();
+    for forbidden in ["memory", "memory_search", "skill_manage", "session_search"] {
+        assert!(
+            !registered.iter().any(|t| t == forbidden),
+            "Hermes tool `{forbidden}` must not register under provider=wiki"
+        );
+    }
+    assert!(
+        !runtime
+            .command_specs()
+            .into_iter()
+            .any(|cmd| cmd.name == "skill:hermes-only-skill"),
+        "Hermes managed skill roots must not load when provider=wiki"
+    );
+}
+
+#[tokio::test]
+async fn test_coding_provider_hermes_and_disabled_preserve_existing_behavior() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), None);
+    config.features = crate::Features {
+        memory: true,
+        ..crate::Features::none()
+    };
+    let mut settings = GenerationSettings::default();
+    settings.values.features.memory = true;
+
+    // Default (no memory.json) keeps Hermes active
+    let default_rt = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .expect("default hermes runtime");
+    let default_tools: Vec<String> = default_rt.tool_specs().into_iter().map(|s| s.name).collect();
+    assert!(default_tools.iter().any(|t| t == "memory"));
+    assert!(!default_tools.iter().any(|t| t == "wiki_note_save"));
+
+    // Explicit enabled: false disables terminal memory completely
+    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    std::fs::write(
+        config.agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false,"provider":"wiki"}"#,
+    )
+    .unwrap();
+    let disabled_rt = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .expect("disabled memory runtime");
+    let disabled_tools: Vec<String> = disabled_rt
+        .tool_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(!disabled_tools.iter().any(|t| t == "memory"));
+    assert!(!disabled_tools.iter().any(|t| t == "wiki_note_save"));
 }
