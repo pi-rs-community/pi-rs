@@ -4,8 +4,11 @@
 //! Domain-neutral immutable read-only Wiki memory library and dynamic Dreaming primitives.
 
 pub mod config;
+pub mod cursors;
 pub mod error;
 pub mod fs_guard;
+pub mod inbox_notes;
+pub mod store;
 
 pub use config::{
     HERMES_MEMORY_PROVIDER_ID, LegacyDreamingFallback, MemoryProfileSelection, PublishMode,
@@ -13,8 +16,18 @@ pub use config::{
     load_memory_profile_for_terminal, load_wiki_config_for_daemon,
     memory_json_has_explicit_wiki_dreaming,
 };
+pub use cursors::{
+    CursorTable, SessionCursorEntry, SessionCursorStatus, StagingReport, StagingRunStatus,
+    find_pending_review_report, load_staging_report, mark_pending_review_superseded,
+    save_staging_report,
+};
 pub use error::WikiMemoryError;
 pub use fs_guard::{
     PublishLockGuard, acquire_publish_lock, atomic_write_private_file_0600,
     ensure_private_dir_0700, read_private_file_nofollow, resolve_safe_store_dir,
 };
+pub use inbox_notes::{
+    InboxSnapshot, InboxSnapshotEntry, consume_unchanged_inbox_notes, count_inbox_notes,
+    render_inbox_notes_prompt_section, save_inbox_note, snapshot_inbox_notes,
+};
+pub use store::{CurrentRevisionPointer, RevisionManifest, WikiMemoryStore, WikiPathKind};
