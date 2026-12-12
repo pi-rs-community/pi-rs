@@ -12,6 +12,7 @@ use pi_plugin::{
     CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
     ToolUpdateSink,
 };
+use pi_plugin_memory_wiki::{WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryStore, WikiNoteSaveTool};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_workspace::WorkspacePathGuard;
 use pi_workspace::{WorkspaceSpec, attach_coding_environment};
@@ -73,12 +74,28 @@ fn is_signals_config_path(
 pub(super) fn check_daemon_tool_confinement(
     ws_state: &DaemonWorkspaceState,
     home_memory: &DaemonHomeMemory,
+    wiki_store: &WikiMemoryStore,
     is_background_wake: bool,
     has_signal_policy: bool,
     tool_name: &str,
     path_mode: PathArgMode,
     raw_args: &str,
 ) -> Result<(), ToolError> {
+    if tool_name == WIKI_NOTE_SAVE_TOOL_NAME {
+        if has_signal_policy {
+            return Err(ToolError::Execution(
+                "Tool `wiki_note_save` is disabled during untrusted signal wakes (Wiki memory is strictly read-only)."
+                    .to_owned(),
+            ));
+        }
+        if !wiki_store.config().allow_online_inbox_notes {
+            return Err(ToolError::Execution(
+                "Tool `wiki_note_save` is disabled by `providers.wiki.allowOnlineInboxNotes: false`."
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
     if path_mode == PathArgMode::None && !ws_state.confine_to_roots {
         return Ok(());
     }
@@ -94,6 +111,20 @@ pub(super) fn check_daemon_tool_confinement(
         }
     };
     if let Some(requested) = requested_for_home {
+        let wiki_kind = wiki_store.classify_tool_path(ws_state.snapshot.cwd(), requested);
+        if path_mode == PathArgMode::MutatingRequired && wiki_kind.is_online_write_protected() {
+            return Err(ToolError::Execution(format!(
+                "Tool `{tool_name}` cannot modify read-only Wiki memory path `{requested}`; call `wiki_note_save` to record a staging note for Dreaming."
+            )));
+        }
+        if matches!(
+            path_mode,
+            PathArgMode::ReadRequired | PathArgMode::OptionalDefaultCwd
+        ) && wiki_kind.is_online_readable()
+        {
+            return Ok(());
+        }
+
         let kind = home_memory.classify_tool_path(ws_state.snapshot.cwd(), requested);
         if path_mode == PathArgMode::MutatingRequired {
             if effective_bg && kind == DaemonHomePathKind::Instructions {
@@ -239,9 +270,11 @@ impl DaemonBoundTool {
         ws_state: &DaemonWorkspaceState,
         input: &RawValue,
     ) -> Result<(), ToolError> {
+        let wiki_store = self.state.current_wiki_store();
         check_daemon_tool_confinement(
             ws_state,
             &self.state.home_memory,
+            &wiki_store,
             self.state.is_background_wake(),
             self.state.has_signal_policy(),
             &self.tool_name,
@@ -505,5 +538,49 @@ impl Tool for DaemonDynamicThreadContextTool {
         };
         let rebound = context.with_env(env_builder.build());
         tool.execute(rebound, tool_call_id, input, updates).await
+    }
+}
+
+/// Delegates `wiki_note_save` dynamically to the session's live [`WikiMemoryStore`] so
+/// `pi daemon reload` updates `storeDir` / `allowOnlineInboxNotes` across warm sessions.
+pub(super) struct DaemonDynamicWikiNoteSaveTool {
+    prototype: WikiNoteSaveTool,
+    state: Arc<DaemonSessionState>,
+}
+
+impl DaemonDynamicWikiNoteSaveTool {
+    pub(super) fn new(state: Arc<DaemonSessionState>) -> Self {
+        let prototype = WikiNoteSaveTool::new(state.current_wiki_store());
+        Self { prototype, state }
+    }
+}
+
+#[async_trait]
+impl Tool for DaemonDynamicWikiNoteSaveTool {
+    fn spec(&self) -> ToolSpec {
+        self.prototype.spec()
+    }
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        self.prototype.validate_arguments(input)
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        tool_call_id: ToolCallId,
+        input: Arc<RawValue>,
+        updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        if self.state.has_signal_policy() {
+            return Err(ToolError::Execution(
+                "Tool `wiki_note_save` is disabled during untrusted signal wakes (Wiki memory is strictly read-only)."
+                    .to_owned(),
+            ));
+        }
+        let store = self.state.current_wiki_store();
+        WikiNoteSaveTool::new(store)
+            .execute(context, tool_call_id, input, updates)
+            .await
     }
 }

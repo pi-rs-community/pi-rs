@@ -42,6 +42,7 @@ pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-hashline-edit.workspace = true
 pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
 pi-plugin-mcp.workspace = true
+pi-plugin-memory-wiki.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-runtime = { workspace = true, features = ["ratatui"] }

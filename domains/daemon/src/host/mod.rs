@@ -44,6 +44,9 @@ use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
 };
 use pi_plugin_bash::BashToolOptions;
+use pi_plugin_memory_wiki::{
+    WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon,
+};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
     resolve_preset_spec,
@@ -156,6 +159,8 @@ pub struct DaemonSessionRunner {
     last_observed_reload_epoch: AtomicU64,
     log_sink: Option<Arc<dyn ChannelLogSink>>,
     dreaming_config: Arc<std::sync::RwLock<DreamingConfig>>,
+    wiki_config: Arc<std::sync::RwLock<WikiMemoryConfig>>,
+    wiki_store: Arc<std::sync::RwLock<Arc<WikiMemoryStore>>>,
     dreaming_scheduler: DreamingScheduler,
     dream_lock: Arc<tokio::sync::Mutex<()>>,
     active_ordinary_claims: Arc<AtomicUsize>,
@@ -260,12 +265,26 @@ impl DaemonSessionRunner {
 
         let persisted_index = load_persisted_session_index(&sessions_dir);
         let signal_rules = SignalRuleStore::new(store.clone());
-        let dreaming_config = Arc::new(std::sync::RwLock::new(DreamingConfig::default()));
+        let initial_wiki_cfg = load_wiki_config_for_daemon(&config.agent_dir, None)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let initial_wiki_store = WikiMemoryStore::open(initial_wiki_cfg.clone())
+            .map_err(|err| DaemonError::InsecurePath(err.to_string()))?;
+        let _ = initial_wiki_store
+            .migrate_legacy_daemon_home_if_needed(&home_dir, pi_utils::time::unix_timestamp_ms());
+        let initial_dreaming_cfg = DreamingConfig {
+            enabled: initial_wiki_cfg.dreaming.enabled,
+            interval_ms: initial_wiki_cfg.dreaming.interval_ms,
+            min_idle_ms: initial_wiki_cfg.dreaming.min_idle_ms,
+            ..DreamingConfig::default()
+        };
+        let dreaming_config = Arc::new(std::sync::RwLock::new(initial_dreaming_cfg.clone()));
+        let wiki_config = Arc::new(std::sync::RwLock::new(initial_wiki_cfg));
+        let wiki_store = Arc::new(std::sync::RwLock::new(Arc::new(initial_wiki_store)));
         let dreaming_scheduler = DreamingScheduler::new(
             store.clone(),
             inbox.clone(),
             sessions_dir.clone(),
-            DreamingConfig::default(),
+            initial_dreaming_cfg,
         )
         .with_shared_config(Arc::clone(&dreaming_config));
 
@@ -318,6 +337,8 @@ impl DaemonSessionRunner {
             last_observed_reload_epoch: AtomicU64::new(0),
             log_sink: None,
             dreaming_config,
+            wiki_config,
+            wiki_store,
             dreaming_scheduler,
             dream_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_ordinary_claims: Arc::new(AtomicUsize::new(0)),
@@ -519,6 +540,17 @@ impl DaemonSessionRunner {
 
     pub async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
         self.dreaming_scheduler.reset_scan_throttle();
+        let fresh_wiki_cfg = self.wiki_config();
+        let next_store = WikiMemoryStore::open(fresh_wiki_cfg)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let _ = next_store.migrate_legacy_daemon_home_if_needed(
+            &self.home_dir,
+            pi_utils::time::unix_timestamp_ms(),
+        );
+        *self
+            .wiki_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_store);
         let mut override_guard = self
             .runtime_override_mode
             .write()
@@ -598,6 +630,44 @@ impl DaemonSessionRunner {
             .with_shared_config(Arc::clone(&config));
         self.dreaming_config = config;
         self
+    }
+
+    pub fn with_shared_wiki_config(
+        mut self,
+        config: Arc<std::sync::RwLock<WikiMemoryConfig>>,
+    ) -> Self {
+        let current_cfg = config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Ok(next_store) = WikiMemoryStore::open(current_cfg) {
+            let _ = next_store.migrate_legacy_daemon_home_if_needed(
+                &self.home_dir,
+                pi_utils::time::unix_timestamp_ms(),
+            );
+            *self
+                .wiki_store
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_store);
+        }
+        self.wiki_config = config;
+        self
+    }
+
+    pub fn wiki_config(&self) -> WikiMemoryConfig {
+        self.wiki_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn wiki_store(&self) -> Arc<WikiMemoryStore> {
+        Arc::clone(
+            &self
+                .wiki_store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub fn dreaming_config(&self) -> DreamingConfig {
@@ -923,7 +993,8 @@ impl DaemonSessionRunner {
                 self.base_allowlisted_build_commands.clone(),
                 state_sidecar_path.clone(),
             )
-            .with_permission_config(Arc::clone(&self.permission_config)),
+            .with_permission_config(Arc::clone(&self.permission_config))
+            .with_wiki_store(Arc::clone(&self.wiki_store)),
         );
         if let Some(ref sidecar) = state_sidecar_path
             && let Some(persisted) =

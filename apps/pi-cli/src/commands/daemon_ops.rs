@@ -950,7 +950,17 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                     sig_cfg.rules.len()
                 ));
             }
-            let effective_mode_warn = mode_warn || signals_mode_warn;
+            let mut effective_mode_warn = mode_warn || signals_mode_warn;
+
+            if loaded.dreaming_fallback.is_some()
+                && !pi_plugin_memory_wiki::memory_json_has_explicit_wiki_dreaming(agent_dir)
+                    .unwrap_or(false)
+            {
+                effective_mode_warn = true;
+                details.push(
+                    "legacy `daemon.dreaming` found in channels.json; migrate Dreaming settings to `<agent-dir>/memory.json` under `providers.wiki.dreaming`".to_owned(),
+                );
+            }
 
             if let Some(mode) = loaded.daemon_permission_mode {
                 details.push(format!("daemon.permissionMode: {}", mode.as_str()));
