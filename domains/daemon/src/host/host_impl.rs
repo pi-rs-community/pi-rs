@@ -367,7 +367,9 @@ impl DaemonSessionRunner {
                         deferred_for_approval: false,
                     });
                 }
-                ControlAction::Steer { .. } => {}
+                ControlAction::Steer { .. }
+                | ControlAction::Command { .. }
+                | ControlAction::PanelAction { .. } => {}
             }
         }
 

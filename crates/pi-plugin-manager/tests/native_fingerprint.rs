@@ -253,3 +253,70 @@ pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR 
         } if actual == bad_channel_abi
     ));
 }
+
+#[test]
+fn rejects_channel_abi_v3_before_constructor_lookup() {
+    assert_eq!(pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION, 4);
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("v3_channel_abi.rs");
+    std::fs::write(
+        &source,
+        format!(
+            r#"
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bytes {{ ptr: *const u8, len: usize }}
+unsafe impl Sync for Bytes {{}}
+impl Bytes {{ const fn text(s: &'static str) -> Self {{ Self {{ ptr: s.as_ptr(), len: s.len() }} }} }}
+#[repr(C)]
+pub struct Descriptor {{ abi: u32, kind: u32, id: Bytes, version: Bytes, fingerprint: Bytes, ratatui_abi: u32, ratatui_fingerprint: Bytes, ratatui_layout_hash: u64, channel_abi: u32 }}
+static DESCRIPTOR: Descriptor = Descriptor {{
+    abi: {NATIVE_PLUGIN_ABI_VERSION}, kind: 3,
+    id: Bytes::text("legacy-v3-channel"), version: Bytes::text("0.1.0"),
+    fingerprint: Bytes::text("{fingerprint}"),
+    ratatui_abi: 0,
+    ratatui_fingerprint: Bytes::text(""),
+    ratatui_layout_hash: 0,
+    channel_abi: 3,
+}};
+#[unsafe(no_mangle)]
+pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR }}
+"#,
+            fingerprint = pi_plugin::native::BUILD_FINGERPRINT,
+        ),
+    )
+    .unwrap();
+    let artifact = temp.path().join(format!(
+        "{}v3_channel_abi{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let compiled =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "--crate-type=cdylib"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&artifact)
+            .output()
+            .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let mut options = NativePluginLoaderOptions::new(temp.path(), temp.path().join("agent"));
+    options.explicit_paths.push(artifact);
+    let error = match NativePluginLoader::new(options).discover() {
+        Ok(_) => panic!("v3 Channel ABI plugin loaded"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        NativePluginError::ChannelAbiMismatch {
+            expected: 4,
+            actual: 3,
+            ..
+        }
+    ));
+}

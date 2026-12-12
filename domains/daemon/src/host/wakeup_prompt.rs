@@ -610,6 +610,13 @@ pub(super) async fn render_inbound_envelope(
                 ControlAction::AdoptSession { session_id } => {
                     format!("[Control: AdoptSession {session_id}]")
                 }
+                ControlAction::Command { command } => {
+                    format!("[Control: Command {command}]")
+                }
+                ControlAction::PanelAction { action_id, value } => match value {
+                    Some(value) => format!("[Control: PanelAction {action_id}={value}]"),
+                    None => format!("[Control: PanelAction {action_id}]"),
+                },
             },
             Vec::new(),
         ),

@@ -342,6 +342,7 @@ impl ChannelPlugin for FeishuChannelPlugin {
             interactive_buttons: true,
             thread_context: true,
             attachments: true,
+            control_panel: false,
         }
     }
 
@@ -751,6 +752,7 @@ mod tests {
                 interactive_buttons: true,
                 thread_context: true,
                 attachments: true,
+                control_panel: false,
             }
         );
 

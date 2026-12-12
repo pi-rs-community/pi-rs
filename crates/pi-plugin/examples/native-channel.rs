@@ -65,6 +65,7 @@ impl ChannelPlugin for FixtureChannelPlugin {
             interactive_buttons: true,
             thread_context: true,
             attachments: false,
+            control_panel: false,
         }
     }
 

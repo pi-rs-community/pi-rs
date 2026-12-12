@@ -1523,6 +1523,7 @@ mod tests {
                         deduplicated: true,
                         coalesced: false,
                         ignored: false,
+                        sync_reply: None,
                     }),
                 }
             })
