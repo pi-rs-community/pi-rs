@@ -243,13 +243,10 @@ impl FeishuAuthClient {
 
     /// Redacts `app_secret`, any explicit bearer token, and any cached token from diagnostic text.
     pub(crate) fn redact_text(&self, raw: &str, token: Option<&str>) -> String {
-        let mut sanitized = raw.to_owned();
-        if !self.inner.app_secret.is_empty() {
-            sanitized = sanitized.replace(&self.inner.app_secret, "<redacted>");
-        }
-        if let Some(token) = token.filter(|t| !t.is_empty()) {
-            sanitized = sanitized.replace(token, "<redacted>");
-        }
+        let mut sanitized = redact_secrets_in_text(
+            raw,
+            &[self.inner.app_secret.as_str(), token.unwrap_or_default()],
+        );
         if let Ok(guard) = self.inner.token_cache.try_read()
             && let Some(cached) = guard.as_ref()
             && !cached.token.is_empty()
@@ -360,6 +357,23 @@ impl FeishuAuthClient {
         Ok(token)
     }
 
+    /// Returns a cached `tenant_access_token`, respecting an optional [`AbortSignal`].
+    pub(crate) async fn tenant_access_token_with_cancel(
+        &self,
+        cancel: Option<&AbortSignal>,
+    ) -> Result<String, FeishuApiError> {
+        if cancel.is_some_and(AbortSignal::is_aborted) {
+            return Err(FeishuApiError::Aborted);
+        }
+        match cancel {
+            Some(sig) => tokio::select! {
+                _ = sig.wait() => Err(FeishuApiError::Aborted),
+                res = self.tenant_access_token() => res,
+            },
+            None => self.tenant_access_token().await,
+        }
+    }
+
     /// Invalidates the cached token only if it still matches `stale` (compare-and-clear).
     pub(crate) async fn invalidate_token(&self, stale: &str) {
         let mut guard = self.inner.token_cache.write().await;
@@ -380,9 +394,39 @@ impl FeishuAuthClient {
             Err(error) if error.is_token_invalid() => {
                 self.invalidate_token(&token).await;
                 let refreshed = self.tenant_access_token().await?;
-                op(refreshed).await
+                op(refreshed)
+                    .await
+                    .map_err(|err| self.redact_api_error(err, Some(&token)))
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn redact_api_error(&self, error: FeishuApiError, token: Option<&str>) -> FeishuApiError {
+        match error {
+            FeishuApiError::Config(msg) => FeishuApiError::Config(self.redact_text(&msg, token)),
+            FeishuApiError::Http {
+                status,
+                message,
+                retry_after_ms,
+            } => FeishuApiError::Http {
+                status,
+                message: self.redact_text(&message, token),
+                retry_after_ms,
+            },
+            FeishuApiError::Api {
+                code,
+                msg,
+                http_status,
+                retry_after_ms,
+            } => FeishuApiError::Api {
+                code,
+                msg: self.redact_text(&msg, token),
+                http_status,
+                retry_after_ms,
+            },
+            FeishuApiError::Decode(msg) => FeishuApiError::Decode(self.redact_text(&msg, token)),
+            FeishuApiError::Aborted => FeishuApiError::Aborted,
         }
     }
 
@@ -489,6 +533,23 @@ impl FeishuAuthClient {
         Ok(open_id)
     }
 
+    /// Probes the bot's own `open_id` via `GET /open-apis/bot/v3/info`, respecting an optional [`AbortSignal`].
+    pub(crate) async fn bot_open_id_with_cancel(
+        &self,
+        cancel: Option<&AbortSignal>,
+    ) -> Result<Option<String>, FeishuApiError> {
+        if cancel.is_some_and(AbortSignal::is_aborted) {
+            return Err(FeishuApiError::Aborted);
+        }
+        match cancel {
+            Some(sig) => tokio::select! {
+                _ = sig.wait() => Err(FeishuApiError::Aborted),
+                res = self.bot_open_id() => res,
+            },
+            None => self.bot_open_id().await,
+        }
+    }
+
     /// Returns the currently cached `bot_open_id` without issuing network I/O.
     pub(crate) async fn cached_bot_open_id(&self) -> Option<String> {
         self.inner.bot_open_id_cache.read().await.clone()
@@ -539,6 +600,16 @@ impl FeishuAuthClient {
 
         Ok(CachedToken { token, refresh_at })
     }
+}
+
+pub(crate) fn redact_secrets_in_text(raw: &str, secrets: &[&str]) -> String {
+    let mut sanitized = raw.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "<redacted>");
+        }
+    }
+    sanitized
 }
 
 pub(crate) fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
