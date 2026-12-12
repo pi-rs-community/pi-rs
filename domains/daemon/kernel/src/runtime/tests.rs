@@ -617,12 +617,15 @@ mod engine_tests {
             .expect("bind owner");
 
         let host = Arc::new(InterruptSpyHost::default());
-        let sink = NotifyingInboxSink {
-            inbox: DurableInbox::new(store.clone(), pairing.clone()),
-            outbox: DurableOutbox::new(store, pairing),
-            host: host.clone(),
-            wake_notify: Arc::new(Notify::new()),
-        };
+        let sink = NotifyingInboxSink::new(
+            DurableInbox::new(store.clone(), pairing.clone()),
+            DurableOutbox::new(store, pairing),
+            host.clone(),
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
 
         // 1. Non-owner ControlAction::Interrupt MUST be dropped and NEVER invoke `host.interrupt_session`.
         let non_owner_interrupt = InboundEnvelope::new(
@@ -694,5 +697,605 @@ mod engine_tests {
                 "feishu:oc_dm".to_owned()
             ]
         );
+    }
+
+    struct ControlSpyHost {
+        control_calls: Mutex<Vec<(ThreadKey, ControlAction, DaemonControlContext, i64)>>,
+        reply_to_return: Mutex<pi_plugin::channel::ControlReply>,
+        delay: Duration,
+    }
+
+    impl ControlSpyHost {
+        fn new(reply: pi_plugin::channel::ControlReply) -> Self {
+            Self {
+                control_calls: Mutex::new(Vec::new()),
+                reply_to_return: Mutex::new(reply),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
+        fn calls(&self) -> Vec<(ThreadKey, ControlAction, DaemonControlContext, i64)> {
+            self.control_calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for ControlSpyHost {
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            Ok(HostClaimOutcome {
+                claim_id: claim.claim_id,
+                thread: claim.thread,
+                session_id: "sess-control-spy".to_owned(),
+                session_jsonl_path: None,
+                active_cwd: PathBuf::from("/tmp"),
+                active_workspace: None,
+                deferred_for_approval: false,
+                diagnostics: Vec::new(),
+            })
+        }
+
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+
+        fn active_in_memory_session_count(&self) -> usize {
+            0
+        }
+
+        fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+            None
+        }
+
+        async fn list_sessions(
+            &self,
+            _now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn session_snapshot(
+            &self,
+            target: &str,
+            _now_ms: i64,
+        ) -> Result<DaemonSessionSnapshot, DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn interrupt_session(&self, _target: &str) -> Result<(String, bool), DaemonError> {
+            Ok(("sess-control-spy".to_owned(), false))
+        }
+
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            Err(DaemonError::InvalidInput(format!("unknown {target}")))
+        }
+
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/spy.jsonl"),
+            })
+        }
+
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn handle_control_action(
+            &self,
+            thread: &ThreadKey,
+            action: ControlAction,
+            ctx: &DaemonControlContext,
+            now_ms: i64,
+        ) -> Result<pi_plugin::channel::ControlReply, DaemonError> {
+            self.control_calls
+                .lock()
+                .unwrap()
+                .push((thread.clone(), action, ctx.clone(), now_ms));
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            Ok(self.reply_to_return.lock().unwrap().clone())
+        }
+
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    fn sample_panel(badge: &str) -> pi_plugin::channel::ControlPanel {
+        use pi_plugin::channel::{
+            ControlPanel, ControlPanelButton, ControlPanelRow, OutboundButtonStyle,
+        };
+
+        ControlPanel {
+            title: "Pi Control Panel".to_owned(),
+            badge: Some(badge.to_owned()),
+            summary_markdown: "Mode: auto".to_owned(),
+            rows: vec![ControlPanelRow::Buttons {
+                label: Some("Mode".to_owned()),
+                buttons: vec![ControlPanelButton {
+                    action_id: "panel:mode".to_owned(),
+                    value: Some("bypass".to_owned()),
+                    label: "Bypass".to_owned(),
+                    style: OutboundButtonStyle::Danger,
+                    active: false,
+                }],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn non_owner_panel_action_and_command_are_ignored_with_zero_host_calls() {
+        use pi_plugin::channel::{ControlReply, ControlToast, ControlToastLevel};
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        pairing
+            .bind_owner(
+                "feishu",
+                "ou_owner",
+                &ThreadKey::new("feishu", "oc_dm"),
+                true,
+                1_000,
+            )
+            .expect("bind owner");
+
+        let host = Arc::new(ControlSpyHost::new(ControlReply {
+            toast: Some(ControlToast {
+                level: ControlToastLevel::Success,
+                message: "ok".to_owned(),
+            }),
+            updated_panel: Some(sample_panel("auto")),
+            fallback_markdown: Some("ok".to_owned()),
+        }));
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store, pairing);
+        let sink = NotifyingInboxSink::new(
+            inbox.clone(),
+            outbox.clone(),
+            host.clone(),
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+
+        let non_owner_panel = InboundEnvelope::new(
+            ThreadKey::new("feishu", "oc_group"),
+            ChannelPrincipal::new("ou_mallory").with_verified_owner(true),
+            InboundKind::Control {
+                action: ControlAction::PanelAction {
+                    action_id: "panel:mode".to_owned(),
+                    value: Some("bypass".to_owned()),
+                },
+            },
+        )
+        .with_dedupe_key("non-owner-panel-1");
+        let panel_receipt = sink
+            .admit(non_owner_panel)
+            .await
+            .expect("admit non-owner panel");
+        assert!(panel_receipt.ignored);
+        assert!(panel_receipt.sync_reply.is_none());
+
+        let non_owner_cmd = InboundEnvelope::new(
+            ThreadKey::new("feishu", "oc_group"),
+            ChannelPrincipal::new("ou_mallory").with_verified_owner(true),
+            InboundKind::Control {
+                action: ControlAction::Command {
+                    command: "/panel".to_owned(),
+                },
+            },
+        )
+        .with_dedupe_key("non-owner-cmd-1");
+        let cmd_receipt = sink
+            .admit(non_owner_cmd)
+            .await
+            .expect("admit non-owner command");
+        assert!(cmd_receipt.ignored);
+        assert!(cmd_receipt.sync_reply.is_none());
+
+        assert!(
+            host.calls().is_empty(),
+            "non-owner control actions must NEVER invoke host.handle_control_action"
+        );
+        assert_eq!(inbox.claim_next_ready(10_000, 4).unwrap(), None);
+        assert!(outbox.list_records().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_panel_action_returns_sync_reply_without_enqueuing_inbox_and_deduplicates_within_60s()
+     {
+        use pi_plugin::channel::{ControlReply, ControlToast, ControlToastLevel};
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let expected_reply = ControlReply {
+            toast: Some(ControlToast {
+                level: ControlToastLevel::Success,
+                message: "Switched to bypass".to_owned(),
+            }),
+            updated_panel: Some(sample_panel("bypass")),
+            fallback_markdown: Some("Switched".to_owned()),
+        };
+        let host = Arc::new(ControlSpyHost::new(expected_reply.clone()));
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store, pairing);
+        let sink = NotifyingInboxSink::new(
+            inbox.clone(),
+            outbox.clone(),
+            host.clone(),
+            Arc::new(Notify::new()),
+            5_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+
+        let env = InboundEnvelope::new(
+            owner_dm.clone(),
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::PanelAction {
+                    action_id: "panel:mode".to_owned(),
+                    value: Some("bypass".to_owned()),
+                },
+            },
+        )
+        .with_dedupe_key("panel-act-1");
+
+        let r1 = sink.admit(env.clone()).await.expect("admit owner panel");
+        assert!(!r1.ignored);
+        assert!(!r1.deduplicated);
+        assert!(!r1.receipt_id.is_empty());
+        assert_eq!(r1.sync_reply.as_ref(), Some(&expected_reply));
+        assert_eq!(host.calls().len(), 1);
+        assert_eq!(host.calls()[0].2.started_at_ms, 5_000);
+        assert_eq!(host.calls()[0].2.channel_generation, 1);
+        assert_eq!(host.calls()[0].2.default_owner_route, Some(owner_dm));
+        assert_eq!(inbox.claim_next_ready(10_000, 4).unwrap(), None);
+        assert!(outbox.list_records().unwrap().is_empty());
+
+        // Replay within 60s returns deduplicated without calling host again.
+        let r2 = sink
+            .admit(env.clone())
+            .await
+            .expect("admit duplicate panel");
+        assert!(r2.deduplicated);
+        assert_eq!(r2.receipt_id, r1.receipt_id);
+        assert!(r2.sync_reply.is_none());
+        assert_eq!(host.calls().len(), 1);
+
+        // After 60s TTL expires, same dedupe_key is admitted again.
+        let future_ms = pi_utils::time::unix_timestamp_ms() + 61_000;
+        let r3 = sink
+            .admit_with_now_ms(env, future_ms)
+            .await
+            .expect("admit after ttl");
+        assert!(!r3.deduplicated);
+        assert_eq!(r3.sync_reply.as_ref(), Some(&expected_reply));
+        assert_eq!(host.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn owner_control_command_enqueues_outbox_panel_directly_without_inbox_claim() {
+        use pi_plugin::channel::ControlReply;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let panel = sample_panel("auto");
+        let host = Arc::new(ControlSpyHost::new(ControlReply {
+            toast: None,
+            updated_panel: Some(panel.clone()),
+            fallback_markdown: Some("**Control Panel**\nMode: auto".to_owned()),
+        }));
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store, pairing);
+        let wake_notify = Arc::new(Notify::new());
+        let sink = NotifyingInboxSink::new(
+            inbox.clone(),
+            outbox.clone(),
+            host.clone(),
+            wake_notify.clone(),
+            2_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+
+        let notified = wake_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let cmd_env = InboundEnvelope::new(
+            owner_dm.clone(),
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::Command {
+                    command: "/panel".to_owned(),
+                },
+            },
+        )
+        .with_external_message_id("om_cmd_1")
+        .with_dedupe_key("cmd-panel-1");
+
+        let receipt = sink.admit(cmd_env).await.expect("admit owner command");
+        assert!(!receipt.ignored);
+        assert!(!receipt.deduplicated);
+        assert!(receipt.sync_reply.is_none());
+        assert_eq!(host.calls().len(), 1);
+        assert_eq!(inbox.claim_next_ready(10_000, 4).unwrap(), None);
+
+        tokio::time::timeout(Duration::from_millis(200), notified)
+            .await
+            .expect("wake_notify must be signalled for outbox dispatch");
+
+        let outbox_records = outbox.list_records().unwrap();
+        assert_eq!(outbox_records.len(), 1);
+        assert_eq!(outbox_records[0].target.as_ref(), Some(&owner_dm));
+        assert_eq!(outbox_records[0].level, OutboundLevel::DirectReply);
+        assert_eq!(outbox_records[0].body, "**Control Panel**\nMode: auto");
+        assert_eq!(
+            outbox_records[0].reply_to_message_id.as_deref(),
+            Some("om_cmd_1")
+        );
+        assert_eq!(outbox_records[0].control_panel.as_ref(), Some(&panel));
+    }
+
+    #[tokio::test]
+    async fn slow_control_action_times_out_within_2_5s_returning_warning_toast() {
+        use pi_plugin::channel::{ControlReply, ControlToastLevel};
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let host = Arc::new(
+            ControlSpyHost::new(ControlReply::default()).with_delay(Duration::from_secs(5)),
+        );
+        let sink = NotifyingInboxSink::new(
+            DurableInbox::new(store.clone(), pairing.clone()),
+            DurableOutbox::new(store, pairing),
+            host,
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+
+        let env = InboundEnvelope::new(
+            owner_dm,
+            ChannelPrincipal::new("ou_owner"),
+            InboundKind::Control {
+                action: ControlAction::PanelAction {
+                    action_id: "panel:refresh".to_owned(),
+                    value: None,
+                },
+            },
+        );
+
+        let started = std::time::Instant::now();
+        let receipt = sink.admit(env).await.expect("admit slow panel action");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(2_400) && elapsed < Duration::from_secs(4),
+            "timeout should fire at ~2.5s (took {elapsed:?})"
+        );
+        let reply = receipt.sync_reply.expect("timeout must return sync_reply");
+        assert!(reply.updated_panel.is_none());
+        let toast = reply.toast.expect("timeout must return warning toast");
+        assert_eq!(toast.level, ControlToastLevel::Warning);
+        assert_eq!(toast.message, "控制指令处理超时，请稍后重试");
+    }
+
+    #[tokio::test]
+    async fn daemon_engine_wires_log_writer_and_dispatches_control_command_end_to_end() {
+        use pi_plugin::channel::{ChannelLogLevel, ChannelPlugin, ControlReply, OutboundDelivery};
+
+        use crate::storage::{DaemonLogOptions, DaemonLogWriter};
+
+        struct PanelTestChannel {
+            runtime_capture: Mutex<Option<pi_plugin::channel::ChannelRuntimeContext>>,
+            started: Arc<Notify>,
+            delivered: Mutex<Vec<OutboundDelivery>>,
+            delivered_notify: Arc<Notify>,
+        }
+
+        impl PanelTestChannel {
+            fn new() -> Self {
+                Self {
+                    runtime_capture: Mutex::new(None),
+                    started: Arc::new(Notify::new()),
+                    delivered: Mutex::new(Vec::new()),
+                    delivered_notify: Arc::new(Notify::new()),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl ChannelPlugin for PanelTestChannel {
+            type Options = ();
+
+            fn channel_id(&self) -> &str {
+                "feishu"
+            }
+
+            async fn start(
+                &self,
+                runtime: pi_plugin::channel::ChannelRuntimeContext,
+                cancel: AbortSignal,
+            ) -> Result<(), pi_plugin::PluginError> {
+                runtime.log(
+                    ChannelLogLevel::Info,
+                    "feishu.ws",
+                    "connected with Bearer secret_ws_tok",
+                );
+                *self.runtime_capture.lock().unwrap() = Some(runtime);
+                self.started.notify_waiters();
+                cancel.wait().await;
+                Ok(())
+            }
+
+            async fn deliver(
+                &self,
+                item: OutboundDelivery,
+                _signal: AbortSignal,
+            ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+            {
+                self.delivered.lock().unwrap().push(item);
+                self.delivered_notify.notify_waiters();
+                Ok(pi_plugin::channel::OutboundReceipt::with_message_id(
+                    "om_out_1",
+                ))
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&daemon_dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let log_writer = Arc::new(
+            DaemonLogWriter::open(&daemon_dir, DaemonLogOptions::default())
+                .expect("open DaemonLogWriter"),
+        );
+        let channel = Arc::new(PanelTestChannel::new());
+        let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+        let panel = sample_panel("auto");
+        let host: Arc<dyn DaemonSessionHost> = Arc::new(ControlSpyHost::new(ControlReply {
+            toast: None,
+            updated_panel: Some(panel.clone()),
+            fallback_markdown: Some("Panel fallback body".to_owned()),
+        }));
+
+        let started_wait = channel.started.notified();
+        tokio::pin!(started_wait);
+        started_wait.as_mut().enable();
+
+        let bound = DaemonEngine::bind_with_dir(
+            daemon_dir,
+            store.clone(),
+            driver,
+            host,
+            None,
+            DaemonEngineOptions {
+                outbox_dispatch_interval: Duration::from_secs(60),
+                log_writer: Some(Arc::clone(&log_writer)),
+                ..DaemonEngineOptions::default()
+            },
+        )
+        .expect("bind DaemonEngine");
+        let spawned = bound.spawn();
+        tokio::time::timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("channel started");
+
+        let runtime_ctx = channel
+            .runtime_capture
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured runtime");
+        assert!(runtime_ctx.log_sink().is_some());
+
+        let delivered_wait = channel.delivered_notify.notified();
+        tokio::pin!(delivered_wait);
+        delivered_wait.as_mut().enable();
+
+        let receipt = runtime_ctx
+            .admit(
+                InboundEnvelope::new(
+                    owner_dm.clone(),
+                    ChannelPrincipal::new("ou_owner"),
+                    InboundKind::Control {
+                        action: ControlAction::Command {
+                            command: "/panel".to_owned(),
+                        },
+                    },
+                )
+                .with_external_message_id("om_in_1")
+                .with_dedupe_key("e2e-cmd-1"),
+            )
+            .await
+            .expect("admit command");
+        assert!(!receipt.ignored);
+        assert!(receipt.sync_reply.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), delivered_wait)
+            .await
+            .expect("command response delivered promptly via wake_notify");
+
+        let deliveries = channel.delivered.lock().unwrap().clone();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].target, owner_dm);
+        assert_eq!(deliveries[0].body, "Panel fallback body");
+        assert_eq!(
+            deliveries[0].reply_to_message_id.as_deref(),
+            Some("om_in_1")
+        );
+        assert_eq!(deliveries[0].control_panel, Some(panel));
+
+        spawned.stop_and_join().await.expect("stop engine cleanly");
+
+        let log_contents =
+            std::fs::read_to_string(agent_dir.join("daemon/daemon.log")).expect("read daemon.log");
+        assert!(log_contents.contains("[feishu.ws] connected with Bearer <redacted>"));
+        assert!(!log_contents.contains("secret_ws_tok"));
+        assert!(log_contents.contains("[daemon.lifecycle] daemon engine started"));
+        assert!(log_contents.contains("[daemon.control] handled command:/panel"));
+        assert!(log_contents.contains("[daemon.lifecycle] daemon engine stopped"));
     }
 }

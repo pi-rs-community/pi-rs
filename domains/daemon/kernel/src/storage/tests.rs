@@ -167,7 +167,10 @@ fn migrates_v2_state_db_to_v3_adding_dreaming_state() {
     }
 
     let store = DaemonStore::open(&dir).expect("migrate v2 state.db to v3");
-    assert_eq!(store.schema_version().expect("schema version"), 3);
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
 
     let table_exists: bool = store
         .with_conn(|conn| {
@@ -191,7 +194,144 @@ fn migrates_v2_state_db_to_v3_adding_dreaming_state() {
     drop(store);
 
     let reopened = DaemonStore::open(&dir).expect("idempotent v2->v3 migration");
-    assert_eq!(reopened.schema_version().expect("schema version"), 3);
+    assert_eq!(
+        reopened.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn migrate_v3_to_v4_adds_control_panel_json_idempotently() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let db_path = dir.state_db_path();
+    {
+        let precreated = dir
+            .ensure_private_file(&db_path)
+            .expect("precreate private state.db");
+        drop(precreated);
+
+        let conn = Connection::open(&db_path).expect("open raw v3 sqlite connection");
+        conn.execute_batch(
+            "CREATE TABLE daemon_meta (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE outbox_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                delivery_id TEXT NOT NULL UNIQUE,
+                target_thread_key TEXT,
+                target_json TEXT,
+                level TEXT NOT NULL,
+                title TEXT,
+                body TEXT NOT NULL,
+                reply_to_message_id TEXT,
+                approval_id TEXT,
+                actions_json TEXT NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                topic_key TEXT,
+                workspace TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending',
+                        'held_for_quiet_hours',
+                        'delivered',
+                        'merged',
+                        'local_retained',
+                        'dead_letter'
+                    )
+                ),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                delivered_at_ms INTEGER,
+                external_message_id TEXT,
+                last_error TEXT,
+                merged_into_delivery_id TEXT,
+                claim_token TEXT,
+                lease_until_ms INTEGER
+            );
+            CREATE TABLE dreaming_state (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                last_dream_at_ms INTEGER NOT NULL DEFAULT 0,
+                cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+                last_dream_session_id TEXT,
+                last_reviewed_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                last_status TEXT NOT NULL DEFAULT 'never',
+                last_summary TEXT
+            );
+            INSERT INTO outbox_items (
+                delivery_id, target_thread_key, target_json, level, title, body,
+                reply_to_message_id, approval_id, actions_json, attachments_json,
+                topic_key, workspace, status, attempt_count, next_attempt_at_ms,
+                created_at_ms, updated_at_ms
+            ) VALUES (
+                'v3-row-1', NULL, NULL, '\"digest\"', 'Legacy v3', 'Existing v3 body',
+                NULL, NULL, '[]', '[]',
+                NULL, 'ws-v3', 'local_retained', 0, 1000,
+                1000, 1000
+            );
+            PRAGMA user_version = 3;",
+        )
+        .expect("seed v3 schema and row");
+    }
+
+    let store = DaemonStore::open(&dir).expect("migrate v3 state.db to v4");
+    assert_eq!(store.schema_version().expect("read schema version"), 4);
+
+    let has_control_panel_col: bool = store
+        .with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(outbox_items);")
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                let name: String = row.get(1).map_err(classify_sqlite_error)?;
+                if name == "control_panel_json" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .expect("inspect outbox_items columns");
+    assert!(
+        has_control_panel_col,
+        "v3->v4 migration must add outbox_items.control_panel_json"
+    );
+
+    let existing_panel_json: Option<String> = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT control_panel_json FROM outbox_items WHERE delivery_id = 'v3-row-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(classify_sqlite_error)
+        })
+        .expect("query migrated control_panel_json column");
+    assert_eq!(existing_panel_json, None);
+
+    // Verify idempotency when user_version is rewound to 3 while control_panel_json already exists.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("PRAGMA user_version = 3;")
+                .map_err(classify_sqlite_error)
+        })
+        .expect("rewind user_version to 3 for idempotency check");
+    drop(store);
+
+    let reopened = DaemonStore::open(&dir).expect("idempotent v3->v4 migration");
+    assert_eq!(reopened.schema_version().expect("schema version"), 4);
+
+    let outbox = crate::DurableOutbox::new(reopened.clone(), crate::PairingService::new(reopened));
+    let migrated = outbox
+        .get_record("v3-row-1")
+        .expect("decode migrated v3 row via DurableOutbox")
+        .expect("migrated v3 row must exist");
+    assert_eq!(migrated.body, "Existing v3 body");
+    assert_eq!(migrated.control_panel, None);
 }
 
 #[test]

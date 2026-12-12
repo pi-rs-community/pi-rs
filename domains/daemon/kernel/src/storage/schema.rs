@@ -3,7 +3,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use crate::DaemonError;
 
 /// Current `PRAGMA user_version` for `state.db`.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 const SCHEMA_V1_DDL: &str = "
 CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS outbox_items (
     approval_id TEXT,
     actions_json TEXT NOT NULL,
     attachments_json TEXT NOT NULL DEFAULT '[]',
+    control_panel_json TEXT,
     topic_key TEXT,
     workspace TEXT,
     status TEXT NOT NULL CHECK (
@@ -221,6 +222,10 @@ pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonE
     }
     if user_version < 3 {
         tx.execute_batch(SCHEMA_V3_DDL)
+            .map_err(classify_sqlite_error)?;
+    }
+    if user_version < 4 && !table_has_column(&tx, "outbox_items", "control_panel_json")? {
+        tx.execute_batch("ALTER TABLE outbox_items ADD COLUMN control_panel_json TEXT;")
             .map_err(classify_sqlite_error)?;
     }
     if user_version < SCHEMA_VERSION {

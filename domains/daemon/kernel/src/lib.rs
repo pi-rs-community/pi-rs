@@ -56,9 +56,9 @@ pub use permissions::{
     is_safe_readonly_shell_command, resume_prompt_for_approval_resolution, suggest_allow_rule,
 };
 pub use runtime::{
-    BoundDaemonEngine, ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions,
-    DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe, PermissionRulesProbe,
-    SpawnedDaemonEngine, WebhookAddrProbe,
+    BoundDaemonEngine, ChannelFactoryReloadFn, DaemonControlContext, DaemonEngine,
+    DaemonEngineOptions, DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe,
+    PermissionRulesProbe, SpawnedDaemonEngine, WebhookAddrProbe,
     ipc::{
         DaemonDreamReport, DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport,
         DaemonReloadReport, DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary,
@@ -75,7 +75,10 @@ pub use runtime::{
         WebhookInboundRequest,
     },
 };
-pub use storage::{DaemonStore, PrivateDaemonDir, SCHEMA_VERSION};
+pub use storage::{
+    DaemonLogOptions, DaemonLogWriter, DaemonStore, PrivateDaemonDir, SCHEMA_VERSION,
+    redact_sensitive_text,
+};
 pub use timers::{
     DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,
     TIMER_PRINCIPAL_ID, TimerJobLease, TimerRunOutcome, TimerTickReport,

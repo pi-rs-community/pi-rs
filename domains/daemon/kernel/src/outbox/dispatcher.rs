@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use pi_plugin::AbortSignal;
 use pi_plugin::channel::{
-    ChannelDeliveryError, ChannelPluginDriver, OutboundAttachment, OutboundLevel, ThreadKey,
+    ChannelDeliveryError, ChannelLogLevel, ChannelPluginDriver, OutboundAttachment, OutboundLevel,
+    ThreadKey,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -14,7 +17,7 @@ use super::{
 };
 use crate::DaemonError;
 use crate::memory::reported::delete_notification_log_for_delivery_in_tx;
-use crate::storage::classify_sqlite_error;
+use crate::storage::{DaemonLogWriter, classify_sqlite_error};
 
 const DEFAULT_OUTBOX_LEASE_TTL_MS: i64 = 60_000;
 
@@ -68,6 +71,7 @@ pub struct OutboxDispatcher {
     outbox: DurableOutbox,
     retry_policy: OutboxRetryPolicy,
     lease_ttl_ms: i64,
+    log_writer: Option<Arc<DaemonLogWriter>>,
 }
 
 impl OutboxDispatcher {
@@ -76,6 +80,7 @@ impl OutboxDispatcher {
             outbox,
             retry_policy: OutboxRetryPolicy::default(),
             lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
+            log_writer: None,
         }
     }
 
@@ -86,6 +91,16 @@ impl OutboxDispatcher {
 
     pub fn with_lease_ttl_ms(mut self, lease_ttl_ms: i64) -> Self {
         self.lease_ttl_ms = lease_ttl_ms.max(1);
+        self
+    }
+
+    pub fn with_log_writer(mut self, log_writer: Arc<DaemonLogWriter>) -> Self {
+        self.log_writer = Some(log_writer);
+        self
+    }
+
+    pub fn with_optional_log_writer(mut self, log_writer: Option<Arc<DaemonLogWriter>>) -> Self {
+        self.log_writer = log_writer;
         self
     }
 
@@ -122,9 +137,17 @@ impl OutboxDispatcher {
             }
             let Some(delivery) = record.to_outbound_delivery() else {
                 self.mark_local_retained(&record.delivery_id, &claim_token, None, now_ms)?;
+                self.log_event(
+                    ChannelLogLevel::Warn,
+                    &format!(
+                        "outbox delivery {} retained locally: missing resolved target route",
+                        record.delivery_id
+                    ),
+                );
                 report.local_retained += 1;
                 continue;
             };
+            let target_channel = delivery.target.channel_id.clone();
 
             match driver.deliver(delivery, signal.child()).await {
                 Ok(receipt) => {
@@ -146,6 +169,13 @@ impl OutboxDispatcher {
                         Some(&format!("no active channel registered for {channel_id}")),
                         now_ms,
                     )?;
+                    self.log_event(
+                        ChannelLogLevel::Warn,
+                        &format!(
+                            "outbox delivery {} retained locally: no active channel registered for {channel_id}",
+                            record.delivery_id
+                        ),
+                    );
                     report.local_retained += 1;
                 }
                 Err(ChannelDeliveryError::Aborted) => {
@@ -153,13 +183,21 @@ impl OutboxDispatcher {
                     break;
                 }
                 Err(ChannelDeliveryError::Permanent { message }) => {
+                    let attempts = record.attempt_count.saturating_add(1);
                     self.mark_dead_letter(
                         &record.delivery_id,
                         &claim_token,
-                        record.attempt_count.saturating_add(1),
+                        attempts,
                         &message,
                         now_ms,
                     )?;
+                    self.log_event(
+                        ChannelLogLevel::Error,
+                        &format!(
+                            "outbox delivery {} moved to dead_letter (channel={target_channel}, attempt={attempts}): {message}",
+                            record.delivery_id
+                        ),
+                    );
                     report.dead_lettered += 1;
                 }
                 Err(ChannelDeliveryError::Retryable {
@@ -176,6 +214,13 @@ impl OutboxDispatcher {
                             &message,
                             now_ms,
                         )?;
+                        self.log_event(
+                            ChannelLogLevel::Error,
+                            &format!(
+                                "outbox delivery {} moved to dead_letter after max attempts (channel={target_channel}, attempts={next_attempts}/{max_attempts}): {message}",
+                                record.delivery_id
+                            ),
+                        );
                         report.dead_lettered += 1;
                     } else {
                         let delay_ms = self
@@ -191,6 +236,13 @@ impl OutboxDispatcher {
                             &message,
                             now_ms,
                         )?;
+                        self.log_event(
+                            ChannelLogLevel::Warn,
+                            &format!(
+                                "outbox delivery {} scheduled for retry (channel={target_channel}, attempt={next_attempts}/{max_attempts}, delay_ms={delay_ms}): {message}",
+                                record.delivery_id
+                            ),
+                        );
                         report.retried += 1;
                     }
                 }
@@ -304,6 +356,7 @@ impl OutboxDispatcher {
                     approval_id: None,
                     actions: Vec::new(),
                     attachments: merged_attachments,
+                    control_panel: None,
                     topic_key: None,
                     workspace,
                     status: merged_status,
@@ -530,5 +583,11 @@ impl OutboxDispatcher {
             delete_notification_log_for_delivery_in_tx(tx, delivery_id)?;
             Ok(())
         })
+    }
+
+    fn log_event(&self, level: ChannelLogLevel, message: &str) {
+        if let Some(ref writer) = self.log_writer {
+            writer.write_entry(level, "daemon.outbox", message);
+        }
     }
 }

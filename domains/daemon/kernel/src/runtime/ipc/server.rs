@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use pi_plugin::channel::{
-    ApprovalAction, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+    ApprovalAction, ChannelLogLevel, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy,
+    ThreadKey,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
@@ -12,7 +13,7 @@ use super::protocol::{
     IpcRequest, IpcResponse, read_ndjson_frame, write_ndjson_frame,
 };
 use crate::memory::dreaming::load_dreaming_state;
-use crate::runtime::EngineSharedState;
+use crate::runtime::{EngineSharedState, log_daemon_event};
 use crate::{DaemonError, DreamingState, PAIRING_CODE_TTL_MS};
 
 fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
@@ -173,38 +174,68 @@ async fn dispatch_ipc_request(
         }
         IpcRequest::Reload => {
             let mut diagnostics = Vec::new();
-            let channel_generation = if let Some(ref reload_fn) = state.options.channel_reload_fn {
-                let factories =
-                    reload_fn(&state.options.prepare_context).map_err(DaemonError::InvalidInput)?;
-                state
-                    .channel_driver
-                    .swap_generation(
-                        &state.options.prepare_context,
-                        factories,
-                        state.channel_runtime_context(),
-                        state.options.channel_drain_timeout,
-                    )
-                    .await
-                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
-            } else {
-                state.channel_driver.generation()
-            };
-            diagnostics.extend(state.host.reload_host().await?);
-            diagnostics.extend(
-                state
-                    .channel_driver
-                    .diagnostics()
-                    .into_iter()
-                    .filter(|d| d.generation == channel_generation)
-                    .map(|d| format!("[{}] {}", d.channel_id, d.message)),
-            );
-            Ok(IpcResponse::Reloaded {
-                report: DaemonReloadReport {
-                    channel_generation,
-                    active_channels: state.channel_driver.channel_ids(),
-                    diagnostics,
-                },
-            })
+            let reload_res: Result<(u64, Vec<String>), DaemonError> = async {
+                let channel_generation =
+                    if let Some(ref reload_fn) = state.options.channel_reload_fn {
+                        let factories = reload_fn(&state.options.prepare_context)
+                            .map_err(DaemonError::InvalidInput)?;
+                        state
+                            .channel_driver
+                            .swap_generation(
+                                &state.options.prepare_context,
+                                factories,
+                                state.channel_runtime_context(),
+                                state.options.channel_drain_timeout,
+                            )
+                            .await
+                            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
+                    } else {
+                        state.channel_driver.generation()
+                    };
+                diagnostics.extend(state.host.reload_host().await?);
+                diagnostics.extend(
+                    state
+                        .channel_driver
+                        .diagnostics()
+                        .into_iter()
+                        .filter(|d| d.generation == channel_generation)
+                        .map(|d| format!("[{}] {}", d.channel_id, d.message)),
+                );
+                Ok((channel_generation, state.channel_driver.channel_ids()))
+            }
+            .await;
+
+            match reload_res {
+                Ok((channel_generation, active_channels)) => {
+                    log_daemon_event(
+                        &state.options.log_writer,
+                        ChannelLogLevel::Info,
+                        "daemon.lifecycle",
+                        &format!(
+                            "daemon generation reloaded (channel_generation={channel_generation}, active_channels=[{}])",
+                            active_channels.join(",")
+                        ),
+                    );
+                    Ok(IpcResponse::Reloaded {
+                        report: DaemonReloadReport {
+                            channel_generation,
+                            active_channels,
+                            diagnostics,
+                        },
+                    })
+                }
+                Err(err) => {
+                    log_daemon_event(
+                        &state.options.log_writer,
+                        ChannelLogLevel::Warn,
+                        "daemon.lifecycle",
+                        &format!(
+                            "daemon generation reload failed; previous generation preserved: {err}"
+                        ),
+                    );
+                    Err(err)
+                }
+            }
         }
         IpcRequest::Stop => Ok(IpcResponse::Stopping),
         IpcRequest::Pair { channel_id, list } => {
@@ -365,6 +396,15 @@ async fn dispatch_ipc_request(
             if state.host.dreaming_state()?.is_none() && report.state == DreamingState::default() {
                 report.state = load_dreaming_state(state.inbox.store())?;
             }
+            log_daemon_event(
+                &state.options.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.dream",
+                &format!(
+                    "manual dream finished (force={force}, status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
+                    report.status, report.reviewed_sessions, report.pruned_checkpoints
+                ),
+            );
             Ok(IpcResponse::DreamReport(report))
         }
     }
