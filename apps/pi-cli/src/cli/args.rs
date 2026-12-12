@@ -274,6 +274,11 @@ pub(crate) enum CliCommand {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Inspect and maintain the unified read-only Wiki memory library and Dreaming runs (works with or without a running daemon).
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
     /// Approve a deferred unattended daemon tool call and resume its sleeping session.
     Approve {
         /// Identifier of the pending approval (`PendingApproval.approval_id`).
@@ -409,11 +414,19 @@ pub(crate) enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Run a Dreaming memory consolidation pass over recent daemon sessions.
+    /// Run or manage Wiki Dreaming memory consolidation passes over recent sessions.
     Dream {
-        /// Inspect `index.md` and `notes/` even when no new session activity exists since the last pass.
+        #[command(subcommand)]
+        subcommand: Option<DaemonDreamSubcommand>,
+        /// Run even when no new incremental session activity exists, or supersede an existing pending review run.
         #[arg(long)]
         force: bool,
+        /// Optional topical focus directive passed to Phase 1 Analyzers and the Phase 2 Organizer.
+        #[arg(long, value_name = "TEXT")]
+        focus: Option<String>,
+        /// Run full Map/Reduce + Phase 3 verification in Staging without publishing or advancing committed cursors.
+        #[arg(long)]
+        dry_run: bool,
         /// Render Dreaming report as machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -440,6 +453,101 @@ pub(crate) enum DaemonCommand {
     Signals {
         #[command(subcommand)]
         command: DaemonSignalsCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonDreamSubcommand {
+    /// Inspect current Wiki revision, pending inbox-notes, pending review proposal, and cursor queue.
+    Status {
+        /// Render status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically publish a staged `pending_review` Dreaming run into a new immutable Wiki revision.
+    Apply {
+        /// Staging run ID to publish (`dream-...`).
+        run_id: String,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard a staged `pending_review` Dreaming run and advance committed cursors past it.
+    Discard {
+        /// Staging run ID to discard (`dream-...`).
+        run_id: String,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List published immutable Wiki revisions (newest first).
+    History {
+        /// Render revision history as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically roll back `current-revision.json` to an earlier verified Wiki revision.
+    Rollback {
+        /// Optional target revision number (defaults to the immediately preceding revision).
+        target_revision: Option<u64>,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum MemoryCommand {
+    /// Inspect active terminal memory provider, published Wiki revision, pending inbox-notes, and Dreaming state.
+    Status {
+        /// Render status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a three-phase Wiki Dreaming consolidation pass (delegates to daemon if online, runs offline otherwise).
+    Dream {
+        /// Run even when no new incremental session activity exists, or supersede an existing pending review run.
+        #[arg(long)]
+        force: bool,
+        /// Optional topical focus directive passed to Phase 1 Analyzers and the Phase 2 Organizer.
+        #[arg(long, value_name = "TEXT")]
+        focus: Option<String>,
+        /// Run full Map/Reduce + Phase 3 verification in Staging without publishing or advancing committed cursors.
+        #[arg(long)]
+        dry_run: bool,
+        /// Render Dreaming report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically publish a staged `pending_review` Dreaming run into a new immutable Wiki revision.
+    Apply {
+        /// Staging run ID to publish (`dream-...`).
+        run_id: String,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard a staged `pending_review` Dreaming run and advance committed cursors past it.
+    Discard {
+        /// Staging run ID to discard (`dream-...`).
+        run_id: String,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List published immutable Wiki revisions (newest first).
+    History {
+        /// Render revision history as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically roll back `current-revision.json` to an earlier verified Wiki revision.
+    Rollback {
+        /// Optional target revision number (defaults to the immediately preceding revision).
+        target_revision: Option<u64>,
+        /// Render result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -852,7 +960,7 @@ pub(crate) fn split_extension_flags(
         // the subcommand parser, not top-level prompt output mode.
         let json_bearing_subcommand = matches!(
             argument.as_str(),
-            "mcp" | "doctor" | "daemon" | "approve" | "reject"
+            "mcp" | "doctor" | "daemon" | "memory" | "approve" | "reject"
         ) && !arguments[..index]
             .iter()
             .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
@@ -1609,5 +1717,125 @@ mod tests {
 
         let long_flag = Cli::try_parse_pi_from(vec!["--no-skills".into()]).unwrap();
         assert!(long_flag.no_skills);
+    }
+
+    #[test]
+    fn test_cli_parses_daemon_dream_and_memory_subcommands() {
+        use super::{DaemonCommand, DaemonDreamSubcommand, MemoryCommand};
+
+        let parse = |args: &[&str]| {
+            let (kept, ext) =
+                split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
+            assert!(ext.is_empty(), "unexpected extension flags for {args:?}: {ext:?}");
+            Cli::try_parse_pi_from(kept).expect("parse cli")
+        };
+
+        assert!(matches!(
+            parse(&["daemon", "dream", "--force", "--focus", "rust build", "--dry-run", "--json"])
+                .command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: None,
+                    force: true,
+                    focus: Some(ref f),
+                    dry_run: true,
+                    json: true,
+                }
+            }) if f == "rust build"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "status", "--json"]).command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: Some(DaemonDreamSubcommand::Status { json: true }),
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "apply", "run-1"]).command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: Some(DaemonDreamSubcommand::Apply { ref run_id, json: false }),
+                    ..
+                }
+            }) if run_id == "run-1"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "discard", "run-1"]).command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: Some(DaemonDreamSubcommand::Discard { ref run_id, json: false }),
+                    ..
+                }
+            }) if run_id == "run-1"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "history"]).command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: Some(DaemonDreamSubcommand::History { json: false }),
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "rollback", "3"]).command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Dream {
+                    subcommand: Some(DaemonDreamSubcommand::Rollback {
+                        target_revision: Some(3),
+                        json: false
+                    }),
+                    ..
+                }
+            })
+        ));
+
+        assert!(matches!(
+            parse(&["memory", "status", "--json"]).command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::Status { json: true }
+            })
+        ));
+        assert!(matches!(
+            parse(&["memory", "dream", "--force", "--focus", "argos", "--dry-run", "--json"])
+                .command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::Dream {
+                    force: true,
+                    focus: Some(ref f),
+                    dry_run: true,
+                    json: true,
+                }
+            }) if f == "argos"
+        ));
+        assert!(matches!(
+            parse(&["memory", "apply", "run-2", "--json"]).command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::Apply { ref run_id, json: true }
+            }) if run_id == "run-2"
+        ));
+        assert!(matches!(
+            parse(&["memory", "discard", "run-2"]).command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::Discard { ref run_id, json: false }
+            }) if run_id == "run-2"
+        ));
+        assert!(matches!(
+            parse(&["memory", "history", "--json"]).command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::History { json: true }
+            })
+        ));
+        assert!(matches!(
+            parse(&["memory", "rollback", "2", "--json"]).command,
+            Some(CliCommand::Memory {
+                command: MemoryCommand::Rollback {
+                    target_revision: Some(2),
+                    json: true
+                }
+            })
+        ));
     }
 }
