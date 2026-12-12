@@ -2,6 +2,7 @@ mod control_panel;
 mod dreaming_runner;
 mod host_impl;
 mod persona;
+mod risk_classifier;
 mod timer_source;
 mod tool_fence;
 mod wakeup_prompt;
@@ -28,12 +29,13 @@ use pi_coding::{
     Config, ProductSessionFactory, ProjectTrustService, expand_tilde_path, jsonl_session_options,
 };
 use pi_daemon_kernel::{
-    AccessProfile, ApprovalGatePlugin, ApprovalService, DREAM_SESSION_FILENAME, DaemonError,
-    DaemonHomeMemory, DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
-    FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, OutboxEnqueueRequest, OutboxTarget,
-    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
-    RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter, SignalRuleStore,
-    UnattendedPolicy, is_dream_thread,
+    AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
+    DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,
+    DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
+    FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, MidRunPromptMode, OutboxEnqueueRequest,
+    OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
+    RulePersister, RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter,
+    SignalRuleStore, UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
@@ -55,6 +57,7 @@ pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
 pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
+use risk_classifier::DaemonLlmRiskClassifier;
 use wakeup_prompt::{DaemonLiveApprovalGatePlugin, DaemonSessionPlugin};
 use workspace_tool::{
     DaemonSessionState, DaemonWorkspaceState, PersistedDaemonWorkspaceState,
@@ -146,6 +149,9 @@ pub struct DaemonSessionRunner {
     permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
     configured_permission_mode: std::sync::RwLock<OwnerPermissionMode>,
     runtime_override_mode: std::sync::RwLock<Option<OwnerPermissionMode>>,
+    configured_mid_run_prompt_mode: std::sync::RwLock<MidRunPromptMode>,
+    runtime_override_mid_run_prompt_mode: std::sync::RwLock<Option<MidRunPromptMode>>,
+    prompt_debounce_ms: AtomicU64,
     permission_config_reload_epoch: Arc<AtomicU64>,
     last_observed_reload_epoch: AtomicU64,
     log_sink: Option<Arc<dyn ChannelLogSink>>,
@@ -267,6 +273,18 @@ impl DaemonSessionRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mode;
+        let initial_mid_run_prompt_mode = initial_settings
+            .global()
+            .daemon
+            .mid_run_prompt_mode
+            .as_deref()
+            .and_then(|raw| raw.parse::<MidRunPromptMode>().ok())
+            .unwrap_or_default();
+        let initial_prompt_debounce_ms = initial_settings
+            .global()
+            .daemon
+            .prompt_debounce_ms
+            .unwrap_or(0);
 
         Ok(Self {
             base_config: config,
@@ -293,6 +311,9 @@ impl DaemonSessionRunner {
             permission_config: initial_permission_config,
             configured_permission_mode: std::sync::RwLock::new(initial_permission_mode),
             runtime_override_mode: std::sync::RwLock::new(None),
+            configured_mid_run_prompt_mode: std::sync::RwLock::new(initial_mid_run_prompt_mode),
+            runtime_override_mid_run_prompt_mode: std::sync::RwLock::new(None),
+            prompt_debounce_ms: AtomicU64::new(initial_prompt_debounce_ms),
             permission_config_reload_epoch: Arc::new(AtomicU64::new(0)),
             last_observed_reload_epoch: AtomicU64::new(0),
             log_sink: None,
@@ -446,6 +467,56 @@ impl DaemonSessionRunner {
             .is_some()
     }
 
+    pub fn with_mid_run_prompt_mode(self, mode: MidRunPromptMode) -> Self {
+        *self
+            .configured_mid_run_prompt_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+        *self
+            .runtime_override_mid_run_prompt_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self
+    }
+
+    pub fn with_prompt_debounce_ms(self, debounce_ms: u64) -> Self {
+        self.prompt_debounce_ms
+            .store(debounce_ms, Ordering::Release);
+        self
+    }
+
+    pub fn mid_run_prompt_mode(&self) -> MidRunPromptMode {
+        if let Some(override_mode) = *self
+            .runtime_override_mid_run_prompt_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return override_mode;
+        }
+        *self
+            .configured_mid_run_prompt_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_runtime_mid_run_prompt_mode(&self, mode: MidRunPromptMode) {
+        *self
+            .runtime_override_mid_run_prompt_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode);
+    }
+
+    pub fn is_mid_run_prompt_mode_runtime_override(&self) -> bool {
+        self.runtime_override_mid_run_prompt_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn prompt_debounce_ms(&self) -> u64 {
+        self.prompt_debounce_ms.load(Ordering::Acquire)
+    }
+
     pub async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
         self.dreaming_scheduler.reset_scan_throttle();
         let mut override_guard = self
@@ -453,6 +524,29 @@ impl DaemonSessionRunner {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *override_guard = None;
+
+        *self
+            .runtime_override_mid_run_prompt_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let fresh_settings = self
+            .settings
+            .load(&self.base_config.settings_context(false));
+        let fresh_daemon = &fresh_settings.global().daemon;
+        let fresh_prompt_mode = fresh_daemon
+            .mid_run_prompt_mode
+            .as_deref()
+            .and_then(|raw| raw.parse::<MidRunPromptMode>().ok())
+            .unwrap_or_default();
+        *self
+            .configured_mid_run_prompt_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_prompt_mode;
+        self.prompt_debounce_ms.store(
+            fresh_daemon.prompt_debounce_ms.unwrap_or(0),
+            Ordering::Release,
+        );
 
         let current_epoch = self.permission_config_reload_epoch.load(Ordering::Acquire);
         let observed_epoch = self
@@ -475,6 +569,8 @@ impl DaemonSessionRunner {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             perm_cfg.mode = baseline;
+            perm_cfg.auto_classifier =
+                auto_classifier_config_from_settings(&fresh_settings.global().permissions);
         }
         Ok(Vec::new())
     }
@@ -1041,6 +1137,7 @@ impl DaemonSessionRunner {
             extra_readonly_tools: &self.extra_readonly_tools,
             home_memory: &self.home_memory,
             frozen_prefix: &self.frozen_prefix,
+            log_sink: self.log_sink.clone(),
         })
     }
 
@@ -1417,6 +1514,7 @@ struct GenerationOverlayParts<'a> {
     extra_readonly_tools: &'a BTreeSet<String>,
     home_memory: &'a DaemonHomeMemory,
     frozen_prefix: &'a Arc<[String]>,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
 }
 
 fn build_generation_overlay_from_parts(
@@ -1470,6 +1568,7 @@ fn build_generation_overlay_from_parts(
         .with_daemon_home(parts.home_memory.clone())
         .with_cwd(parts.state.active_cwd());
     let state_for_approval_gate = Arc::clone(&parts.state);
+    let log_sink_for_classifier = parts.log_sink.clone();
     let frozen_prefix = Arc::clone(parts.frozen_prefix);
     let bound_thread = parts.bound_thread;
 
@@ -1512,11 +1611,17 @@ fn build_generation_overlay_from_parts(
         })
         .with_plugin(move || {
             let clock_state = Arc::clone(&state_for_approval_gate);
+            let classifier = Arc::new(DaemonLlmRiskClassifier::new(
+                Arc::clone(&shared_permission_config),
+                Arc::clone(&state_for_approval_gate),
+                log_sink_for_classifier.clone(),
+            ));
             let mut gate = ApprovalGatePlugin::new(approvals.clone())
                 .with_policy(policy.clone())
                 .with_shared_permission_config(Arc::clone(&shared_permission_config))
                 .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
                 .with_shared_signal_policy(Arc::clone(&state_for_approval_gate.signal_policy))
+                .with_async_risk_classifier(classifier)
                 .with_clock(move || clock_state.effective_now_ms());
             if let Some(sid) = state_for_approval_gate.session_id_hint() {
                 gate = gate.with_session_id(sid);
@@ -1576,7 +1681,36 @@ fn load_persisted_session_index(sessions_dir: &Path) -> HashMap<String, ThreadKe
     index
 }
 
-fn permission_config_from_settings(perms: &pi_settings::PermissionsSettings) -> PermissionConfig {
+/// Converts global `settings.json` `permissions.autoClassifier` into a live
+/// [`AutoClassifierConfig`]. When `enabled` is omitted, defaults to `true` iff `model` is set.
+pub fn auto_classifier_config_from_settings(
+    perms: &pi_settings::PermissionsSettings,
+) -> AutoClassifierConfig {
+    let model = perms
+        .auto_classifier
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let enabled = perms
+        .auto_classifier
+        .enabled
+        .unwrap_or_else(|| model.is_some());
+    let timeout_ms = perms
+        .auto_classifier
+        .timeout_ms
+        .unwrap_or(DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS);
+    AutoClassifierConfig {
+        enabled,
+        model,
+        timeout_ms,
+    }
+}
+
+pub fn permission_config_from_settings(
+    perms: &pi_settings::PermissionsSettings,
+) -> PermissionConfig {
     let mode = perms
         .default_mode
         .as_deref()
@@ -1590,6 +1724,7 @@ fn permission_config_from_settings(perms: &pi_settings::PermissionsSettings) -> 
             allow: perms.allow.clone(),
         },
     )
+    .with_auto_classifier(auto_classifier_config_from_settings(perms))
 }
 
 fn build_rule_persister(

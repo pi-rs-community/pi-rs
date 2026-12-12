@@ -241,6 +241,48 @@ fn insert_runtime_and_resource_properties(properties: &mut Map<String, Value>) {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Tool rules automatically allowed without prompting unless denied or asked."
+                },
+                "autoClassifier": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Optional async LLM safety classifier evaluated in auto permission mode (honored in global settings only).",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "Explicitly enable or disable the auto-mode safety classifier. Defaults to true when `model` is set, otherwise false."
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Cheap fast model in `<provider>/<model_id>` format used for classification; omits to fall back to the session model when enabled."
+                        },
+                        "timeoutMs": {
+                            "type": "integer",
+                            "minimum": 1000,
+                            "maximum": 30000,
+                            "default": 6000,
+                            "description": "Per-classification timeout in milliseconds; failures and timeouts fail closed to owner approval."
+                        }
+                    }
+                }
+            }
+        },
+        "daemon": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Daemon interaction preferences (honored in global settings only).",
+            "properties": {
+                "midRunPromptMode": {
+                    "type": "string",
+                    "enum": ["batch", "steer"],
+                    "default": "batch",
+                    "description": "How inbound Owner prompts arriving while a thread has an active run are handled: `batch` queues and coalesces them for the next turn, `steer` injects them into the active run."
+                },
+                "promptDebounceMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 15000,
+                    "default": 0,
+                    "description": "Optional idle-thread prompt coalescing debounce window in milliseconds (0 disables idle wait)."
                 }
             }
         },

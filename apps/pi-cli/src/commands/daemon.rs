@@ -1158,7 +1158,10 @@ impl ChannelDiscoveryConfig {
                 ask: global_perms.ask.clone(),
                 allow: global_perms.allow.clone(),
             },
-        );
+        )
+        .with_auto_classifier(pi_daemon::auto_classifier_config_from_settings(
+            global_perms,
+        ));
 
         *self
             .staged_reload

@@ -32,6 +32,7 @@ use std::path::PathBuf;
 
 pub use inbox::{
     AdmitOutcome, DEDUPE_TTL_MS, DEFAULT_ALERT_COALESCE_WINDOW_MS, DurableInbox, InboxClaim,
+    MAX_COALESCED_PROMPTS, MidRunPromptMode, OwnerPrecheckOutcome,
     pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService},
 };
 pub use memory::*;
@@ -48,11 +49,13 @@ pub use outbox::{
 };
 pub use permissions::{
     APPROVAL_GATE_PLUGIN_ID, ApprovalGatePlugin, ApprovalGrant, ApprovalResolution,
-    ApprovalService, ApprovalStatus, ApprovalStore, DEFAULT_APPROVAL_GRANT_TTL_MS,
-    DEFAULT_PENDING_APPROVAL_TTL_MS, DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS, InlineApprovalDecision,
-    InlineApprovalRequest, InlineApprover, InlineApproverGuard, OwnerPermissionMode,
-    PendingApproval, PermissionConfig, PermissionRule, PermissionRuleCounts, PermissionRuleSet,
-    PolicyDecision, RiskClassifier, RulePersister, SESSION_TOOL_WILDCARD_HASH, UnattendedPolicy,
+    ApprovalService, ApprovalStatus, ApprovalStore, AsyncRiskClassifier, AutoClassifierConfig,
+    DEFAULT_APPROVAL_GRANT_TTL_MS, DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS,
+    DEFAULT_PENDING_APPROVAL_TTL_MS, DEFAULT_SESSION_APPROVAL_GRANT_TTL_MS,
+    DeterministicPolicyOutcome, InlineApprovalDecision, InlineApprovalRequest, InlineApprover,
+    InlineApproverGuard, OwnerPermissionMode, PendingApproval, PermissionConfig, PermissionRule,
+    PermissionRuleCounts, PermissionRuleSet, PolicyDecision, RiskClassificationRequest,
+    RiskClassifier, RulePersister, SESSION_TOOL_WILDCARD_HASH, UnattendedPolicy,
     canonical_args_hash, canonical_json_string, detect_builtin_high_risk,
     intersect_permission_mode, is_safe_readonly_shell_command,
     resume_prompt_for_approval_resolution, suggest_allow_rule,

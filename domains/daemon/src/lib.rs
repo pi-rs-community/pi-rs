@@ -11,5 +11,6 @@ pub use host::{
     ActiveDaemonSessionInfo, CodingDaemonSessionRunner, CodingTimerSource,
     DEFAULT_DAEMON_SESSION_IDLE_TTL, DaemonClaimOutcome, DaemonSessionRunner, ManagedWorktree,
     ManagedWorktreeService, WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool,
+    auto_classifier_config_from_settings, permission_config_from_settings,
 };
 pub use pi_daemon_kernel::*;

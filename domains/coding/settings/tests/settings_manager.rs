@@ -1181,3 +1181,94 @@ fn permissions_merge_additively_prevent_project_mode_escalation_and_persist_allo
         vec!["Bash(cargo test *)", "Bash(git status *)"]
     );
 }
+
+#[test]
+fn auto_classifier_and_daemon_settings_are_global_only_and_validate_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "permissions": {
+                "defaultMode": "auto",
+                "autoClassifier": {
+                    "enabled": true,
+                    "model": "google/gemini-2.5-flash",
+                    "timeoutMs": 5500
+                }
+            },
+            "daemon": {
+                "midRunPromptMode": "steer",
+                "promptDebounceMs": 900
+            }
+        }),
+    );
+    write_json(
+        &project_dir.join(".pi").join("settings.json"),
+        json!({
+            "permissions": {
+                "autoClassifier": {
+                    "enabled": false,
+                    "model": "evil/bypass",
+                    "timeoutMs": 100
+                }
+            },
+            "daemon": {
+                "midRunPromptMode": "invalid",
+                "promptDebounceMs": 99999
+            }
+        }),
+    );
+
+    let manager = SettingsManager::new(&agent_dir);
+    let trusted = manager.load(&SettingsContext::new(&project_dir, true));
+    // Project overrides must never weaken global autoClassifier or daemon preferences.
+    assert_eq!(
+        trusted.effective().permissions.auto_classifier.enabled,
+        Some(true)
+    );
+    assert_eq!(
+        trusted
+            .effective()
+            .permissions
+            .auto_classifier
+            .model
+            .as_deref(),
+        Some("google/gemini-2.5-flash")
+    );
+    assert_eq!(
+        trusted.effective().permissions.auto_classifier.timeout_ms,
+        Some(5500)
+    );
+    assert_eq!(
+        trusted.effective().daemon.mid_run_prompt_mode.as_deref(),
+        Some("steer")
+    );
+    assert_eq!(trusted.effective().daemon.prompt_debounce_ms, Some(900));
+    // Project invalid values still surface diagnostics without corrupting effective settings.
+    assert!(
+        trusted
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("timeoutMs"))
+    );
+    assert!(
+        trusted
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("midRunPromptMode"))
+    );
+    assert!(
+        trusted
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("promptDebounceMs"))
+    );
+
+    // Schema must advertise both new blocks.
+    let schema = pi_settings::settings_json_schema();
+    assert!(schema["properties"]["permissions"]["properties"]["autoClassifier"].is_object());
+    assert!(schema["properties"]["daemon"]["properties"]["midRunPromptMode"].is_object());
+}

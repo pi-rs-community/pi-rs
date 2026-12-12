@@ -4,6 +4,9 @@ mod tests;
 
 pub use pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService};
 
+use std::fmt;
+use std::str::FromStr;
+
 use async_trait::async_trait;
 use pi_plugin::channel::{
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, ThreadKey,
@@ -22,6 +25,62 @@ pub const DEDUPE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Default 15-second burst debounce/coalesce window for `InboundKind::Alert` carrying `coalesce_key`.
 pub const DEFAULT_ALERT_COALESCE_WINDOW_MS: i64 = 15_000;
+
+/// Maximum number of consecutive same-thread `Prompt` envelopes merged into one [`InboxClaim`].
+pub const MAX_COALESCED_PROMPTS: usize = 16;
+
+const PROMPT_BATCH_COALESCE_KEY: &str = "__pi_prompt_batch__";
+
+/// Policy for how verified Owner prompts arriving while a thread already has an active run
+/// are delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MidRunPromptMode {
+    /// Queue arriving prompts in `DurableInbox` and coalesce consecutive ready prompts into a
+    /// single follow-up run once the active run finishes (default).
+    #[default]
+    Batch,
+    /// Inject arriving prompts directly into the active `PiSession::steer` queue; falls back to
+    /// `Batch` queueing when the thread is idle or not steerable.
+    Steer,
+}
+
+impl MidRunPromptMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Batch => "batch",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+impl fmt::Display for MidRunPromptMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MidRunPromptMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "batch" | "queue" => Ok(Self::Batch),
+            "steer" => Ok(Self::Steer),
+            other => Err(format!(
+                "invalid mid-run prompt mode `{other}`: expected `batch` or `steer`"
+            )),
+        }
+    }
+}
+
+/// Precheck outcome for fast-path live steer delivery before mutating an active session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerPrecheckOutcome {
+    Authorized,
+    Deduplicated { receipt_id: String },
+    NotOwner,
+}
 
 /// Deterministic admission result returned by [`DurableInbox::admit`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +209,18 @@ impl DurableInbox {
     ///   alert batching inside a single `IMMEDIATE` SQLite transaction.
     pub fn admit(
         &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<AdmitOutcome, DaemonError> {
+        self.admit_with_prompt_debounce(envelope, 0, now_ms)
+    }
+
+    /// Deterministically admits `envelope` at `now_ms`, applying an optional idle-thread debounce
+    /// coalescing window (`prompt_debounce_ms`) for `InboundKind::Prompt`.
+    pub fn admit_with_prompt_debounce(
+        &self,
         mut envelope: InboundEnvelope,
+        prompt_debounce_ms: u64,
         now_ms: i64,
     ) -> Result<AdmitOutcome, DaemonError> {
         let channel_id =
@@ -231,8 +301,123 @@ impl DurableInbox {
                 envelope,
                 AccessProfile::owner(),
                 dedupe_key.as_deref(),
+                prompt_debounce_ms,
                 now_ms,
             )
+        })
+    }
+
+    /// Authoritatively checks whether `(channel_id, sender_id)` is a paired Owner and whether
+    /// `dedupe_key` was already processed within the 24-hour idempotency window.
+    pub fn precheck_owner_and_dedupe(
+        &self,
+        channel_id: &str,
+        sender_id: &str,
+        dedupe_key: Option<&str>,
+        now_ms: i64,
+    ) -> Result<OwnerPrecheckOutcome, DaemonError> {
+        let channel_id = require_non_empty(channel_id, "thread.channel_id")?;
+        let sender_id = require_non_empty(sender_id, "sender.external_user_id")?;
+        let dedupe_key = dedupe_key.map(str::trim).filter(|k| !k.is_empty());
+
+        self.store.with_immediate_tx(|tx| {
+            if !is_owner_in_conn(tx, channel_id, sender_id)? {
+                return Ok(OwnerPrecheckOutcome::NotOwner);
+            }
+            if let Some(key) = dedupe_key
+                && let Some(receipt_id) = lookup_active_dedupe(tx, channel_id, key, now_ms)?
+            {
+                return Ok(OwnerPrecheckOutcome::Deduplicated { receipt_id });
+            }
+            Ok(OwnerPrecheckOutcome::Authorized)
+        })
+    }
+
+    /// Persists an already-completed audit row and 24-hour `inbox_dedupe` entry after an inbound
+    /// Owner prompt or `/steer` was delivered directly into an active `PiSession::steer` queue.
+    pub fn record_steered_delivery(
+        &self,
+        mut envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<AdmitOutcome, DaemonError> {
+        let channel_id =
+            require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
+        let conversation_id =
+            require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?
+                .to_owned();
+        let sender_id =
+            require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?
+                .to_owned();
+        envelope.thread.channel_id = channel_id.clone();
+        envelope.thread.conversation_id = conversation_id;
+        envelope.sender.external_user_id = sender_id.clone();
+        envelope.sender.is_verified_owner = true;
+        envelope.received_at_ms.get_or_insert(now_ms);
+
+        let dedupe_key = envelope
+            .dedupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+
+        self.store.with_immediate_tx(|tx| {
+            if !is_owner_in_conn(tx, &channel_id, &sender_id)? {
+                return Ok(AdmitOutcome::Dropped {
+                    reason: "unpaired non-owner message dropped".to_owned(),
+                });
+            }
+            if let Some(ref key) = dedupe_key
+                && let Some(existing_receipt_id) =
+                    lookup_active_dedupe(tx, &channel_id, key, now_ms)?
+            {
+                return Ok(AdmitOutcome::Deduplicated {
+                    receipt_id: existing_receipt_id,
+                });
+            }
+
+            let target_thread_key = canonical_thread_key(&envelope.thread)?;
+            let event_id = Uuid::now_v7().to_string();
+            let claim_id = format!("steered:{event_id}");
+            let thread_json = serde_json::to_string(&envelope.thread).map_err(|error| {
+                DaemonError::FatalStorage(format!("failed to serialize ThreadKey: {error}"))
+            })?;
+            let access_profile = AccessProfile::owner();
+            let access_profile_json = serde_json::to_string(&access_profile).map_err(|error| {
+                DaemonError::FatalStorage(format!("failed to serialize AccessProfile: {error}"))
+            })?;
+            let envelopes_json = serde_json::to_string(&vec![envelope]).map_err(|error| {
+                DaemonError::FatalStorage(format!("failed to serialize InboundEnvelope: {error}"))
+            })?;
+
+            tx.execute(
+                "INSERT INTO inbox_events (
+                    event_id, claim_id, thread_key, thread_json, access_profile_json, coalesce_key,
+                    envelopes_json, status, created_at_ms, updated_at_ms, ready_at_ms,
+                    claimed_at_ms, completed_at_ms, attempt_count, recovered_from_crash,
+                    signal_policy_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 'completed', ?7, ?7, ?7, ?7, ?7, 1, 0, NULL)",
+                params![
+                    event_id,
+                    claim_id,
+                    target_thread_key,
+                    thread_json,
+                    access_profile_json,
+                    envelopes_json,
+                    now_ms,
+                ],
+            )
+            .map_err(classify_sqlite_error)?;
+
+            if let Some(ref key) = dedupe_key {
+                record_dedupe_key(tx, &channel_id, key, &event_id, now_ms)?;
+            }
+
+            Ok(AdmitOutcome::Queued {
+                receipt_id: event_id,
+                access_profile,
+                ready_at_ms: now_ms,
+            })
         })
     }
 
@@ -328,7 +513,7 @@ impl DurableInbox {
 
             let candidate = tx
                 .query_row(
-                    "SELECT seq, event_id, thread_json, access_profile_json, coalesce_key,
+                    "SELECT seq, event_id, thread_key, thread_json, access_profile_json, coalesce_key,
                             envelopes_json, created_at_ms, ready_at_ms, attempt_count,
                             recovered_from_crash, signal_policy_json
                      FROM inbox_events AS candidate
@@ -349,13 +534,14 @@ impl DurableInbox {
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, String>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, String>(5)?,
-                            row.get::<_, i64>(6)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, String>(6)?,
                             row.get::<_, i64>(7)?,
                             row.get::<_, i64>(8)?,
                             row.get::<_, i64>(9)?,
-                            row.get::<_, Option<String>>(10)?,
+                            row.get::<_, i64>(10)?,
+                            row.get::<_, Option<String>>(11)?,
                         ))
                     },
                 )
@@ -365,6 +551,7 @@ impl DurableInbox {
             let Some((
                 seq,
                 event_id,
+                thread_key,
                 thread_json,
                 access_profile_json,
                 coalesce_key,
@@ -379,20 +566,6 @@ impl DurableInbox {
                 return Ok(None);
             };
 
-            let claim_id = Uuid::now_v7().to_string();
-            let attempt_count_i64 = prev_attempts.saturating_add(1);
-            tx.execute(
-                "UPDATE inbox_events
-                 SET status = 'claimed',
-                     claim_id = ?1,
-                     claimed_at_ms = ?2,
-                     updated_at_ms = ?2,
-                     attempt_count = ?3
-                 WHERE seq = ?4 AND status = 'pending'",
-                params![claim_id, now_ms, attempt_count_i64, seq],
-            )
-            .map_err(classify_sqlite_error)?;
-
             let thread: ThreadKey = serde_json::from_str(&thread_json).map_err(|error| {
                 DaemonError::FatalStorage(format!(
                     "corrupt inbox_events.thread_json for {event_id}: {error}"
@@ -404,7 +577,7 @@ impl DurableInbox {
                         "corrupt inbox_events.access_profile_json for {event_id}: {error}"
                     ))
                 })?;
-            let envelopes: Vec<InboundEnvelope> =
+            let mut envelopes: Vec<InboundEnvelope> =
                 serde_json::from_str(&envelopes_json).map_err(|error| {
                     DaemonError::FatalStorage(format!(
                         "corrupt inbox_events.envelopes_json for {event_id}: {error}"
@@ -418,6 +591,137 @@ impl DurableInbox {
                 })?),
                 None => None,
             };
+
+            // Coalesce contiguous ready same-thread pure-`Prompt` backlog rows into a single claim
+            // while never reordering across non-`Prompt` events (`Control`, `ApprovalDecision`,
+            // `Alert`, `TimerWake`, or signal wakes).
+            let mut absorbed_seqs: Vec<i64> = Vec::new();
+            let is_pure_prompt_claim = signal_policy.is_none()
+                && !envelopes.is_empty()
+                && envelopes
+                    .iter()
+                    .all(|env| matches!(env.kind, InboundKind::Prompt { .. }));
+            if is_pure_prompt_claim && envelopes.len() < MAX_COALESCED_PROMPTS {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, event_id, access_profile_json, envelopes_json,
+                                ready_at_ms, signal_policy_json
+                         FROM inbox_events
+                         WHERE thread_key = ?1
+                           AND status = 'pending'
+                           AND seq > ?2
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(classify_sqlite_error)?;
+                let rows = stmt
+                    .query_map(params![thread_key, seq], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    })
+                    .map_err(classify_sqlite_error)?;
+                let mut pending_followers = Vec::new();
+                for row in rows {
+                    pending_followers.push(row.map_err(classify_sqlite_error)?);
+                }
+                drop(stmt);
+
+                for (
+                    next_seq,
+                    next_event_id,
+                    next_access_profile_json,
+                    next_envelopes_json,
+                    next_ready_at_ms,
+                    next_signal_policy_json,
+                ) in pending_followers
+                {
+                    if next_ready_at_ms > now_ms
+                        || next_signal_policy_json.is_some()
+                        || next_access_profile_json != access_profile_json
+                    {
+                        break;
+                    }
+                    let next_envelopes: Vec<InboundEnvelope> =
+                        serde_json::from_str(&next_envelopes_json).map_err(|error| {
+                            DaemonError::FatalStorage(format!(
+                                "corrupt inbox_events.envelopes_json for {next_event_id}: {error}"
+                            ))
+                        })?;
+                    if next_envelopes.is_empty()
+                        || !next_envelopes
+                            .iter()
+                            .all(|env| matches!(env.kind, InboundKind::Prompt { .. }))
+                        || envelopes.len().saturating_add(next_envelopes.len())
+                            > MAX_COALESCED_PROMPTS
+                    {
+                        break;
+                    }
+                    envelopes.extend(next_envelopes);
+                    absorbed_seqs.push(next_seq);
+                    if envelopes.len() >= MAX_COALESCED_PROMPTS {
+                        break;
+                    }
+                }
+            }
+
+            let claim_id = Uuid::now_v7().to_string();
+            let attempt_count_i64 = prev_attempts.saturating_add(1);
+            if absorbed_seqs.is_empty() {
+                tx.execute(
+                    "UPDATE inbox_events
+                     SET status = 'claimed',
+                         claim_id = ?1,
+                         claimed_at_ms = ?2,
+                         updated_at_ms = ?2,
+                         attempt_count = ?3
+                     WHERE seq = ?4 AND status = 'pending'",
+                    params![claim_id, now_ms, attempt_count_i64, seq],
+                )
+                .map_err(classify_sqlite_error)?;
+            } else {
+                let merged_envelopes_json = serde_json::to_string(&envelopes).map_err(|error| {
+                    DaemonError::FatalStorage(format!(
+                        "failed to serialize coalesced prompt claim: {error}"
+                    ))
+                })?;
+                tx.execute(
+                    "UPDATE inbox_events
+                     SET status = 'claimed',
+                         claim_id = ?1,
+                         envelopes_json = ?2,
+                         claimed_at_ms = ?3,
+                         updated_at_ms = ?3,
+                         attempt_count = ?4
+                     WHERE seq = ?5 AND status = 'pending'",
+                    params![
+                        claim_id,
+                        merged_envelopes_json,
+                        now_ms,
+                        attempt_count_i64,
+                        seq
+                    ],
+                )
+                .map_err(classify_sqlite_error)?;
+                for absorbed_seq in absorbed_seqs {
+                    tx.execute(
+                        "UPDATE inbox_events
+                         SET status = 'completed',
+                             claim_id = NULL,
+                             claimed_at_ms = ?1,
+                             completed_at_ms = ?1,
+                             updated_at_ms = ?1,
+                             attempt_count = attempt_count + 1
+                         WHERE seq = ?2 AND status = 'pending'",
+                        params![now_ms, absorbed_seq],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                }
+            }
 
             Ok(Some(InboxClaim {
                 claim_id,
@@ -572,6 +876,7 @@ pub(crate) fn admit_trusted_in_tx(
         envelope,
         AccessProfile::owner(),
         dedupe_key.as_deref(),
+        0,
         now_ms,
     )
 }
@@ -716,18 +1021,29 @@ fn persist_authorized_envelope_in_tx(
     envelope: InboundEnvelope,
     access_profile: AccessProfile,
     dedupe_key: Option<&str>,
+    prompt_debounce_ms: u64,
     now_ms: i64,
 ) -> Result<AdmitOutcome, DaemonError> {
     let channel_id = envelope.thread.channel_id.clone();
     let target_thread = envelope.thread.clone();
-    let coalesce_key = envelope
+    let explicit_coalesce = envelope
         .kind
         .coalesce_key()
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .map(str::to_owned);
+    let is_debounced_prompt = explicit_coalesce.is_none()
+        && matches!(envelope.kind, InboundKind::Prompt { .. })
+        && prompt_debounce_ms > 0
+        && envelope.debounce_ms.is_none();
+    let coalesce_key = if is_debounced_prompt {
+        Some(PROMPT_BATCH_COALESCE_KEY.to_owned())
+    } else {
+        explicit_coalesce
+    };
     let debounce_delay_ms = match envelope.debounce_ms {
         Some(ms) => i64::try_from(ms).unwrap_or(i64::MAX),
+        None if is_debounced_prompt => i64::try_from(prompt_debounce_ms).unwrap_or(i64::MAX),
         None if coalesce_key.is_some() => DEFAULT_ALERT_COALESCE_WINDOW_MS,
         None => 0,
     };
@@ -765,6 +1081,25 @@ fn find_active_coalesce_batch_in_tx(
            AND signal_policy_json IS NOT NULL
            AND ?4 <= ready_at_ms
          ORDER BY seq DESC
+         LIMIT 1"
+    } else if coalesce_key == PROMPT_BATCH_COALESCE_KEY {
+        // Never coalesce a prompt backward across an intervening non-Prompt event on this thread.
+        "SELECT seq, event_id, envelopes_json, ready_at_ms
+         FROM inbox_events AS batch
+         WHERE batch.thread_key = ?1
+           AND batch.coalesce_key = ?2
+           AND batch.status = 'pending'
+           AND batch.access_profile_json = ?3
+           AND batch.signal_policy_json IS NULL
+           AND ?4 <= batch.ready_at_ms
+           AND NOT EXISTS (
+               SELECT 1
+               FROM inbox_events AS newer
+               WHERE newer.thread_key = batch.thread_key
+                 AND newer.status = 'pending'
+                 AND newer.seq > batch.seq
+           )
+         ORDER BY batch.seq DESC
          LIMIT 1"
     } else {
         "SELECT seq, event_id, envelopes_json, ready_at_ms
@@ -847,33 +1182,37 @@ fn persist_inbox_batch_in_tx(
                     "corrupt inbox_events.envelopes_json for {existing_event_id}: {error}"
                 ))
             })?;
-        batch.push(envelope);
-        let batch_len = batch.len();
-        let updated_envelopes_json = serde_json::to_string(&batch).map_err(|error| {
-            DaemonError::FatalStorage(format!(
-                "failed to serialize coalesced envelope batch: {error}"
-            ))
-        })?;
+        let within_prompt_cap =
+            ckey != PROMPT_BATCH_COALESCE_KEY || batch.len() < MAX_COALESCED_PROMPTS;
+        if within_prompt_cap {
+            batch.push(envelope);
+            let batch_len = batch.len();
+            let updated_envelopes_json = serde_json::to_string(&batch).map_err(|error| {
+                DaemonError::FatalStorage(format!(
+                    "failed to serialize coalesced envelope batch: {error}"
+                ))
+            })?;
 
-        tx.execute(
-            "UPDATE inbox_events
-             SET envelopes_json = ?1,
-                 updated_at_ms = ?2
-             WHERE seq = ?3 AND status = 'pending'",
-            params![updated_envelopes_json, now_ms, seq],
-        )
-        .map_err(classify_sqlite_error)?;
+            tx.execute(
+                "UPDATE inbox_events
+                 SET envelopes_json = ?1,
+                     updated_at_ms = ?2
+                 WHERE seq = ?3 AND status = 'pending'",
+                params![updated_envelopes_json, now_ms, seq],
+            )
+            .map_err(classify_sqlite_error)?;
 
-        if let Some(key) = dedupe_key {
-            record_dedupe_key(tx, dedupe_channel_id, key, &existing_event_id, now_ms)?;
+            if let Some(key) = dedupe_key {
+                record_dedupe_key(tx, dedupe_channel_id, key, &existing_event_id, now_ms)?;
+            }
+
+            return Ok(AdmitOutcome::Coalesced {
+                receipt_id: existing_event_id,
+                access_profile,
+                batch_len,
+                ready_at_ms: existing_ready_at_ms,
+            });
         }
-
-        return Ok(AdmitOutcome::Coalesced {
-            receipt_id: existing_event_id,
-            access_profile,
-            batch_len,
-            ready_at_ms: existing_ready_at_ms,
-        });
     }
 
     let event_id = Uuid::now_v7().to_string();

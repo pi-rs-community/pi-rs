@@ -265,6 +265,7 @@ impl DreamWorker {
             extra_readonly_tools: &self.extra_readonly_tools,
             home_memory: &self.home_memory,
             frozen_prefix: &self.frozen_prefix,
+            log_sink: self.log_sink.clone(),
         });
         let create_opts = jsonl_session_options(&dream_jsonl_path)
             .overlay(overlay)

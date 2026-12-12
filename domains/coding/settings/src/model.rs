@@ -648,12 +648,33 @@ impl Default for CodemodeSettings {
     }
 }
 
+/// Optional LLM safety classifier settings invoked in `permissions.defaultMode = "auto"`.
+///
+/// Honored in global `settings.json` only so project repositories can never weaken or
+/// disable the classifier.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutoClassifierSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl AutoClassifierSettings {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.model.is_none() && self.timeout_ms.is_none()
+    }
+}
+
 /// Declarative tool permission rules (`deny` > `ask` > `allow`) and default mode.
 ///
 /// Mirrors Claude Code's `permissions` block in `settings.json`. Effective scope
 /// merging combines rule lists additively so project/workspace layers can never
 /// remove global `deny`/`ask` rules, and project settings cannot escalate
-/// `default_mode`.
+/// `default_mode` or weaken `auto_classifier`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PermissionsSettings {
@@ -665,6 +686,8 @@ pub struct PermissionsSettings {
     pub ask: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    #[serde(skip_serializing_if = "AutoClassifierSettings::is_empty")]
+    pub auto_classifier: AutoClassifierSettings,
 }
 
 impl PermissionsSettings {
@@ -673,6 +696,25 @@ impl PermissionsSettings {
             && self.deny.is_empty()
             && self.ask.is_empty()
             && self.allow.is_empty()
+            && self.auto_classifier.is_empty()
+    }
+}
+
+/// Global daemon interaction preferences (mid-run prompt handling and optional debounce).
+///
+/// Honored in global `settings.json` only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DaemonInteractionSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mid_run_prompt_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_debounce_ms: Option<u64>,
+}
+
+impl DaemonInteractionSettings {
+    pub fn is_empty(&self) -> bool {
+        self.mid_run_prompt_mode.is_none() && self.prompt_debounce_ms.is_none()
     }
 }
 
@@ -682,6 +724,7 @@ pub struct SettingsValues {
     pub codemode: CodemodeSettings,
     pub features: FeatureSettings,
     pub permissions: PermissionsSettings,
+    pub daemon: DaemonInteractionSettings,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
@@ -739,6 +782,7 @@ impl Default for SettingsValues {
             features: FeatureSettings::default(),
             codemode: CodemodeSettings::default(),
             permissions: PermissionsSettings::default(),
+            daemon: DaemonInteractionSettings::default(),
             default_provider: None,
             default_model: None,
             default_thinking_level: None,

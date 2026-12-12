@@ -1060,6 +1060,7 @@ const PANEL_SLASH_COMMANDS: &[&str] = &[
     "/panel",
     "/status",
     "/mode",
+    "/steer-mode",
     "/model",
     "/workspace",
     "/budget",
@@ -1074,8 +1075,25 @@ fn parse_control_shortcut(trimmed: &str) -> Option<ControlAction> {
     if trimmed == "/stop" {
         return Some(ControlAction::Interrupt);
     }
+    let mut head_and_rest = trimmed.splitn(2, char::is_whitespace);
+    let first = head_and_rest.next()?;
+    let lower = first.to_ascii_lowercase();
+    if lower == "/steer" {
+        if let Some(text) = head_and_rest
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ControlAction::Steer {
+                text: text.to_owned(),
+            });
+        }
+        return Some(ControlAction::Command {
+            command: "/steer-mode".to_owned(),
+        });
+    }
     let mut parts = trimmed.split_whitespace();
-    let first = parts.next()?;
+    let _ = parts.next();
     if first == "/adopt"
         && let Some(session_id) = parts.next()
         && parts.next().is_none()
@@ -1085,7 +1103,6 @@ fn parse_control_shortcut(trimmed: &str) -> Option<ControlAction> {
             session_id: session_id.to_owned(),
         });
     }
-    let lower = first.to_ascii_lowercase();
     if PANEL_SLASH_COMMANDS.contains(&lower.as_str()) {
         return Some(ControlAction::Command {
             command: trimmed.to_owned(),
@@ -3098,12 +3115,33 @@ mod tests {
                 session_id: "sess-1".to_owned(),
             })
         );
+        assert_eq!(
+            parse_control_shortcut("/steer pivot to bug #42\nkeep tests green"),
+            Some(ControlAction::Steer {
+                text: "pivot to bug #42\nkeep tests green".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_control_shortcut("/STEER check form adapter"),
+            Some(ControlAction::Steer {
+                text: "check form adapter".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_control_shortcut("/steer"),
+            Some(ControlAction::Command {
+                command: "/steer-mode".to_owned(),
+            })
+        );
 
         let expected_commands = [
             "/panel",
             "/STATUS",
             "/mode",
             "/mode bypass",
+            "/steer-mode",
+            "/steer-mode steer",
+            "/STEER-MODE batch",
             "/model openai/gpt-5",
             "/workspace pi-rs",
             "/budget",

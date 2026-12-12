@@ -400,9 +400,6 @@ fn inbox_dedupes_24h_keys_coalesces_burst_alerts_and_serializes_same_session_cla
         .admit(prompt_envelope(thread_a.clone(), owner.clone(), "a-1"), t1)
         .expect("admit a-1");
     inbox
-        .admit(prompt_envelope(thread_a.clone(), owner.clone(), "a-2"), t1)
-        .expect("admit a-2");
-    inbox
         .admit(prompt_envelope(thread_b.clone(), owner.clone(), "b-1"), t1)
         .expect("admit b-1");
     inbox
@@ -419,6 +416,10 @@ fn inbox_dedupes_24h_keys_coalesces_burst_alerts_and_serializes_same_session_cla
         .claim_next_ready(t1, 4)
         .expect("claim 1")
         .expect("claim 1 some");
+    // Arrive `a-2` while `claim_1` (`a-1`) already holds the active lease on `thread_a`.
+    inbox
+        .admit(prompt_envelope(thread_a.clone(), owner.clone(), "a-2"), t1)
+        .expect("admit a-2");
     let claim_2 = inbox
         .claim_next_ready(t1, 4)
         .expect("claim 2")
@@ -584,4 +585,256 @@ fn inbox_drops_unrouted_observed_signal_even_for_paired_owner() {
     assert_eq!(counts.pending, 0);
     assert_eq!(counts.claimed, 0);
     assert_eq!(counts.completed, 0);
+}
+
+#[test]
+fn claim_next_ready_coalesces_same_thread_prompt_backlog_without_crossing_control_or_approval() {
+    use pi_plugin::channel::{ApprovalAction, ControlAction};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store, pairing.clone());
+
+    let thread = ThreadKey::new("feishu", "oc_dm");
+    let other_thread = ThreadKey::new("feishu", "oc_other");
+    let owner = ChannelPrincipal::new("ou_owner");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread, true, 1_000)
+        .expect("bind owner");
+
+    // 1. First prompt starts running immediately (`claim_1`).
+    let t0 = 10_000;
+    inbox
+        .admit(prompt_envelope(thread.clone(), owner.clone(), "p-1"), t0)
+        .expect("admit p-1");
+    let claim_1 = inbox
+        .claim_next_ready(t0, 2)
+        .expect("claim p-1")
+        .expect("p-1 active");
+    assert_eq!(claim_1.envelopes.len(), 1);
+
+    // 2. While `p-1` is running, 2 follow-up prompts arrive, followed by an ApprovalDecision,
+    //    followed by another prompt.
+    inbox
+        .admit(
+            prompt_envelope(thread.clone(), owner.clone(), "p-2").with_dedupe_key("msg-p2"),
+            t0 + 100,
+        )
+        .expect("admit p-2");
+    inbox
+        .admit(
+            prompt_envelope(thread.clone(), owner.clone(), "p-3").with_dedupe_key("msg-p3"),
+            t0 + 200,
+        )
+        .expect("admit p-3");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                owner.clone(),
+                InboundKind::ApprovalDecision {
+                    approval_id: "appr-1".to_owned(),
+                    decision: ApprovalAction::Approve,
+                    actor_id: "ou_owner".to_owned(),
+                },
+            )
+            .with_dedupe_key("msg-appr"),
+            t0 + 300,
+        )
+        .expect("admit approval");
+    inbox
+        .admit(
+            prompt_envelope(thread.clone(), owner.clone(), "p-4").with_dedupe_key("msg-p4"),
+            t0 + 400,
+        )
+        .expect("admit p-4");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                owner.clone(),
+                InboundKind::Control {
+                    action: ControlAction::AdoptSession {
+                        session_id: "sess-x".to_owned(),
+                    },
+                },
+            ),
+            t0 + 500,
+        )
+        .expect("admit control");
+    inbox
+        .admit(
+            prompt_envelope(other_thread.clone(), owner.clone(), "other-1"),
+            t0 + 600,
+        )
+        .expect("admit other");
+
+    // While `p-1` holds the lease, nothing on `thread` can be claimed.
+    inbox.complete_claim(&claim_1.claim_id, t0 + 1_000).unwrap();
+
+    // Next claim coalesces ONLY `[p-2, p-3]` and stops right before `ApprovalDecision`.
+    let claim_2 = inbox
+        .claim_next_ready(t0 + 1_000, 2)
+        .expect("claim batch")
+        .expect("batch present");
+    assert_eq!(claim_2.thread, thread);
+    let texts: Vec<&str> = claim_2
+        .envelopes
+        .iter()
+        .map(|e| match &e.kind {
+            InboundKind::Prompt { text, .. } => text.as_str(),
+            other => panic!("unexpected envelope in prompt batch: {other:?}"),
+        })
+        .collect();
+    assert_eq!(texts, vec!["p-2", "p-3"]);
+
+    // Claimed count MUST be 1 (not 2), so `other_thread` still gets the 2nd concurrency slot!
+    assert_eq!(inbox.queue_counts().unwrap().claimed, 1);
+    let claim_other = inbox
+        .claim_next_ready(t0 + 1_000, 2)
+        .expect("claim other")
+        .expect("other thread gets 2nd slot");
+    assert_eq!(claim_other.thread, other_thread);
+    inbox
+        .complete_claim(&claim_other.claim_id, t0 + 1_100)
+        .unwrap();
+
+    // Simulate crash recovery of the merged batch: `p-2` and `p-3` stay intact on the single row!
+    assert!(
+        inbox
+            .release_claim_for_recovery(&claim_2.claim_id, t0 + 1_200)
+            .unwrap()
+    );
+    let reclaimed = inbox
+        .claim_next_ready(t0 + 1_200, 2)
+        .unwrap()
+        .expect("reclaimed merged batch");
+    assert!(reclaimed.recovered_from_crash);
+    assert_eq!(reclaimed.envelopes.len(), 2);
+    inbox
+        .complete_claim(&reclaimed.claim_id, t0 + 1_300)
+        .unwrap();
+
+    // Next claim is `ApprovalDecision` alone (not merged with `p-4`).
+    let claim_3 = inbox
+        .claim_next_ready(t0 + 1_300, 2)
+        .unwrap()
+        .expect("approval claim");
+    assert_eq!(claim_3.envelopes.len(), 1);
+    assert!(matches!(
+        claim_3.envelopes[0].kind,
+        InboundKind::ApprovalDecision { .. }
+    ));
+    inbox.complete_claim(&claim_3.claim_id, t0 + 1_400).unwrap();
+
+    // Next claim is `p-4` alone (stops before `Control::AdoptSession`).
+    let claim_4 = inbox
+        .claim_next_ready(t0 + 1_400, 2)
+        .unwrap()
+        .expect("p-4 claim");
+    assert_eq!(claim_4.envelopes.len(), 1);
+    assert!(matches!(
+        &claim_4.envelopes[0].kind,
+        InboundKind::Prompt { text, .. } if text == "p-4"
+    ));
+    inbox.complete_claim(&claim_4.claim_id, t0 + 1_500).unwrap();
+
+    // Finally `Control::AdoptSession`.
+    let claim_5 = inbox
+        .claim_next_ready(t0 + 1_500, 2)
+        .unwrap()
+        .expect("control claim");
+    assert!(matches!(
+        claim_5.envelopes[0].kind,
+        InboundKind::Control {
+            action: ControlAction::AdoptSession { .. }
+        }
+    ));
+}
+
+#[test]
+fn prompt_debounce_coalesces_idle_burst_without_reordering_past_intervening_events() {
+    use pi_plugin::channel::ApprovalAction;
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store, pairing.clone());
+
+    let thread = ThreadKey::new("feishu", "oc_dm");
+    let owner = ChannelPrincipal::new("ou_owner");
+    pairing
+        .bind_owner("feishu", "ou_owner", &thread, true, 1_000)
+        .expect("bind owner");
+
+    let t0 = 50_000;
+    let o1 = inbox
+        .admit_with_prompt_debounce(
+            prompt_envelope(thread.clone(), owner.clone(), "m-1"),
+            1_000,
+            t0,
+        )
+        .unwrap();
+    assert!(matches!(o1, AdmitOutcome::Queued { ready_at_ms, .. } if ready_at_ms == t0 + 1_000));
+    let o2 = inbox
+        .admit_with_prompt_debounce(
+            prompt_envelope(thread.clone(), owner.clone(), "m-2"),
+            1_000,
+            t0 + 400,
+        )
+        .unwrap();
+    assert!(matches!(
+        o2,
+        AdmitOutcome::Coalesced {
+            batch_len: 2,
+            ready_at_ms,
+            ..
+        } if ready_at_ms == t0 + 1_000
+    ));
+
+    // Intervening approval arrives at t0 + 500 (`ready_at_ms = t0 + 500`).
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                thread.clone(),
+                owner.clone(),
+                InboundKind::ApprovalDecision {
+                    approval_id: "appr-2".to_owned(),
+                    decision: ApprovalAction::Approve,
+                    actor_id: "ou_owner".to_owned(),
+                },
+            ),
+            t0 + 500,
+        )
+        .unwrap();
+
+    // Prompt `m-3` arrives at t0 + 600 — must NOT merge backward across the approval!
+    let o3 = inbox
+        .admit_with_prompt_debounce(
+            prompt_envelope(thread.clone(), owner.clone(), "m-3"),
+            1_000,
+            t0 + 600,
+        )
+        .unwrap();
+    assert!(matches!(o3, AdmitOutcome::Queued { .. }));
+
+    // Before t0 + 1_000 only the approval is ready.
+    let c1 = inbox.claim_next_ready(t0 + 700, 4).unwrap().unwrap();
+    assert!(matches!(
+        c1.envelopes[0].kind,
+        InboundKind::ApprovalDecision { .. }
+    ));
+    inbox.complete_claim(&c1.claim_id, t0 + 750).unwrap();
+
+    // At t0 + 1_000 `[m-1, m-2]` is ready while `m-3` (`ready_at_ms = t0 + 1_600`) waits.
+    let c2 = inbox.claim_next_ready(t0 + 1_000, 4).unwrap().unwrap();
+    assert_eq!(c2.envelopes.len(), 2);
+    inbox.complete_claim(&c2.claim_id, t0 + 1_050).unwrap();
+    assert_eq!(inbox.claim_next_ready(t0 + 1_599, 4).unwrap(), None);
+
+    let c3 = inbox.claim_next_ready(t0 + 1_600, 4).unwrap().unwrap();
+    assert_eq!(c3.envelopes.len(), 1);
 }

@@ -14,7 +14,10 @@ use serde_json::Value;
 use super::approval_types::{
     APPROVAL_GATE_PLUGIN_ID, InlineApprovalDecision, InlineApprovalRequest,
 };
-use super::policy::{PolicyDecision, UnattendedPolicy};
+use super::policy::{
+    AsyncRiskClassifier, DeterministicPolicyOutcome, PolicyDecision, RiskClassificationRequest,
+    UnattendedPolicy,
+};
 use super::rules::{
     OwnerPermissionMode, PermissionConfig, canonical_args_hash_str, canonical_json_string,
 };
@@ -31,6 +34,7 @@ const MAX_TRACKED_RUN_STATES: usize = 256;
 struct RunApprovalState {
     deferred: bool,
     inline_decisions: HashMap<ToolCallId, InlineApprovalDecision>,
+    classifier_decisions: HashMap<ToolCallId, PolicyDecision>,
 }
 
 #[derive(Default)]
@@ -88,6 +92,28 @@ impl TrackedRunStates {
             .insert(tool_call_id, decision);
     }
 
+    fn get_classifier_decision(
+        &self,
+        run_id: &RunId,
+        tool_call_id: &ToolCallId,
+    ) -> Option<PolicyDecision> {
+        self.by_run
+            .get(run_id)
+            .and_then(|state| state.classifier_decisions.get(tool_call_id))
+            .cloned()
+    }
+
+    fn cache_classifier_decision(
+        &mut self,
+        run_id: &RunId,
+        tool_call_id: ToolCallId,
+        decision: PolicyDecision,
+    ) {
+        self.entry_mut(run_id)
+            .classifier_decisions
+            .insert(tool_call_id, decision);
+    }
+
     fn remove(&mut self, run_id: &RunId) {
         self.by_run.remove(run_id);
         self.order.retain(|id| id != run_id);
@@ -114,6 +140,7 @@ pub struct ApprovalGatePlugin {
     observed_session_id: RwLock<Option<String>>,
     clock: ClockFn,
     has_custom_clock: bool,
+    async_risk_classifier: Option<Arc<dyn AsyncRiskClassifier>>,
     run_states: Mutex<TrackedRunStates>,
 }
 
@@ -135,6 +162,7 @@ impl Clone for ApprovalGatePlugin {
             observed_session_id: RwLock::new(None),
             clock: Arc::clone(&self.clock),
             has_custom_clock: self.has_custom_clock,
+            async_risk_classifier: self.async_risk_classifier.clone(),
             run_states: Mutex::new(TrackedRunStates::default()),
         }
     }
@@ -171,6 +199,7 @@ impl ApprovalGatePlugin {
             observed_session_id: RwLock::new(None),
             clock: Arc::new(pi_utils::time::unix_timestamp_ms),
             has_custom_clock: false,
+            async_risk_classifier: None,
             run_states: Mutex::new(TrackedRunStates::default()),
         }
     }
@@ -275,6 +304,14 @@ impl ApprovalGatePlugin {
         self
     }
 
+    /// Attaches an optional async context-aware [`AsyncRiskClassifier`] consulted ONLY when
+    /// `UnattendedPolicy::evaluate_deterministic` returns
+    /// `DeterministicPolicyOutcome::NeedsAutoClassifier`.
+    pub fn with_async_risk_classifier(mut self, classifier: Arc<dyn AsyncRiskClassifier>) -> Self {
+        self.async_risk_classifier = Some(classifier);
+        self
+    }
+
     fn resolve_session_id(&self, context: &AgentPluginContext) -> String {
         if let Some(ref explicit) = self.session_id_override
             && !explicit.trim().is_empty()
@@ -371,8 +408,10 @@ impl ApprovalGatePlugin {
                     merged_rules.allow.push(rule.clone());
                 }
             }
-            policy =
-                policy.with_permission_config(PermissionConfig::new(shared.mode, merged_rules));
+            policy = policy.with_permission_config(
+                PermissionConfig::new(shared.mode, merged_rules)
+                    .with_auto_classifier(shared.auto_classifier),
+            );
         } else if let Some(ref shared_mode) = self.shared_permission_mode {
             let mode = *shared_mode
                 .read()
@@ -418,6 +457,91 @@ impl ApprovalGatePlugin {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mark_deferred(run_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_tool_decision(
+        &self,
+        context: &AgentPluginContext,
+        policy: &UnattendedPolicy,
+        profile: &AccessProfile,
+        session_id: &str,
+        tool_call_id: &ToolCallId,
+        tool_name: &str,
+        parsed_args: &Value,
+        workspace: Option<&str>,
+        now_ms: i64,
+    ) -> Result<PolicyDecision, PluginError> {
+        if let Some(cached) = self
+            .run_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_classifier_decision(context.run_id(), tool_call_id)
+        {
+            return Ok(cached);
+        }
+
+        match policy.evaluate_deterministic(profile, tool_name, parsed_args) {
+            DeterministicPolicyOutcome::Decided(decision) => Ok(decision),
+            DeterministicPolicyOutcome::NeedsAutoClassifier => {
+                let Some(ref classifier) = self.async_risk_classifier else {
+                    return Ok(PolicyDecision::Allow);
+                };
+
+                // If the owner already granted an explicit one-time or session-wide ApprovalGrant
+                // for this exact invocation, skip re-calling the LLM classifier on the resumed run
+                // and let the standard `DeferForApproval` grant path consume/verify it cleanly.
+                let canonical_json = canonical_json_string(parsed_args);
+                let args_hash = canonical_args_hash_str(&canonical_json);
+                let available_grants = self
+                    .service
+                    .count_available_grants(session_id, tool_name, &args_hash, now_ms)
+                    .map_err(|err| PluginError::Failure(err.to_string()))?;
+                if available_grants > 0 {
+                    let decision = PolicyDecision::DeferForApproval {
+                        summary: format!(
+                            "Auto-mode classifier bypassed for pre-approved `{tool_name}` grant."
+                        ),
+                    };
+                    self.run_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cache_classifier_decision(
+                            context.run_id(),
+                            tool_call_id.clone(),
+                            decision.clone(),
+                        );
+                    return Ok(decision);
+                }
+
+                let in_isolated_worktree = matches!(
+                    profile,
+                    AccessProfile::Owner {
+                        in_isolated_worktree: true,
+                        ..
+                    }
+                );
+                let request = RiskClassificationRequest {
+                    profile: profile.clone(),
+                    tool_name: tool_name.to_owned(),
+                    canonical_args: parsed_args.clone(),
+                    cwd: policy.cwd().cloned(),
+                    in_isolated_worktree,
+                    workspace_name: workspace.map(str::to_owned),
+                    current_user_intent: None,
+                };
+                let decision = classifier.classify(context, &request).await;
+                self.run_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cache_classifier_decision(
+                        context.run_id(),
+                        tool_call_id.clone(),
+                        decision.clone(),
+                    );
+                Ok(decision)
+            }
+        }
     }
 
     async fn resolve_inline_decision(
@@ -500,7 +624,20 @@ impl Plugin for ApprovalGatePlugin {
         };
 
         let policy = self.effective_policy(&context);
-        match policy.evaluate(&profile, &event.tool_call.name, &parsed_args) {
+        let decision = self
+            .evaluate_tool_decision(
+                &context,
+                &policy,
+                &profile,
+                &session_id,
+                &event.tool_call.id,
+                &event.tool_call.name,
+                &parsed_args,
+                workspace.as_deref(),
+                now_ms,
+            )
+            .await?;
+        match decision {
             PolicyDecision::Allow => Ok(ToolCallPatch::default()),
             PolicyDecision::Deny { reason } => {
                 let terminate = self.is_run_deferred(context.run_id());
@@ -669,8 +806,19 @@ impl Plugin for ApprovalGatePlugin {
             let Ok(sibling_args) = serde_json::from_str::<Value>(sibling.arguments.get()) else {
                 continue;
             };
-            let PolicyDecision::DeferForApproval { summary } =
-                policy.evaluate(&profile, &sibling.name, &sibling_args)
+            let PolicyDecision::DeferForApproval { summary } = self
+                .evaluate_tool_decision(
+                    &context,
+                    &policy,
+                    &profile,
+                    &session_id,
+                    &sibling.id,
+                    &sibling.name,
+                    &sibling_args,
+                    workspace.as_deref(),
+                    now_ms,
+                )
+                .await?
             else {
                 continue;
             };

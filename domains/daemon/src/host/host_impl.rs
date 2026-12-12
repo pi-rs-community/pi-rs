@@ -14,17 +14,17 @@ use pi_daemon_kernel::{
     AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamReport, DaemonError,
     DaemonHandoffReport, DaemonLiveEvent, DaemonSessionHost, DaemonSessionSnapshot,
     DaemonSessionSummary, DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome,
-    InboxClaim, LiveEventSink, OutboxTarget, RunOutboxContext, SessionLeaseRelease,
-    SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget, SignalReplyPolicy,
-    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
-    is_dream_thread, resume_prompt_for_approval_resolution,
+    InboxClaim, LiveEventSink, MidRunPromptMode, OutboxTarget, RunOutboxContext,
+    SessionLeaseRelease, SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget,
+    SignalReplyPolicy, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
+    effective_chain_depth_for_claim, is_dream_thread, resume_prompt_for_approval_resolution,
 };
-use pi_plugin::channel::{ControlAction, ControlReply, InboundKind, ThreadKey};
+use pi_plugin::channel::{ControlAction, ControlReply, InboundEnvelope, InboundKind, ThreadKey};
 use tokio::sync::oneshot;
 
 use super::wakeup_prompt::{
-    is_background_timer_or_alert_claim, render_coalesced_alerts, render_inbound_envelope,
-    render_signal_wake_prompt,
+    is_background_timer_or_alert_claim, render_coalesced_alerts, render_coalesced_prompts,
+    render_inbound_envelope, render_signal_wake_prompt,
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
@@ -260,6 +260,7 @@ impl SignalRunStateGuard {
     fn clear(&mut self) {
         self.state.set_signal_policy(None);
         self.state.set_run_context(None, self.chain_depth);
+        self.state.set_current_user_prompt(None);
         self.cleared = true;
     }
 }
@@ -269,6 +270,7 @@ impl Drop for SignalRunStateGuard {
         if !self.cleared {
             self.state.set_signal_policy(None);
             self.state.set_run_context(None, self.chain_depth);
+            self.state.set_current_user_prompt(None);
         }
     }
 }
@@ -657,6 +659,12 @@ impl DaemonSessionRunner {
                 .iter()
                 .all(|env| matches!(env.kind, InboundKind::ObservedSignal { .. }));
 
+        let is_pure_prompt_batch = claim.envelopes.len() > 1
+            && claim
+                .envelopes
+                .iter()
+                .all(|env| matches!(env.kind, InboundKind::Prompt { .. }));
+
         let mut prompt_sections = Vec::new();
         let mut inbound_images: Vec<ImageContent> = Vec::new();
         if !has_approval_decision
@@ -668,6 +676,10 @@ impl DaemonSessionRunner {
                 &claim.envelopes,
                 &self.base_config.agent_dir,
             )?);
+        } else if !has_approval_decision && is_pure_prompt_batch {
+            let (rendered, mut images) = render_coalesced_prompts(&claim.envelopes).await;
+            prompt_sections.push(rendered);
+            inbound_images.append(&mut images);
         } else {
             for (idx, envelope) in claim.envelopes.iter().enumerate() {
                 if let Some(approval_prompt) = resolved_approval_prompts[idx].take() {
@@ -782,12 +794,57 @@ impl DaemonSessionRunner {
             )
         });
 
+        cached
+            .state
+            .set_current_user_prompt(Some(prompt_text.clone()));
         let session_input = if inbound_images.is_empty() {
             SessionInput::new(prompt_text)
         } else {
             SessionInput::new(prompt_text).with_images(inbound_images)
         };
-        let prompt_result = cached.session.current().prompt(session_input).await;
+        let mut prompt_result = cached.session.current().prompt(session_input).await;
+
+        // Residual steer reconciliation: if a live `steer` arrived just as the final non-tool turn
+        // finished (missing the active loop's steer drain), drain the stranded queue right here
+        // before ending the claim so the user's steer message is never orphaned.
+        const MAX_RESIDUAL_STEER_CONTINUATIONS: usize = 2;
+        for _ in 0..MAX_RESIDUAL_STEER_CONTINUATIONS {
+            let Ok(ref outcome) = prompt_result else {
+                break;
+            };
+            if extract_run_finish_error(outcome).is_some() {
+                break;
+            }
+            let approvals_now = self
+                .approvals
+                .list_approvals(Some(&session_id))
+                .map(|a| a.len())
+                .unwrap_or(approvals_before);
+            if approvals_now > approvals_before {
+                break;
+            }
+            let current = cached.session.current();
+            if !current.has_pending_messages() {
+                break;
+            }
+            let Ok(cleared) = current.clear_queue() else {
+                break;
+            };
+            let residual_texts: Vec<String> = cleared
+                .steering
+                .into_iter()
+                .chain(cleared.follow_up)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if residual_texts.is_empty() {
+                break;
+            }
+            let follow_text = residual_texts.join("\n\n");
+            cached.state.append_steered_user_prompt(&follow_text);
+            prompt_result = current.prompt(SessionInput::new(follow_text)).await;
+        }
+
         if let Some(guard) = observer_guard {
             guard.finish().await;
         }
@@ -1207,6 +1264,65 @@ impl DaemonSessionHost for DaemonSessionRunner {
             }
         }
         Ok((summary.session_id, summary.thread, false))
+    }
+
+    fn mid_run_prompt_mode(&self) -> MidRunPromptMode {
+        DaemonSessionRunner::mid_run_prompt_mode(self)
+    }
+
+    fn prompt_debounce_ms(&self) -> u64 {
+        DaemonSessionRunner::prompt_debounce_ms(self)
+    }
+
+    async fn try_steer_active_thread(
+        &self,
+        thread: &ThreadKey,
+        envelope: &InboundEnvelope,
+    ) -> Result<bool, DaemonError> {
+        // Never bypass Owner DM quote-reply Transfer & Detach for unconsumed signal cards.
+        if let Some(card_msg_id) = thread
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && self
+                .signal_rules
+                .lookup_handoff(&thread.channel_id, &thread.conversation_id, card_msg_id)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+
+        let maybe_cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned();
+
+        let Some(cached) = maybe_cached else {
+            return Ok(false);
+        };
+        let current = cached.session.current();
+        if current.is_idle() {
+            return Ok(false);
+        }
+
+        let (text, images) = render_inbound_envelope(envelope).await;
+        if text.trim().is_empty() && images.is_empty() {
+            return Ok(false);
+        }
+        let input = if images.is_empty() {
+            SessionInput::new(text.clone())
+        } else {
+            SessionInput::new(text.clone()).with_images(images)
+        };
+        current
+            .steer(input)
+            .await
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        cached.state.append_steered_user_prompt(&text);
+        Ok(true)
     }
 
     async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {

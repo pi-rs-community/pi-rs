@@ -673,6 +673,56 @@ pub(super) async fn render_inbound_envelope(
     }
 }
 
+pub(super) async fn render_coalesced_prompts(
+    envelopes: &[InboundEnvelope],
+) -> (String, Vec<ImageContent>) {
+    let mut parts = Vec::with_capacity(envelopes.len());
+    let mut all_images = Vec::new();
+    let mut workspace_hints: Vec<String> = Vec::new();
+
+    for (idx, env) in envelopes.iter().enumerate() {
+        if let InboundKind::Prompt {
+            text,
+            attachments,
+            workspace_hint,
+            ..
+        } = &env.kind
+        {
+            let mut item = text.trim().to_owned();
+            let mut images = process_prompt_attachments(&mut item, attachments).await;
+            all_images.append(&mut images);
+            if !item.is_empty() {
+                parts.push(format!("[{}] {}", idx + 1, item));
+            }
+            if let Some(ws) = workspace_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !workspace_hints.iter().any(|existing| existing == ws)
+            {
+                workspace_hints.push(ws.to_owned());
+            }
+        }
+    }
+
+    let mut out = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "User sent {} consecutive messages (respond once addressing all of them):\n\n{}",
+            envelopes.len(),
+            parts.join("\n\n")
+        )
+    };
+    for ws in workspace_hints {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("[Workspace hint: `{ws}`]"));
+    }
+    (out, all_images)
+}
+
 pub(super) fn render_coalesced_alerts(envelopes: &[InboundEnvelope]) -> String {
     let mut lines = vec![format!(
         "Coalesced Alert Batch ({} events):",

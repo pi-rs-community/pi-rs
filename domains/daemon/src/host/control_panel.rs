@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use pi_coding::{OfflineModelCatalogSnapshot, load_offline_model_catalog};
 use pi_daemon_kernel::{
-    DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, OutboxEnqueueRequest,
-    OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot, collect_incremental_transcripts,
-    redact_sensitive_text,
+    DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, MidRunPromptMode,
+    OutboxEnqueueRequest, OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot,
+    collect_incremental_transcripts, redact_sensitive_text,
 };
 use pi_plugin::channel::{
     ChannelLogLevel, ControlAction, ControlPanel, ControlPanelButton, ControlPanelRow,
@@ -37,10 +37,16 @@ const MODE_BUTTON_SPECS: [(&str, &str, OwnerPermissionMode); 6] = [
     ("bypass", "Bypass", OwnerPermissionMode::Bypass),
 ];
 
+const PROMPT_MODE_BUTTON_SPECS: [(&str, &str, MidRunPromptMode); 2] = [
+    ("batch", "排队合批 (batch)", MidRunPromptMode::Batch),
+    ("steer", "运行中插话 (steer)", MidRunPromptMode::Steer),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedSlashCommand {
     Panel { view: Option<String> },
     Mode { mode: Option<String> },
+    SteerMode { mode: Option<String> },
     Model { target: Option<String> },
     Workspace { target: Option<String> },
     Budget,
@@ -64,6 +70,7 @@ fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
     match head.as_str() {
         "/panel" | "/status" => ParsedSlashCommand::Panel { view: rest },
         "/mode" => ParsedSlashCommand::Mode { mode: rest },
+        "/steer-mode" => ParsedSlashCommand::SteerMode { mode: rest },
         "/model" => ParsedSlashCommand::Model { target: rest },
         "/workspace" => ParsedSlashCommand::Workspace { target: rest },
         "/budget" => ParsedSlashCommand::Budget,
@@ -379,6 +386,18 @@ impl DaemonSessionRunner {
             ParsedSlashCommand::Mode { mode: Some(raw_mode) } => {
                 self.switch_permission_mode(thread, &raw_mode, ctx, now_ms)
             }
+            ParsedSlashCommand::SteerMode { mode: None } => self.build_main_reply(
+                thread,
+                ctx,
+                now_ms,
+                Some(ControlToast {
+                    level: ControlToastLevel::Info,
+                    message: "请在下方按钮切换运行中消息模式，或使用 /steer-mode <batch|steer>；单次插话请直接发 /steer <内容>".to_owned(),
+                }),
+            ),
+            ParsedSlashCommand::SteerMode {
+                mode: Some(raw_mode),
+            } => self.switch_mid_run_prompt_mode(thread, &raw_mode, ctx, now_ms),
             ParsedSlashCommand::Model { target: None } => self.build_main_reply(
                 thread,
                 ctx,
@@ -460,6 +479,12 @@ impl DaemonSessionRunner {
                 };
                 self.switch_permission_mode(thread, raw_mode, ctx, now_ms)
             }
+            "panel:prompt_mode" => {
+                let Some(raw_mode) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(warning_reply("缺少目标运行中消息模式参数"));
+                };
+                self.switch_mid_run_prompt_mode(thread, raw_mode, ctx, now_ms)
+            }
             "panel:model" => {
                 let Some(raw_model) = value.map(str::trim).filter(|s| !s.is_empty()) else {
                     return Ok(warning_reply("缺少目标模型参数"));
@@ -528,6 +553,50 @@ impl DaemonSessionRunner {
             Some(ControlToast {
                 level: ControlToastLevel::Success,
                 message: format!("已切换运行时权限模式为 {}", mode.as_str()),
+            }),
+        )
+    }
+
+    fn switch_mid_run_prompt_mode(
+        &self,
+        thread: &ThreadKey,
+        raw_mode: &str,
+        ctx: &DaemonControlContext,
+        now_ms: i64,
+    ) -> Result<ControlReply, DaemonError> {
+        let mode = match MidRunPromptMode::from_str(raw_mode) {
+            Ok(mode) => mode,
+            Err(err) => {
+                self.log_event(
+                    ChannelLogLevel::Warn,
+                    "daemon.control",
+                    &format!(
+                        "rejected invalid mid-run prompt mode `{raw_mode}` on thread={thread}: {err}"
+                    ),
+                );
+                return Ok(warning_reply(err));
+            }
+        };
+        self.set_runtime_mid_run_prompt_mode(mode);
+        self.log_event(
+            ChannelLogLevel::Info,
+            "daemon.control",
+            &format!(
+                "switched runtime mid-run prompt mode to `{}` on thread={thread}",
+                mode.as_str()
+            ),
+        );
+        let label = match mode {
+            MidRunPromptMode::Batch => "排队合批 (batch)",
+            MidRunPromptMode::Steer => "运行中插话 (steer)",
+        };
+        self.build_main_reply(
+            thread,
+            ctx,
+            now_ms,
+            Some(ControlToast {
+                level: ControlToastLevel::Success,
+                message: format!("已切换运行中消息模式为 {label}"),
             }),
         )
     }
@@ -971,6 +1040,42 @@ impl DaemonSessionRunner {
         } else {
             format!("`{}`（配置默认）", mode.as_str())
         };
+        let prompt_mode = self.mid_run_prompt_mode();
+        let prompt_mode_label = match prompt_mode {
+            MidRunPromptMode::Batch => "排队合批 (`batch`)",
+            MidRunPromptMode::Steer => "运行中插话 (`steer`)",
+        };
+        let prompt_mode_origin = if self.is_mid_run_prompt_mode_runtime_override() {
+            "运行时"
+        } else {
+            "配置默认"
+        };
+        let debounce_ms = self.prompt_debounce_ms();
+        let prompt_mode_display = if debounce_ms > 0 {
+            format!("{prompt_mode_label}（{prompt_mode_origin} · 防抖 `{debounce_ms}ms`）")
+        } else {
+            format!("{prompt_mode_label}（{prompt_mode_origin}）")
+        };
+        let classifier_cfg = self.permission_config().auto_classifier;
+        let classifier_display = if classifier_cfg.enabled {
+            match classifier_cfg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(model) => format!(
+                    "已启用（`{model}` · 超时 `{}ms`）",
+                    classifier_cfg.timeout_ms
+                ),
+                None => format!(
+                    "已启用（会话默认模型 · 超时 `{}ms`）",
+                    classifier_cfg.timeout_ms
+                ),
+            }
+        } else {
+            "未启用（仅静态硬护栏）".to_owned()
+        };
         let model_display = match (&current_model, model_pending) {
             (Some(m), true) => format!("`{m}`（待生效）"),
             (Some(m), false) => format!("`{m}`"),
@@ -1021,6 +1126,8 @@ impl DaemonSessionRunner {
                 ctx.channel_generation
             ),
             format!("- **权限模式**：{mode_display}"),
+            format!("- **Auto 分类器**：{classifier_display}"),
+            format!("- **运行中消息**：{prompt_mode_display}"),
             format!("- **当前模型**：{model_display}"),
             format!("- **当前工作区**：{ws_display}"),
             format!("- **预算概要**：{budget_summary}"),
@@ -1064,6 +1171,24 @@ impl DaemonSessionRunner {
                     value: Some((*val).to_owned()),
                     label: (*label).to_owned(),
                     style,
+                    active,
+                }
+            })
+            .collect();
+
+        let prompt_mode_buttons = PROMPT_MODE_BUTTON_SPECS
+            .iter()
+            .map(|(val, label, button_mode)| {
+                let active = prompt_mode == *button_mode;
+                ControlPanelButton {
+                    action_id: "panel:prompt_mode".to_owned(),
+                    value: Some((*val).to_owned()),
+                    label: (*label).to_owned(),
+                    style: if active {
+                        OutboundButtonStyle::Primary
+                    } else {
+                        OutboundButtonStyle::Secondary
+                    },
                     active,
                 }
             })
@@ -1116,6 +1241,10 @@ impl DaemonSessionRunner {
                 ControlPanelRow::Buttons {
                     label: Some("权限模式".to_owned()),
                     buttons: mode_buttons,
+                },
+                ControlPanelRow::Buttons {
+                    label: Some("运行中消息".to_owned()),
+                    buttons: prompt_mode_buttons,
                 },
                 ControlPanelRow::Select {
                     action_id: "panel:model".to_owned(),
@@ -1524,6 +1653,8 @@ impl DaemonSessionRunner {
             "零 Token 宿主控制指令（预算熔断或模型排队时仍可立即响应）：",
             "- `/panel` / `/status` — 打开交互式控制面板",
             "- `/mode [plan|default|acceptEdits|auto|dontAsk|bypass]` — 切换运行时权限模式",
+            "- `/steer-mode [batch|steer]` — 切换运行中收到新消息时默认排队合批或实时插话",
+            "- `/steer <内容>` — 单次向当前运行中的任务实时插话纠偏（空闲时自动入队）",
             "- `/model [<provider>/<model_id>]` — 切换当前线程模型",
             "- `/workspace [<name>|clear]` — 只读进入或清除当前工作区",
             "- `/budget` — 查看预算使用详情",
