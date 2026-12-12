@@ -8,7 +8,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_daemon_kernel::{AccessProfile, DaemonHomeMemory, RunOutboxContext};
+use pi_daemon_kernel::{
+    AccessProfile, DaemonHomeMemory, OwnerPermissionMode, PermissionConfig, RunOutboxContext,
+    SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
+};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
@@ -98,9 +101,11 @@ pub(super) struct DaemonSessionState {
     project_trusted: AtomicBool,
     pub base_allowlisted_build_commands: Vec<String>,
     pub session_id_hint: RwLock<Option<String>>,
-    pub state_sidecar_path: Option<PathBuf>,
+    pub state_sidecar_path: RwLock<Option<PathBuf>>,
     pub workspace: RwLock<DaemonWorkspaceState>,
     pub access_profile: Arc<RwLock<AccessProfile>>,
+    pub permission_config: Arc<RwLock<PermissionConfig>>,
+    pub signal_policy: Arc<RwLock<Option<SignalExecutionPolicy>>>,
     pub run_outbox_context: RwLock<Option<RunOutboxContext>>,
     pub chain_depth: AtomicU32,
 }
@@ -124,11 +129,71 @@ impl DaemonSessionState {
             project_trusted: AtomicBool::new(initial_project_trusted),
             base_allowlisted_build_commands,
             session_id_hint: RwLock::new(None),
-            state_sidecar_path,
+            state_sidecar_path: RwLock::new(state_sidecar_path),
             workspace: RwLock::new(initial_workspace),
             access_profile: Arc::new(RwLock::new(initial_access_profile)),
+            permission_config: Arc::new(RwLock::new(PermissionConfig::default())),
+            signal_policy: Arc::new(RwLock::new(None)),
             run_outbox_context: RwLock::new(None),
             chain_depth: AtomicU32::new(0),
+        }
+    }
+
+    pub(super) fn with_permission_config(
+        mut self,
+        permission_config: Arc<RwLock<PermissionConfig>>,
+    ) -> Self {
+        self.permission_config = permission_config;
+        self
+    }
+
+    pub(super) fn state_sidecar_path(&self) -> Option<PathBuf> {
+        self.state_sidecar_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_state_sidecar_path(&self, path: Option<PathBuf>) {
+        *self
+            .state_sidecar_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    pub(super) fn current_signal_policy(&self) -> Option<SignalExecutionPolicy> {
+        self.signal_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_signal_policy(&self, policy: Option<SignalExecutionPolicy>) {
+        *self
+            .signal_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    pub(super) fn has_signal_policy(&self) -> bool {
+        self.signal_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(super) fn effective_permission_mode(
+        &self,
+        signal_policy: Option<&SignalExecutionPolicy>,
+    ) -> OwnerPermissionMode {
+        let global_mode = self
+            .permission_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode;
+        match signal_policy {
+            Some(sig) => intersect_permission_mode(global_mode, sig.permission_mode),
+            None => global_mode,
         }
     }
 
@@ -511,7 +576,19 @@ impl Tool for WorkspaceEnterTool {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
 
         let args = WorkspaceEnterArgs::parse(&input)?;
+        let active_signal_policy = self.state.current_signal_policy();
+        if let Some(ref sig) = active_signal_policy {
+            enforce_signal_workspace_enter_args(
+                sig,
+                self.state.effective_permission_mode(Some(sig)),
+                args.workspace.trim(),
+                args.mode,
+            )?;
+        }
         let preset = self.resolve_preset(&args.workspace)?;
+        if let Some(ref sig) = active_signal_policy {
+            ensure_signal_allowed_workspace(sig, &preset.name)?;
+        }
         let base_spec = resolve_preset_spec(&preset, &self.state.agent_dir)
             .map_err(|err| ToolError::Execution(err.to_string()))?;
         let source_repo_root = base_spec.cwd().to_path_buf();
@@ -558,8 +635,8 @@ impl Tool for WorkspaceEnterTool {
             worktree: managed_worktree.clone(),
             allowlisted_build_commands: preset.allowlisted_build_commands.clone(),
         };
-        if let Some(ref sidecar_path) = self.state.state_sidecar_path {
-            write_persisted_workspace_state(sidecar_path, &persisted)
+        if let Some(sidecar_path) = self.state.state_sidecar_path() {
+            write_persisted_workspace_state(&sidecar_path, &persisted)
                 .map_err(ToolError::Execution)?;
         }
 
@@ -697,4 +774,55 @@ pub(super) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> V
         }
     }
     merged
+}
+
+fn enforce_signal_workspace_enter_args(
+    sig: &SignalExecutionPolicy,
+    effective_mode: OwnerPermissionMode,
+    requested_workspace: &str,
+    requested_mode: WorkspaceEnterMode,
+) -> Result<(), ToolError> {
+    match sig.workspace_access {
+        SignalWorkspaceAccess::None => {
+            return Err(ToolError::Execution(format!(
+                "`workspace_enter` is denied by signal rule `{}` (`workspaceAccess: none`).",
+                sig.rule_id
+            )));
+        }
+        SignalWorkspaceAccess::ReadOnly
+            if requested_mode == WorkspaceEnterMode::IsolatedWorktree =>
+        {
+            return Err(ToolError::Execution(format!(
+                "`workspace_enter` with mode `isolated_worktree` is denied by signal rule `{}` (`workspaceAccess: readOnly`).",
+                sig.rule_id
+            )));
+        }
+        SignalWorkspaceAccess::IsolatedWorktree
+            if requested_mode == WorkspaceEnterMode::IsolatedWorktree
+                && effective_mode == OwnerPermissionMode::Plan =>
+        {
+            return Err(ToolError::Execution(format!(
+                "`workspace_enter` with mode `isolated_worktree` is denied by signal rule `{}` because effective permission mode is `plan`.",
+                sig.rule_id
+            )));
+        }
+        _ => {}
+    }
+    ensure_signal_allowed_workspace(sig, requested_workspace)
+}
+
+fn ensure_signal_allowed_workspace(
+    sig: &SignalExecutionPolicy,
+    workspace_name: &str,
+) -> Result<(), ToolError> {
+    if let Some(ref allowed) = sig.allowed_workspace {
+        let allowed_trimmed = allowed.trim();
+        if workspace_name != allowed_trimmed {
+            return Err(ToolError::Execution(format!(
+                "`workspace_enter` for workspace `{workspace_name}` is denied by signal rule `{}` (restricted to `{allowed_trimmed}`).",
+                sig.rule_id
+            )));
+        }
+    }
+    Ok(())
 }

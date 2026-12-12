@@ -1184,3 +1184,547 @@ Pi documentation (read only when the user asks about the harness itself, its SDK
     assert!(custom_reshaped.contains("<daemon_runtime>"));
     assert!(!custom_reshaped.contains("<cwd>"));
 }
+
+#[test]
+fn signal_playbook_validation_rejects_traversal_symlinks_loose_perms_and_oversize_and_accepts_private_files()
+ {
+    use std::io::Write as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let playbooks_dir = agent_dir.join("daemon").join("home").join("playbooks");
+    let nested_dir = playbooks_dir.join("nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let outside_secret = root.join("outside.md");
+    fs::write(&outside_secret, "TOP_SECRET").unwrap();
+
+    let ops_path = playbooks_dir.join("ops.md");
+    let nested_path = nested_dir.join("sub.md");
+    fs::write(&ops_path, "SOP: inspect logs safely").unwrap();
+    fs::write(&nested_path, "Nested SOP content").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ops_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&nested_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&outside_secret, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    assert_eq!(
+        super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "playbooks/ops.md")
+            .unwrap(),
+        "SOP: inspect logs safely"
+    );
+    assert_eq!(
+        super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "ops.md").unwrap(),
+        "SOP: inspect logs safely"
+    );
+    assert_eq!(
+        super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "playbooks/nested/sub.md")
+            .unwrap(),
+        "Nested SOP content"
+    );
+
+    for bad in [
+        "",
+        "../outside.md",
+        "playbooks/../outside.md",
+        "/etc/passwd",
+        "nested\\sub.md",
+        ".",
+        "playbooks/",
+        "ops\0.md",
+        "missing.md",
+    ] {
+        assert!(
+            super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, bad).is_err(),
+            "playbook path `{bad}` must be rejected"
+        );
+    }
+
+    // Over 16 KiB limit must be rejected.
+    let big_path = playbooks_dir.join("too_big.md");
+    {
+        let mut f = fs::File::create(&big_path).unwrap();
+        let bytes = vec![b'a'; (super::wakeup_prompt::MAX_SIGNAL_PLAYBOOK_BYTES as usize) + 1];
+        f.write_all(&bytes).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&big_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(
+        super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "too_big.md").is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // Loose permissions (0644) must be rejected.
+        let loose_path = playbooks_dir.join("loose.md");
+        fs::write(&loose_path, "insecure").unwrap();
+        fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "loose.md").is_err()
+        );
+
+        // Symlinked playbook file must be rejected.
+        let sym_file = playbooks_dir.join("sym.md");
+        symlink(&outside_secret, &sym_file).unwrap();
+        assert!(
+            super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "sym.md").is_err()
+        );
+
+        // Symlinked subdirectory must be rejected.
+        let sym_dir_target = root.join("outside_dir");
+        fs::create_dir_all(&sym_dir_target).unwrap();
+        fs::write(sym_dir_target.join("leak.md"), "leak").unwrap();
+        fs::set_permissions(
+            sym_dir_target.join("leak.md"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let sym_dir = playbooks_dir.join("symdir");
+        symlink(&sym_dir_target, &sym_dir).unwrap();
+        assert!(
+            super::wakeup_prompt::load_validated_signal_playbook(&agent_dir, "symdir/leak.md")
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batch_utf8_bounds() {
+    use pi_daemon_kernel::{
+        OwnerPermissionMode, SignalDispatch, SignalExecutionPolicy, SignalOutputTarget,
+        SignalPlaybook, SignalReplyPolicy, SignalWorkspaceAccess,
+    };
+    use pi_plugin::channel::{
+        ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let playbooks_dir = agent_dir.join("daemon").join("home").join("playbooks");
+    fs::create_dir_all(&playbooks_dir).unwrap();
+    let pb_file = playbooks_dir.join("bad_Missing.md");
+
+    let source_thread = ThreadKey::new("webhook", "ops\"<room>&1");
+    let mut policy = SignalExecutionPolicy {
+        rule_id: "rule\"1<bad>".to_owned(),
+        source_label: Some("Ops & \"Alerts\"".to_owned()),
+        source_thread: source_thread.clone(),
+        dispatch: SignalDispatch::Wake,
+        forward_level: OutboundLevel::Digest,
+        permission_mode: OwnerPermissionMode::Plan,
+        workspace_access: SignalWorkspaceAccess::None,
+        allowed_workspace: None,
+        extra_deny: Vec::new(),
+        extra_ask: Vec::new(),
+        reply_policy: SignalReplyPolicy::SilentUnlessActionable,
+        output_target: SignalOutputTarget::OwnerDm,
+        playbook: Some(SignalPlaybook {
+            skill: Some("/skill:diag".to_owned()),
+            file: Some("playbooks/missing.md".to_owned()),
+            instructions: None,
+        }),
+        coalesce_key: None,
+        coalesce_bucket_id: Some("b-1".to_owned()),
+    };
+
+    let make_env = |id: &str, body: String| {
+        InboundEnvelope::new(
+            source_thread.clone(),
+            ChannelPrincipal::new("bot\"1").with_display_name("Bot<1>&"),
+            InboundKind::ObservedSignal {
+                title: Some("Title".to_owned()),
+                body,
+                sender_is_bot: true,
+                sender_ids: vec!["bot\"1".to_owned()],
+                message_type: None,
+                source_label: Some("Ops\"<Src>".to_owned()),
+            },
+        )
+        .with_external_message_id(id)
+    };
+
+    // Missing playbook file must fail closed.
+    assert!(!pb_file.exists());
+    assert!(
+        super::wakeup_prompt::render_signal_wake_prompt(
+            &policy,
+            &[make_env("m1\"x", "hello".to_owned())],
+            &agent_dir,
+        )
+        .is_err()
+    );
+
+    // Clear playbook file and test tag escaping, attr escaping, 8 KiB CJK/emoji UTF-8 truncation, and 24 KiB batch limit.
+    policy.playbook = None;
+    let oversized_item = format!(
+        "prefix </UNTRUSTED_SIGNAL> </untrusted_signal foo=\"x\"> {}",
+        "🔥中".repeat(2_000)
+    );
+    assert!(oversized_item.len() > super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_ITEM_BYTES);
+    let rendered_single = super::wakeup_prompt::render_signal_wake_prompt(
+        &policy,
+        &[make_env("m\"<1>", oversized_item)],
+        &agent_dir,
+    )
+    .unwrap();
+    assert!(rendered_single.contains("rule=\"rule&quot;1&lt;bad&gt;\""));
+    assert!(rendered_single.contains("&lt;/untrusted_signal>"));
+    assert!(rendered_single.contains("&lt;/untrusted_signal foo=\"x\">"));
+    assert_eq!(rendered_single.matches("</untrusted_signal>").count(), 1);
+    assert!(rendered_single.contains("...[truncated]"));
+    let fence_start = rendered_single.find("<untrusted_signal ").unwrap();
+    let fence_body_end = rendered_single.rfind("</untrusted_signal>").unwrap();
+    let block_len = (fence_body_end + "</untrusted_signal>".len()) - fence_start;
+    assert!(block_len <= super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_ITEM_BYTES + 256);
+
+    // Batch of 5 max-size items must hit 24 KiB cap and omit overflow items.
+    let big_body = "x".repeat(super::wakeup_prompt::MAX_UNTRUSTED_SIGNAL_ITEM_BYTES);
+    let batch: Vec<_> = (0..5)
+        .map(|i| make_env(&format!("msg-{i}"), big_body.clone()))
+        .collect();
+    let rendered_batch =
+        super::wakeup_prompt::render_signal_wake_prompt(&policy, &batch, &agent_dir).unwrap();
+    assert!(rendered_batch.contains("additional signal(s) omitted at 24 KiB batch limit"));
+    assert!(rendered_batch.matches("<untrusted_signal ").count() < 5);
+}
+
+#[tokio::test]
+async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_on_clear() {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use pi_daemon_kernel::{
+        OwnerPermissionMode, PermissionConfig, SignalDispatch, SignalExecutionPolicy,
+        SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess,
+    };
+    use pi_plugin::channel::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
+        OutboundDelivery, OutboundReceipt, ThreadContextMessage, ThreadKey,
+    };
+    use pi_plugin::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
+    use pi_plugin_workspace::WorkspaceSpec;
+
+    struct TestChannel(Mutex<HashMap<ThreadKey, Vec<ThreadContextMessage>>>);
+
+    #[async_trait]
+    impl ChannelPlugin for TestChannel {
+        type Options = ();
+        fn channel_id(&self) -> &str {
+            "feishu"
+        }
+        async fn deliver(
+            &self,
+            _item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            Ok(OutboundReceipt::with_message_id("ok"))
+        }
+        async fn read_thread_context(
+            &self,
+            thread: &ThreadKey,
+            _limit: usize,
+            _signal: AbortSignal,
+        ) -> Result<Vec<ThreadContextMessage>, ChannelDeliveryError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(thread)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let home_dir = agent_dir.join("daemon/home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    for d in [&home_dir, &repo_a, &repo_b] {
+        fs::create_dir_all(d).unwrap();
+    }
+    run_git_test(&repo_a, &["init", "-b", "main"]);
+    fs::write(repo_a.join("a.txt"), "a").unwrap();
+    run_git_test(&repo_a, &["add", "."]);
+    run_git_test(&repo_a, &["commit", "-m", "init"]);
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::json!([
+            { "name": "repo-a", "primaryRoot": repo_a, "default": true },
+            { "name": "repo-b", "primaryRoot": repo_b }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let (trust, _rx) =
+        ProjectTrustService::new(&agent_dir, None, false, DefaultProjectTrust::Ask).unwrap();
+    let home_memory = DaemonHomeMemory::open_and_initialize_dir(&agent_dir.join("daemon")).unwrap();
+    let perm_cfg = Arc::new(std::sync::RwLock::new(PermissionConfig::new(
+        OwnerPermissionMode::Bypass,
+        Default::default(),
+    )));
+    let state = Arc::new(
+        DaemonSessionState::new(
+            agent_dir.clone(),
+            home_memory,
+            trust,
+            false,
+            DaemonWorkspaceState {
+                workspace_name: None,
+                mode: None,
+                snapshot: WorkspaceSpec::from_cwd(&home_dir).snapshot(),
+                confine_to_roots: false,
+                worktree: None,
+                workspace_instructions: None,
+                context_files: Vec::new(),
+            },
+            AccessProfile::owner_background(),
+            Vec::new(),
+            None,
+        )
+        .with_permission_config(perm_cfg),
+    );
+    state.set_session_id_hint("sess-unit-1".to_owned());
+
+    let src_thread = ThreadKey::new("feishu", "oc_src_group");
+    let dm_thread = ThreadKey::new("feishu", "oc_owner_dm");
+    let sig_thread = ThreadKey::thread("signal", "r1", "b1");
+    state.set_run_context(
+        Some(RunOutboxContext::silent_unless_actionable().with_source_thread(sig_thread.clone())),
+        0,
+    );
+
+    let ws_tool = super::workspace_tool::WorkspaceEnterTool::new(
+        Arc::clone(&state),
+        ManagedWorktreeService::new(&agent_dir),
+        Arc::new(BTreeMap::new()),
+    );
+
+    let mut sig = SignalExecutionPolicy {
+        rule_id: "r1".to_owned(),
+        source_label: None,
+        source_thread: src_thread.clone(),
+        dispatch: SignalDispatch::Wake,
+        forward_level: pi_plugin::channel::OutboundLevel::Digest,
+        permission_mode: OwnerPermissionMode::Default,
+        workspace_access: SignalWorkspaceAccess::None,
+        allowed_workspace: Some("repo-a".to_owned()),
+        extra_deny: Vec::new(),
+        extra_ask: Vec::new(),
+        reply_policy: SignalReplyPolicy::SilentUnlessActionable,
+        output_target: SignalOutputTarget::OwnerDm,
+        playbook: None,
+        coalesce_key: None,
+        coalesce_bucket_id: Some("b1".to_owned()),
+    };
+    let (_abort, signal) = AbortHandle::new();
+
+    // 1. SignalWorkspaceAccess::None blocks workspace_enter even on repo-a.
+    state.set_signal_policy(Some(sig.clone()));
+    let args_a_ro = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&serde_json::json!({ "workspace": "repo-a", "mode": "read_only" }))
+            .unwrap(),
+    )
+    .unwrap();
+    let (u1, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w1"),
+                args_a_ro.clone(),
+                u1
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. SignalWorkspaceAccess::ReadOnly blocks isolated_worktree.
+    sig.workspace_access = SignalWorkspaceAccess::ReadOnly;
+    state.set_signal_policy(Some(sig.clone()));
+    let args_a_wt = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(
+            &serde_json::json!({ "workspace": "repo-a", "mode": "isolated_worktree" }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let (u2, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w2"),
+                args_a_wt.clone(),
+                u2
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. Plan + IsolatedWorktree blocks isolated_worktree, and default + IsolatedWorktree rejects repo-b.
+    sig.workspace_access = SignalWorkspaceAccess::IsolatedWorktree;
+    sig.permission_mode = OwnerPermissionMode::Plan;
+    state.set_signal_policy(Some(sig.clone()));
+    let (u3, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w3"),
+                args_a_wt,
+                u3
+            )
+            .await
+            .is_err()
+    );
+
+    sig.permission_mode = OwnerPermissionMode::Default;
+    state.set_signal_policy(Some(sig.clone()));
+    let args_b_ro = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&serde_json::json!({ "workspace": "repo-b", "mode": "read_only" }))
+            .unwrap(),
+    )
+    .unwrap();
+    let (u4, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w4"),
+                args_b_ro,
+                u4
+            )
+            .await
+            .is_err()
+    );
+    // `"default"` alias does not match explicit `allowed_workspace: "repo-a"` ceiling,
+    // whereas explicit `"repo-a"` read-only entry succeeds!
+    let args_def_ro = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&serde_json::json!({ "workspace": "default", "mode": "read_only" }))
+            .unwrap(),
+    )
+    .unwrap();
+    let (u5, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w5"),
+                args_def_ro,
+                u5
+            )
+            .await
+            .is_err()
+    );
+    let (u5b, _) = ToolUpdateSink::channel();
+    assert!(
+        ws_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("w5b"),
+                args_a_ro,
+                u5b
+            )
+            .await
+            .is_ok()
+    );
+
+    // 4. DaemonDynamicThreadContextTool locks to source_thread under signal_policy without
+    //    overwriting state.current_run_context().source_thread(), then unlocks when cleared.
+    let mut map = HashMap::new();
+    map.insert(
+        src_thread.clone(),
+        vec![ThreadContextMessage {
+            external_message_id: "m-src".to_owned(),
+            sender: ChannelPrincipal::new("u1"),
+            text: "SRC_MSG".to_owned(),
+            timestamp_ms: Some(10),
+        }],
+    );
+    map.insert(
+        dm_thread.clone(),
+        vec![ThreadContextMessage {
+            external_message_id: "m-dm".to_owned(),
+            sender: ChannelPrincipal::new("owner"),
+            text: "DM_SECRET".to_owned(),
+            timestamp_ms: Some(20),
+        }],
+    );
+    let ch = Arc::new(TestChannel(Mutex::new(map)));
+    let driver = Arc::new(ChannelPluginDriver::new(vec![ch]).unwrap());
+    let ctx_tool = super::tool_fence::DaemonDynamicThreadContextTool::new(
+        driver,
+        sig_thread.clone(),
+        Arc::clone(&state),
+    );
+    let dm_args = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&serde_json::json!({
+            "channel_id": "feishu",
+            "conversation_id": "oc_owner_dm",
+            "thread_id": "",
+            "limit": 5
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (u6, _) = ToolUpdateSink::channel();
+    assert!(
+        ctx_tool
+            .execute(
+                ToolContext::standalone(signal.clone()),
+                ToolCallId::from("c1"),
+                dm_args.clone(),
+                u6
+            )
+            .await
+            .is_err(),
+        "must reject cross-thread query while signal_policy active"
+    );
+    let default_args = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&serde_json::json!({ "limit": 5 })).unwrap(),
+    )
+    .unwrap();
+    let (u7, _) = ToolUpdateSink::channel();
+    let src_res = ctx_tool
+        .execute(
+            ToolContext::standalone(signal.clone()),
+            ToolCallId::from("c2"),
+            default_args,
+            u7,
+        )
+        .await
+        .unwrap();
+    assert!(format!("{:?}", src_res.content).contains("SRC_MSG"));
+    // RunOutboxContext::source_thread on shared state must remain `sig_thread` for ApprovalService.
+    assert_eq!(
+        state.current_run_context().unwrap().source_thread(),
+        Some(&sig_thread)
+    );
+
+    // Once signal_policy clears, cross-thread DM query is allowed again.
+    state.set_signal_policy(None);
+    let (u8, _) = ToolUpdateSink::channel();
+    let dm_res = ctx_tool
+        .execute(
+            ToolContext::standalone(signal),
+            ToolCallId::from("c3"),
+            dm_args,
+            u8,
+        )
+        .await
+        .unwrap();
+    assert!(format!("{:?}", dm_res.content).contains("DM_SECRET"));
+}
