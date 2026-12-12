@@ -84,6 +84,8 @@ pub struct FeishuOptions {
     pub card_mode: FeishuCardMode,
     #[serde(default)]
     pub follow_up_without_mention: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_groups: Vec<String>,
     #[serde(default = "default_throttle_ms")]
     pub throttle_ms: u64,
     #[serde(default = "default_max_inbound_image_bytes")]
@@ -109,6 +111,7 @@ impl Default for FeishuOptions {
             app_secret_env: None,
             card_mode: FeishuCardMode::default(),
             follow_up_without_mention: false,
+            watch_groups: Vec::new(),
             throttle_ms: default_throttle_ms(),
             max_inbound_image_bytes: default_max_inbound_image_bytes(),
             max_inbound_file_bytes: default_max_inbound_file_bytes(),
@@ -134,6 +137,7 @@ impl fmt::Debug for FeishuOptions {
             .field("app_secret_env", &self.app_secret_env)
             .field("card_mode", &self.card_mode)
             .field("follow_up_without_mention", &self.follow_up_without_mention)
+            .field("watch_groups", &self.watch_groups)
             .field("throttle_ms", &self.throttle_ms)
             .field("max_inbound_image_bytes", &self.max_inbound_image_bytes)
             .field("max_inbound_file_bytes", &self.max_inbound_file_bytes)
@@ -1372,5 +1376,30 @@ mod tests {
             );
             assert!(!serialized.contains("sec_userinfo_test"));
         }
+    }
+
+    #[test]
+    fn feishu_options_watch_groups_serde_omits_empty_and_roundtrips_camel_case() {
+        let defaults = FeishuOptions::default();
+        let default_json = serde_json::to_value(&defaults).unwrap();
+        assert!(
+            default_json.get("watchGroups").is_none(),
+            "empty watch_groups must be omitted when serialized: {default_json}"
+        );
+
+        let parsed: FeishuOptions = serde_json::from_value(json!({
+            "appId": "cli_test",
+            "watchGroups": ["oc_watch_1", "oc_watch_2"]
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.watch_groups,
+            vec!["oc_watch_1".to_owned(), "oc_watch_2".to_owned()]
+        );
+        let roundtrip = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            roundtrip.get("watchGroups"),
+            Some(&json!(["oc_watch_1", "oc_watch_2"]))
+        );
     }
 }

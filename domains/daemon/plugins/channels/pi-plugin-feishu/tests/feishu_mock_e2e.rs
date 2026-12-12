@@ -39,7 +39,8 @@ use futures::stream;
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonSessionRunner,
-    DaemonStore, OwnerPermissionMode, PairingService, PrivateDaemonDir, SpawnedDaemonEngine,
+    DaemonStore, DurableInbox, DurableOutbox, OwnerPermissionMode, PairingService,
+    PrivateDaemonDir, SignalRouter, SpawnedDaemonEngine, load_signals_config,
 };
 use pi_plugin::PrepareContext;
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
@@ -4611,6 +4612,424 @@ async fn feishu_mock_e2e_control_panel_full_lifecycle() {
         "ws-beta"
     );
     assert_eq!(openai.request_count(), 7);
+
+    engine.stop_and_join().await.expect("clean daemon stop");
+}
+
+fn write_private_signals_file(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn raw_sender_group_event(
+    event_id: &str,
+    message_id: &str,
+    chat_id: &str,
+    sender: Value,
+    message_type: &str,
+    content: Value,
+    root_id: Option<&str>,
+) -> Value {
+    let mut msg = json!({
+        "message_id": message_id,
+        "chat_id": chat_id,
+        "chat_type": "group",
+        "message_type": message_type,
+        "create_time": "1730000002000",
+        "content": serde_json::to_string(&content).unwrap(),
+    });
+    if let Some(rid) = root_id {
+        msg["root_id"] = json!(rid);
+    }
+    json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": event_id,
+            "event_type": "im.message.receive_v1",
+            "create_time": "1730000002000"
+        },
+        "event": {
+            "sender": sender,
+            "message": msg
+        }
+    })
+}
+
+#[tokio::test]
+async fn feishu_mock_e2e_proactive_signal_forward_wake_and_dm_quote_reply_takeover() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    init_git_repo(&repo_dir);
+
+    let openai = MockOpenAiServer::start(vec![
+        // Wake turn 1: enter isolated worktree on `checkout`.
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-wake-wt",
+            "workspace_enter",
+            json!({ "workspace": "checkout", "mode": "isolated_worktree" }),
+        )]),
+        // Wake turn 2: write fix file inside isolated worktree.
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-wake-write",
+            "write",
+            json!({
+                "path": "src/fix.txt",
+                "content": "patch from signal wake\n"
+            }),
+        )]),
+        // Wake turn 3: report card sent to Owner DM.
+        ScriptedTurn::Reply("Wake triage complete: wrote src/fix.txt in isolated worktree."),
+        // Owner DM quote-reply interactive turn 1: inspect wake fix & write follow-up in same worktree.
+        ScriptedTurn::ToolCalls(vec![
+            ("tc-dm-read", "read", json!({ "path": "src/fix.txt" })),
+            (
+                "tc-dm-write",
+                "write",
+                json!({
+                    "path": "src/dm_followup.txt",
+                    "content": "confirmed by owner\n"
+                }),
+            ),
+        ]),
+        // Owner DM quote-reply interactive turn 2: final reply in DM thread.
+        ScriptedTurn::Reply("Confirmed fix in worktree and added src/dm_followup.txt."),
+    ])
+    .await;
+    write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
+
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [
+            {
+                "id": "pulse-forward",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_watch_prod",
+                    "label": "Pulse Prod Watch"
+                },
+                "match": {
+                    "senderKind": "botOnly",
+                    "senderIds": ["cli_pulse_bot"],
+                    "keywordsAny": ["5xx"]
+                },
+                "coalesce": { "windowSeconds": 1 },
+                "dispatch": "forward",
+                "forwardLevel": "urgent",
+                "limits": {
+                    "cooldownSeconds": 0,
+                    "maxWakesPerDay": 20
+                }
+            },
+            {
+                "id": "ci-wake",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_watch_prod",
+                    "label": "CI Prod Watch"
+                },
+                "match": {
+                    "senderKind": "botOnly",
+                    "keywordsAny": ["BUILD_FAIL"]
+                },
+                "coalesce": { "windowSeconds": 0 },
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "default",
+                    "workspaceAccess": "isolatedWorktree",
+                    "workspace": "checkout",
+                    "replyPolicy": "alwaysReport",
+                    "outputTarget": "ownerDm"
+                },
+                "limits": {
+                    "cooldownSeconds": 0,
+                    "maxWakesPerDay": 10
+                }
+            }
+        ]
+    });
+    write_private_signals_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+    let feishu = MockFeishuServer::start("cli_feishu_sig_e2e", "sec_feishu_sig_e2e").await;
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+    pairing
+        .bind_owner(
+            FEISHU_CHANNEL_ID,
+            "ou_owner_sig",
+            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let sig_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let watch_groups = sig_cfg.watch_conversations_for_channel(FEISHU_CHANNEL_ID);
+    assert_eq!(watch_groups, vec!["oc_watch_prod".to_owned()]);
+
+    let signal_router = Arc::new(
+        SignalRouter::new(sig_cfg, inbox.clone(), outbox.clone())
+            .with_coalesce_window_override_ms(120),
+    );
+
+    let mut feishu_opts = build_feishu_options(&feishu, &agent_dir, FeishuCardMode::Patch, 0);
+    feishu_opts.watch_groups = watch_groups;
+
+    let prepare_ctx = PrepareContext::default();
+    let feishu_plugin = FeishuChannelPlugin::prepare(&prepare_ctx, feishu_opts)
+        .expect("prepare FeishuChannelPlugin")
+        .expect("FeishuChannelPlugin enabled");
+    let channel_driver = Arc::new(
+        ChannelPluginDriver::prepare(
+            &prepare_ctx,
+            vec![ChannelPluginFactory::pinned(Arc::new(feishu_plugin))],
+        )
+        .expect("prepare ChannelPluginDriver"),
+    );
+
+    let cfg = build_coding_config(&repo_dir, &agent_dir);
+    let runner = DaemonSessionRunner::new(cfg, store.clone())
+        .unwrap()
+        .with_channel_driver(Arc::clone(&channel_driver))
+        .with_signal_router(Arc::clone(&signal_router));
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
+
+    let engine_opts = DaemonEngineOptions {
+        progress_throttle_interval: Duration::from_millis(25),
+        outbox_dispatch_interval: Duration::from_millis(25),
+        idle_check_interval: Duration::from_millis(30),
+        prepare_context: prepare_ctx,
+        signal_router: Some(Arc::clone(&signal_router)),
+        ..DaemonEngineOptions::default()
+    };
+    let bound =
+        DaemonEngine::bind_with_dir(daemon_dir, store, channel_driver, host, None, engine_opts)
+            .expect("bind DaemonEngine");
+    let engine = bound.spawn();
+    let ipc = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    feishu
+        .wait_for_ws_connections(1, Duration::from_secs(5))
+        .await;
+
+    // 1. Unmatched chatter & self-loop in watch-group -> 0 LLM calls, 0 DB rows, 0 messages sent.
+    let chatter_ack = feishu
+        .push_event(
+            "m_sig_chatter",
+            group_text_event(
+                "ev_sig_chatter",
+                "om_sig_chatter",
+                "oc_watch_prod",
+                "ou_colleague",
+                "anyone want coffee?",
+                Vec::new(),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(chatter_ack.response_code, 200);
+    assert!(chatter_ack.elapsed < Duration::from_secs(3));
+
+    let self_loop_ack = feishu
+        .push_event(
+            "m_sig_self_loop",
+            raw_sender_group_event(
+                "ev_sig_self_loop",
+                "om_sig_self_loop",
+                "oc_watch_prod",
+                json!({ "sender_type": "app", "app_id": "cli_feishu_sig_e2e" }),
+                "interactive",
+                json!({ "title": "Self BUILD_FAIL", "elements": [[{ "tag": "text", "text": "5xx" }]] }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(self_loop_ack.response_code, 200);
+
+    let unmatched_bot_ack = feishu
+        .push_event(
+            "m_sig_unmatched_bot",
+            raw_sender_group_event(
+                "ev_sig_unmatched_bot",
+                "om_sig_unmatched_bot",
+                "oc_watch_prod",
+                json!({ "sender_type": "app", "app_id": "cli_pulse_bot" }),
+                "interactive",
+                json!({ "title": "All Green", "elements": [[{ "tag": "text", "text": "0% error rate" }]] }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(unmatched_bot_ack.response_code, 200);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(openai.request_count(), 0);
+    let counts = inbox.queue_counts().unwrap();
+    assert_eq!(counts.pending + counts.claimed + counts.completed, 0);
+    assert!(feishu.state.im_sent_messages.lock().unwrap().is_empty());
+
+    // 2. Third-party app_id-only bot sends 3 matching `forward` cards -> coalesced into 1 Owner DM card,
+    //    0 LLM calls, 0 group replies.
+    for idx in 1..=3 {
+        let ack = feishu
+            .push_event(
+                &format!("m_sig_fwd_{idx}"),
+                raw_sender_group_event(
+                    &format!("ev_sig_fwd_{idx}"),
+                    &format!("om_sig_fwd_{idx}"),
+                    "oc_watch_prod",
+                    json!({ "sender_type": "app", "app_id": "cli_pulse_bot" }),
+                    "interactive",
+                    json!({
+                        "title": format!("Pulse Alert #{idx}"),
+                        "elements": [[
+                            { "tag": "text", "text": format!("5xx spike #{idx} on checkout") },
+                            { "tag": "a", "text": "Pulse", "href": format!("https://pulse.example/{idx}") }
+                        ]]
+                    }),
+                    None,
+                ),
+            )
+            .await;
+        assert_eq!(ack.response_code, 200);
+        assert!(ack.elapsed < Duration::from_secs(3));
+    }
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("5xx spike #1 on checkout")
+                && st.has_delivered_text("5xx spike #3 on checkout")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 1, Duration::from_secs(5)).await;
+    assert_eq!(
+        openai.request_count(),
+        0,
+        "forward dispatch must make 0 LLM calls"
+    );
+    {
+        let sent = feishu.state.im_sent_messages.lock().unwrap();
+        assert_eq!(sent.len(), 1, "3 burst forward cards must coalesce into 1");
+        assert_eq!(sent[0].receive_id.as_deref(), Some("oc_owner_dm"));
+        assert_eq!(sent[0].reply_to, None);
+    }
+
+    // 3. Third-party bot sends matching `wake` alert card -> runs isolated signal session silently
+    //    (0 group replies), delivers report card to Owner DM, then Owner quote-replies and continues
+    //    the session/worktree interactively!
+    let wake_ack = feishu
+        .push_event(
+            "m_sig_wake_1",
+            raw_sender_group_event(
+                "ev_sig_wake_1",
+                "om_sig_wake_1",
+                "oc_watch_prod",
+                json!({ "sender_type": "app", "app_id": "cli_ci_bot" }),
+                "interactive",
+                json!({
+                    "schema": "2.0",
+                    "header": { "title": { "tag": "plain_text", "content": "CI Pipeline Failure" } },
+                    "body": {
+                        "elements": [
+                            { "tag": "markdown", "content": "BUILD_FAIL in crate `pi-core`" }
+                        ]
+                    }
+                }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(wake_ack.response_code, 200);
+    assert!(wake_ack.elapsed < Duration::from_secs(3));
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Wake triage complete: wrote src/fix.txt in isolated worktree.")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 2, Duration::from_secs(5)).await;
+    assert_eq!(openai.request_count(), 3);
+
+    let wake_card_msg_id = {
+        let sent = feishu.state.im_sent_messages.lock().unwrap();
+        assert!(
+            sent.iter()
+                .all(|m| m.receive_id.as_deref() != Some("oc_watch_prod")
+                    && m.reply_to.as_deref() != Some("om_sig_wake_1")),
+            "silent ownerDm wake must emit 0 group replies: {sent:?}"
+        );
+        sent.iter()
+            .rfind(|m| {
+                m.receive_id.as_deref() == Some("oc_owner_dm")
+                    && m.content
+                        .contains("Wake triage complete: wrote src/fix.txt in isolated worktree.")
+            })
+            .expect("wake report card delivered to Owner DM")
+            .message_id
+            .clone()
+    };
+
+    // Owner quote-replies the report card in DM (`root_id = wake_card_msg_id`).
+    let dm_quote_ack = feishu
+        .push_event(
+            "m_sig_dm_quote",
+            p2p_text_event(
+                "ev_sig_dm_quote",
+                "om_sig_dm_quote",
+                "oc_owner_dm",
+                "ou_owner_sig",
+                "Please inspect src/fix.txt and write src/dm_followup.txt",
+                Some(&wake_card_msg_id),
+            ),
+        )
+        .await;
+    assert_eq!(dm_quote_ack.response_code, 200);
+    assert!(dm_quote_ack.elapsed < Duration::from_secs(3));
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_thread_reply_with_text(
+                &wake_card_msg_id,
+                "Confirmed fix in worktree and added src/dm_followup.txt.",
+            )
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 3, Duration::from_secs(5)).await;
+    assert_eq!(openai.request_count(), 5);
+
+    let reqs = openai.captured_requests();
+    assert!(
+        reqs[4].to_string().contains("patch from signal wake"),
+        "transferred interactive DM turn must read the signal wake worktree file: {}",
+        reqs[4]
+    );
+    assert!(!repo_dir.join("src/fix.txt").exists());
+    assert!(!repo_dir.join("src/dm_followup.txt").exists());
+
+    let sessions = ipc.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    let wt_path = sessions[0]
+        .worktree_path
+        .as_ref()
+        .expect("transferred session keeps managed worktree");
+    assert_eq!(
+        fs::read_to_string(wt_path.join("src/fix.txt")).unwrap(),
+        "patch from signal wake\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("src/dm_followup.txt")).unwrap(),
+        "confirmed by owner\n"
+    );
 
     engine.stop_and_join().await.expect("clean daemon stop");
 }
