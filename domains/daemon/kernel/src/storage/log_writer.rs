@@ -735,7 +735,7 @@ fn open_private_log_append(path: &Path) -> Result<File, DaemonError> {
 }
 
 #[cfg(unix)]
-fn is_symlink_open_error(error: &std::io::Error) -> bool {
+pub(crate) fn is_symlink_open_error(error: &std::io::Error) -> bool {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -768,7 +768,7 @@ fn is_symlink_open_error(_error: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
+pub(crate) const fn o_nofollow_flag() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

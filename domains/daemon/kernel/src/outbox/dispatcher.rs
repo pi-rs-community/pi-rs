@@ -17,6 +17,7 @@ use super::{
 };
 use crate::DaemonError;
 use crate::memory::reported::delete_notification_log_for_delivery_in_tx;
+use crate::signals::state::insert_signal_card_handoff_in_tx;
 use crate::storage::{DaemonLogWriter, classify_sqlite_error};
 
 const DEFAULT_OUTBOX_LEASE_TTL_MS: i64 = 60_000;
@@ -153,7 +154,7 @@ impl OutboxDispatcher {
                 Ok(receipt) => {
                     let delivered_at = receipt.delivered_at_ms.unwrap_or(now_ms);
                     self.mark_delivered(
-                        &record.delivery_id,
+                        record,
                         &claim_token,
                         record.attempt_count.saturating_add(1),
                         delivered_at,
@@ -346,6 +347,25 @@ impl OutboxDispatcher {
                     .take(MAX_OUTBOUND_ATTACHMENTS)
                     .collect();
 
+                let merged_source_session_id = group
+                    .first()
+                    .and_then(|first| first.source_session_id.as_ref())
+                    .filter(|sid| {
+                        group
+                            .iter()
+                            .all(|item| item.source_session_id.as_ref() == Some(*sid))
+                    })
+                    .cloned();
+                let merged_signal_handoff = group
+                    .first()
+                    .and_then(|first| first.signal_handoff.as_ref())
+                    .filter(|handoff| {
+                        group
+                            .iter()
+                            .all(|item| item.signal_handoff.as_ref() == Some(*handoff))
+                    })
+                    .cloned();
+
                 let merged_record = OutboxRecord {
                     delivery_id: merged_id.clone(),
                     target,
@@ -368,6 +388,8 @@ impl OutboxDispatcher {
                     external_message_id: None,
                     last_error: None,
                     merged_into_delivery_id: None,
+                    source_session_id: merged_source_session_id,
+                    signal_handoff: merged_signal_handoff,
                 };
                 insert_outbox_record_in_tx(tx, &merged_record)?;
 
@@ -459,7 +481,7 @@ impl OutboxDispatcher {
 
     fn mark_delivered(
         &self,
-        delivery_id: &str,
+        record: &OutboxRecord,
         claim_token: &str,
         attempt_count: u32,
         delivered_at_ms: i64,
@@ -467,28 +489,47 @@ impl OutboxDispatcher {
         now_ms: i64,
     ) -> Result<(), DaemonError> {
         self.outbox.store().with_immediate_tx(|tx| {
-            tx.execute(
-                "UPDATE outbox_items
-                 SET status = 'delivered',
-                     attempt_count = ?1,
-                     delivered_at_ms = ?2,
-                     external_message_id = ?3,
-                     last_error = NULL,
-                     claim_token = NULL,
-                     lease_until_ms = NULL,
-                     updated_at_ms = ?4
-                 WHERE delivery_id = ?5
-                   AND claim_token = ?6",
-                params![
-                    i64::from(attempt_count),
+            let updated = tx
+                .execute(
+                    "UPDATE outbox_items
+                     SET status = 'delivered',
+                         attempt_count = ?1,
+                         delivered_at_ms = ?2,
+                         external_message_id = ?3,
+                         last_error = NULL,
+                         claim_token = NULL,
+                         lease_until_ms = NULL,
+                         updated_at_ms = ?4
+                     WHERE delivery_id = ?5
+                       AND claim_token = ?6",
+                    params![
+                        i64::from(attempt_count),
+                        delivered_at_ms,
+                        external_message_id,
+                        now_ms,
+                        record.delivery_id,
+                        claim_token
+                    ],
+                )
+                .map_err(classify_sqlite_error)?;
+            if updated > 0
+                && let Some(card_msg_id) =
+                    external_message_id.map(str::trim).filter(|s| !s.is_empty())
+                && let (Some(target), Some(source_session_id), Some(handoff)) = (
+                    record.target.as_ref(),
+                    record.source_session_id.as_deref(),
+                    record.signal_handoff.as_ref(),
+                )
+            {
+                insert_signal_card_handoff_in_tx(
+                    tx,
+                    target,
+                    card_msg_id,
+                    source_session_id,
+                    handoff,
                     delivered_at_ms,
-                    external_message_id,
-                    now_ms,
-                    delivery_id,
-                    claim_token
-                ],
-            )
-            .map_err(classify_sqlite_error)?;
+                )?;
+            }
             Ok(())
         })
     }

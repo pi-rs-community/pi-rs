@@ -32,6 +32,7 @@ use crate::inbox::pairing::require_non_empty;
 use crate::memory::reported::{
     self, insert_notification_log_in_tx, should_record_in_notification_ledger,
 };
+use crate::signals::SignalHandoffMetadata;
 use crate::storage::classify_sqlite_error;
 use crate::{AccessProfile, DaemonError, DaemonStore, InboxClaim, PairingService};
 use quiet_hours::{quiet_hours_in_conn, set_quiet_hours_in_tx};
@@ -136,6 +137,10 @@ pub struct OutboxRecord {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_into_delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_handoff: Option<SignalHandoffMetadata>,
 }
 
 impl OutboxRecord {
@@ -184,6 +189,10 @@ pub struct OutboxEnqueueRequest {
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_handoff: Option<SignalHandoffMetadata>,
 }
 
 impl OutboxEnqueueRequest {
@@ -201,6 +210,8 @@ impl OutboxEnqueueRequest {
             control_panel: None,
             topic_key: None,
             workspace: None,
+            source_session_id: None,
+            signal_handoff: None,
         }
     }
 
@@ -256,6 +267,16 @@ impl OutboxEnqueueRequest {
         self.workspace = Some(workspace.into());
         self
     }
+
+    pub fn with_source_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.source_session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_signal_handoff(mut self, handoff: SignalHandoffMetadata) -> Self {
+        self.signal_handoff = Some(handoff);
+        self
+    }
 }
 
 impl From<OutboundDelivery> for OutboxEnqueueRequest {
@@ -274,6 +295,8 @@ impl From<OutboundDelivery> for OutboxEnqueueRequest {
             control_panel: delivery.control_panel,
             topic_key: delivery.topic_key,
             workspace: delivery.workspace,
+            source_session_id: None,
+            signal_handoff: None,
         }
     }
 }
@@ -293,6 +316,8 @@ pub struct RunOutboxContext {
     agent_dir: Option<PathBuf>,
     active_cwd: Option<PathBuf>,
     now_ms_override: Option<i64>,
+    source_session_id: Option<String>,
+    signal_handoff: Option<SignalHandoffMetadata>,
     explicit_sends: Arc<AtomicUsize>,
 }
 
@@ -310,6 +335,8 @@ impl RunOutboxContext {
             agent_dir: None,
             active_cwd: None,
             now_ms_override: None,
+            source_session_id: None,
+            signal_handoff: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -327,6 +354,8 @@ impl RunOutboxContext {
             agent_dir: None,
             active_cwd: None,
             now_ms_override: None,
+            source_session_id: None,
+            signal_handoff: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -360,6 +389,8 @@ impl RunOutboxContext {
             agent_dir: None,
             active_cwd: None,
             now_ms_override: None,
+            source_session_id: None,
+            signal_handoff: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -419,6 +450,8 @@ impl RunOutboxContext {
             agent_dir: None,
             active_cwd: None,
             now_ms_override: None,
+            source_session_id: None,
+            signal_handoff: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -471,6 +504,24 @@ impl RunOutboxContext {
     pub fn with_now_ms(mut self, now_ms: i64) -> Self {
         self.now_ms_override = Some(now_ms);
         self
+    }
+
+    pub fn with_source_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.source_session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_signal_handoff(mut self, handoff: SignalHandoffMetadata) -> Self {
+        self.signal_handoff = Some(handoff);
+        self
+    }
+
+    pub fn source_session_id(&self) -> Option<&str> {
+        self.source_session_id.as_deref()
+    }
+
+    pub fn signal_handoff(&self) -> Option<&SignalHandoffMetadata> {
+        self.signal_handoff.as_ref()
     }
 
     pub fn now_ms_or_wall_clock(&self) -> i64 {
@@ -595,6 +646,8 @@ impl DurableOutbox {
         let approval_id = clean_opt_string(req.approval_id);
         let topic_key = clean_opt_string(req.topic_key);
         let workspace = clean_opt_string(req.workspace);
+        let source_session_id = clean_opt_string(req.source_session_id);
+        let signal_handoff = req.signal_handoff;
         let level = req.level;
         let body = req.body;
         let actions = req.actions;
@@ -655,6 +708,8 @@ impl DurableOutbox {
                 external_message_id: None,
                 last_error: None,
                 merged_into_delivery_id: None,
+                source_session_id,
+                signal_handoff,
             };
 
             insert_outbox_record_in_tx(tx, &record)?;
@@ -811,7 +866,8 @@ pub(crate) const OUTBOX_SELECT_COLUMNS: &str = "
     delivery_id, target_json, level, title, body, reply_to_message_id,
     approval_id, actions_json, attachments_json, control_panel_json, topic_key, workspace, status, attempt_count,
     next_attempt_at_ms, created_at_ms, updated_at_ms, delivered_at_ms,
-    external_message_id, last_error, merged_into_delivery_id
+    external_message_id, last_error, merged_into_delivery_id,
+    source_session_id, signal_handoff_json
 ";
 
 pub(crate) fn clean_opt_string(input: Option<String>) -> Option<String> {
@@ -851,6 +907,12 @@ fn enforce_and_populate_run_context(
 
     if request.reply_to_message_id.is_none() {
         request.reply_to_message_id = run_ctx.reply_to_message_id().map(str::to_owned);
+    }
+    if request.source_session_id.is_none() {
+        request.source_session_id = run_ctx.source_session_id().map(str::to_owned);
+    }
+    if request.signal_handoff.is_none() {
+        request.signal_handoff = run_ctx.signal_handoff().cloned();
     }
     Ok(())
 }
@@ -918,18 +980,28 @@ pub(crate) fn insert_outbox_record_in_tx(
         })?),
         None => None,
     };
+    let signal_handoff_json = match &record.signal_handoff {
+        Some(handoff) => Some(serde_json::to_string(handoff).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "failed to serialize SignalHandoffMetadata: {error}"
+            ))
+        })?),
+        None => None,
+    };
 
     tx.execute(
         "INSERT INTO outbox_items (
             delivery_id, target_thread_key, target_json, level, title, body,
             reply_to_message_id, approval_id, actions_json, attachments_json, control_panel_json,
             topic_key, workspace, status, attempt_count, next_attempt_at_ms, created_at_ms,
-            updated_at_ms, delivered_at_ms, external_message_id, last_error, merged_into_delivery_id
+            updated_at_ms, delivered_at_ms, external_message_id, last_error, merged_into_delivery_id,
+            source_session_id, signal_handoff_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22
+            ?18, ?19, ?20, ?21, ?22,
+            ?23, ?24
          )",
         params![
             record.delivery_id,
@@ -953,7 +1025,9 @@ pub(crate) fn insert_outbox_record_in_tx(
             record.delivered_at_ms,
             record.external_message_id,
             record.last_error,
-            record.merged_into_delivery_id
+            record.merged_into_delivery_id,
+            record.source_session_id,
+            signal_handoff_json
         ],
     )
     .map_err(classify_sqlite_error)?;
@@ -982,6 +1056,8 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
     let external_message_id: Option<String> = row.get(18).map_err(classify_sqlite_error)?;
     let last_error: Option<String> = row.get(19).map_err(classify_sqlite_error)?;
     let merged_into_delivery_id: Option<String> = row.get(20).map_err(classify_sqlite_error)?;
+    let source_session_id: Option<String> = row.get(21).map_err(classify_sqlite_error)?;
+    let signal_handoff_json: Option<String> = row.get(22).map_err(classify_sqlite_error)?;
 
     let target: Option<ThreadKey> = match target_json {
         Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
@@ -1016,6 +1092,14 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
         })?),
         None => None,
     };
+    let signal_handoff: Option<SignalHandoffMetadata> = match signal_handoff_json {
+        Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "corrupt outbox_items.signal_handoff_json for {delivery_id}: {error}"
+            ))
+        })?),
+        None => None,
+    };
     let status = OutboxStatus::from_sql(&status_sql)?;
 
     Ok(OutboxRecord {
@@ -1040,6 +1124,8 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
         external_message_id,
         last_error,
         merged_into_delivery_id,
+        source_session_id,
+        signal_handoff,
     })
 }
 

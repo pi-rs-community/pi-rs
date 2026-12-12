@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use fs2::FileExt;
@@ -580,4 +580,113 @@ fn open_or_create_private_file(path: &Path, append: bool) -> Result<File, Daemon
         }
     }
     Ok(file)
+}
+
+/// Safely reads an optional regular file bounded to `max_bytes` while rejecting symlinks
+/// (`symlink_metadata` + Unix `O_NOFOLLOW` + `(dev, ino)` fd verification) and group/other
+/// permissions (`mode & 0o077 != 0` on Unix). Returns `Ok(None)` when the file does not exist.
+pub fn read_private_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<String>, DaemonError> {
+    let lstat_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(DaemonError::Io(error)),
+    };
+    if lstat_meta.file_type().is_symlink() {
+        return Err(DaemonError::InsecurePath(format!(
+            "refusing to load {label} {}: symbolic links are not allowed",
+            path.display()
+        )));
+    }
+    if !lstat_meta.is_file() {
+        return Err(DaemonError::InsecurePath(format!(
+            "refusing to load {label} {}: expected a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lstat_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(DaemonError::InsecurePath(format!(
+                "refusing to load {label} {}: permissions {mode:04o} allow group/other access; fix with `chmod 600 {}`",
+                path.display(),
+                path.display()
+            )));
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = super::log_writer::o_nofollow_flag();
+        if nofollow != 0 {
+            options.custom_flags(nofollow);
+        }
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if super::log_writer::is_symlink_open_error(&error)
+                || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(DaemonError::InsecurePath(format!(
+                    "refusing to load {label} {}: symbolic links are not allowed",
+                    path.display()
+                )));
+            }
+            return Err(DaemonError::Io(error));
+        }
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(DaemonError::InsecurePath(format!(
+            "refusing to load {label} {}: expected a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fd_meta.dev() != lstat_meta.dev() || fd_meta.ino() != lstat_meta.ino() {
+            return Err(DaemonError::InsecurePath(format!(
+                "refusing to load {label} {}: file changed or became a symlink during open",
+                path.display()
+            )));
+        }
+        let mode = fd_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(DaemonError::InsecurePath(format!(
+                "refusing to load {label} {}: permissions {mode:04o} allow group/other access; fix with `chmod 600 {}`",
+                path.display(),
+                path.display()
+            )));
+        }
+    }
+    if fd_meta.len() > max_bytes {
+        return Err(DaemonError::InvalidInput(format!(
+            "refusing to load {label} {}: file size exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    let mut raw = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if (raw.len() as u64) > max_bytes {
+        return Err(DaemonError::InvalidInput(format!(
+            "refusing to load {label} {}: file size exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(raw))
 }

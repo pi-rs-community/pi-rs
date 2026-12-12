@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::DaemonError;
 
-pub use fs_guard::PrivateDaemonDir;
+pub use fs_guard::{PrivateDaemonDir, read_private_file_bounded};
 pub use log_writer::{DaemonLogOptions, DaemonLogWriter, redact_sensitive_text};
 pub use schema::SCHEMA_VERSION;
 pub(crate) use schema::classify_sqlite_error;
