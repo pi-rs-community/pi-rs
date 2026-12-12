@@ -105,6 +105,12 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             run_worktree(cli, command.as_ref(), *json).await
         }
         DaemonCommand::Dream { force, json } => run_dream(cli, *force, *json).await,
+        DaemonCommand::Logs { lines, follow } => {
+            super::daemon_ops::run_logs(cli, *lines, *follow).await
+        }
+        DaemonCommand::Doctor { online, json } => {
+            super::daemon_ops::run_doctor(cli, *online, *json).await
+        }
     }
 }
 
@@ -579,7 +585,7 @@ async fn run_start(
     }
 }
 
-const CHANNELS_CONFIG_FILE_NAME: &str = "channels.json";
+pub(super) const CHANNELS_CONFIG_FILE_NAME: &str = "channels.json";
 const MAX_CHANNELS_CONFIG_BYTES: u64 = 1024 * 1024;
 
 fn default_feishu_attachment_dir(agent_dir: &Path) -> PathBuf {
@@ -683,13 +689,13 @@ fn validate_dreaming_config(cfg: &DreamingConfig) -> Result<(), String> {
 }
 
 #[derive(Debug, Default)]
-struct LoadedChannelsConfig {
-    feishu: Option<FeishuOptions>,
-    daemon_permission_mode: Option<OwnerPermissionMode>,
-    dreaming: DreamingConfig,
+pub(super) struct LoadedChannelsConfig {
+    pub(super) feishu: Option<FeishuOptions>,
+    pub(super) daemon_permission_mode: Option<OwnerPermissionMode>,
+    pub(super) dreaming: DreamingConfig,
 }
 
-fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
+pub(super) fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
     load_channels_config_with_env(agent_dir, |key| std::env::var(key).ok())
 }
 
@@ -932,7 +938,7 @@ where
     })
 }
 
-fn collect_known_secrets(
+pub(super) fn collect_known_secrets(
     agent_dir: &Path,
     webhook_secret: Option<&str>,
     api_key: Option<&str>,
@@ -1438,7 +1444,7 @@ async fn run_single_daemon_worker(
     res
 }
 
-async fn wait_for_termination_signal() {
+pub(super) async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

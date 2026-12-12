@@ -76,8 +76,8 @@ pub use runtime::{
     },
 };
 pub use storage::{
-    DaemonLogOptions, DaemonLogWriter, DaemonStore, PrivateDaemonDir, SCHEMA_VERSION,
-    redact_sensitive_text,
+    DaemonLogOptions, DaemonLogWriter, DaemonStateDbInspection, DaemonStore, PrivateDaemonDir,
+    SCHEMA_VERSION, redact_sensitive_text,
 };
 pub use timers::{
     DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,

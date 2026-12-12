@@ -3232,6 +3232,7 @@ dependencies = [
  "pi-media",
  "pi-plugin",
  "pi-plugin-anthropic",
+ "pi-plugin-budget",
  "pi-plugin-copilot",
  "pi-plugin-edit",
  "pi-plugin-feishu",

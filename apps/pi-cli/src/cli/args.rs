@@ -418,6 +418,24 @@ pub(crate) enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Tail `<agent-dir>/daemon/daemon.log`, following rotation when `-f` / `--follow` is passed.
+    Logs {
+        /// Number of trailing lines to print before exiting or following.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Stream newly appended log lines continuously across log rotations and truncations.
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Diagnose daemon permissions, channels.json, SQLite state.db, budget, models, OS service, and runtime status.
+    Doctor {
+        /// Run live online Feishu/Lark API and WebSocket endpoint connectivity probes.
+        #[arg(long)]
+        online: bool,
+        /// Render the diagnostic report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

@@ -38,6 +38,7 @@ pi-core.workspace = true
 pi-media.workspace = true
 pi-tool-support.workspace = true
 pi-plugin-edit.workspace = true
+pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-hashline-edit.workspace = true
 pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
 pi-plugin-mcp.workspace = true

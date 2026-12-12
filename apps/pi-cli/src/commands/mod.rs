@@ -3,6 +3,7 @@
 pub(crate) mod auth;
 pub(crate) mod curator;
 pub(crate) mod daemon;
+pub(crate) mod daemon_ops;
 pub(crate) mod daemon_service;
 pub(crate) mod doctor;
 pub(crate) mod mcp;

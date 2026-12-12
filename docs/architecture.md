@@ -5057,23 +5057,38 @@ idle session RAM between discrete wakes:
   `.thread.json` / `.workspace.json` sidecars on disk for seamless rehydration. `apps/pi-cli`
   composes `DaemonEngine`, `DaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`), and
   `ChannelPluginDriver` behind
-  `pi daemon <start|run|status|stop|reload|pair|handoff|worktree|dream>`, `pi approve`, and
-  `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`, `approve`, and `reject`
-  directly to the native `pi` binary (or NAPI `runPi` with a disabled callback) without booting the
-  Node `ExtensionHost`.
-- **Private directory guard, exclusive locking & crash supervisor:** `PrivateDaemonDir::open`
-  enforces single-OS-user isolation on `<agent_dir>/daemon/` (`0700` directories, `0600` files),
-  rejecting `/`, `$HOME`, `..` traversal, symlinks, and group/world-writable directories, and
-  acquires a non-blocking exclusive `fs2` lock on `daemon.lock` *before* touching `daemon.sock` or
-  `state.db`. Only after holding `daemon.lock` does `DaemonEngine::bind` unlink any stale
-  `daemon.sock` left behind by an abnormal `SIGKILL`, bind a fresh `UnixListener` (`0600`), and
-  call `DurableInbox::recover_orphaned_claims` so interrupted `claimed` wakes transition back to
-  `pending` with `recovered_from_crash = true`. On clean shutdown, `daemon.sock` is unlinked before
-  `daemon.lock` is released. `run_supervisor` supervises the daemon worker with `1s, 2s, 4s, 8s,
-  16s, 30s` exponential backoff (resetting after a `60s` healthy uptime window) and halts
-  immediately without restarting on clean shutdown, `DaemonError::AlreadyRunning`,
+  `pi daemon <start|run|service|status|stop|reload|pair|handoff|worktree|dream|logs|doctor>`,
+  `pi approve`, and `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`,
+  `approve`, and `reject` directly to the native `pi` binary (or NAPI `runPi` with a disabled
+  callback) without booting the Node `ExtensionHost`.
+- **Private directory guard, exclusive locking, crash supervisor, single-writer logging & OS services:**
+  `PrivateDaemonDir::open` enforces single-OS-user isolation on `<agent_dir>/daemon/` (`0700`
+  directories, `0600` files), rejecting `/`, `$HOME`, `..` traversal, symlinks, and
+  group/world-writable directories, and acquires a non-blocking exclusive `fs2` lock on
+  `daemon.lock` *before* touching `daemon.sock` or `state.db`. Only after holding `daemon.lock`
+  does `DaemonEngine::bind` unlink any stale `daemon.sock` left behind by an abnormal `SIGKILL`,
+  bind a fresh `UnixListener` (`0600`), and call `DurableInbox::recover_orphaned_claims` so
+  interrupted `claimed` wakes transition back to `pending` with `recovered_from_crash = true`. On
+  clean shutdown, `daemon.sock` is unlinked before `daemon.lock` is released. `DaemonLogWriter`
+  (`domains/daemon/kernel/src/storage/log_writer.rs`) provides single-process rotating (`10 MiB`
+  default, up to `3` archives `daemon.log.1..3`, `0600`) and secret-redacting (`redact_sensitive_text`)
+  logging across `DaemonSessionRunner`, `DaemonEngine`, `OutboxDispatcher`, and
+  `ChannelRuntimeContext::log` (`ChannelLogSink`), consumed read-only without acquiring `daemon.lock`
+  by `pi daemon logs [-n <lines>] [-f|--follow]` (tracking `(dev, ino)` + byte offset across
+  rotation/truncation) and `pi daemon doctor [--online] [--json]` (7 offline checks + optional live
+  `probe_connectivity`, using `DaemonStore::inspect_readonly` and `SqliteBudgetStore::open_readonly`
+  so diagnosis runs cleanly while the daemon is live). `run_supervisor` supervises the daemon worker
+  with `1s, 2s, 4s, 8s, 16s, 30s` exponential backoff (resetting after a `60s` healthy uptime window)
+  and halts immediately without restarting on clean shutdown, `DaemonError::AlreadyRunning`,
   `DaemonError::InsecurePath`, or `DaemonError::FatalStorage` (`EXIT_FATAL_STORAGE = 78`).
-- **Five Always-On primitives (`<agent_dir>/daemon/state.db`, SQLite WAL):**
+  `pi daemon service <install|uninstall|start|restart|status>` manages dual-platform user services:
+  macOS `launchd` (`~/Library/LaunchAgents/io.pi-rs.daemon[.short-hash].plist` with
+  `--service-managed` capturing fatal exit codes `64`/`75`/`77`/`78` into redacted `0600`
+  `service-error.txt` and exiting `0` to halt `KeepAlive` cleanly) and Linux `systemd --user`
+  (`~/.config/systemd/user/pi-daemon[-short-hash].service` with `RestartPreventExitStatus=64 75 77 78`
+  and `loginctl` Linger diagnostics); `pi daemon start` delegates to the installed OS service unless
+  `--direct` is passed.
+- **Five Always-On primitives (`<agent_dir>/daemon/state.db`, SQLite WAL schema v4):**
   1. **`DurableInbox` & `PairingService`:** Intercepts one-time 6-digit owner pairing codes (`10m`
      TTL, `5`-guess lockout), recomputes `sender.is_verified_owner` exclusively from authoritative
      `owner_pairings` in `state.db` (dropping unallowlisted non-owner messages before any session
@@ -5120,36 +5135,58 @@ idle session RAM between discrete wakes:
      Silent Runs (`ReplyPolicy::SilentUnlessActionable` emits nothing unless `outbox_send` was
      called), personal `QuietHoursConfig` holding and digest-merging `Digest`/`Progress` deliveries
      while letting `DirectReply`, `Urgent`, and `ApprovalRequest` bypass immediately,
-     `LocalRetained` settlement when no owner route is paired, lease-protected retry backoff, and a
-     `<3,500`-byte 48-hour rolling notification + `TaskCheckpoint` prompt summary injected via
-     `before_agent_start` (evicting dead-lettered items so failed alerts are never suppressed).
+     `LocalRetained` settlement when no owner route is paired, lease-protected retry backoff,
+     persisted `control_panel_json` (SQLite v4 on `outbox_items`) for declarative control-panel
+     deliveries, and a `<3,500`-byte 48-hour rolling notification + `TaskCheckpoint` prompt summary
+     injected via `before_agent_start` (evicting dead-lettered items so failed alerts are never
+     suppressed).
 - **Strict single-owner admission:** Every channel message from an unpaired or non-owner principal
   is dropped silently at `DurableInbox` admission (0 LLM tokens, 0 sessions, 0 pending approvals).
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 3):** Touchpoint adapters
+- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 4):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/inbox/{source}`,
   first-party `pi-plugin-feishu`, and external native `cdylib` plugins such as Slack/Telegram)
   implement `pi_plugin::channel::ChannelPlugin` (`NativePluginKind::Channel = 3`,
-  `CHANNEL_PLUGIN_ABI_VERSION = 2` adding channel-neutral `OutboundAttachment` /
-  `OutboundAttachmentKind` on `OutboundDelivery`, `pi_channel_plugin_create_v45`,
+  `CHANNEL_PLUGIN_ABI_VERSION = 4` adding `ControlPanel` IR, `ControlAction::{Command, PanelAction}`,
+  `InboxReceipt::sync_reply`, `OutboundDelivery::control_panel`,
+  `ChannelCapabilities::control_panel`, and `ChannelLogSink` / `ChannelRuntimeContext::log` on top of
+  ABI 3 `ApproveForSession` and ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v45`,
   `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
   active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete
   replacement generation before draining retiring connections. Standalone `pi-cli` session runtimes
   skip `Channel` plugins completely at zero cost.
+- **Synchronous zero-Token control panel path (`ControlPanel` & `DaemonSessionRunner::handle_control_action`):**
+  `DaemonEngine` intercepts `InboundKind::Control { action: ControlAction::Command | PanelAction }`
+  for verified owners *before* enqueueing to `DurableInbox` or booting an LLM session, invoking
+  `DaemonSessionHost::handle_control_action` with `DaemonControlContext` (zero LLM tokens, works even
+  while budget-blocked or queued). `domains/daemon/src/host/control_panel.rs` serves `/panel`,
+  `/status`, `/mode`, `/model` (offline via `pi_coding::load_offline_model_catalog`), `/workspace`
+  (read-only preset switching), `/budget` (`BudgetService`), `/dream [force]`, `/approvals`, `/jobs`
+  (read-only `pi-plugin-schedule` listing), and `/help`, returning a `ControlReply { toast,
+  updated_panel, fallback_markdown }` synchronously within `<3s` for `card.action.trigger` callbacks
+  or enqueueing a `DirectReply` carrying `OutboundDelivery::control_panel` (`outbox_items.control_panel_json`).
 - **First-party pure-Rust Feishu/Lark channel (`domains/daemon/plugins/channels/pi-plugin-feishu`) & host bridges:**
   - **Pure outbound WebSocket long-connection (`pbbp2`):** `FeishuChannelPlugin` negotiates WSS
     endpoints via `POST /callback/ws/endpoint`, speaks a zero-`protoc` protobuf v3 `pbbp2` wire codec
-    with multi-fragment reassembly, `ping`/`pong` keepalive, `2 × PingInterval` stale-connection
-    detection triggering fresh endpoint handshakes, `< 3s` event/card ACKs, and graceful cancel-drain
-    on `pi daemon reload`. `FeishuChannelPlugin` depends strictly on `pi-plugin` (`features = ["channel"]`)
-    and standard HTTP/WS crates (never `pi-daemon` or `pi-coding`), and also supports external
-    `cdylib` packaging via `examples/feishu_cdylib.rs` (`--features native`).
-  - **1A/2A routing & 3s synchronous card callbacks:** P2P messages default to the main session and
-    fork on `root_id`; group messages verify `@Bot` against cached `bot_open_id` (`GET /bot/v3/info`)
-    and reply with `reply_in_thread: true`. `card.action.trigger` handles Schema 2.0 approval buttons
-    (`Approve` / `Reject` / embedded `revise_form`) and live Stop buttons synchronously within 3s,
-    returning warning-only toasts without mutating the card on non-owner clicks (`receipt.ignored`)
-    and locked zero-button Schema 2.0 cards on owner decisions.
+    with multi-fragment reassembly, `ping`/`pong` keepalive, immediate reconnect on pong timeout
+    before falling back to exponential backoff (and `2 × PingInterval` stale-connection detection
+    triggering fresh endpoint handshakes), `< 3s` event/card ACKs, `ChannelLogSink` structured
+    diagnostics, `probe_connectivity` (redacted `tenant_access_token` + `bot/v3/info` +
+    `/callback/ws/endpoint` readiness probe), and graceful cancel-drain on `pi daemon reload`.
+    `FeishuChannelPlugin` depends strictly on `pi-plugin` (`features = ["channel"]`) and standard
+    HTTP/WS crates (never `pi-daemon` or `pi-coding`), and also supports external `cdylib` packaging
+    via `examples/feishu_cdylib.rs` (`--features native`).
+  - **1A/2A routing, Schema 2.0 `/panel` cards & 3s synchronous card callbacks:** P2P messages default
+    to the main session and fork on `root_id`; group messages verify `@Bot` against cached
+    `bot_open_id` (`GET /bot/v3/info`) and reply with `reply_in_thread: true`. Inbound slash
+    shortcuts (`/panel`, `/status`, `/mode`, `/model`, `/workspace`, `/budget`, `/dream`,
+    `/approvals`, `/jobs`, `/help`, `/stop`, `/adopt <id>`) bypass LLM queuing via
+    `InboundKind::Control`, `build_control_panel_card_json` renders `ControlPanel` IR into Schema 2.0
+    `column_set` / `select_static` cards, and `card.action.trigger` handles both Schema 2.0 approval
+    buttons (`Approve` / `Reject` / embedded `revise_form`), live Stop buttons, and `kind: "panel"`
+    callbacks synchronously within 3s, returning warning-only toasts without mutating the card on
+    non-owner clicks (`receipt.ignored`) or busy threads and updating the panel card in-place on
+    owner decisions.
   - **CardKit v1 streaming + `PATCH` auto-fallback & lossless 300ms live progress bridge:**
     `DaemonEngine` taps a lossless unbounded channel from `DaemonLiveEvent`s into a 300ms throttled
     bridge driving `ChannelPluginDriver::update_live_progress` (immediately flushing terminal
