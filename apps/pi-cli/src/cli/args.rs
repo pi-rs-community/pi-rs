@@ -326,6 +326,9 @@ pub(crate) enum DaemonCommand {
         /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
+        /// Bypass any installed OS service (`launchd` / `systemd --user`) and spawn a direct unmanaged daemon process.
+        #[arg(long)]
+        direct: bool,
         /// Render startup status as machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -335,6 +338,9 @@ pub(crate) enum DaemonCommand {
         /// Disable crash-restart supervision and run a single worker attempt directly.
         #[arg(long)]
         no_supervisor: bool,
+        /// Internal flag used by macOS launchd manifests so deterministic fatal exits record `service-error.txt` and exit `0`.
+        #[arg(long, hide = true)]
+        service_managed: bool,
         /// Optional loopback bind address for the built-in `local-webhook` channel (e.g. `127.0.0.1:0`).
         #[arg(long, env = "PI_DAEMON_WEBHOOK_ADDR")]
         webhook_addr: Option<std::net::SocketAddr>,
@@ -347,6 +353,11 @@ pub(crate) enum DaemonCommand {
         /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
+    },
+    /// Install, start, restart, inspect, or uninstall the OS user service (`launchd` / `systemd --user`).
+    Service {
+        #[command(subcommand)]
+        command: DaemonServiceCommand,
     },
     /// Query health, queue depths, active channels, pending approvals, and cached sessions over `daemon.sock`.
     Status {
@@ -426,6 +437,46 @@ pub(crate) enum DaemonWorktreeCommand {
         #[arg(long)]
         max_idle_ms: Option<i64>,
         /// Render pruned worktrees as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonServiceCommand {
+    /// Install and start the user-level OS daemon service (`launchd` on macOS, `systemd --user` on Linux).
+    Install {
+        /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`).
+        #[arg(long)]
+        permission_mode: Option<String>,
+        /// Override in-memory session idle eviction TTL in milliseconds.
+        #[arg(long)]
+        idle_ttl_ms: Option<u64>,
+        /// Render installation result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unload and remove the installed user-level OS daemon service.
+    Uninstall {
+        /// Render uninstallation result as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the installed OS daemon service and wait for `daemon.sock` readiness.
+    Start {
+        /// Render startup status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the installed OS daemon service and wait for `daemon.sock` readiness.
+    Restart {
+        /// Render restart status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect installed OS service state, binary match, Linux Linger status, and any fatal `service-error.txt`.
+    Status {
+        /// Render service status as machine-readable JSON.
         #[arg(long)]
         json: bool,
     },

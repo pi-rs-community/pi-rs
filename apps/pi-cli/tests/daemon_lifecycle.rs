@@ -1785,3 +1785,148 @@ async fn cli_daemon_dream_force_status_and_channels_json_dreaming_hot_reload() {
     assert!(stop_out.status.success());
     cleanup.pid = None;
 }
+
+#[tokio::test]
+async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_lifecycle() {
+    const SENTINEL_SECRET: &str = "cli_service_managed_secret_776655";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let channels_path = agent_dir.join("channels.json");
+    fs::write(
+        &channels_path,
+        serde_json::to_string_pretty(&json!({
+            "feishu": {
+                "enabled": false,
+                "appId": "cli_1",
+                "appSecret": SENTINEL_SECRET
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. On macOS, `pi daemon run --service-managed` hitting fatal exit 64 (`0644 channels.json`)
+    //    writes redacted `0600` `service-error.txt` and exits `0` so launchd will not spin-loop.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let managed_out = run_pi_cli_clean_feishu_env_with_timeout(
+            &repo_dir,
+            &agent_dir,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "run",
+                "--no-supervisor",
+                "--service-managed",
+            ],
+            Duration::from_secs(4),
+        )
+        .expect("service-managed fatal exit must return promptly");
+        assert_eq!(
+            managed_out.status.code(),
+            Some(0),
+            "macOS --service-managed fatal exit must return 0 to halt KeepAlive cleanly\nstderr: {}",
+            String::from_utf8_lossy(&managed_out.stderr)
+        );
+
+        let service_err_path = agent_dir.join("daemon").join("service-error.txt");
+        assert!(
+            service_err_path.is_file(),
+            "service-error.txt must be written on fatal exit"
+        );
+        let err_mode = fs::symlink_metadata(&service_err_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(err_mode, 0o600);
+        let err_text = fs::read_to_string(&service_err_path).unwrap();
+        assert!(
+            err_text.contains("chmod 600"),
+            "service-error.txt: {err_text}"
+        );
+        assert!(!err_text.contains(SENTINEL_SECRET));
+
+        let status_out = run_pi_cli_clean_feishu_env(
+            &repo_dir,
+            &agent_dir,
+            &["daemon", "service", "status", "--json"],
+        );
+        assert!(status_out.status.success());
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        assert!(
+            status_json["serviceError"]
+                .as_str()
+                .is_some_and(|s| s.contains("chmod 600")),
+            "daemon service status must surface serviceError: {status_json}"
+        );
+    }
+
+    // 2. Fix `0600` and start with `pi daemon start --direct --json`:
+    //    `service-error.txt` must be cleared and `DaemonLogWriter` writes structured `daemon.log`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: repo_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli_clean_feishu_env(
+        &repo_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--direct",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start --direct failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+
+    assert!(
+        !agent_dir.join("daemon").join("service-error.txt").exists(),
+        "healthy startup must clear stale service-error.txt"
+    );
+
+    let stop_out = run_pi_cli_clean_feishu_env(&repo_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+
+    let log_path = agent_dir.join("daemon").join("daemon.log");
+    let log_contents = fs::read_to_string(&log_path).expect("daemon.log must exist");
+    assert!(
+        log_contents.contains("[daemon.lifecycle] daemon engine started"),
+        "DaemonLogWriter must emit structured startup log: {log_contents}"
+    );
+    assert!(
+        log_contents.contains("[daemon.lifecycle] daemon engine stopped"),
+        "DaemonLogWriter must emit structured shutdown log: {log_contents}"
+    );
+    assert!(!log_contents.contains(SENTINEL_SECRET));
+}
