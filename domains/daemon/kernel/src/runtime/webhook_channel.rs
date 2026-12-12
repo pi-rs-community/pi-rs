@@ -285,6 +285,7 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
             interactive_buttons: true,
             thread_context: true,
             attachments: true,
+            control_panel: false,
         }
     }
 

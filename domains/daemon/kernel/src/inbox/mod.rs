@@ -66,12 +66,14 @@ impl AdmitOutcome {
                 deduplicated: false,
                 coalesced: true,
                 ignored: false,
+                sync_reply: None,
             },
             Self::Deduplicated { receipt_id } => InboxReceipt {
                 receipt_id: receipt_id.clone(),
                 deduplicated: true,
                 coalesced: false,
                 ignored: false,
+                sync_reply: None,
             },
             Self::Dropped { .. } => InboxReceipt::ignored(),
         }

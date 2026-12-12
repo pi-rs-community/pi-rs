@@ -149,6 +149,7 @@ impl OutboxRecord {
             approval_id: self.approval_id.clone(),
             actions: self.actions.clone(),
             attachments: self.attachments.clone(),
+            control_panel: None,
             topic_key: self.topic_key.clone(),
             workspace: self.workspace.clone(),
         })

@@ -1110,6 +1110,7 @@ impl pi_plugin::channel::ChannelPlugin for NoProgressChannelPlugin {
             interactive_buttons: false,
             thread_context: false,
             attachments: false,
+            control_panel: false,
         }
     }
 
@@ -1531,6 +1532,7 @@ impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
             interactive_buttons: false,
             thread_context: false,
             attachments: false,
+            control_panel: false,
         }
     }
 

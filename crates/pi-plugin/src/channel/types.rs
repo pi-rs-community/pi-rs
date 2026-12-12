@@ -146,8 +146,114 @@ pub enum ApprovalAction {
 )]
 pub enum ControlAction {
     Interrupt,
-    Steer { text: String },
-    AdoptSession { session_id: String },
+    Steer {
+        text: String,
+    },
+    AdoptSession {
+        session_id: String,
+    },
+    /// Text slash control command (such as `/panel`, `/status`, or `/mode auto`).
+    Command {
+        command: String,
+    },
+    /// Interactive control panel button or select callback.
+    PanelAction {
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
+}
+
+/// Visual severity hint for a synchronous control action toast response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControlToastLevel {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Short synchronous toast message returned in response to an interactive control callback.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlToast {
+    #[serde(default)]
+    pub level: ControlToastLevel,
+    pub message: String,
+}
+
+/// Selectable option entry inside [`ControlPanelRow::Select`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlSelectOption {
+    pub label: String,
+    pub value: String,
+}
+
+/// Interactive button inside [`ControlPanelRow::Buttons`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPanelButton {
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub style: OutboundButtonStyle,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Channel-neutral interactive row within a declarative [`ControlPanel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ControlPanelRow {
+    Buttons {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        buttons: Vec<ControlPanelButton>,
+    },
+    Select {
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        placeholder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_value: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<ControlSelectOption>,
+    },
+}
+
+/// Channel-neutral declarative interactive control panel card IR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPanel {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    pub summary_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<ControlPanelRow>,
+}
+
+/// Synchronous host response returned from an admitted control command or panel action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toast: Option<ControlToast>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_panel: Option<ControlPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_markdown: Option<String>,
 }
 
 /// Semantic payload carried by an [`InboundEnvelope`].
@@ -284,6 +390,8 @@ pub struct InboxReceipt {
     pub coalesced: bool,
     #[serde(default)]
     pub ignored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_reply: Option<ControlReply>,
 }
 
 impl InboxReceipt {
@@ -293,6 +401,7 @@ impl InboxReceipt {
             deduplicated: false,
             coalesced: false,
             ignored: false,
+            sync_reply: None,
         }
     }
 
@@ -302,7 +411,13 @@ impl InboxReceipt {
             deduplicated: false,
             coalesced: false,
             ignored: true,
+            sync_reply: None,
         }
+    }
+
+    pub fn with_sync_reply(mut self, reply: ControlReply) -> Self {
+        self.sync_reply = Some(reply);
+        self
     }
 }
 
@@ -414,6 +529,8 @@ pub struct OutboundDelivery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_panel: Option<ControlPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -436,6 +553,7 @@ impl OutboundDelivery {
             approval_id: None,
             actions: Vec::new(),
             attachments: Vec::new(),
+            control_panel: None,
             topic_key: None,
             workspace: None,
         }
@@ -463,6 +581,11 @@ impl OutboundDelivery {
 
     pub fn with_attachments(mut self, attachments: Vec<OutboundAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    pub fn with_control_panel(mut self, panel: ControlPanel) -> Self {
+        self.control_panel = Some(panel);
         self
     }
 
@@ -614,6 +737,28 @@ pub struct ChannelCapabilities {
     pub interactive_buttons: bool,
     pub thread_context: bool,
     pub attachments: bool,
+    pub control_panel: bool,
+}
+
+/// Severity level for structured runtime logs emitted via [`ChannelRuntimeContext::log`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelLogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+}
+
+/// Host-supplied structured log sink injected into [`ChannelRuntimeContext`].
+///
+/// Implementations (such as the daemon's rotating, redacting log writer) must not expose
+/// credentials, tokens, or raw user/assistant conversation content.
+pub trait ChannelLogSink: Send + Sync {
+    fn log(&self, level: ChannelLogLevel, component: &str, message: &str);
 }
 
 /// Daemon-supplied runtime capabilities passed to [`ChannelPlugin::start`].
@@ -624,6 +769,7 @@ pub struct ChannelRuntimeContext {
     generation: u64,
     inbox: Arc<dyn InboxSink>,
     env: Environment,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
 }
 
 impl fmt::Debug for ChannelRuntimeContext {
@@ -634,6 +780,7 @@ impl fmt::Debug for ChannelRuntimeContext {
             .field("channel_id", &self.channel_id)
             .field("generation", &self.generation)
             .field("env", &self.env)
+            .field("has_log_sink", &self.log_sink.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -646,6 +793,7 @@ impl ChannelRuntimeContext {
             generation: 1,
             inbox,
             env: Environment::empty(),
+            log_sink: None,
         }
     }
 
@@ -656,6 +804,11 @@ impl ChannelRuntimeContext {
 
     pub fn with_generation(mut self, generation: u64) -> Self {
         self.generation = generation;
+        self
+    }
+
+    pub fn with_log_sink(mut self, sink: Arc<dyn ChannelLogSink>) -> Self {
+        self.log_sink = Some(sink);
         self
     }
 
@@ -671,6 +824,7 @@ impl ChannelRuntimeContext {
             generation,
             inbox: Arc::clone(&self.inbox),
             env: self.env.clone(),
+            log_sink: self.log_sink.clone(),
         }
     }
 
@@ -692,6 +846,16 @@ impl ChannelRuntimeContext {
 
     pub fn env(&self) -> &Environment {
         &self.env
+    }
+
+    pub fn log_sink(&self) -> Option<Arc<dyn ChannelLogSink>> {
+        self.log_sink.clone()
+    }
+
+    pub fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+        if let Some(sink) = &self.log_sink {
+            sink.log(level, component, message);
+        }
     }
 
     pub async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
@@ -833,8 +997,193 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn channel_plugin_abi_version_is_bumped_to_3_while_native_abi_stays_45() {
-        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 3);
+    fn channel_plugin_abi_version_is_bumped_to_4_while_native_abi_stays_45() {
+        assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 4);
         assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+    }
+
+    struct NoopInbox;
+
+    #[async_trait]
+    impl InboxSink for NoopInbox {
+        async fn admit(&self, _envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
+            Ok(InboxReceipt::ignored())
+        }
+    }
+
+    #[test]
+    fn channel_abi_v4_control_panel_and_log_sink_contracts() {
+        #[cfg(feature = "native")]
+        {
+            assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 4);
+            assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+        }
+
+        let panel = ControlPanel {
+            title: "Pi Control Panel".to_owned(),
+            badge: Some("auto".to_owned()),
+            summary_markdown: "Uptime 10s".to_owned(),
+            rows: vec![
+                ControlPanelRow::Buttons {
+                    label: Some("Mode".to_owned()),
+                    buttons: vec![ControlPanelButton {
+                        action_id: "panel:mode".to_owned(),
+                        value: Some("bypass".to_owned()),
+                        label: "Bypass".to_owned(),
+                        style: OutboundButtonStyle::Danger,
+                        active: true,
+                    }],
+                },
+                ControlPanelRow::Select {
+                    action_id: "panel:model".to_owned(),
+                    label: Some("Model".to_owned()),
+                    placeholder: "Choose model".to_owned(),
+                    selected_value: Some("openai/gpt-5".to_owned()),
+                    options: vec![ControlSelectOption {
+                        label: "openai/gpt-5".to_owned(),
+                        value: "openai/gpt-5".to_owned(),
+                    }],
+                },
+            ],
+        };
+
+        let reply = ControlReply {
+            toast: Some(ControlToast {
+                level: ControlToastLevel::Success,
+                message: "Switched".to_owned(),
+            }),
+            updated_panel: Some(panel.clone()),
+            fallback_markdown: Some("fallback".to_owned()),
+        };
+
+        let receipt = InboxReceipt::accepted("rcpt-1").with_sync_reply(reply.clone());
+        let receipt_json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(receipt_json["syncReply"]["toast"]["level"], "success");
+        assert_eq!(
+            receipt_json["syncReply"]["updatedPanel"]["rows"][0]["type"],
+            "buttons"
+        );
+        assert_eq!(
+            receipt_json["syncReply"]["updatedPanel"]["rows"][1]["type"],
+            "select"
+        );
+        let roundtrip: InboxReceipt = serde_json::from_value(receipt_json).unwrap();
+        assert_eq!(roundtrip, receipt);
+
+        let bare_receipt = InboxReceipt::accepted("rcpt-0");
+        let bare_receipt_json = serde_json::to_value(&bare_receipt).unwrap();
+        assert!(bare_receipt_json.get("syncReply").is_none());
+        let decoded_bare_receipt: InboxReceipt = serde_json::from_value(bare_receipt_json).unwrap();
+        assert_eq!(decoded_bare_receipt, bare_receipt);
+
+        let delivery = OutboundDelivery::new(
+            "d-1",
+            ThreadKey::new("c", "u"),
+            OutboundLevel::DirectReply,
+            "fallback",
+        )
+        .with_control_panel(panel);
+        let delivery_json = serde_json::to_value(&delivery).unwrap();
+        assert!(delivery_json.get("controlPanel").is_some());
+        let d_roundtrip: OutboundDelivery = serde_json::from_value(delivery_json).unwrap();
+        assert_eq!(d_roundtrip, delivery);
+
+        let bare_delivery = OutboundDelivery::new(
+            "d-0",
+            ThreadKey::new("c", "u"),
+            OutboundLevel::DirectReply,
+            "plain",
+        );
+        let bare_delivery_json = serde_json::to_value(&bare_delivery).unwrap();
+        assert!(bare_delivery_json.get("controlPanel").is_none());
+        let decoded_bare_delivery: OutboundDelivery =
+            serde_json::from_value(bare_delivery_json).unwrap();
+        assert_eq!(decoded_bare_delivery, bare_delivery);
+
+        // ControlAction::Command and ControlAction::PanelAction serde contracts
+        let cmd = ControlAction::Command {
+            command: "/mode bypass".to_owned(),
+        };
+        let cmd_json = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(cmd_json["type"], "command");
+        assert_eq!(cmd_json["command"], "/mode bypass");
+        assert_eq!(
+            serde_json::from_value::<ControlAction>(cmd_json).unwrap(),
+            cmd
+        );
+
+        let panel_act_none = ControlAction::PanelAction {
+            action_id: "panel:refresh".to_owned(),
+            value: None,
+        };
+        let panel_act_none_json = serde_json::to_value(&panel_act_none).unwrap();
+        assert_eq!(panel_act_none_json["type"], "panelAction");
+        assert_eq!(panel_act_none_json["actionId"], "panel:refresh");
+        assert!(panel_act_none_json.get("value").is_none());
+        assert_eq!(
+            serde_json::from_value::<ControlAction>(panel_act_none_json).unwrap(),
+            panel_act_none
+        );
+
+        let panel_act_some = ControlAction::PanelAction {
+            action_id: "panel:mode".to_owned(),
+            value: Some("auto".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlAction>(&serde_json::to_string(&panel_act_some).unwrap())
+                .unwrap(),
+            panel_act_some
+        );
+
+        // Backward-compatible deserialization of v3 JSON without new optional fields
+        let legacy_caps: ChannelCapabilities = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_caps.control_panel);
+        let full_caps = ChannelCapabilities {
+            control_panel: true,
+            ..ChannelCapabilities::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<ChannelCapabilities>(
+                &serde_json::to_string(&full_caps).unwrap()
+            )
+            .unwrap(),
+            full_caps
+        );
+
+        // ChannelRuntimeContext::log is safe no-op without sink and forwards with sink across for_channel()
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct CaptureSink(Arc<std::sync::Mutex<Vec<(ChannelLogLevel, String, String)>>>);
+        impl ChannelLogSink for CaptureSink {
+            fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((level, component.to_owned(), message.to_owned()));
+            }
+        }
+        let bare = ChannelRuntimeContext::new(Arc::new(NoopInbox));
+        assert!(bare.log_sink().is_none());
+        bare.log(ChannelLogLevel::Info, "test", "noop");
+        let ctx = bare
+            .with_log_sink(Arc::new(CaptureSink(Arc::clone(&entries))))
+            .for_channel(PluginId::new("p"), "feishu".to_owned(), 2);
+        let cloned_sink = ctx.log_sink().expect("log sink propagated via for_channel");
+        ctx.log(ChannelLogLevel::Warn, "feishu.ws", "reconnecting");
+        cloned_sink.log(ChannelLogLevel::Debug, "feishu.outbound", "sent");
+        assert_eq!(
+            entries.lock().unwrap().as_slice(),
+            &[
+                (
+                    ChannelLogLevel::Warn,
+                    "feishu.ws".to_owned(),
+                    "reconnecting".to_owned(),
+                ),
+                (
+                    ChannelLogLevel::Debug,
+                    "feishu.outbound".to_owned(),
+                    "sent".to_owned(),
+                ),
+            ]
+        );
     }
 }

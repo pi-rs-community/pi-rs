@@ -12,10 +12,11 @@ pub use driver::{
     ChannelDiagnostic, ChannelDriverError, ChannelPluginDriver, ChannelPluginFactory,
 };
 pub use types::{
-    ApprovalAction, ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelPrincipal,
-    ChannelRuntimeContext, ControlAction, InboundAttachment, InboundEnvelope, InboundKind,
-    InboxAdmitError, InboxReceipt, InboxSink, LiveProgressTarget, OutboundActionButton,
-    OutboundAttachment, OutboundAttachmentKind, OutboundButtonStyle, OutboundDelivery,
-    OutboundLevel, OutboundReceipt, ReplyPolicy, RunProgressStage, RunProgressView,
-    ThreadContextMessage, ThreadKey,
+    ApprovalAction, ChannelCapabilities, ChannelDeliveryError, ChannelLogLevel, ChannelLogSink,
+    ChannelPlugin, ChannelPrincipal, ChannelRuntimeContext, ControlAction, ControlPanel,
+    ControlPanelButton, ControlPanelRow, ControlReply, ControlSelectOption, ControlToast,
+    ControlToastLevel, InboundAttachment, InboundEnvelope, InboundKind, InboxAdmitError,
+    InboxReceipt, InboxSink, LiveProgressTarget, OutboundActionButton, OutboundAttachment,
+    OutboundAttachmentKind, OutboundButtonStyle, OutboundDelivery, OutboundLevel, OutboundReceipt,
+    ReplyPolicy, RunProgressStage, RunProgressView, ThreadContextMessage, ThreadKey,
 };
