@@ -336,6 +336,25 @@ pub fn read_private_file_nofollow(
     max_bytes: usize,
     label: &str,
 ) -> Result<Option<Vec<u8>>, WikiMemoryError> {
+    read_file_nofollow_with_mode_mask(path, max_bytes, label, 0o022)
+}
+
+/// Reads a user-edited config file (such as `memory.json`) without following symlinks, rejecting
+/// world-writable modes (`0o002`) while permitting group-writable `0664` from Linux `umask 0002`.
+pub(crate) fn read_config_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<Vec<u8>>, WikiMemoryError> {
+    read_file_nofollow_with_mode_mask(path, max_bytes, label, 0o002)
+}
+
+fn read_file_nofollow_with_mode_mask(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    forbidden_mode_mask: u32,
+) -> Result<Option<Vec<u8>>, WikiMemoryError> {
     reject_symlink_components(path, label)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -381,13 +400,20 @@ pub fn read_private_file_nofollow(
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o022) != 0 {
+        if (mode & forbidden_mode_mask) != 0 {
+            let desc = if forbidden_mode_mask == 0o002 {
+                "world-writable"
+            } else {
+                "group/world-writable"
+            };
             return Err(WikiMemoryError::InsecurePath(format!(
-                "{label} {} has group/world-writable permissions ({mode:04o})",
+                "{label} {} has {desc} permissions ({mode:04o})",
                 path.display()
             )));
         }
     }
+    #[cfg(not(unix))]
+    let _ = forbidden_mode_mask;
 
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > limit {

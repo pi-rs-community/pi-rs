@@ -1570,3 +1570,395 @@ async fn test_review_mode_e2e_apply_and_discard_and_force_focus_reanalysis() {
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_delta_append_on_analyzed_pending_reduce_session_preserves_prior_findings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let organizer_saw_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let organizer_saw_clone = Arc::clone(&organizer_saw_candidates);
+
+    let server = RouterMockServer::start(Arc::new(move |req, idx| {
+        let users = request_user_messages(req);
+        let first_user = users.first().map(String::as_str).unwrap_or("");
+        let tool_replies = count_tool_messages(req);
+
+        if first_user.contains("You are `transcript-analyzer`") {
+            let cand_path =
+                extract_backticked_after(first_user, "Sole writable output file:").unwrap();
+            if tool_replies == 0 {
+                // `s-grow-nosig` delta is pure chitchat -> NO_SIGNAL;
+                // `s-grow-sig` delta has a new WAL archiving decision!
+                let content = if first_user.contains("Session ID: `s-grow-nosig`") {
+                    "NO_SIGNAL\n"
+                } else {
+                    "- 2025-06-21: Delta finding: enable WAL archiving\n"
+                };
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![(
+                        format!("delta-an-{idx}"),
+                        "write".to_owned(),
+                        json!({ "path": cand_path, "content": content }),
+                    )]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Delta analyzed.".to_owned()),
+                usage: None,
+            };
+        }
+
+        if first_user.contains("You are `memory-organizer`") {
+            let ws_root =
+                extract_backticked_after(first_user, "Writable Staging Wiki root:").unwrap();
+            let cand_dir =
+                extract_backticked_after(first_user, "Read-only Phase 1 candidates directory:")
+                    .unwrap();
+            if tool_replies == 0 {
+                // Read every candidate file in the Phase 1 candidates directory to verify prior findings survived.
+                let mut seen = Vec::new();
+                for entry in fs::read_dir(&cand_dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && let Ok(body) = fs::read_to_string(&path)
+                    {
+                        seen.push(body);
+                    }
+                }
+                organizer_saw_clone.lock().unwrap().extend(seen);
+
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![
+                        (
+                            format!("delta-org-p-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/pages/db.md"),
+                                "content": "# DB\n\nPostgres 16 + WAL archiving.\n"
+                            }),
+                        ),
+                        (
+                            format!("delta-org-i-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/index.md"),
+                                "content": "# Memory Wiki Index\n\n- [DB](pages/db.md)\n"
+                            }),
+                        ),
+                    ]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Consolidated prior + delta.".to_owned()),
+                usage: None,
+            };
+        }
+
+        panic!("unexpected prompt: {first_user}");
+    }))
+    .await;
+
+    write_models_json(&agent_dir, &server.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        json!({
+            "version": 1,
+            "enabled": true,
+            "provider": "wiki",
+            "providers": {
+                "wiki": {
+                    "dreaming": {
+                        "minSessions": 1,
+                        "publishMode": "auto"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let runner = DaemonSessionRunner::new(base_config(&cwd, &agent_dir), store).unwrap();
+
+    // Seed two sessions with Turn 1 and simulate prior Run 1 having reached `AnalyzedPendingReduce`
+    let p_nosig = agent_dir.join("daemon/sessions/s-grow-nosig.jsonl");
+    let p_sig = agent_dir.join("daemon/sessions/s-grow-sig.jsonl");
+    write_session_jsonl(
+        &p_nosig,
+        "s-grow-nosig",
+        &[("user", "Use Postgres 16"), ("assistant", "Noted.")],
+    );
+    write_session_jsonl(
+        &p_sig,
+        "s-grow-sig",
+        &[("user", "Use pgBouncer"), ("assistant", "Noted.")],
+    );
+    let len_nosig_1 = fs::metadata(&p_nosig).unwrap().len();
+    let len_sig_1 = fs::metadata(&p_sig).unwrap().len();
+
+    let (_, _, _) = runner
+        .wiki_store()
+        .prepare_staging_workspace("prior-run-1")
+        .unwrap();
+    let prior_cand_nosig = runner
+        .wiki_store()
+        .staging_root()
+        .join("prior-run-1/candidates/s-grow-nosig.md");
+    let prior_cand_sig = runner
+        .wiki_store()
+        .staging_root()
+        .join("prior-run-1/candidates/s-grow-sig.md");
+    pi_plugin_memory_wiki::atomic_write_private_file_0600(
+        &prior_cand_nosig,
+        b"- 2025-06-20: Prior finding: use Postgres 16\n",
+    )
+    .unwrap();
+    pi_plugin_memory_wiki::atomic_write_private_file_0600(
+        &prior_cand_sig,
+        b"- 2025-06-20: Prior finding: use pgBouncer\n",
+    )
+    .unwrap();
+    {
+        let lock =
+            pi_plugin_memory_wiki::acquire_publish_lock(runner.wiki_store().store_dir()).unwrap();
+        let mut cursors = CursorTable::load(runner.wiki_store().store_dir()).unwrap();
+        cursors.record_phase1_analyzed(
+            "s-grow-nosig",
+            "daemon",
+            p_nosig.clone(),
+            len_nosig_1,
+            1_000,
+            prior_cand_nosig,
+            1_000,
+        );
+        cursors.record_phase1_analyzed(
+            "s-grow-sig",
+            "daemon",
+            p_sig.clone(),
+            len_sig_1,
+            1_000,
+            prior_cand_sig,
+            1_000,
+        );
+        cursors
+            .save_locked(runner.wiki_store().store_dir(), &lock)
+            .unwrap();
+    }
+
+    // Now append Turn 2 to BOTH sessions without truncating!
+    {
+        use std::io::Write as _;
+        let mut f1 = fs::OpenOptions::new().append(true).open(&p_nosig).unwrap();
+        writeln!(
+            f1,
+            "{}",
+            json!({
+                "type": "message",
+                "id": "m-delta-1",
+                "timestamp": "2025-06-21T01:00:00Z",
+                "message": { "role": "user", "content": [{"type":"text","text":"thanks bye"}] }
+            })
+        )
+        .unwrap();
+
+        let mut f2 = fs::OpenOptions::new().append(true).open(&p_sig).unwrap();
+        writeln!(
+            f2,
+            "{}",
+            json!({
+                "type": "message",
+                "id": "m-delta-2",
+                "timestamp": "2025-06-21T01:00:00Z",
+                "message": { "role": "user", "content": [{"type":"text","text":"Also enable WAL archiving"}] }
+            })
+        )
+        .unwrap();
+    }
+
+    let report = runner
+        .run_dream_with_request(
+            DreamRunRequest {
+                force: false,
+                focus: None,
+                dry_run: false,
+            },
+            1_750_000_500_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, DreamOutcomeStatus::Completed);
+    assert_eq!(report.published_revision, Some(1));
+
+    let combined = organizer_saw_candidates.lock().unwrap().join("\n");
+    assert!(
+        combined.contains("Prior finding: use Postgres 16"),
+        "prior findings for session whose delta returned NO_SIGNAL must survive into Organizer: {combined}"
+    );
+    assert!(
+        combined.contains("Prior finding: use pgBouncer"),
+        "prior findings for session whose delta produced new signal must survive into Organizer: {combined}"
+    );
+    assert!(
+        combined.contains("Delta finding: enable WAL archiving"),
+        "new delta findings must also reach Organizer: {combined}"
+    );
+
+    runner.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_phase2_staging_workspace_normalizes_file_modes_to_0600_even_if_0664() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let recorded_ws: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let recorded_ws_clone = Arc::clone(&recorded_ws);
+
+    let server = RouterMockServer::start(Arc::new(move |req, idx| {
+        let users = request_user_messages(req);
+        let first_user = users.first().map(String::as_str).unwrap_or("");
+        let tool_replies = count_tool_messages(req);
+
+        if first_user.contains("You are `transcript-analyzer`") {
+            let cand_path =
+                extract_backticked_after(first_user, "Sole writable output file:").unwrap();
+            if tool_replies == 0 {
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![(
+                        format!("perm-an-{idx}"),
+                        "write".to_owned(),
+                        json!({ "path": cand_path, "content": "- 2025-06-21: Umask note\n" }),
+                    )]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Analyzed.".to_owned()),
+                usage: None,
+            };
+        }
+
+        if first_user.contains("You are `memory-organizer`") {
+            let ws_root =
+                extract_backticked_after(first_user, "Writable Staging Wiki root:").unwrap();
+            if tool_replies == 0 {
+                *recorded_ws_clone.lock().unwrap() = Some(std::path::PathBuf::from(&ws_root));
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![
+                        (
+                            format!("perm-org-p-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/pages/umask.md"),
+                                "content": "# Umask\n\nNormalized to 0600.\n"
+                            }),
+                        ),
+                        (
+                            format!("perm-org-i-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/index.md"),
+                                "content": "# Memory Wiki Index\n\n- [Umask](pages/umask.md)\n"
+                            }),
+                        ),
+                    ]),
+                    usage: None,
+                };
+            }
+            // Simulate Linux `umask 0002` creating `0664` files right after WritePlugin ran.
+            let ws_path = std::path::PathBuf::from(&ws_root);
+            fs::set_permissions(
+                ws_path.join("pages/umask.md"),
+                fs::Permissions::from_mode(0o664),
+            )
+            .unwrap();
+            fs::set_permissions(ws_path.join("index.md"), fs::Permissions::from_mode(0o664))
+                .unwrap();
+            return MockRouteResult {
+                turn: MockTurn::Reply("Wrote staging pages.".to_owned()),
+                usage: None,
+            };
+        }
+
+        panic!("unexpected prompt: {first_user}");
+    }))
+    .await;
+
+    write_models_json(&agent_dir, &server.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        json!({
+            "version": 1,
+            "enabled": true,
+            "provider": "wiki",
+            "providers": {
+                "wiki": {
+                    "dreaming": {
+                        "minSessions": 1,
+                        "publishMode": "review"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let runner = DaemonSessionRunner::new(base_config(&cwd, &agent_dir), store).unwrap();
+
+    write_session_jsonl(
+        &agent_dir.join("daemon/sessions/umask-s1.jsonl"),
+        "umask-s1",
+        &[("user", "check umask"), ("assistant", "ok")],
+    );
+
+    let report = runner
+        .run_dream_with_request(
+            DreamRunRequest {
+                force: false,
+                focus: None,
+                dry_run: false,
+            },
+            1_750_000_600_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        report.status,
+        DreamOutcomeStatus::PendingReview,
+        "Phase 2 staging output written under umask 0002 (0664) must normalize to 0600 and pass Phase 3 verification; got summary: {:?}",
+        report.summary
+    );
+
+    let ws_path = recorded_ws.lock().unwrap().clone().expect("workspace path");
+    let page_mode = fs::metadata(ws_path.join("pages/umask.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let index_mode = fs::metadata(ws_path.join("index.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(page_mode, 0o600);
+    assert_eq!(index_mode, 0o600);
+
+    runner.shutdown().await.unwrap();
+}

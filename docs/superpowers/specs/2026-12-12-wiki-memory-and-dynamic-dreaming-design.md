@@ -1,8 +1,8 @@
 # `pi-rs` 统一只读 Wiki 记忆库与动态工作流 Dreaming 架构设计（Project C / Phase 3C）
 
-日期：2026-12-12  
-状态：Approved（已通过独立 Builder Check 并获用户批准）  
-前置依赖：本设计构建在 Project A（Channel ABI v4、SQLite v4、脱敏日志与 `/panel`）与 Project B（Channel ABI v5、SQLite v5、主动信号路由）基线之上；批准后合入仓库 `docs/superpowers/specs/2026-12-12-wiki-memory-and-dynamic-dreaming-design.md`。  
+日期：2026-12-12
+状态：Approved（已通过独立 Builder Check 并获用户批准）
+前置依赖：本设计构建在 Project A（Channel ABI v4、SQLite v4、脱敏日志与 `/panel`）与 Project B（Channel ABI v5、SQLite v5、主动信号路由）基线之上；批准后合入仓库 `docs/superpowers/specs/2026-12-12-wiki-memory-and-dynamic-dreaming-design.md`。
 兼容性分类：`pi-rs` 原生记忆插件与常驻离线巩固演进（`legacy/pi` 无持久记忆与 Dreaming 机制；`NATIVE_PLUGIN_ABI_VERSION = 45`、`CHANNEL_PLUGIN_ABI_VERSION = 5`、SQLite `SCHEMA_VERSION = 5`、`crates/pi-core`、`crates/pi-agent`、`crates/pi-session` 与 Pi v4 `.jsonl` 保持零改动；原有 `pi-plugin-memory-hermes` 100% 向后兼容）。
 
 ---

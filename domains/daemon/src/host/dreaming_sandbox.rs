@@ -40,20 +40,18 @@ fn extract_tool_path(parsed: &Value) -> Option<&str> {
 }
 
 fn clean_raw_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let mut cleaned = raw.trim();
+    if let Some(rest) = cleaned.strip_prefix('@') {
+        cleaned = rest.trim();
+    }
+    if let Some(rest) = cleaned.strip_prefix("file://") {
+        cleaned = rest.strip_prefix("localhost").unwrap_or(rest);
+    }
+    cleaned = cleaned.trim();
+    if cleaned.is_empty() {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix("file://")
-        .unwrap_or(trimmed)
-        .strip_prefix('@')
-        .unwrap_or(trimmed)
-        .trim();
-    if stripped.is_empty() {
-        return None;
-    }
-    Some(stripped.to_owned())
+    Some(cleaned.to_owned())
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -583,4 +581,51 @@ pub(super) fn lookup_preflight_model_cost(
             .unwrap_or(0.0),
         ..ModelCost::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_raw_path_and_resolve_physical_target_handle_file_uri_and_at_prefix() {
+        assert_eq!(
+            clean_raw_path("file:///tmp/ws/pages/a.md").as_deref(),
+            Some("/tmp/ws/pages/a.md")
+        );
+        assert_eq!(
+            clean_raw_path("file://localhost/tmp/ws/pages/a.md").as_deref(),
+            Some("/tmp/ws/pages/a.md")
+        );
+        assert_eq!(
+            clean_raw_path("@/tmp/ws/pages/a.md").as_deref(),
+            Some("/tmp/ws/pages/a.md")
+        );
+        assert_eq!(
+            clean_raw_path("@file:///tmp/ws/pages/a.md").as_deref(),
+            Some("/tmp/ws/pages/a.md")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(dir.path()).unwrap().join("ws");
+        let outside = fs::canonicalize(dir.path()).unwrap().join("outside");
+        fs::create_dir_all(ws.join("pages")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_uri = format!("file://{}/pages/note.md", ws.display());
+        let resolved_inside = resolve_physical_target(&ws, &inside_uri).unwrap();
+        assert!(
+            resolved_inside.starts_with(&ws),
+            "file:// inside workspace must resolve inside ws, got {}",
+            resolved_inside.display()
+        );
+
+        let outside_uri = format!("@file://{}/secret.md", outside.display());
+        let resolved_outside = resolve_physical_target(&ws, &outside_uri).unwrap();
+        assert!(
+            !resolved_outside.starts_with(&ws),
+            "@file:// outside workspace must resolve outside ws, got {}",
+            resolved_outside.display()
+        );
+    }
 }
