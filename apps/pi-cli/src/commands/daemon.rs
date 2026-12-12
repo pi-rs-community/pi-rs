@@ -27,6 +27,9 @@ use pi_plugin::channel::{
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
+use pi_plugin_memory_wiki::{
+    LegacyDreamingFallback, WikiMemoryConfig, load_wiki_config_for_daemon,
+};
 use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
@@ -699,6 +702,7 @@ pub(super) struct LoadedChannelsConfig {
     pub(super) feishu: Option<FeishuOptions>,
     pub(super) daemon_permission_mode: Option<OwnerPermissionMode>,
     pub(super) dreaming: DreamingConfig,
+    pub(super) dreaming_fallback: Option<LegacyDreamingFallback>,
 }
 
 pub(super) fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
@@ -729,6 +733,7 @@ where
         .filter(|v| !v.is_empty());
     let mut daemon_permission_mode = None;
     let mut daemon_dreaming = DreamingConfig::default();
+    let mut daemon_dreaming_fallback: Option<LegacyDreamingFallback> = None;
 
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -833,6 +838,25 @@ where
                         path.display()
                     )
                 })?;
+                if let Some(dream_obj) = daemon_val
+                    .as_object()
+                    .and_then(|d| d.get("dreaming"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let fb = LegacyDreamingFallback {
+                        enabled: dream_obj.get("enabled").and_then(serde_json::Value::as_bool),
+                        interval_ms: dream_obj
+                            .get("intervalMs")
+                            .and_then(serde_json::Value::as_i64),
+                        min_idle_ms: dream_obj
+                            .get("minIdleMs")
+                            .and_then(serde_json::Value::as_i64),
+                    };
+                    if fb.enabled.is_some() || fb.interval_ms.is_some() || fb.min_idle_ms.is_some()
+                    {
+                        daemon_dreaming_fallback = Some(fb);
+                    }
+                }
                 daemon_permission_mode = daemon_cfg.permission_mode;
                 daemon_dreaming = daemon_cfg.dreaming;
             }
@@ -861,6 +885,7 @@ where
                         feishu: None,
                         daemon_permission_mode,
                         dreaming: daemon_dreaming,
+                        dreaming_fallback: daemon_dreaming_fallback,
                     });
                 }
 
@@ -885,6 +910,7 @@ where
                     feishu: Some(options),
                     daemon_permission_mode,
                     dreaming: daemon_dreaming,
+                    dreaming_fallback: daemon_dreaming_fallback,
                 });
             }
         }
@@ -902,6 +928,7 @@ where
             feishu: None,
             daemon_permission_mode,
             dreaming: daemon_dreaming,
+            dreaming_fallback: daemon_dreaming_fallback,
         });
     };
 
@@ -941,6 +968,7 @@ where
         feishu: Some(options),
         daemon_permission_mode,
         dreaming: daemon_dreaming,
+        dreaming_fallback: daemon_dreaming_fallback,
     })
 }
 
@@ -1038,6 +1066,7 @@ pub(super) struct StagedChannelReload {
     pub(super) signal_config: SignalConfig,
     pub(super) permission_config: PermissionConfig,
     pub(super) dreaming_config: DreamingConfig,
+    pub(super) wiki_config: WikiMemoryConfig,
     pub(super) candidate_feishu: Option<Weak<FeishuChannelPlugin>>,
     pub(super) candidate_webhook: Option<Weak<LocalWebhookChannelPlugin>>,
 }
@@ -1054,6 +1083,7 @@ pub(super) struct ChannelDiscoveryConfig {
     pub(super) shared_permission_config: Arc<RwLock<PermissionConfig>>,
     pub(super) permission_config_reload_epoch: Arc<AtomicU64>,
     pub(super) shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
+    pub(super) shared_wiki_config: Arc<RwLock<WikiMemoryConfig>>,
     pub(super) tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
     pub(super) tracked_feishu: Arc<Mutex<Vec<Weak<FeishuChannelPlugin>>>>,
     pub(super) staged_reload: Arc<Mutex<Option<StagedChannelReload>>>,
@@ -1093,12 +1123,21 @@ impl ChannelDiscoveryConfig {
             })
             .collect();
 
-        // Load and validate channels.json, signals.json, and settings.json BEFORE touching live
+        // Load and validate channels.json, signals.json, memory.json, and settings.json BEFORE touching live
         // handles or staging state so invalid config fails atomically without split-brain.
         let loaded_channels =
             load_channels_config(&self.agent_dir).map_err(DaemonError::InvalidInput)?;
         let signal_config =
             load_signals_config(&self.agent_dir)?.unwrap_or_else(SignalConfig::empty);
+        let wiki_config = load_wiki_config_for_daemon(
+            &self.agent_dir,
+            loaded_channels.dreaming_fallback.as_ref(),
+        )
+        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let mut effective_dreaming = loaded_channels.dreaming;
+        effective_dreaming.enabled = wiki_config.dreaming.enabled;
+        effective_dreaming.interval_ms = wiki_config.dreaming.interval_ms;
+        effective_dreaming.min_idle_ms = wiki_config.dreaming.min_idle_ms;
         if let Some(ref writer) = self.log_writer {
             for secret in
                 collect_known_secrets(&self.agent_dir, self.webhook_secret.as_deref(), None)
@@ -1169,7 +1208,8 @@ impl ChannelDiscoveryConfig {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StagedChannelReload {
             signal_config,
             permission_config: next_permission_config,
-            dreaming_config: loaded_channels.dreaming,
+            dreaming_config: effective_dreaming,
+            wiki_config,
             candidate_feishu,
             candidate_webhook,
         });
@@ -1231,6 +1271,10 @@ impl ChannelDiscoveryConfig {
             .shared_dreaming_config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.dreaming_config;
+        *self
+            .shared_wiki_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.wiki_config;
     }
 
     fn build_initial_factories_daemon(
@@ -1489,6 +1533,10 @@ async fn run_single_daemon_worker(
     )));
     let permission_config_reload_epoch = Arc::new(AtomicU64::new(0));
     let shared_dreaming_config = Arc::new(RwLock::new(DreamingConfig::default()));
+    let shared_wiki_config = Arc::new(RwLock::new(
+        WikiMemoryConfig::default_for_agent_dir(&config.agent_dir)
+            .map_err(|err| DaemonError::InsecurePath(err.to_string()))?,
+    ));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -1500,6 +1548,7 @@ async fn run_single_daemon_worker(
         shared_permission_config: Arc::clone(&shared_permission_config),
         permission_config_reload_epoch: Arc::clone(&permission_config_reload_epoch),
         shared_dreaming_config: Arc::clone(&shared_dreaming_config),
+        shared_wiki_config: Arc::clone(&shared_wiki_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
         tracked_feishu: Arc::clone(&tracked_feishu),
         staged_reload: Arc::clone(&staged_reload),
@@ -1535,6 +1584,7 @@ async fn run_single_daemon_worker(
         .with_shared_permission_config(Arc::clone(&shared_permission_config))
         .with_permission_config_reload_epoch(Arc::clone(&permission_config_reload_epoch))
         .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config))
+        .with_shared_wiki_config(Arc::clone(&shared_wiki_config))
         .with_log_sink(Arc::clone(&log_writer) as Arc<dyn ChannelLogSink>);
     let signal_router = Arc::new(SignalRouter::new(
         initial_signals,
@@ -2308,6 +2358,9 @@ mod tests {
         let shared_perm = Arc::new(RwLock::new(PermissionConfig::default()));
         let perm_reload_epoch = Arc::new(AtomicU64::new(0));
         let shared_dream = Arc::new(RwLock::new(DreamingConfig::default()));
+        let shared_wiki = Arc::new(RwLock::new(
+            WikiMemoryConfig::default_for_agent_dir(agent_dir).unwrap(),
+        ));
         let discovery = ChannelDiscoveryConfig {
             cwd: agent_dir.to_path_buf(),
             agent_dir: agent_dir.to_path_buf(),
@@ -2319,6 +2372,7 @@ mod tests {
             shared_permission_config: Arc::clone(&shared_perm),
             permission_config_reload_epoch: Arc::clone(&perm_reload_epoch),
             shared_dreaming_config: Arc::clone(&shared_dream),
+            shared_wiki_config: Arc::clone(&shared_wiki),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
             tracked_feishu: Arc::new(Mutex::new(Vec::new())),
             staged_reload: Arc::new(Mutex::new(None)),
@@ -2363,5 +2417,100 @@ mod tests {
         assert!(bad_dream.contains("invalid `daemon` configuration"));
         assert_eq!(perm_reload_epoch.load(Ordering::Acquire), 2);
         assert_eq!(shared_dream.read().unwrap().interval_ms, 3_600_000);
+    }
+
+    #[test]
+    fn test_daemon_reload_rolls_back_atomically_on_invalid_memory_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path();
+        let memory_path = agent_dir.join("memory.json");
+        fs::write(
+            &memory_path,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "enabled": true,
+                "provider": "wiki",
+                "providers": {
+                    "wiki": {
+                        "dreaming": {
+                            "maxParallelAnalyzers": 4,
+                            "intervalMs": 240000
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let shared_perm = Arc::new(RwLock::new(PermissionConfig::default()));
+        let perm_reload_epoch = Arc::new(AtomicU64::new(0));
+        let shared_dream = Arc::new(RwLock::new(DreamingConfig::default()));
+        let shared_wiki = Arc::new(RwLock::new(
+            WikiMemoryConfig::default_for_agent_dir(agent_dir).unwrap(),
+        ));
+        let discovery = ChannelDiscoveryConfig {
+            cwd: agent_dir.to_path_buf(),
+            agent_dir: agent_dir.to_path_buf(),
+            project_trusted: false,
+            explicit_native_plugins: Vec::new(),
+            webhook_addr: None,
+            webhook_secret: None,
+            permission_mode_override: None,
+            shared_permission_config: Arc::clone(&shared_perm),
+            permission_config_reload_epoch: Arc::clone(&perm_reload_epoch),
+            shared_dreaming_config: Arc::clone(&shared_dream),
+            shared_wiki_config: Arc::clone(&shared_wiki),
+            tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
+            tracked_feishu: Arc::new(Mutex::new(Vec::new())),
+            staged_reload: Arc::new(Mutex::new(None)),
+            log_writer: None,
+        };
+
+        discovery
+            .build_factories(&PrepareContext::default())
+            .expect("valid memory.json should load");
+        assert_eq!(
+            shared_wiki.read().unwrap().dreaming.max_parallel_analyzers,
+            4
+        );
+        assert_eq!(shared_dream.read().unwrap().interval_ms, 240_000);
+
+        fs::write(
+            &memory_path,
+            r#"{"version":1,"enabled":true,"provider":"wiki","providers":{"wiki":{"dreaming":{"maxParallelAnalyzers":99}}}}"#,
+        )
+        .unwrap();
+        let err = discovery
+            .build_factories(&PrepareContext::default())
+            .err()
+            .expect("invalid memory.json must fail atomically");
+        assert!(err.contains("maxParallelAnalyzers"));
+        assert_eq!(
+            shared_wiki.read().unwrap().dreaming.max_parallel_analyzers,
+            4
+        );
+        assert_eq!(shared_dream.read().unwrap().interval_ms, 240_000);
+    }
+
+    #[test]
+    fn test_channels_json_legacy_dreaming_explicit_presence_preserves_subhour_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels_path = dir.path().join(CHANNELS_CONFIG_FILE_NAME);
+        fs::write(
+            &channels_path,
+            r#"{"daemon":{"dreaming":{"intervalMs":120000,"minIdleMs":5000}}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = load_channels_config(dir.path()).unwrap();
+        let wiki_cfg =
+            load_wiki_config_for_daemon(dir.path(), loaded.dreaming_fallback.as_ref()).unwrap();
+        assert_eq!(wiki_cfg.dreaming.interval_ms, 120_000);
+        assert_eq!(wiki_cfg.dreaming.min_idle_ms, 5_000);
     }
 }

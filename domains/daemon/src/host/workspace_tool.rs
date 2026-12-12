@@ -13,6 +13,7 @@ use pi_daemon_kernel::{
     SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
 };
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin_memory_wiki::{WikiMemoryConfig, WikiMemoryStore};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
     discover_workspace_context_files, resolve_preset_instructions, resolve_preset_spec,
@@ -97,6 +98,7 @@ pub(super) fn evaluate_repo_resource_trust(
 pub(super) struct DaemonSessionState {
     pub agent_dir: PathBuf,
     pub home_memory: DaemonHomeMemory,
+    pub wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
     pub project_trust: ProjectTrustService,
     project_trusted: AtomicBool,
     pub base_allowlisted_build_commands: Vec<String>,
@@ -123,9 +125,23 @@ impl DaemonSessionState {
         base_allowlisted_build_commands: Vec<String>,
         state_sidecar_path: Option<PathBuf>,
     ) -> Self {
+        let default_wiki_store = WikiMemoryConfig::default_for_agent_dir(&agent_dir)
+            .and_then(WikiMemoryStore::open)
+            .unwrap_or_else(|_| {
+                let fallback_dir = agent_dir.join("memory").join("wiki-store");
+                WikiMemoryStore::open(WikiMemoryConfig {
+                    store_dir: fallback_dir,
+                    max_index_bytes: 4_096,
+                    max_inbox_notes_prompt_bytes: 2_048,
+                    allow_online_inbox_notes: true,
+                    dreaming: Default::default(),
+                })
+                .expect("fallback wiki store under agent_dir")
+            });
         Self {
             agent_dir,
             home_memory,
+            wiki_store: Arc::new(RwLock::new(Arc::new(default_wiki_store))),
             project_trust,
             project_trusted: AtomicBool::new(initial_project_trusted),
             base_allowlisted_build_commands,
@@ -147,6 +163,23 @@ impl DaemonSessionState {
     ) -> Self {
         self.permission_config = permission_config;
         self
+    }
+
+    pub(super) fn with_wiki_store(
+        mut self,
+        wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
+    ) -> Self {
+        self.wiki_store = wiki_store;
+        self
+    }
+
+    pub(super) fn current_wiki_store(&self) -> Arc<WikiMemoryStore> {
+        Arc::clone(
+            &self
+                .wiki_store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(super) fn state_sidecar_path(&self) -> Option<PathBuf> {

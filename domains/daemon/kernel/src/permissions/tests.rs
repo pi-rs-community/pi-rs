@@ -3844,6 +3844,83 @@ mod approval_gate_tests {
         manager.shutdown().await.expect("shutdown manager");
     }
 
+    #[test]
+    fn test_wiki_note_save_policy_allows_owner_auto_and_denies_plan_and_signal_wakes() {
+        let args = serde_json::json!({
+            "topic": "argos",
+            "content": "Check latency dashboard before restart"
+        });
+        let owner_direct = AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
+        };
+        let owner_timer = AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+
+        for mode in [
+            OwnerPermissionMode::Auto,
+            OwnerPermissionMode::Default,
+            OwnerPermissionMode::AcceptEdits,
+        ] {
+            let policy = UnattendedPolicy::new().with_permission_mode(mode);
+            assert_eq!(
+                policy.evaluate(&owner_direct, "wiki_note_save", &args),
+                PolicyDecision::Allow,
+                "direct Owner turn in {mode:?} should allow wiki_note_save"
+            );
+            assert_eq!(
+                policy.evaluate(&owner_timer, "wiki_note_save", &args),
+                PolicyDecision::Allow,
+                "timer wake in {mode:?} should allow wiki_note_save"
+            );
+        }
+
+        // Plan mode must deny wiki_note_save
+        let plan_policy = UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::Plan);
+        assert!(
+            plan_policy
+                .evaluate(&owner_direct, "wiki_note_save", &args)
+                .is_deny()
+        );
+
+        // Project B untrusted signal wakes must hard-deny wiki_note_save even with Bypass + allow rule
+        let sig_policy = crate::SignalExecutionPolicy {
+            rule_id: "sig-1".to_owned(),
+            source_label: None,
+            source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+            dispatch: crate::SignalDispatch::Wake,
+            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            permission_mode: OwnerPermissionMode::Auto,
+            workspace_access: crate::SignalWorkspaceAccess::ReadOnly,
+            allowed_workspace: None,
+            extra_deny: Vec::new(),
+            extra_ask: Vec::new(),
+            reply_policy: crate::SignalReplyPolicy::SilentUnlessActionable,
+            output_target: crate::SignalOutputTarget::OwnerDm,
+            playbook: None,
+            coalesce_key: None,
+            coalesce_bucket_id: None,
+        };
+        let signal_eval = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec!["wiki_note_save".to_owned()],
+            })
+            .with_signal_policy(sig_policy);
+        assert!(
+            signal_eval
+                .evaluate(&owner_timer, "wiki_note_save", &args)
+                .is_deny(),
+            "signal wake must hard-deny wiki_note_save"
+        );
+    }
+
     impl PolicyDecision {
         fn summary_or_empty(&self) -> String {
             match self {

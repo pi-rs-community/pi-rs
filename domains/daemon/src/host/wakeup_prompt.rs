@@ -57,7 +57,7 @@ const DAEMON_RUNTIME_SECTION: &str = "\
   3. *Deliberate silence*: When an inspection is healthy, routine, or unchanged since the 48h Outbox ledger, finish silently without calling `outbox_send`.
 - **Sleep instead of polling**: Never block with `sleep` loops in `bash` or `powershell` waiting on CI, builds, or external state; call `checkpoint_save` (`summary` + `waiting_for`), schedule a `follow_up` wake via `schedule`, and end the run immediately.
 - **Tool & repository discipline**: Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries. Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode. When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits).
-- **Lean Wakeup memory**: Consult the injected `index.md` routing table first, then open specific files under `notes/*.md` on demand instead of guessing; update `notes/<topic>.md` in place for durable facts and keep `index.md` to concise one-line summaries (`<= 4 KB`).
+- **Lean Wakeup memory**: Consult the injected read-only Wiki `index.md` routing table first, then open specific files under `pages/*.md` on demand instead of guessing; never edit published Wiki revisions directly — call `wiki_note_save` to record durable notes into `inbox-notes/` for the next Dreaming pass.
 </daemon_runtime>";
 
 fn strip_top_level_xml_section(prompt: &str, tag: &str) -> String {
@@ -193,6 +193,16 @@ impl Plugin for DaemonSessionPlugin {
                 Arc::clone(&self.extra_presets),
             ));
             context.register_tool(enter_tool)?;
+
+            // 3b. Register `wiki_note_save` bound dynamically to the live `WikiMemoryStore`.
+            let wiki_note_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
+                Arc::new(super::tool_fence::DaemonDynamicWikiNoteSaveTool::new(
+                    Arc::clone(&self.state),
+                )),
+                Arc::clone(&self.state),
+                PathArgMode::None,
+            ));
+            context.register_tool(wiki_note_tool)?;
         }
 
         // 4. Override builtin filesystem & shell tools with `DaemonBoundTool` wrappers so mid-turn
@@ -347,13 +357,13 @@ impl Plugin for DaemonSessionPlugin {
             sections.push(lines.join("\n"));
         }
 
-        // 3. Inject bounded `<agent_dir>/daemon/home/index.md` summary + `notes/` path guidance.
-        let index_section = self
+        // 3. Inject bounded read-only Wiki `index.md` + `pages/` guidance + pending `inbox-notes/`.
+        let wiki_section = self
             .state
-            .home_memory
-            .render_wakeup_index_section()
+            .current_wiki_store()
+            .render_wakeup_prompt_sections()
             .map_err(|err| PluginError::Failure(err.to_string()))?;
-        sections.push(index_section);
+        sections.push(wiki_section);
 
         // 4. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`
         //    (omitted in Dreaming passes).
@@ -438,11 +448,14 @@ impl Plugin for DaemonSessionPlugin {
             "read" => PathArgMode::ReadRequired,
             "write" | "edit" | "hashline_edit" => PathArgMode::MutatingRequired,
             "grep" | "find" | "ls" => PathArgMode::OptionalDefaultCwd,
+            pi_plugin_memory_wiki::WIKI_NOTE_SAVE_TOOL_NAME => PathArgMode::None,
             _ => return Ok(ToolCallPatch::default()),
         };
+        let wiki_store = self.state.current_wiki_store();
         if let Err(err) = check_daemon_tool_confinement(
             &ws_state,
             &self.state.home_memory,
+            &wiki_store,
             self.state.is_background_wake(),
             self.state.has_signal_policy(),
             &event.tool_call.name,

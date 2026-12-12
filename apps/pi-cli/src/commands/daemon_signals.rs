@@ -401,6 +401,9 @@ mod tests {
             shared_permission_config: Arc::new(RwLock::new(PermissionConfig::default())),
             permission_config_reload_epoch: Arc::new(AtomicU64::new(0)),
             shared_dreaming_config: Arc::new(RwLock::new(DreamingConfig::default())),
+            shared_wiki_config: Arc::new(RwLock::new(
+                pi_plugin_memory_wiki::WikiMemoryConfig::default_for_agent_dir(&agent_dir).unwrap(),
+            )),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
             tracked_feishu: Arc::new(Mutex::new(Vec::new())),
             staged_reload: Arc::new(Mutex::new(None)),

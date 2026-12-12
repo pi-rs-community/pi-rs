@@ -728,17 +728,26 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
     let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
     let _out1 = runner.execute_claim(claim1).await.unwrap();
 
-    // Mutate instructions.md (frozen -> must NOT appear on Wake 2) AND index.md (dynamic -> MUST appear on Wake 2).
+    // Mutate instructions.md (frozen -> must NOT appear on Wake 2) AND publish a new Wiki
+    // revision (dynamic -> MUST appear on Wake 2 while static prefix stays byte-identical).
     fs::write(
         home.instructions_path(),
         "# Mutated Later\nSHOULD_NOT_APPEAR\n",
     )
     .unwrap();
+    let wiki_store = runner.wiki_store();
+    let (base_rev, staging_ws, inbox_snap) = wiki_store
+        .prepare_staging_workspace("wake2-test")
+        .unwrap();
     fs::write(
-        home.index_path(),
-        "# Personal Notes Index\n- [notes/ci.md]: CI runbook\n",
+        staging_ws.join("index.md"),
+        "# Memory Wiki Index\n- [CI runbook](pages/ci.md)\n",
     )
     .unwrap();
+    fs::write(staging_ws.join("pages").join("ci.md"), "# CI\nrun tests\n").unwrap();
+    wiki_store
+        .publish_staging_workspace("wake2-test", base_rev, &inbox_snap, 2_500)
+        .unwrap();
 
     inbox
         .admit(
@@ -817,8 +826,8 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
             "instructions.md prefix must stay frozen across wakes"
         );
         assert!(
-            sys_prompt_2.contains("- [notes/ci.md]: CI runbook"),
-            "index.md must reload dynamically per wake"
+            sys_prompt_2.contains("- [CI runbook](pages/ci.md)"),
+            "Wiki index.md must reload dynamically per wake"
         );
         assert!(
             sys_prompt_2.contains("PR #99 CI queued"),
@@ -1771,4 +1780,169 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
         .await
         .unwrap();
     assert!(format!("{:?}", dm_res.content).contains("DM_SECRET"));
+}
+
+#[test]
+fn test_daemon_tool_fence_allows_readonly_wiki_in_readonly_workspace_and_denies_wiki_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let home = DaemonHomeMemory::open_and_initialize_dir(&agent_dir.join("daemon")).unwrap();
+    let wiki_cfg =
+        pi_plugin_memory_wiki::WikiMemoryConfig::default_for_agent_dir(&agent_dir).unwrap();
+    let wiki_store = pi_plugin_memory_wiki::WikiMemoryStore::open(wiki_cfg).unwrap();
+
+    let (base, ws, snap) = wiki_store.prepare_staging_workspace("r1").unwrap();
+    std::fs::write(ws.join("index.md"), "# Wiki\n- [A](pages/a.md)\n").unwrap();
+    std::fs::write(ws.join("pages").join("a.md"), "# A\nfact\n").unwrap();
+    wiki_store
+        .publish_staging_workspace("r1", base, &snap, 1_000)
+        .unwrap();
+    let inbox_note =
+        pi_plugin_memory_wiki::save_inbox_note(&wiki_store, "t", "c", &[], None, 1_100).unwrap();
+
+    let ro_ws = super::workspace_tool::DaemonWorkspaceState {
+        workspace_name: Some("repo".to_owned()),
+        mode: Some(WorkspaceEnterMode::ReadOnly),
+        snapshot: WorkspaceSpec::from_cwd(&repo_dir).snapshot(),
+        confine_to_roots: true,
+        worktree: None,
+        workspace_instructions: None,
+        context_files: Vec::new(),
+    };
+
+    let page_path = wiki_store
+        .current_revision_dir()
+        .unwrap()
+        .unwrap()
+        .join("pages")
+        .join("a.md");
+    let read_page_args = serde_json::json!({ "path": page_path }).to_string();
+    assert!(
+        super::tool_fence::check_daemon_tool_confinement(
+            &ro_ws,
+            &home,
+            &wiki_store,
+            false,
+            false,
+            "read",
+            super::tool_fence::PathArgMode::ReadRequired,
+            &read_page_args,
+        )
+        .is_ok(),
+        "reading active published Wiki page inside read_only workspace must be allowed"
+    );
+    let read_inbox_args = serde_json::json!({ "path": inbox_note }).to_string();
+    assert!(
+        super::tool_fence::check_daemon_tool_confinement(
+            &ro_ws,
+            &home,
+            &wiki_store,
+            false,
+            false,
+            "read",
+            super::tool_fence::PathArgMode::ReadRequired,
+            &read_inbox_args,
+        )
+        .is_ok(),
+        "reading inbox-notes inside read_only workspace must be allowed"
+    );
+
+    let home_ws = super::workspace_tool::DaemonWorkspaceState {
+        workspace_name: None,
+        mode: None,
+        snapshot: WorkspaceSpec::from_cwd(home.home_dir()).snapshot(),
+        confine_to_roots: false,
+        worktree: None,
+        workspace_instructions: None,
+        context_files: Vec::new(),
+    };
+    for protected in [
+        wiki_store
+            .store_dir()
+            .join("revisions")
+            .join("rev-000001")
+            .join("index.md"),
+        wiki_store.store_dir().join("current-revision.json"),
+        wiki_store.store_dir().join("staging").join("r1").join("diff.md"),
+    ] {
+        let write_args = serde_json::json!({ "path": protected }).to_string();
+        assert!(
+            super::tool_fence::check_daemon_tool_confinement(
+                &home_ws,
+                &home,
+                &wiki_store,
+                false,
+                false,
+                "write",
+                super::tool_fence::PathArgMode::MutatingRequired,
+                &write_args,
+            )
+            .is_err(),
+            "mutating {} must be blocked by tool_fence",
+            protected.display()
+        );
+    }
+
+    // Signal wake must block wiki_note_save
+    assert!(
+        super::tool_fence::check_daemon_tool_confinement(
+            &home_ws,
+            &home,
+            &wiki_store,
+            true,
+            true,
+            pi_plugin_memory_wiki::WIKI_NOTE_SAVE_TOOL_NAME,
+            super::tool_fence::PathArgMode::None,
+            "{}",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_daemon_wakeup_injects_wiki_index_and_migrates_legacy_daemon_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let daemon_dir = agent_dir.join("daemon");
+    let daemon_home = daemon_dir.join("home");
+    std::fs::create_dir_all(daemon_home.join("notes")).unwrap();
+    std::fs::write(
+        daemon_home.join("instructions.md"),
+        "# Constitutional Daemon Rules\nStay quiet.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        daemon_home.join("index.md"),
+        "# Personal Notes Index\n- [notes/runbook.md]: Production triage\n",
+    )
+    .unwrap();
+    std::fs::write(
+        daemon_home.join("notes").join("runbook.md"),
+        "# Runbook\nCheck Argos first.\n",
+    )
+    .unwrap();
+
+    let priv_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = pi_daemon_kernel::DaemonStore::open(&priv_dir).unwrap();
+    let config = pi_coding::Config::new(dir.path().to_path_buf(), agent_dir);
+    let runner = super::DaemonSessionRunner::new(config, store).unwrap();
+
+    let rev_dir = runner
+        .wiki_store()
+        .current_revision_dir()
+        .unwrap()
+        .expect("legacy daemon/home should auto-migrate to rev-000001");
+    assert!(rev_dir.join("pages").join("runbook.md").is_file());
+    let prompt_section = runner.wiki_store().render_wakeup_prompt_sections().unwrap();
+    assert!(prompt_section.contains("rev-1"));
+    assert!(prompt_section.contains("pages/runbook.md"));
+    assert!(
+        runner
+            .frozen_prefix
+            .iter()
+            .any(|p| p.contains("Constitutional Daemon Rules"))
+    );
 }

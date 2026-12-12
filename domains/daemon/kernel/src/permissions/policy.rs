@@ -398,6 +398,12 @@ impl UnattendedPolicy {
                 // Step 3b: Signal rule extra `deny` / `ask` overlays and fail-closed non-worktree
                 // write fence (prevents non-worktree file writes from ever being allowed or asked).
                 if let Some(ref sig) = self.signal_policy {
+                    if tool == "wiki_note_save" {
+                        return Decided(PolicyDecision::Deny {
+                            reason: "Tool `wiki_note_save` is denied during untrusted signal wakes (Wiki memory is strictly read-only)."
+                                .to_owned(),
+                        });
+                    }
                     if let Some(rule) = match_restrict_rules(&sig.extra_deny, tool, canonical_args)
                     {
                         return Decided(PolicyDecision::Deny {
@@ -534,6 +540,10 @@ impl UnattendedPolicy {
 
                 let direct_owner_auto =
                     effective_mode == OwnerPermissionMode::Auto && !effective_bg;
+
+                if tool == "wiki_note_save" {
+                    return Decided(PolicyDecision::Allow);
+                }
 
                 match tool {
                     "schedule" => Decided(match canonical_args.get("action").and_then(Value::as_str) {
