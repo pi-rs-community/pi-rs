@@ -857,6 +857,7 @@ async fn resolve_and_wake_approval_commits_wake_ticket_atomically_with_inbox_row
                     run_ctx: Some(&run_ctx),
                     fallback_target: &crate::OutboxTarget::Thread { thread },
                     fallback_workspace: None,
+                    signal_policy: None,
                     now_ms,
                 })
                 .expect("seed pending approval");
@@ -1048,6 +1049,7 @@ async fn silent_reject_closes_approval_and_notifies_attach_without_waking_inbox(
             run_ctx: Some(&run_ctx),
             fallback_target: &crate::OutboxTarget::Thread { thread },
             fallback_workspace: None,
+            signal_policy: None,
             now_ms,
         })
         .unwrap();
@@ -1336,6 +1338,8 @@ async fn engine_bridges_live_events_to_channel_progress_with_throttle_and_termin
             resolved_at_ms: None,
             resolved_by: None,
             resolution_note: None,
+            signal_policy: None,
+            output_target: None,
         }),
     });
     host.emit(DaemonLiveEvent::RunFinished {
@@ -1705,6 +1709,8 @@ async fn progress_bridge_survives_burst_over_512_events_and_preserves_terminal_f
             resolved_at_ms: None,
             resolved_by: None,
             resolution_note: None,
+            signal_policy: None,
+            output_target: None,
         }),
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(3);

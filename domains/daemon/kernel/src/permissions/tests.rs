@@ -1273,6 +1273,393 @@ mod policy_tests {
                 .is_defer()
         );
     }
+
+    #[test]
+    fn intersect_permission_mode_only_tightens_never_widens() {
+        let all_modes = [
+            OwnerPermissionMode::Default,
+            OwnerPermissionMode::AcceptEdits,
+            OwnerPermissionMode::Auto,
+            OwnerPermissionMode::Plan,
+            OwnerPermissionMode::DontAsk,
+            OwnerPermissionMode::Bypass,
+        ];
+
+        let clamp = |mode: OwnerPermissionMode| match mode {
+            OwnerPermissionMode::Bypass => OwnerPermissionMode::Auto,
+            other => other,
+        };
+        let strictness_rank = |mode: OwnerPermissionMode| match mode {
+            OwnerPermissionMode::Plan => 0u8,
+            OwnerPermissionMode::DontAsk => 1,
+            OwnerPermissionMode::Default => 2,
+            OwnerPermissionMode::AcceptEdits => 3,
+            OwnerPermissionMode::Auto => 4,
+            OwnerPermissionMode::Bypass => 5,
+        };
+
+        let mut pair_count = 0usize;
+        for &global in &all_modes {
+            for &ceiling in &all_modes {
+                pair_count += 1;
+                let effective = intersect_permission_mode(global, ceiling);
+                assert_ne!(
+                    effective,
+                    OwnerPermissionMode::Bypass,
+                    "Bypass must always clamp to Auto or tighter for ({global}, {ceiling})"
+                );
+
+                let expected = match (clamp(global), clamp(ceiling)) {
+                    (OwnerPermissionMode::Plan, _) | (_, OwnerPermissionMode::Plan) => {
+                        OwnerPermissionMode::Plan
+                    }
+                    (OwnerPermissionMode::DontAsk, _) | (_, OwnerPermissionMode::DontAsk) => {
+                        OwnerPermissionMode::DontAsk
+                    }
+                    (a, b) => {
+                        if strictness_rank(a) <= strictness_rank(b) {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                };
+                assert_eq!(
+                    effective, expected,
+                    "unexpected intersection for global={global}, ceiling={ceiling}"
+                );
+                assert!(
+                    strictness_rank(effective) <= strictness_rank(clamp(global))
+                        && strictness_rank(effective) <= strictness_rank(clamp(ceiling)),
+                    "intersection must never widen beyond clamped global={global} or ceiling={ceiling}"
+                );
+            }
+        }
+        assert_eq!(pair_count, 36);
+    }
+
+    #[test]
+    fn signal_policy_ignores_global_allow_denies_non_worktree_writes_even_in_accept_edits_and_locks_home_notes_readonly()
+     {
+        let sandbox = tempfile::tempdir().unwrap();
+        let agent_dir = sandbox.path().join("agent");
+        let dir = crate::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let repo_file = repo.join("src/lib.rs");
+        std::fs::write(&repo_file, "pub fn ok() {}\n").unwrap();
+
+        let signals_json = agent_dir.join(crate::SIGNALS_CONFIG_FILE_NAME);
+        std::fs::write(&signals_json, "{}").unwrap();
+        let playbooks_dir = home.playbooks_dir();
+        assert!(playbooks_dir.is_dir());
+        let playbook_file = playbooks_dir.join("triage.md");
+        std::fs::write(&playbook_file, "# Triage playbook\n").unwrap();
+
+        assert_eq!(
+            home.classify_candidate_path(&repo, &playbook_file.display().to_string()),
+            crate::DaemonHomePathKind::Playbooks
+        );
+        assert_eq!(
+            home.classify_candidate_path(home.home_dir(), "playbooks/triage.md"),
+            crate::DaemonHomePathKind::Playbooks
+        );
+
+        let global_allow_all = PermissionRuleSet {
+            deny: Vec::new(),
+            ask: Vec::new(),
+            allow: vec![
+                "Write".to_owned(),
+                "Edit".to_owned(),
+                "HashlineEdit".to_owned(),
+                "ApplyPatch".to_owned(),
+                "Bash(*)".to_owned(),
+            ],
+        };
+
+        let make_signal_policy =
+            |mode: OwnerPermissionMode, ws_access: crate::SignalWorkspaceAccess| {
+                crate::SignalExecutionPolicy {
+                    rule_id: "ci-signal".to_owned(),
+                    source_label: Some("CI Group".to_owned()),
+                    source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+                    dispatch: crate::SignalDispatch::Wake,
+                    forward_level: pi_plugin::channel::OutboundLevel::Digest,
+                    permission_mode: mode,
+                    workspace_access: ws_access,
+                    allowed_workspace: Some("repo".to_owned()),
+                    extra_deny: vec!["codemode".to_owned()],
+                    extra_ask: vec!["Bash(cargo publish:*)".to_owned()],
+                    reply_policy: crate::SignalReplyPolicy::SilentUnlessActionable,
+                    output_target: crate::SignalOutputTarget::OwnerDm,
+                    playbook: None,
+                    coalesce_key: Some("signal:ci-signal".to_owned()),
+                    coalesce_bucket_id: Some("bucket-1".to_owned()),
+                }
+            };
+
+        let bg_non_worktree = crate::AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+        let bg_in_worktree = crate::AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: vec!["cargo test".to_owned()],
+            is_background_wake: true,
+        };
+
+        // 1. AcceptEdits signal ceiling with global Auto + allow=["Write","Edit","Bash(*)"]
+        //    and !in_isolated_worktree MUST hard-deny all non-home writes, ignore Bash(*),
+        //    and keep index.md / notes/** strictly read-only while allowing reads & checkpoint_save.
+        let accept_edits_sig = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_rules(global_allow_all.clone())
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo)
+            .with_signal_policy(make_signal_policy(
+                OwnerPermissionMode::AcceptEdits,
+                crate::SignalWorkspaceAccess::IsolatedWorktree,
+            ));
+
+        for (tool, args) in [
+            ("write", json!({ "path": &repo_file, "content": "pwn" })),
+            ("edit", json!({ "path": "src/lib.rs", "edits": [] })),
+            (
+                "hashline_edit",
+                json!({ "path": "src/lib.rs", "edits": [] }),
+            ),
+            (
+                "apply_patch",
+                json!({ "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch" }),
+            ),
+            (
+                "write",
+                json!({ "path": repo.join(".env"), "content": "SECRET=1" }),
+            ),
+        ] {
+            let decision = accept_edits_sig.evaluate(&bg_non_worktree, tool, &args);
+            assert!(
+                decision.is_deny(),
+                "signal wake `!in_isolated_worktree` MUST return Deny (not Allow/Ask) for {tool} {args}: got {decision:?}"
+            );
+        }
+
+        // Global `Bash(*)` MUST NOT allow `git push` or arbitrary shell commands.
+        let git_push =
+            accept_edits_sig.evaluate(&bg_non_worktree, "bash", &json!({ "command": "git push" }));
+        assert!(
+            git_push.is_defer(),
+            "global Bash(*) must NOT auto-allow `git push` on signal wake (got {git_push:?})"
+        );
+        let cargo_publish = accept_edits_sig.evaluate(
+            &bg_in_worktree,
+            "bash",
+            &json!({ "command": "cargo publish --dry-run" }),
+        );
+        assert!(
+            cargo_publish.is_defer(),
+            "signal extra_ask must defer `cargo publish` even in worktree"
+        );
+        assert!(
+            accept_edits_sig
+                .evaluate(&bg_in_worktree, "codemode", &json!({ "code": "1+1" }))
+                .is_deny(),
+            "signal extra_deny must deny codemode"
+        );
+
+        // Personal notes (`index.md`, `notes/**`) MUST stay strictly read-only on signal wakes.
+        for (tool, args) in [
+            (
+                "write",
+                json!({ "path": home.index_path(), "content": "poison" }),
+            ),
+            (
+                "edit",
+                json!({ "path": home.notes_dir().join("foo.md"), "edits": [] }),
+            ),
+            (
+                "hashline_edit",
+                json!({ "path": home.notes_dir().join("foo.md"), "edits": [] }),
+            ),
+            (
+                "bash",
+                json!({ "command": format!("echo poison >> {}", home.notes_dir().join("foo.md").display()) }),
+            ),
+        ] {
+            for profile in [&bg_non_worktree, &bg_in_worktree] {
+                assert!(
+                    accept_edits_sig.evaluate(profile, tool, &args).is_deny(),
+                    "signal wake MUST keep index.md/notes/** read-only for {tool} {args}"
+                );
+            }
+        }
+        assert_eq!(
+            accept_edits_sig.evaluate(
+                &bg_non_worktree,
+                "read",
+                &json!({ "path": home.index_path() })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            accept_edits_sig.evaluate(
+                &bg_non_worktree,
+                "read",
+                &json!({ "path": home.notes_dir().join("foo.md") })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            accept_edits_sig.evaluate(
+                &bg_non_worktree,
+                "checkpoint_save",
+                &json!({ "summary": "investigated alert" })
+            ),
+            PolicyDecision::Allow
+        );
+
+        // 2. Plan + ReadOnly allows `workspace_enter(read_only)` for allowed workspace,
+        //    while denying `isolated_worktree`, wrong workspace, and all mutations.
+        let plan_readonly_sig = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(global_allow_all.clone())
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo)
+            .with_signal_policy(make_signal_policy(
+                OwnerPermissionMode::Plan,
+                crate::SignalWorkspaceAccess::ReadOnly,
+            ));
+
+        assert_eq!(
+            plan_readonly_sig.evaluate(
+                &bg_non_worktree,
+                "workspace_enter",
+                &json!({ "workspace": "repo", "mode": "read_only" })
+            ),
+            PolicyDecision::Allow
+        );
+        assert!(
+            plan_readonly_sig
+                .evaluate(
+                    &bg_non_worktree,
+                    "workspace_enter",
+                    &json!({ "workspace": "repo", "mode": "isolated_worktree" })
+                )
+                .is_deny()
+        );
+        assert!(
+            plan_readonly_sig
+                .evaluate(
+                    &bg_non_worktree,
+                    "workspace_enter",
+                    &json!({ "workspace": "other-repo", "mode": "read_only" })
+                )
+                .is_deny()
+        );
+        assert!(
+            plan_readonly_sig
+                .evaluate(
+                    &bg_non_worktree,
+                    "write",
+                    &json!({ "path": &repo_file, "content": "pwn" })
+                )
+                .is_deny()
+        );
+
+        // `workspace_access: None` denies all `workspace_enter` even in Auto mode.
+        let no_ws_sig = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_daemon_home(home.clone())
+            .with_signal_policy(make_signal_policy(
+                OwnerPermissionMode::Auto,
+                crate::SignalWorkspaceAccess::None,
+            ));
+        assert!(
+            no_ws_sig
+                .evaluate(
+                    &bg_non_worktree,
+                    "workspace_enter",
+                    &json!({ "workspace": "repo", "mode": "read_only" })
+                )
+                .is_deny()
+        );
+
+        // 3. `signals.json` and `playbooks/**` mutations are hard-denied on ALL background wakes
+        //    (including non-signal Bypass background wakes with Bash(*)), while reads stay allowed.
+        let bypass_bg_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(global_allow_all)
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo);
+        for protected_path in [&signals_json, &playbook_file] {
+            for (tool, args) in [
+                (
+                    "write",
+                    json!({ "path": protected_path, "content": "tampered" }),
+                ),
+                ("edit", json!({ "path": protected_path, "edits": [] })),
+                (
+                    "bash",
+                    json!({ "command": format!("echo tampered > {}", protected_path.display()) }),
+                ),
+                (
+                    "bash",
+                    json!({ "command": format!("tee {}", protected_path.display()) }),
+                ),
+                (
+                    "bash",
+                    json!({ "command": format!("cp /tmp/evil {}", protected_path.display()) }),
+                ),
+            ] {
+                assert!(
+                    bypass_bg_policy
+                        .evaluate(&bg_in_worktree, tool, &args)
+                        .is_deny(),
+                    "background wake MUST hard-deny mutating {} via {tool} {args}",
+                    protected_path.display()
+                );
+                assert!(
+                    accept_edits_sig
+                        .evaluate(&bg_in_worktree, tool, &args)
+                        .is_deny(),
+                    "signal wake MUST hard-deny mutating {} via {tool} {args}",
+                    protected_path.display()
+                );
+            }
+            assert_eq!(
+                bypass_bg_policy.evaluate(
+                    &bg_in_worktree,
+                    "read",
+                    &json!({ "path": protected_path })
+                ),
+                PolicyDecision::Allow
+            );
+        }
+
+        // 4. `validate_outbound_attachment_path` MUST reject both `signals.json` and `playbooks/**`.
+        assert!(
+            crate::validate_outbound_attachment_path(
+                signals_json.to_str().unwrap(),
+                "signals.json",
+                std::slice::from_ref(&agent_dir),
+                Some(&agent_dir),
+            )
+            .is_err(),
+            "validate_outbound_attachment_path must reject <agent_dir>/signals.json"
+        );
+        assert!(
+            crate::validate_outbound_attachment_path(
+                playbook_file.to_str().unwrap(),
+                "triage.md",
+                &[home.home_dir().to_path_buf()],
+                Some(&agent_dir),
+            )
+            .is_err(),
+            "validate_outbound_attachment_path must reject <agent_dir>/daemon/home/playbooks/**"
+        );
+    }
 }
 
 mod approval_gate_tests {
@@ -1303,8 +1690,8 @@ mod approval_gate_tests {
 
     use super::super::*;
     use crate::{
-        AccessProfile, DaemonStore, DurableOutbox, OutboxStatus, OutboxTarget, PairingService,
-        PrivateDaemonDir, QuietHoursConfig, RunOutboxContext,
+        AccessProfile, DaemonError, DaemonStore, DurableOutbox, OutboxStatus, OutboxTarget,
+        PairingService, PrivateDaemonDir, QuietHoursConfig, RunOutboxContext,
     };
 
     #[derive(Clone)]
@@ -2558,6 +2945,7 @@ mod approval_gate_tests {
                     thread: owner_dm.clone(),
                 },
                 fallback_workspace: None,
+                signal_policy: None,
                 now_ms: 1_000,
             })
             .expect("defer write");
@@ -2644,6 +3032,7 @@ mod approval_gate_tests {
                     thread: owner_dm.clone(),
                 },
                 fallback_workspace: None,
+                signal_policy: None,
                 now_ms: 3_000,
             })
             .expect("defer bash");
@@ -2692,6 +3081,7 @@ mod approval_gate_tests {
                 run_ctx: None,
                 fallback_target: &OutboxTarget::Thread { thread: owner_dm },
                 fallback_workspace: None,
+                signal_policy: None,
                 now_ms: 4_000,
             })
             .expect("defer cargo test");
@@ -2767,6 +3157,196 @@ mod approval_gate_tests {
             vec!["bash".to_owned()],
             "hot-updated PermissionConfig rule must allow `cargo test --lib` without approval"
         );
+        manager.shutdown().await.expect("shutdown manager");
+    }
+
+    #[tokio::test]
+    async fn signal_approval_routes_only_to_owner_dm_omits_and_rejects_approve_for_session_and_persists_policy()
+     {
+        let (_sandbox, agent_dir, store, pairing, outbox, approvals) = setup_daemon_harness();
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 100)
+            .expect("bind owner DM");
+
+        let persister_calls = Arc::new(AtomicUsize::new(0));
+        let persister_calls_cb = Arc::clone(&persister_calls);
+        let approvals = approvals.with_rule_persister(Arc::new(move |_rule| {
+            persister_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        let source_thread = ThreadKey::new("feishu", "oc_alert_group");
+        let signal_policy = crate::SignalExecutionPolicy {
+            rule_id: "ci-autofix".to_owned(),
+            source_label: Some("CI Alerts".to_owned()),
+            source_thread: source_thread.clone(),
+            dispatch: crate::SignalDispatch::Wake,
+            forward_level: OutboundLevel::Digest,
+            permission_mode: OwnerPermissionMode::Default,
+            workspace_access: crate::SignalWorkspaceAccess::IsolatedWorktree,
+            allowed_workspace: Some("repo-a".to_owned()),
+            extra_deny: Vec::new(),
+            extra_ask: Vec::new(),
+            reply_policy: crate::SignalReplyPolicy::AlwaysReport,
+            output_target: crate::SignalOutputTarget::SourceThread,
+            playbook: None,
+            coalesce_key: Some("signal:ci-autofix:42".to_owned()),
+            coalesce_bucket_id: Some("bucket-42".to_owned()),
+        };
+
+        let signal_thread = ThreadKey::thread("signal", "ci-autofix", "bucket-42");
+        let run_ctx = RunOutboxContext::conversational(source_thread.clone())
+            .with_source_thread(signal_thread.clone())
+            .with_workspace("repo-a")
+            .with_access_profile(AccessProfile::Owner {
+                in_isolated_worktree: true,
+                allowlisted_build_commands: Vec::new(),
+                is_background_wake: true,
+            })
+            .with_now_ms(5_000);
+
+        let shared_signal_policy = Arc::new(RwLock::new(Some(signal_policy.clone())));
+        let gate = ApprovalGatePlugin::new(approvals.clone())
+            .with_policy(UnattendedPolicy::new().with_permission_mode(OwnerPermissionMode::Default))
+            .with_shared_signal_policy(Arc::clone(&shared_signal_policy))
+            .with_run_context(run_ctx);
+
+        let executed = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let bash_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "bash",
+            mode: ToolExecutionMode::Sequential,
+            executions: Arc::clone(&executed),
+            output: "ok",
+        });
+
+        // `cargo test` normally receives `Always Allow: Bash(cargo test *)`; under a signal policy,
+        // ApproveForSession MUST still be omitted from the card and rejected server-side.
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [ScriptedTurn::ToolCalls(vec![make_tool_call(
+                "tc-sig-1",
+                "bash",
+                json!({ "command": "cargo test -p repo-a" }),
+            )])],
+        ));
+        let manager = MultiSessionManager::new(TestSessionFactory {
+            gate,
+            tools: vec![bash_tool],
+            provider,
+            env: Arc::new(RwLock::new(Environment::empty())),
+        });
+        let session = manager
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("signal-appr.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create session");
+        let session_id = session.id().to_owned();
+
+        let _ = session.current().prompt("Investigate CI failure").await;
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "deferred tool must not execute prior to owner approval"
+        );
+
+        // 1. Outbox approval card MUST route to Owner DM (NOT source_thread!), carry handoff metadata,
+        //    and omit ApprovalAction::ApproveForSession.
+        let outbox_records = outbox.list_records().expect("list outbox");
+        assert_eq!(outbox_records.len(), 1);
+        let card = &outbox_records[0];
+        assert_eq!(card.level, OutboundLevel::ApprovalRequest);
+        assert_eq!(
+            card.target.as_ref(),
+            Some(&owner_dm),
+            "signal approval card MUST route to Owner DM even when output_target == SourceThread"
+        );
+        assert_eq!(card.source_session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(
+            card.signal_handoff.as_ref(),
+            Some(&crate::SignalHandoffMetadata {
+                signal_thread: signal_thread.clone(),
+                rule_id: "ci-autofix".to_owned(),
+                coalesce_key: Some("signal:ci-autofix:42".to_owned()),
+            })
+        );
+        assert!(
+            card.actions
+                .iter()
+                .any(|a| matches!(a.action, Some(ApprovalAction::Approve))),
+            "approval card must expose Approve"
+        );
+        assert!(
+            card.actions
+                .iter()
+                .any(|a| matches!(a.action, Some(ApprovalAction::Reject { .. }))),
+            "approval card must expose Reject"
+        );
+        assert!(
+            !card
+                .actions
+                .iter()
+                .any(|a| matches!(a.action, Some(ApprovalAction::ApproveForSession))),
+            "signal approval card MUST omit ApproveForSession"
+        );
+        assert!(!card.body.contains("Remember rule"));
+
+        // 2. Persisted PendingApproval in SQLite MUST store signal_policy and resolved output_target.
+        let pending_list = approvals
+            .list_pending_approvals(Some(&session_id), 5_500)
+            .expect("list pending approvals");
+        assert_eq!(pending_list.len(), 1);
+        let pending = approvals
+            .get_approval(&pending_list[0].approval_id)
+            .expect("get_approval")
+            .expect("persisted PendingApproval");
+        assert_eq!(pending.signal_policy.as_ref(), Some(&signal_policy));
+        assert_eq!(
+            pending.output_target,
+            Some(OutboxTarget::thread(source_thread.clone()))
+        );
+        assert_eq!(pending.thread.as_ref(), Some(&signal_thread));
+
+        // 3. Server-side `resolve_approval` AND `resolve_and_enqueue_ipc_wake` MUST reject
+        //    `ApproveForSession` with `DaemonError::InvalidInput` and never call `rule_persister`.
+        let err = approvals
+            .resolve_approval(
+                &pending.approval_id,
+                ApprovalAction::ApproveForSession,
+                "ou_owner",
+                6_000,
+            )
+            .expect_err("signal approval must reject ApproveForSession");
+        assert!(matches!(err, DaemonError::InvalidInput(_)));
+        let wake_err = approvals
+            .resolve_and_enqueue_ipc_wake(
+                &pending.approval_id,
+                ApprovalAction::ApproveForSession,
+                "ou_owner",
+                |p| p.thread.clone().unwrap_or_else(|| owner_dm.clone()),
+                6_050,
+            )
+            .expect_err("IPC wake resolution must also reject ApproveForSession");
+        assert!(matches!(wake_err, DaemonError::InvalidInput(_)));
+        assert_eq!(persister_calls.load(Ordering::SeqCst), 0);
+
+        // Normal one-time `Approve` still succeeds.
+        let approved = approvals
+            .resolve_approval(
+                &pending.approval_id,
+                ApprovalAction::Approve,
+                "ou_owner",
+                6_100,
+            )
+            .expect("one-time Approve must succeed");
+        assert_eq!(approved.approval.status, ApprovalStatus::Approved);
+        assert!(approved.grant.is_some());
+        assert_eq!(persister_calls.load(Ordering::SeqCst), 0);
+
+        let _ = store;
         manager.shutdown().await.expect("shutdown manager");
     }
 

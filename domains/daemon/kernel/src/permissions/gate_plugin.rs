@@ -20,7 +20,10 @@ use super::rules::{
 };
 use super::service::{ApprovalService, DeferApprovalParams};
 use crate::outbox::clean_opt_string;
-use crate::{AccessProfile, DaemonStore, DurableOutbox, OutboxTarget, RunOutboxContext};
+use crate::{
+    AccessProfile, DaemonStore, DurableOutbox, OutboxTarget, RunOutboxContext,
+    SignalExecutionPolicy,
+};
 
 const MAX_TRACKED_RUN_STATES: usize = 256;
 
@@ -102,6 +105,8 @@ pub struct ApprovalGatePlugin {
     shared_permission_config: Option<Arc<RwLock<PermissionConfig>>>,
     access_profile: Arc<RwLock<AccessProfile>>,
     has_shared_access_profile: bool,
+    signal_policy: Arc<RwLock<Option<SignalExecutionPolicy>>>,
+    has_shared_signal_policy: bool,
     default_run_context: Option<RunOutboxContext>,
     default_target: OutboxTarget,
     default_workspace: Option<String>,
@@ -121,6 +126,8 @@ impl Clone for ApprovalGatePlugin {
             shared_permission_config: self.shared_permission_config.clone(),
             access_profile: Arc::clone(&self.access_profile),
             has_shared_access_profile: self.has_shared_access_profile,
+            signal_policy: Arc::clone(&self.signal_policy),
+            has_shared_signal_policy: self.has_shared_signal_policy,
             default_run_context: self.default_run_context.clone(),
             default_target: self.default_target.clone(),
             default_workspace: self.default_workspace.clone(),
@@ -155,6 +162,8 @@ impl ApprovalGatePlugin {
             shared_permission_config: None,
             access_profile: Arc::new(RwLock::new(AccessProfile::owner())),
             has_shared_access_profile: false,
+            signal_policy: Arc::new(RwLock::new(None)),
+            has_shared_signal_policy: false,
             default_run_context: None,
             default_target: OutboxTarget::DefaultOwner,
             default_workspace: None,
@@ -207,6 +216,21 @@ impl ApprovalGatePlugin {
     pub fn with_shared_access_profile(mut self, profile: Arc<RwLock<AccessProfile>>) -> Self {
         self.access_profile = profile;
         self.has_shared_access_profile = true;
+        self
+    }
+
+    pub fn with_signal_policy(mut self, policy: SignalExecutionPolicy) -> Self {
+        self.signal_policy = Arc::new(RwLock::new(Some(policy)));
+        self.has_shared_signal_policy = false;
+        self
+    }
+
+    pub fn with_shared_signal_policy(
+        mut self,
+        policy: Arc<RwLock<Option<SignalExecutionPolicy>>>,
+    ) -> Self {
+        self.signal_policy = policy;
+        self.has_shared_signal_policy = true;
         self
     }
 
@@ -313,6 +337,17 @@ impl ApprovalGatePlugin {
         resolved.with_background_wake(any_background_wake)
     }
 
+    fn resolve_signal_policy(&self, context: &AgentPluginContext) -> Option<SignalExecutionPolicy> {
+        if let Some(policy) = context.env().get::<SignalExecutionPolicy>() {
+            return Some(policy.clone());
+        }
+        self.signal_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.policy.signal_policy().cloned())
+    }
+
     fn effective_policy(&self, context: &AgentPluginContext) -> UnattendedPolicy {
         let mut policy = self.policy.clone();
         if let Some(ref shared_config) = self.shared_permission_config {
@@ -343,6 +378,9 @@ impl ApprovalGatePlugin {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             policy = policy.with_permission_mode(mode);
+        }
+        if let Some(sig) = self.resolve_signal_policy(context) {
+            policy = policy.with_signal_policy(sig);
         }
         if let Some(active_cwd) = self
             .resolve_run_context(context)
@@ -549,6 +587,7 @@ impl Plugin for ApprovalGatePlugin {
                 // 3. Unattended 0-token deferral: persist PendingApproval + Outbox ApprovalRequest,
                 //    mark the run deferred so sibling tool results also set `terminate = true`,
                 //    and block with `terminate: true`.
+                let signal_policy = self.resolve_signal_policy(&context);
                 let (pending, _outbox_record) = self
                     .service
                     .defer_and_enqueue(DeferApprovalParams {
@@ -562,6 +601,7 @@ impl Plugin for ApprovalGatePlugin {
                         run_ctx,
                         fallback_target: &self.default_target,
                         fallback_workspace: self.default_workspace.as_deref(),
+                        signal_policy: signal_policy.as_ref(),
                         now_ms,
                     })
                     .map_err(|err| PluginError::Failure(err.to_string()))?;

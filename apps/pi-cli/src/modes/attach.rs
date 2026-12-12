@@ -1750,6 +1750,8 @@ mod tests {
             resolved_at_ms: None,
             resolved_by: None,
             resolution_note: None,
+            signal_policy: None,
+            output_target: None,
         }
     }
 

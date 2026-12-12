@@ -40,7 +40,8 @@ use crate::storage::DaemonLogWriter;
 use crate::{
     AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DreamOutcomeStatus, DreamingState,
     DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim, OutboxDispatcher,
-    OutboxEnqueueRequest, PairingService, PrivateDaemonDir, TimerRunOutcome,
+    OutboxEnqueueRequest, OutboxTarget, PairingService, PrivateDaemonDir, SignalDispatch,
+    SignalExecutionPolicy, SignalOutputTarget, SignalRouter, TimerRunOutcome,
 };
 
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(2_500);
@@ -212,6 +213,7 @@ pub struct DaemonEngineOptions {
     pub permission_mode_probe: Option<PermissionModeProbe>,
     pub permission_rules_probe: Option<PermissionRulesProbe>,
     pub rule_persister: Option<crate::RulePersister>,
+    pub signal_router: Option<Arc<SignalRouter>>,
     pub log_writer: Option<Arc<DaemonLogWriter>>,
 }
 
@@ -228,6 +230,7 @@ impl std::fmt::Debug for DaemonEngineOptions {
                 &self.progress_throttle_interval,
             )
             .field("channel_drain_timeout", &self.channel_drain_timeout)
+            .field("has_signal_router", &self.signal_router.is_some())
             .field("has_log_writer", &self.log_writer.is_some())
             .finish_non_exhaustive()
     }
@@ -248,6 +251,7 @@ impl Default for DaemonEngineOptions {
             permission_mode_probe: None,
             permission_rules_probe: None,
             rule_persister: None,
+            signal_router: None,
             log_writer: None,
         }
     }
@@ -319,6 +323,7 @@ pub(super) struct NotifyingInboxSink {
     pub(super) started_at_ms: i64,
     pub(super) channel_driver: Arc<ChannelPluginDriver>,
     pub(super) log_writer: Option<Arc<DaemonLogWriter>>,
+    pub(super) signal_router: Option<Arc<SignalRouter>>,
     control_dedupe: Mutex<ControlDedupeCache>,
 }
 
@@ -340,8 +345,14 @@ impl NotifyingInboxSink {
             started_at_ms,
             channel_driver,
             log_writer,
+            signal_router: None,
             control_dedupe: Mutex::new(ControlDedupeCache::default()),
         }
+    }
+
+    pub(super) fn with_optional_signal_router(mut self, router: Option<Arc<SignalRouter>>) -> Self {
+        self.signal_router = router;
+        self
     }
 
     pub(super) async fn admit_with_now_ms(
@@ -356,6 +367,10 @@ impl NotifyingInboxSink {
             }
         ) {
             return self.admit_sync_control(envelope, now_ms).await;
+        }
+
+        if matches!(envelope.kind, InboundKind::ObservedSignal { .. }) {
+            return self.admit_observed_signal(envelope, now_ms);
         }
 
         let reply_to_message_id = envelope
@@ -701,6 +716,56 @@ impl NotifyingInboxSink {
         self.wake_notify.notify_one();
         Ok(InboxReceipt::accepted(receipt_id))
     }
+
+    fn admit_observed_signal(
+        &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<InboxReceipt, InboxAdmitError> {
+        let Some(ref router) = self.signal_router else {
+            let outcome = match DurableInbox::admit(&self.inbox, envelope, now_ms) {
+                Ok(outcome) => outcome,
+                Err(DaemonError::InvalidInput(message)) => {
+                    return Err(InboxAdmitError::Rejected(message));
+                }
+                Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+            };
+            return Ok(outcome.to_receipt());
+        };
+
+        let route_outcome = match router.route_observed_signal(envelope, now_ms) {
+            Ok(outcome) => outcome,
+            Err(DaemonError::InvalidInput(message)) => {
+                return Err(InboxAdmitError::Rejected(message));
+            }
+            Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+        };
+
+        if let Some(ref rule_id) = route_outcome.matched_rule_id {
+            let status_label = match &route_outcome.admit_outcome {
+                AdmitOutcome::Queued { .. } => "queued",
+                AdmitOutcome::Coalesced { .. } => "coalesced",
+                AdmitOutcome::Deduplicated { .. } => "deduplicated",
+                AdmitOutcome::Dropped { .. } => "dropped",
+                AdmitOutcome::Paired { .. } => "paired",
+            };
+            log_daemon_event(
+                &self.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.signals",
+                &format!(
+                    "routed observed signal rule={rule_id} dispatch={:?} outcome={status_label}",
+                    route_outcome.dispatch
+                ),
+            );
+        }
+
+        let receipt = route_outcome.admit_outcome.to_receipt();
+        if (!receipt.ignored && !receipt.deduplicated) || route_outcome.cap_reminder_enqueued {
+            self.wake_notify.notify_one();
+        }
+        Ok(receipt)
+    }
 }
 
 #[async_trait]
@@ -745,15 +810,18 @@ pub(super) struct EngineSharedState {
 
 impl EngineSharedState {
     pub(super) fn channel_runtime_context(&self) -> ChannelRuntimeContext {
-        let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink::new(
-            self.inbox.clone(),
-            self.outbox.clone(),
-            Arc::clone(&self.host),
-            Arc::clone(&self.wake_notify),
-            self.started_at_ms,
-            Arc::clone(&self.channel_driver),
-            self.options.log_writer.clone(),
-        ));
+        let sink: Arc<dyn InboxSink> = Arc::new(
+            NotifyingInboxSink::new(
+                self.inbox.clone(),
+                self.outbox.clone(),
+                Arc::clone(&self.host),
+                Arc::clone(&self.wake_notify),
+                self.started_at_ms,
+                Arc::clone(&self.channel_driver),
+                self.options.log_writer.clone(),
+            )
+            .with_optional_signal_router(self.options.signal_router.clone()),
+        );
         let mut ctx =
             ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone());
         if let Some(ref writer) = self.options.log_writer {
@@ -1043,6 +1111,40 @@ impl BoundDaemonEngine {
                 let claim_now = pi_utils::time::unix_timestamp_ms();
                 match state.inbox.claim_next_ready(claim_now, max_concurrent) {
                     Ok(Some(claim)) => {
+                        if let Some(ref signal_policy) = claim.signal_policy
+                            && signal_policy.dispatch == SignalDispatch::Forward
+                        {
+                            let finish_now = pi_utils::time::unix_timestamp_ms();
+                            if let Err(err) = handle_signal_forward_claim(
+                                &state,
+                                &claim,
+                                signal_policy,
+                                finish_now,
+                            ) {
+                                if err.is_fatal_storage() {
+                                    loop_error = Some(err);
+                                    break;
+                                }
+                                log_daemon_event(
+                                    &state.options.log_writer,
+                                    ChannelLogLevel::Warn,
+                                    "daemon.signals",
+                                    &format!(
+                                        "failed forwarding signal batch for rule={}: {err}",
+                                        signal_policy.rule_id
+                                    ),
+                                );
+                                if let Err(complete_err) =
+                                    state.inbox.complete_claim(&claim.claim_id, finish_now)
+                                    && complete_err.is_fatal_storage()
+                                {
+                                    loop_error = Some(complete_err);
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
                         let is_ordinary = !crate::is_dream_thread(&claim.thread);
                         if is_ordinary {
                             update_max_timestamp(&state.last_ordinary_activity_ms, claim_now);
@@ -1337,6 +1439,204 @@ impl DaemonEngine {
             daemon_dir,
         })
     }
+}
+
+fn handle_signal_forward_claim(
+    state: &EngineSharedState,
+    claim: &InboxClaim,
+    policy: &SignalExecutionPolicy,
+    now_ms: i64,
+) -> Result<(), DaemonError> {
+    let (title, body) = render_forwarded_signal_card(policy, &claim.envelopes);
+    let target = match policy.output_target {
+        SignalOutputTarget::OwnerDm => OutboxTarget::DefaultOwner,
+        SignalOutputTarget::SourceThread => OutboxTarget::thread(policy.source_thread.clone()),
+    };
+
+    let mut request = OutboxEnqueueRequest::new(target, policy.forward_level, body);
+    if let Some(title) = title {
+        request = request.with_title(title);
+    }
+    if let Some(ref ckey) = policy.coalesce_key {
+        request = request.with_topic_key(ckey.clone());
+    }
+    if policy.output_target == SignalOutputTarget::SourceThread
+        && let Some(msg_id) = claim
+            .envelopes
+            .last()
+            .and_then(|env| env.external_message_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        request = request.with_reply_to_message_id(msg_id.to_owned());
+    }
+
+    state.outbox.enqueue(request, now_ms)?;
+    state.inbox.complete_claim(&claim.claim_id, now_ms)?;
+    state.wake_notify.notify_one();
+
+    log_daemon_event(
+        &state.options.log_writer,
+        ChannelLogLevel::Info,
+        "daemon.signals",
+        &format!(
+            "forwarded {} signal(s) for rule={} level={:?} (0 LLM calls)",
+            claim.envelopes.len(),
+            policy.rule_id,
+            policy.forward_level
+        ),
+    );
+    Ok(())
+}
+
+const MAX_FORWARDED_BATCH_ITEMS: usize = 20;
+const MAX_FORWARDED_ITEM_BODY_BYTES: usize = 2_048;
+
+fn render_forwarded_signal_card(
+    policy: &SignalExecutionPolicy,
+    envelopes: &[InboundEnvelope],
+) -> (Option<String>, String) {
+    let source_display = policy
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            envelopes.iter().find_map(|env| match &env.kind {
+                InboundKind::ObservedSignal { source_label, .. } => source_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                policy.source_thread.channel_id, policy.source_thread.conversation_id
+            )
+        });
+
+    let count = envelopes.len();
+    let title = if count == 1 {
+        match envelopes.first().map(|e| &e.kind) {
+            Some(InboundKind::ObservedSignal {
+                title: Some(sig_title),
+                ..
+            }) if !sig_title.trim().is_empty() => {
+                Some(format!("[{}] {}", policy.rule_id, sig_title.trim()))
+            }
+            _ => Some(format!(
+                "Signal forwarded: {} ({})",
+                policy.rule_id, source_display
+            )),
+        }
+    } else {
+        Some(format!("[{}] {} coalesced signals", policy.rule_id, count))
+    };
+
+    let mut lines = vec![
+        format!("- **Rule**: `{}`", policy.rule_id),
+        format!(
+            "- **Source**: {source_display} (`{}:{}`)",
+            policy.source_thread.channel_id, policy.source_thread.conversation_id
+        ),
+    ];
+    if let Some(ref ckey) = policy.coalesce_key {
+        lines.push(format!("- **Group key**: `{ckey}`"));
+    }
+    if count > 1 {
+        lines.push(format!("- **Coalesced**: {count} signals"));
+    }
+
+    if count == 0 {
+        lines.push(String::new());
+        lines.push("Signal rule triggered with an empty envelope batch.".to_owned());
+        return (title, lines.join("\n"));
+    }
+
+    if count == 1 {
+        let env = &envelopes[0];
+        let sender = envelope_sender_display(env);
+        lines.push(format!("- **Sender**: {sender}"));
+        let (sig_title, sig_body) = extract_signal_title_and_body(env);
+        if let Some(t) = sig_title {
+            lines.push(String::new());
+            lines.push(format!("### {t}"));
+        } else {
+            lines.push(String::new());
+        }
+        lines.push(truncate_utf8_snippet(
+            &sig_body,
+            MAX_FORWARDED_ITEM_BODY_BYTES,
+        ));
+        return (title, lines.join("\n"));
+    }
+
+    for (idx, env) in envelopes.iter().take(MAX_FORWARDED_BATCH_ITEMS).enumerate() {
+        let sender = envelope_sender_display(env);
+        let (sig_title, sig_body) = extract_signal_title_and_body(env);
+        let heading = sig_title.unwrap_or_else(|| format!("From {sender}"));
+        lines.push(String::new());
+        lines.push(format!("### {}. {}", idx + 1, heading));
+        if let Some(ref msg_id) = env
+            .external_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("- **Sender**: {sender} (`{msg_id}`)"));
+        } else {
+            lines.push(format!("- **Sender**: {sender}"));
+        }
+        lines.push(truncate_utf8_snippet(
+            &sig_body,
+            MAX_FORWARDED_ITEM_BODY_BYTES,
+        ));
+    }
+    if count > MAX_FORWARDED_BATCH_ITEMS {
+        lines.push(String::new());
+        lines.push(format!(
+            "_(+{} additional signal(s) omitted)_",
+            count - MAX_FORWARDED_BATCH_ITEMS
+        ));
+    }
+
+    (title, lines.join("\n"))
+}
+
+fn envelope_sender_display(env: &InboundEnvelope) -> &str {
+    env.sender
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env.sender.external_user_id.as_str())
+}
+
+fn extract_signal_title_and_body(env: &InboundEnvelope) -> (Option<String>, String) {
+    match &env.kind {
+        InboundKind::ObservedSignal { title, body, .. } => {
+            let clean_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            (clean_title, body.trim().to_owned())
+        }
+        other => (None, format!("{other:?}")),
+    }
+}
+
+fn truncate_utf8_snippet(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let truncated = crate::memory::truncate_utf8_at_char_boundary(trimmed, max_bytes).trim_end();
+    format!("{truncated}...")
 }
 
 fn update_max_timestamp(target: &AtomicI64, candidate_ms: i64) {

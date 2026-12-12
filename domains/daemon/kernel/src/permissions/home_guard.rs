@@ -12,6 +12,40 @@ use crate::{DaemonHomeMemory, DaemonHomePathKind};
 
 const MAX_SHELL_ANALYSIS_DEPTH: u8 = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProtectedHomeTarget {
+    Instructions,
+    Playbooks,
+    SignalsConfig,
+    PersonalNotes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProtectedGuardScope {
+    instructions: bool,
+    playbooks: bool,
+    signals_config: bool,
+    personal_notes: bool,
+}
+
+impl ProtectedGuardScope {
+    const INSTRUCTIONS_ONLY: Self = Self {
+        instructions: true,
+        playbooks: false,
+        signals_config: false,
+        personal_notes: false,
+    };
+
+    const fn background_wake(personal_notes_readonly: bool) -> Self {
+        Self {
+            instructions: true,
+            playbooks: true,
+            signals_config: true,
+            personal_notes: personal_notes_readonly,
+        }
+    }
+}
+
 pub(super) fn is_structured_file_tool(tool: &str) -> bool {
     matches!(
         canonicalize_rule_tool_name(tool).as_str(),
@@ -52,27 +86,61 @@ pub(super) fn tool_mutates_daemon_instructions(
     tool_name: &str,
     canonical_args: &Value,
 ) -> bool {
+    tool_mutates_protected_scope(
+        home,
+        base_cwd,
+        tool_name,
+        canonical_args,
+        ProtectedGuardScope::INSTRUCTIONS_ONLY,
+    )
+    .is_some()
+}
+
+pub(super) fn tool_mutates_background_protected(
+    home: &DaemonHomeMemory,
+    base_cwd: &Path,
+    tool_name: &str,
+    canonical_args: &Value,
+    personal_notes_readonly: bool,
+) -> Option<ProtectedHomeTarget> {
+    tool_mutates_protected_scope(
+        home,
+        base_cwd,
+        tool_name,
+        canonical_args,
+        ProtectedGuardScope::background_wake(personal_notes_readonly),
+    )
+}
+
+fn tool_mutates_protected_scope(
+    home: &DaemonHomeMemory,
+    base_cwd: &Path,
+    tool_name: &str,
+    canonical_args: &Value,
+    scope: ProtectedGuardScope,
+) -> Option<ProtectedHomeTarget> {
     let canonical = canonicalize_rule_tool_name(tool_name);
     match canonical.as_str() {
         "write" | "edit" | "hashline_edit" | "apply_patch" => {
             extract_file_paths(canonical.as_str(), canonical_args)
                 .into_iter()
-                .any(|path| {
-                    home.classify_tool_path(base_cwd, &path) == DaemonHomePathKind::Instructions
+                .find_map(|path| {
+                    candidate_matches_scope(Some((home, base_cwd)), None, &path, scope)
                 })
         }
         "bash" | "powershell" => canonical_args
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(|cmd| {
-                shell_mutates_instructions_inner(
+            .and_then(|cmd| {
+                shell_mutates_target_inner(
                     Some((home, base_cwd)),
                     canonical == "powershell",
                     cmd,
+                    scope,
                     0,
                 )
             }),
-        _ => false,
+        _ => None,
     }
 }
 
@@ -91,48 +159,58 @@ pub(super) fn tool_targets_instructions_md_stateless(
             .get("command")
             .and_then(Value::as_str)
             .is_some_and(|cmd| {
-                shell_mutates_instructions_inner(None, canonical == "powershell", cmd, 0)
+                shell_mutates_target_inner(
+                    None,
+                    canonical == "powershell",
+                    cmd,
+                    ProtectedGuardScope::INSTRUCTIONS_ONLY,
+                    0,
+                )
+                .is_some()
             }),
         _ => false,
     }
 }
 
-fn shell_mutates_instructions_inner(
+fn shell_mutates_target_inner(
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     is_powershell: bool,
     cmd: &str,
+    scope: ProtectedGuardScope,
     depth: u8,
-) -> bool {
+) -> Option<ProtectedHomeTarget> {
     if depth > MAX_SHELL_ANALYSIS_DEPTH {
-        return false;
+        return None;
     }
     if !is_powershell && is_safe_readonly_shell_command(cmd) {
-        return false;
+        return None;
     }
 
     let mut current_cwd = home_ctx.map(|(_, base)| base.to_path_buf());
     for chain in split_shell_outside_quotes(cmd, &[";", "&&", "||", "\n"]) {
-        if let Some(mutates) = paren_group_mutates_instructions(
+        if let Some(mutates) = paren_group_mutates_target(
             home_ctx,
             current_cwd.as_deref(),
             is_powershell,
             &chain,
+            scope,
             depth,
         ) {
-            if mutates {
-                return true;
+            if let Some(target) = mutates {
+                return Some(target);
             }
             continue;
         }
 
-        if chain_or_stages_mutate_instructions(
+        if let Some(target) = chain_or_stages_mutate_target(
             home_ctx,
             current_cwd.as_deref(),
             is_powershell,
             &chain,
+            scope,
             depth,
         ) {
-            return true;
+            return Some(target);
         }
 
         // Update persistent cwd for `cd` / `pushd` (including `{ cd dir; ...; }`) after
@@ -149,47 +227,52 @@ fn shell_mutates_instructions_inner(
 
     extract_command_substitutions(cmd)
         .into_iter()
-        .any(|sub| shell_mutates_instructions_inner(home_ctx, false, &sub, depth + 1))
+        .find_map(|sub| shell_mutates_target_inner(home_ctx, false, &sub, scope, depth + 1))
 }
 
-fn paren_group_mutates_instructions(
+fn paren_group_mutates_target(
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     is_powershell: bool,
     segment: &str,
+    scope: ProtectedGuardScope,
     depth: u8,
-) -> Option<bool> {
+) -> Option<Option<ProtectedHomeTarget>> {
     let (inner, trailing) = extract_outer_paren_group(segment)?;
     if depth >= MAX_SHELL_ANALYSIS_DEPTH {
-        return Some(false);
+        return Some(None);
     }
     let sub_ctx = home_ctx.map(|(h, base)| (h, current_cwd.unwrap_or(base)));
-    if shell_mutates_instructions_inner(sub_ctx, is_powershell, inner, depth + 1) {
-        return Some(true);
+    if let Some(target) =
+        shell_mutates_target_inner(sub_ctx, is_powershell, inner, scope, depth + 1)
+    {
+        return Some(Some(target));
     }
     if !trailing.trim().is_empty()
-        && chain_or_stages_mutate_instructions(
+        && let Some(target) = chain_or_stages_mutate_target(
             home_ctx,
             current_cwd,
             is_powershell,
             trailing,
+            scope,
             depth + 1,
         )
     {
-        return Some(true);
+        return Some(Some(target));
     }
-    Some(false)
+    Some(None)
 }
 
-fn chain_or_stages_mutate_instructions(
+fn chain_or_stages_mutate_target(
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     is_powershell: bool,
     chain: &str,
+    scope: ProtectedGuardScope,
     depth: u8,
-) -> bool {
+) -> Option<ProtectedHomeTarget> {
     if depth > MAX_SHELL_ANALYSIS_DEPTH {
-        return false;
+        return None;
     }
     let pipe_stages = split_shell_outside_quotes(chain, &["|"]);
     let chain_has_interpreter = pipe_stages.iter().any(|stage| {
@@ -200,10 +283,10 @@ fn chain_or_stages_mutate_instructions(
 
     for stage in &pipe_stages {
         if let Some(mutates) =
-            paren_group_mutates_instructions(home_ctx, current_cwd, is_powershell, stage, depth)
+            paren_group_mutates_target(home_ctx, current_cwd, is_powershell, stage, scope, depth)
         {
-            if mutates {
-                return true;
+            if let Some(target) = mutates {
+                return Some(target);
             }
             continue;
         }
@@ -213,29 +296,31 @@ fn chain_or_stages_mutate_instructions(
         let effective_cwd = stage_cwd.as_deref().or(current_cwd);
 
         for target in extract_output_redirection_targets(stage) {
-            if candidate_is_instructions(home_ctx, effective_cwd, &target) {
-                return true;
+            if let Some(hit) = candidate_matches_scope(home_ctx, effective_cwd, &target, scope) {
+                return Some(hit);
             }
         }
 
         if chain_has_interpreter {
-            if interpreter_chain_mutates_instructions(
+            if let Some(hit) = interpreter_chain_mutates_target(
                 home_ctx,
                 effective_cwd,
                 chain,
                 &pipe_stages,
+                scope,
                 depth,
             ) {
-                return true;
+                return Some(hit);
             }
             continue;
         }
 
         if is_powershell {
             if !is_readonly_powershell_stage(stage)
-                && stage_or_chain_fragments_match(home_ctx, effective_cwd, stage)
+                && let Some(hit) =
+                    stage_or_chain_fragments_match(home_ctx, effective_cwd, stage, scope)
             {
-                return true;
+                return Some(hit);
             }
             continue;
         }
@@ -247,69 +332,82 @@ fn chain_or_stages_mutate_instructions(
             continue;
         }
         if matches!(prog, "cp" | "install") {
-            if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args) {
-                return true;
+            if let Some(hit) =
+                copy_like_stage_targets_protected(prog, home_ctx, effective_cwd, args, scope)
+            {
+                return Some(hit);
             }
             continue;
         }
         if matches!(prog, "mv" | "rsync" | "ln") {
-            if copy_like_stage_targets_instructions(prog, home_ctx, effective_cwd, args)
-                || stage_or_chain_fragments_match(home_ctx, effective_cwd, stage)
+            if let Some(hit) =
+                copy_like_stage_targets_protected(prog, home_ctx, effective_cwd, args, scope)
+                    .or_else(|| {
+                        stage_or_chain_fragments_match(home_ctx, effective_cwd, stage, scope)
+                    })
             {
-                return true;
+                return Some(hit);
             }
             continue;
         }
-        if prog == "sed" && sed_stage_targets_instructions(home_ctx, effective_cwd, args) {
-            return true;
+        if prog == "sed"
+            && let Some(hit) = sed_stage_targets_protected(home_ctx, effective_cwd, args, scope)
+        {
+            return Some(hit);
         }
-        if stage_or_chain_fragments_match(home_ctx, effective_cwd, stage) {
-            return true;
+        if let Some(hit) = stage_or_chain_fragments_match(home_ctx, effective_cwd, stage, scope) {
+            return Some(hit);
         }
     }
 
-    false
+    None
 }
 
-fn interpreter_chain_mutates_instructions(
+fn interpreter_chain_mutates_target(
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     chain: &str,
     pipe_stages: &[String],
+    scope: ProtectedGuardScope,
     depth: u8,
-) -> bool {
-    if stage_or_chain_fragments_match(home_ctx, current_cwd, chain) {
-        return true;
+) -> Option<ProtectedHomeTarget> {
+    if let Some(hit) = stage_or_chain_fragments_match(home_ctx, current_cwd, chain, scope) {
+        return Some(hit);
     }
     let home_dir_mentioned = match (home_ctx, current_cwd) {
         (Some((home, base_cwd)), _) => {
             let cwd = current_cwd.unwrap_or(base_cwd);
-            chain
-                .split(|ch: char| {
-                    ch.is_whitespace()
-                        || matches!(
-                            ch,
-                            '\'' | '"' | '(' | ')' | ',' | ';' | '=' | '<' | '>' | '|' | '&' | '`'
-                        )
-                })
-                .any(|frag| {
-                    !frag.is_empty() && dir_is_daemon_home(Some((home, base_cwd)), Some(cwd), frag)
-                })
+            split_chain_fragments(chain).any(|frag| {
+                !frag.is_empty() && dir_is_daemon_home(Some((home, base_cwd)), Some(cwd), frag)
+            })
         }
         _ => false,
     };
-    if home_dir_mentioned
-        && chain
-            .split(|ch: char| {
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '\'' | '"' | '(' | ')' | ',' | ';' | '=' | '<' | '>' | '|' | '&' | '`'
-                    )
-            })
-            .any(is_stateless_instructions_path)
+    if home_dir_mentioned {
+        for frag in split_chain_fragments(chain) {
+            if scope.instructions && is_stateless_instructions_path(frag) {
+                return Some(ProtectedHomeTarget::Instructions);
+            }
+            if scope.playbooks && is_stateless_playbooks_fragment(frag) {
+                return Some(ProtectedHomeTarget::Playbooks);
+            }
+            if scope.personal_notes && is_stateless_personal_notes_fragment(frag) {
+                return Some(ProtectedHomeTarget::PersonalNotes);
+            }
+        }
+    }
+    if scope.signals_config
+        && let Some((home, base_cwd)) = home_ctx
     {
-        return true;
+        let cwd = current_cwd.unwrap_or(base_cwd);
+        let agent_dir_mentioned = split_chain_fragments(chain).any(|frag| {
+            !frag.is_empty() && dir_is_agent_dir(Some((home, base_cwd)), Some(cwd), frag)
+        });
+        if agent_dir_mentioned
+            && split_chain_fragments(chain).any(|frag| is_stateless_basename(frag, "signals.json"))
+        {
+            return Some(ProtectedHomeTarget::SignalsConfig);
+        }
     }
     for stage in pipe_stages {
         let words = clean_stage_words(stage);
@@ -330,59 +428,28 @@ fn interpreter_chain_mutates_instructions(
                     && let Some(script) = args.get(idx + 1)
                 {
                     let scoped_ctx = home_ctx.map(|(h, base)| (h, effective_cwd.unwrap_or(base)));
-                    if shell_mutates_instructions_inner(scoped_ctx, false, script, depth + 1) {
-                        return true;
+                    if let Some(hit) =
+                        shell_mutates_target_inner(scoped_ctx, false, script, scope, depth + 1)
+                    {
+                        return Some(hit);
                     }
                 }
             }
         } else if prog.eq_ignore_ascii_case("eval") && !args.is_empty() {
             let joined = args.join(" ");
             let scoped_ctx = home_ctx.map(|(h, base)| (h, effective_cwd.unwrap_or(base)));
-            if shell_mutates_instructions_inner(scoped_ctx, false, &joined, depth + 1) {
-                return true;
+            if let Some(hit) =
+                shell_mutates_target_inner(scoped_ctx, false, &joined, scope, depth + 1)
+            {
+                return Some(hit);
             }
         }
     }
-    false
+    None
 }
 
-fn candidate_is_instructions(
-    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
-    current_cwd: Option<&Path>,
-    candidate: &str,
-) -> bool {
-    match home_ctx {
-        Some((home, base_cwd)) => {
-            let cwd = current_cwd.unwrap_or(base_cwd);
-            home.classify_tool_path(cwd, candidate) == DaemonHomePathKind::Instructions
-                || (cwd != base_cwd
-                    && home.classify_tool_path(base_cwd, candidate)
-                        == DaemonHomePathKind::Instructions)
-        }
-        None => is_stateless_instructions_path(candidate),
-    }
-}
-
-fn is_stateless_instructions_path(raw: &str) -> bool {
-    let trimmed = raw
-        .trim()
-        .trim_matches(['\'', '"'])
-        .trim_start_matches('@')
-        .trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let stripped = normalized.trim_end_matches('/');
-    basename_of(stripped).eq_ignore_ascii_case("instructions.md")
-}
-
-fn stage_or_chain_fragments_match(
-    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
-    current_cwd: Option<&Path>,
-    text: &str,
-) -> bool {
-    for fragment in text.split(|ch: char| {
+fn split_chain_fragments(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| {
         ch.is_whitespace()
             || matches!(
                 ch,
@@ -402,12 +469,98 @@ fn stage_or_chain_fragments_match(
                     | '&'
                     | '`'
             )
-    }) {
-        if !fragment.is_empty() && candidate_is_instructions(home_ctx, current_cwd, fragment) {
-            return true;
+    })
+}
+
+fn candidate_matches_scope(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    candidate: &str,
+    scope: ProtectedGuardScope,
+) -> Option<ProtectedHomeTarget> {
+    match home_ctx {
+        Some((home, base_cwd)) => {
+            let cwd = current_cwd.unwrap_or(base_cwd);
+            let check_in_dir = |dir: &Path| -> Option<ProtectedHomeTarget> {
+                match home.classify_tool_path(dir, candidate) {
+                    DaemonHomePathKind::Instructions if scope.instructions => {
+                        Some(ProtectedHomeTarget::Instructions)
+                    }
+                    DaemonHomePathKind::Playbooks if scope.playbooks => {
+                        Some(ProtectedHomeTarget::Playbooks)
+                    }
+                    DaemonHomePathKind::PersonalNotes if scope.personal_notes => {
+                        Some(ProtectedHomeTarget::PersonalNotes)
+                    }
+                    _ => (scope.signals_config && home.is_signals_config_tool_path(dir, candidate))
+                        .then_some(ProtectedHomeTarget::SignalsConfig),
+                }
+            };
+            check_in_dir(cwd)
+                .or_else(|| (cwd != base_cwd).then(|| check_in_dir(base_cwd)).flatten())
+        }
+        None => (scope.instructions && is_stateless_instructions_path(candidate))
+            .then_some(ProtectedHomeTarget::Instructions),
+    }
+}
+
+fn is_stateless_basename(raw: &str, expected_basename: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_start_matches('@')
+        .trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    basename_of(stripped).eq_ignore_ascii_case(expected_basename)
+}
+
+fn is_stateless_instructions_path(raw: &str) -> bool {
+    is_stateless_basename(raw, "instructions.md")
+}
+
+fn is_stateless_playbooks_fragment(raw: &str) -> bool {
+    let normalized = raw
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_start_matches('@')
+        .trim()
+        .replace('\\', "/");
+    let lower = normalized.trim_matches('/').to_ascii_lowercase();
+    lower == "playbooks" || lower.starts_with("playbooks/") || lower.contains("/playbooks/")
+}
+
+fn is_stateless_personal_notes_fragment(raw: &str) -> bool {
+    if is_stateless_basename(raw, "index.md") {
+        return true;
+    }
+    let normalized = raw
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_start_matches('@')
+        .trim()
+        .replace('\\', "/");
+    let lower = normalized.trim_matches('/').to_ascii_lowercase();
+    lower == "notes" || lower.starts_with("notes/") || lower.contains("/notes/")
+}
+
+fn stage_or_chain_fragments_match(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    text: &str,
+    scope: ProtectedGuardScope,
+) -> Option<ProtectedHomeTarget> {
+    for fragment in split_chain_fragments(text) {
+        if !fragment.is_empty()
+            && let Some(hit) = candidate_matches_scope(home_ctx, current_cwd, fragment, scope)
+        {
+            return Some(hit);
         }
     }
-    false
+    None
 }
 
 fn is_interpreter_or_shell_program(prog: &str) -> bool {
@@ -463,17 +616,20 @@ fn is_readonly_bash_stage(prog: &str, args: &[String], stage: &str) -> bool {
     }
 }
 
-fn sed_stage_targets_instructions(
+fn sed_stage_targets_protected(
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     args: &[String],
-) -> bool {
-    args.iter().any(|arg| {
-        arg.split([';', '\n']).any(|cmd_part| {
+    scope: ProtectedGuardScope,
+) -> Option<ProtectedHomeTarget> {
+    args.iter().find_map(|arg| {
+        arg.split([';', '\n']).find_map(|cmd_part| {
             let trimmed = cmd_part.trim();
-            trimmed.match_indices(['w', 'W']).any(|(pos, _)| {
+            trimmed.match_indices(['w', 'W']).find_map(|(pos, _)| {
                 let after = trimmed[pos + 1..].trim();
-                !after.is_empty() && candidate_is_instructions(home_ctx, current_cwd, after)
+                (!after.is_empty())
+                    .then(|| candidate_matches_scope(home_ctx, current_cwd, after, scope))
+                    .flatten()
             })
         })
     })
@@ -503,12 +659,13 @@ fn is_readonly_powershell_stage(stage: &str) -> bool {
     )
 }
 
-fn copy_like_stage_targets_instructions(
+fn copy_like_stage_targets_protected(
     prog: &str,
     home_ctx: Option<(&DaemonHomeMemory, &Path)>,
     current_cwd: Option<&Path>,
     args: &[String],
-) -> bool {
+    scope: ProtectedGuardScope,
+) -> Option<ProtectedHomeTarget> {
     let supports_dash_t_dir = prog != "rsync";
     let mut non_flags = Vec::new();
     let mut target_dirs = Vec::new();
@@ -529,19 +686,37 @@ fn copy_like_stage_targets_instructions(
             non_flags.push(arg.as_str());
         }
     }
-    let has_instr_src = non_flags.iter().any(|a| is_stateless_instructions_path(a));
-    if target_dirs.iter().any(|dir| {
-        candidate_is_instructions(home_ctx, current_cwd, dir)
-            || (has_instr_src && dir_is_daemon_home(home_ctx, current_cwd, dir))
-    }) {
-        return true;
-    }
-    let Some((&dst, srcs)) = non_flags.split_last() else {
-        return false;
+    let check_dir_overwrite = |dst: &str, srcs: &[&str]| -> Option<ProtectedHomeTarget> {
+        if let Some(hit) = candidate_matches_scope(home_ctx, current_cwd, dst, scope) {
+            return Some(hit);
+        }
+        if dir_is_daemon_home(home_ctx, current_cwd, dst) {
+            if scope.instructions && srcs.iter().any(|s| is_stateless_instructions_path(s)) {
+                return Some(ProtectedHomeTarget::Instructions);
+            }
+            if scope.personal_notes && srcs.iter().any(|s| is_stateless_basename(s, "index.md")) {
+                return Some(ProtectedHomeTarget::PersonalNotes);
+            }
+        }
+        if scope.signals_config
+            && dir_is_agent_dir(home_ctx, current_cwd, dst)
+            && srcs
+                .iter()
+                .any(|s| is_stateless_basename(s, "signals.json"))
+        {
+            return Some(ProtectedHomeTarget::SignalsConfig);
+        }
+        None
     };
-    candidate_is_instructions(home_ctx, current_cwd, dst)
-        || (srcs.iter().any(|s| is_stateless_instructions_path(s))
-            && dir_is_daemon_home(home_ctx, current_cwd, dst))
+
+    if let Some(hit) = target_dirs
+        .iter()
+        .find_map(|dir| check_dir_overwrite(dir, &non_flags))
+    {
+        return Some(hit);
+    }
+    let (&dst, srcs) = non_flags.split_last()?;
+    check_dir_overwrite(dst, srcs)
 }
 
 fn dir_is_daemon_home(
@@ -556,6 +731,22 @@ fn dir_is_daemon_home(
     home.resolve_tool_physical_path(cwd, dir).is_some_and(|p| {
         p == home.home_dir() || std::fs::canonicalize(home.home_dir()).ok().as_ref() == Some(&p)
     })
+}
+
+fn dir_is_agent_dir(
+    home_ctx: Option<(&DaemonHomeMemory, &Path)>,
+    current_cwd: Option<&Path>,
+    dir: &str,
+) -> bool {
+    let Some((home, base_cwd)) = home_ctx else {
+        return false;
+    };
+    let Some(agent_dir) = home.canonical_agent_dir() else {
+        return false;
+    };
+    let cwd = current_cwd.unwrap_or(base_cwd);
+    home.resolve_tool_physical_path(cwd, dir)
+        .is_some_and(|p| p == agent_dir)
 }
 
 fn clean_stage_words(stage: &str) -> Vec<String> {

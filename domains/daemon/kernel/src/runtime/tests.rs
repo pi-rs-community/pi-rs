@@ -1606,4 +1606,352 @@ mod engine_tests {
         assert!(log_contents.contains("[daemon.control] handled command:/panel"));
         assert!(log_contents.contains("[daemon.lifecycle] daemon engine stopped"));
     }
+
+    #[tokio::test]
+    async fn daemon_engine_routes_observed_signal_forward_at_zero_llm_calls_and_coalesces_burst() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use pi_plugin::channel::{ChannelPlugin, OutboundDelivery};
+
+        struct ForwardTestChannel {
+            runtime_capture: Mutex<Option<pi_plugin::channel::ChannelRuntimeContext>>,
+            started: Arc<Notify>,
+            delivered: Mutex<Vec<OutboundDelivery>>,
+            delivered_notify: Arc<Notify>,
+        }
+
+        impl ForwardTestChannel {
+            fn new() -> Self {
+                Self {
+                    runtime_capture: Mutex::new(None),
+                    started: Arc::new(Notify::new()),
+                    delivered: Mutex::new(Vec::new()),
+                    delivered_notify: Arc::new(Notify::new()),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl ChannelPlugin for ForwardTestChannel {
+            type Options = ();
+
+            fn channel_id(&self) -> &str {
+                "feishu"
+            }
+
+            async fn start(
+                &self,
+                runtime: pi_plugin::channel::ChannelRuntimeContext,
+                cancel: AbortSignal,
+            ) -> Result<(), pi_plugin::PluginError> {
+                *self.runtime_capture.lock().unwrap() = Some(runtime);
+                self.started.notify_waiters();
+                cancel.wait().await;
+                Ok(())
+            }
+
+            async fn deliver(
+                &self,
+                item: OutboundDelivery,
+                _signal: AbortSignal,
+            ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+            {
+                self.delivered.lock().unwrap().push(item);
+                self.delivered_notify.notify_waiters();
+                Ok(pi_plugin::channel::OutboundReceipt::with_message_id(
+                    "om_forward_1",
+                ))
+            }
+        }
+
+        struct CountingHost {
+            execute_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DaemonSessionHost for CountingHost {
+            async fn execute_claim(
+                &self,
+                claim: InboxClaim,
+            ) -> Result<HostClaimOutcome, DaemonError> {
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HostClaimOutcome {
+                    claim_id: claim.claim_id,
+                    thread: claim.thread,
+                    session_id: "sess-should-not-run".to_owned(),
+                    session_jsonl_path: None,
+                    active_cwd: PathBuf::from("/tmp"),
+                    active_workspace: None,
+                    deferred_for_approval: false,
+                    diagnostics: Vec::new(),
+                })
+            }
+
+            async fn evict_idle_sessions(&self) -> usize {
+                0
+            }
+
+            fn active_in_memory_session_count(&self) -> usize {
+                0
+            }
+
+            fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+                None
+            }
+
+            async fn list_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+                Ok(Vec::new())
+            }
+
+            async fn session_snapshot(
+                &self,
+                target: &str,
+                _now_ms: i64,
+            ) -> Result<DaemonSessionSnapshot, DaemonError> {
+                Err(DaemonError::InvalidInput(format!("unknown {target}")))
+            }
+
+            async fn steer_or_resolve_idle_session(
+                &self,
+                target: &str,
+                _text: &str,
+            ) -> Result<(String, ThreadKey, bool), DaemonError> {
+                Err(DaemonError::InvalidInput(format!("unknown {target}")))
+            }
+
+            async fn interrupt_session(
+                &self,
+                _target: &str,
+            ) -> Result<(String, bool), DaemonError> {
+                Ok(("unused".to_owned(), false))
+            }
+
+            async fn release_session_lease(
+                &self,
+                target: &str,
+            ) -> Result<SessionLeaseRelease, DaemonError> {
+                Err(DaemonError::InvalidInput(format!("unknown {target}")))
+            }
+
+            async fn handoff_session(
+                &self,
+                thread: &ThreadKey,
+                session_id_or_path: &str,
+            ) -> Result<DaemonHandoffReport, DaemonError> {
+                Ok(DaemonHandoffReport {
+                    session_id: session_id_or_path.to_owned(),
+                    thread: thread.clone(),
+                    session_jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+                })
+            }
+
+            fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+
+            fn prune_worktrees(
+                &self,
+                _max_idle_ms: i64,
+            ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+
+            async fn shutdown(&self) -> Result<(), DaemonError> {
+                Ok(())
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+        let store = DaemonStore::open(&daemon_dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let config = crate::SignalConfig::from_json_str(
+            r#"{
+                "schema": 1,
+                "rules": [
+                    {
+                        "id": "ci-broadcast",
+                        "enabled": true,
+                        "source": {
+                            "channel": "feishu",
+                            "conversationId": "oc_ci_group",
+                            "label": "CI Group"
+                        },
+                        "match": {
+                            "senderKind": "botOnly",
+                            "keywordsAny": ["FAILED"]
+                        },
+                        "coalesce": {
+                            "windowSeconds": 15,
+                            "keyRegex": "pipeline=([A-Za-z0-9_-]+)"
+                        },
+                        "dispatch": "forward",
+                        "forwardLevel": "urgent",
+                        "limits": {
+                            "cooldownSeconds": 60,
+                            "maxWakesPerDay": 50
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse SignalConfig");
+
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store.clone(), pairing);
+        let signal_router = Arc::new(
+            crate::SignalRouter::new(config, inbox.clone(), outbox.clone())
+                .with_coalesce_window_override_ms(50),
+        );
+
+        let channel = Arc::new(ForwardTestChannel::new());
+        let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+        let host = Arc::new(CountingHost {
+            execute_calls: AtomicUsize::new(0),
+        });
+
+        let started_wait = channel.started.notified();
+        tokio::pin!(started_wait);
+        started_wait.as_mut().enable();
+
+        let bound = DaemonEngine::bind_with_dir(
+            daemon_dir,
+            store.clone(),
+            driver,
+            host.clone(),
+            None,
+            DaemonEngineOptions {
+                outbox_dispatch_interval: Duration::from_secs(60),
+                idle_check_interval: Duration::from_millis(20),
+                signal_router: Some(Arc::clone(&signal_router)),
+                ..DaemonEngineOptions::default()
+            },
+        )
+        .expect("bind DaemonEngine");
+        let spawned = bound.spawn();
+        tokio::time::timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("channel started");
+
+        let runtime_ctx = channel
+            .runtime_capture
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured runtime");
+
+        let delivered_wait = channel.delivered_notify.notified();
+        tokio::pin!(delivered_wait);
+        delivered_wait.as_mut().enable();
+
+        // 1. Unmatched group chatter drops with zero DB writes.
+        let noise = InboundEnvelope::new(
+            ThreadKey::new("feishu", "oc_ci_group"),
+            ChannelPrincipal::new("ou_chatter"),
+            InboundKind::ObservedSignal {
+                title: None,
+                body: "good morning team".to_owned(),
+                sender_is_bot: false,
+                sender_ids: vec!["ou_chatter".to_owned()],
+                message_type: Some("text".to_owned()),
+                source_label: Some("CI Group".to_owned()),
+            },
+        );
+        let noise_receipt = runtime_ctx.admit(noise).await.expect("admit noise");
+        assert!(noise_receipt.ignored);
+
+        // 2. Admit 5 matching ObservedSignals inside the 50ms coalesce window.
+        for idx in 1..=5 {
+            let env = InboundEnvelope::new(
+                ThreadKey::new("feishu", "oc_ci_group"),
+                ChannelPrincipal::new("cli_ci_bot"),
+                InboundKind::ObservedSignal {
+                    title: Some(format!("Build #{idx} FAILED")),
+                    body: format!("pipeline=core-42 step-{idx} failed"),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_ci_bot".to_owned()],
+                    message_type: Some("interactive".to_owned()),
+                    source_label: Some("CI Group".to_owned()),
+                },
+            )
+            .with_external_message_id(format!("om_sig_{idx}"))
+            .with_dedupe_key(format!("sig-burst-{idx}"));
+            let receipt = runtime_ctx.admit(env).await.expect("admit burst signal");
+            assert!(!receipt.ignored);
+            if idx == 1 {
+                assert!(!receipt.coalesced);
+            } else {
+                assert!(receipt.coalesced);
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), delivered_wait)
+            .await
+            .expect("coalesced forward card must be delivered");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert_eq!(
+            host.execute_calls.load(Ordering::SeqCst),
+            0,
+            "dispatch: forward MUST execute 0 LLM host calls"
+        );
+        let deliveries = channel.delivered.lock().unwrap().clone();
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "5 burst signals must coalesce into 1 Owner DM card"
+        );
+        assert_eq!(deliveries[0].target, owner_dm);
+        assert_eq!(deliveries[0].level, OutboundLevel::Urgent);
+        for idx in 1..=5 {
+            assert!(
+                deliveries[0].body.contains(&format!("step-{idx} failed")),
+                "coalesced card missing signal {idx}: {}",
+                deliveries[0].body
+            );
+        }
+        let outbox_records = outbox.list_records().expect("list outbox");
+        assert_eq!(outbox_records.len(), 1);
+        assert!(outbox_records[0].source_session_id.is_none());
+        assert!(outbox_records[0].signal_handoff.is_none());
+
+        // 3. Without a SignalRouter configured, NotifyingInboxSink fails closed on ObservedSignal.
+        let unrouted_sink = NotifyingInboxSink::new(
+            inbox,
+            outbox,
+            host.clone(),
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        );
+        let unrouted_receipt = unrouted_sink
+            .admit(InboundEnvelope::new(
+                ThreadKey::new("feishu", "oc_ci_group"),
+                ChannelPrincipal::new("cli_ci_bot"),
+                InboundKind::ObservedSignal {
+                    title: Some("Build FAILED".to_owned()),
+                    body: "pipeline=core-42 failed".to_owned(),
+                    sender_is_bot: true,
+                    sender_ids: vec!["cli_ci_bot".to_owned()],
+                    message_type: Some("interactive".to_owned()),
+                    source_label: Some("CI Group".to_owned()),
+                },
+            ))
+            .await
+            .expect("admit unrouted signal");
+        assert!(unrouted_receipt.ignored);
+        assert_eq!(host.execute_calls.load(Ordering::SeqCst), 0);
+
+        spawned.stop_and_join().await.expect("stop engine cleanly");
+    }
 }

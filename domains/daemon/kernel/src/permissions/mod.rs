@@ -19,7 +19,8 @@ pub use approval_types::{
 };
 pub use gate_plugin::ApprovalGatePlugin;
 pub use policy::{
-    PolicyDecision, RiskClassifier, UnattendedPolicy, detect_builtin_high_risk, suggest_allow_rule,
+    PolicyDecision, RiskClassifier, UnattendedPolicy, detect_builtin_high_risk,
+    intersect_permission_mode, suggest_allow_rule,
 };
 #[cfg(test)]
 pub(crate) use rules::canonical_args_hash_str;
