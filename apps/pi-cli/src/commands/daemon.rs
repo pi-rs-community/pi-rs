@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -10,12 +11,14 @@ use std::time::{Duration, Instant};
 use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
 use pi_core::Environment;
 use pi_daemon::{
-    DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonLogOptions,
-    DaemonLogWriter, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DreamOutcomeStatus,
-    DreamingConfig, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH, EXIT_INVALID_INPUT, GlobalTimerTicker,
-    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode,
-    PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir, SupervisorOptions,
-    WorkerExit, exit_code_for_daemon_error, redact_sensitive_text, run_supervisor_with_options,
+    ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient,
+    DaemonLogOptions, DaemonLogWriter, DaemonSessionHost, DaemonSessionRunner, DaemonStore,
+    DreamOutcomeStatus, DreamingConfig, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH, EXIT_INVALID_INPUT,
+    GlobalTimerTicker, LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir,
+    ReloadCommitFn, SignalConfig, SignalConfigReloadFn, SignalRouter, SupervisorOptions,
+    WorkerExit, exit_code_for_daemon_error, load_signals_config, redact_sensitive_text,
+    run_supervisor_with_options,
 };
 use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory,
@@ -110,6 +113,9 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
         }
         DaemonCommand::Doctor { online, json } => {
             super::daemon_ops::run_doctor(cli, *online, *json).await
+        }
+        DaemonCommand::Signals { command } => {
+            super::daemon_signals::run_daemon_signals(cli, command).await
         }
     }
 }
@@ -224,7 +230,7 @@ pub(super) fn resolve_agent_dir_only(cli: &Cli) -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_owned())
 }
 
-fn format_ipc_error(agent_dir: &Path, err: DaemonError) -> String {
+pub(super) fn format_ipc_error(agent_dir: &Path, err: DaemonError) -> String {
     let sock_path = agent_dir.join("daemon").join("daemon.sock");
     match err {
         DaemonError::Io(io_err)
@@ -1006,24 +1012,59 @@ fn write_stderr_line(line: &str) {
     let _ = writeln!(stderr, "{line}");
 }
 
+pub(super) fn merge_feishu_watch_groups(options: &mut FeishuOptions, signals: &SignalConfig) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut merged = Vec::new();
+    for group in options
+        .watch_groups
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+    {
+        if seen.insert(group.to_owned()) {
+            merged.push(group.to_owned());
+        }
+    }
+    for group in signals.watch_conversations_for_channel(&options.channel_id) {
+        if seen.insert(group.clone()) {
+            merged.push(group);
+        }
+    }
+    options.watch_groups = merged;
+}
+
 #[derive(Clone)]
-struct ChannelDiscoveryConfig {
-    cwd: PathBuf,
-    agent_dir: PathBuf,
-    project_trusted: bool,
-    explicit_native_plugins: Vec<PathBuf>,
-    webhook_addr: Option<SocketAddr>,
-    webhook_secret: Option<String>,
-    permission_mode_override: Option<OwnerPermissionMode>,
-    shared_permission_config: Arc<RwLock<PermissionConfig>>,
-    permission_config_reload_epoch: Arc<AtomicU64>,
-    shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
-    tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
-    log_writer: Option<Arc<DaemonLogWriter>>,
+pub(super) struct StagedChannelReload {
+    pub(super) signal_config: SignalConfig,
+    pub(super) permission_config: PermissionConfig,
+    pub(super) dreaming_config: DreamingConfig,
+    pub(super) candidate_feishu: Option<Weak<FeishuChannelPlugin>>,
+    pub(super) candidate_webhook: Option<Weak<LocalWebhookChannelPlugin>>,
+}
+
+#[derive(Clone)]
+pub(super) struct ChannelDiscoveryConfig {
+    pub(super) cwd: PathBuf,
+    pub(super) agent_dir: PathBuf,
+    pub(super) project_trusted: bool,
+    pub(super) explicit_native_plugins: Vec<PathBuf>,
+    pub(super) webhook_addr: Option<SocketAddr>,
+    pub(super) webhook_secret: Option<String>,
+    pub(super) permission_mode_override: Option<OwnerPermissionMode>,
+    pub(super) shared_permission_config: Arc<RwLock<PermissionConfig>>,
+    pub(super) permission_config_reload_epoch: Arc<AtomicU64>,
+    pub(super) shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
+    pub(super) tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
+    pub(super) tracked_feishu: Arc<Mutex<Vec<Weak<FeishuChannelPlugin>>>>,
+    pub(super) staged_reload: Arc<Mutex<Option<StagedChannelReload>>>,
+    pub(super) log_writer: Option<Arc<DaemonLogWriter>>,
 }
 
 impl ChannelDiscoveryConfig {
-    fn build_factories(&self, ctx: &PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> {
+    fn prepare_reload_daemon(
+        &self,
+        ctx: &PrepareContext,
+    ) -> Result<Vec<ChannelPluginFactory>, DaemonError> {
         let mut loader_opts = NativePluginLoaderOptions::new(&self.cwd, &self.agent_dir);
         loader_opts.project_trusted = self.project_trusted;
         loader_opts
@@ -1032,7 +1073,7 @@ impl ChannelDiscoveryConfig {
 
         let loaded = NativePluginLoader::new(loader_opts)
             .discover()
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
 
         let mut factories: Vec<ChannelPluginFactory> = loaded
             .channel_factories()
@@ -1047,9 +1088,12 @@ impl ChannelDiscoveryConfig {
             })
             .collect();
 
-        // Load and prepare Feishu + daemon config BEFORE touching live handles so invalid
-        // `channels.json` or env configuration fails atomically without disturbing live state.
-        let loaded_channels = load_channels_config(&self.agent_dir)?;
+        // Load and validate channels.json, signals.json, and settings.json BEFORE touching live
+        // handles or staging state so invalid config fails atomically without split-brain.
+        let loaded_channels =
+            load_channels_config(&self.agent_dir).map_err(DaemonError::InvalidInput)?;
+        let signal_config =
+            load_signals_config(&self.agent_dir)?.unwrap_or_else(SignalConfig::empty);
         if let Some(ref writer) = self.log_writer {
             for secret in
                 collect_known_secrets(&self.agent_dir, self.webhook_secret.as_deref(), None)
@@ -1057,14 +1101,21 @@ impl ChannelDiscoveryConfig {
                 writer.register_secret(secret);
             }
         }
-        if let Some(feishu_options) = loaded_channels.feishu
-            && let Some(feishu_plugin) =
+
+        let mut candidate_feishu = None;
+        if let Some(mut feishu_options) = loaded_channels.feishu {
+            merge_feishu_watch_groups(&mut feishu_options, &signal_config);
+            if let Some(feishu_plugin) =
                 <FeishuChannelPlugin as ChannelPlugin>::prepare(ctx, feishu_options)
-                    .map_err(|err| err.to_string())?
-        {
-            factories.push(ChannelPluginFactory::pinned(Arc::new(feishu_plugin)));
+                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
+            {
+                let arc = Arc::new(feishu_plugin);
+                candidate_feishu = Some(Arc::downgrade(&arc));
+                factories.push(ChannelPluginFactory::pinned(arc));
+            }
         }
 
+        let mut candidate_webhook = None;
         if let Some(ref secret) = self.webhook_secret
             && !secret.trim().is_empty()
         {
@@ -1072,26 +1123,22 @@ impl ChannelDiscoveryConfig {
             if let Some(addr) = self.webhook_addr {
                 opts = opts.with_bind_addr(addr);
             }
-            let webhook =
-                Arc::new(LocalWebhookChannelPlugin::new(opts).map_err(|e| e.to_string())?);
-            {
-                let mut tracked = self
-                    .tracked_webhooks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tracked.retain(|weak| weak.strong_count() > 0);
-                tracked.push(Arc::downgrade(&webhook));
-            }
+            let webhook = Arc::new(
+                LocalWebhookChannelPlugin::new(opts)
+                    .map_err(|e| DaemonError::InvalidInput(e.to_string()))?,
+            );
+            candidate_webhook = Some(Arc::downgrade(&webhook));
             factories.push(ChannelPluginFactory::pinned(webhook));
         }
 
-        // Load global `settings.json` `permissions` (mode + declarative deny/ask/allow rules)
-        // BEFORE mutating live handles so invalid `permissions.defaultMode` fails reload atomically.
         let settings_snapshot =
             SettingsManager::new(&self.agent_dir).load(&SettingsContext::new(&self.cwd, false));
         let global_perms = &settings_snapshot.global().permissions;
         let settings_default_mode = match global_perms.default_mode.as_deref() {
-            Some(raw) => Some(raw.parse::<OwnerPermissionMode>()?),
+            Some(raw) => Some(
+                raw.parse::<OwnerPermissionMode>()
+                    .map_err(DaemonError::InvalidInput)?,
+            ),
             None => None,
         };
         let effective_permission_mode = self
@@ -1107,18 +1154,126 @@ impl ChannelDiscoveryConfig {
                 allow: global_perms.allow.clone(),
             },
         );
+
+        *self
+            .staged_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StagedChannelReload {
+            signal_config,
+            permission_config: next_permission_config,
+            dreaming_config: loaded_channels.dreaming,
+            candidate_feishu,
+            candidate_webhook,
+        });
+
+        Ok(factories)
+    }
+
+    fn prepare_reload(&self, ctx: &PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> {
+        self.prepare_reload_daemon(ctx).map_err(|e| e.to_string())
+    }
+
+    fn staged_signal_config(&self) -> Result<SignalConfig, String> {
+        if let Some(ref staged) = *self
+            .staged_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Ok(staged.signal_config.clone());
+        }
+        load_signals_config(&self.agent_dir)
+            .map(|opt| opt.unwrap_or_else(SignalConfig::empty))
+            .map_err(|e| e.to_string())
+    }
+
+    fn commit_staged(&self) {
+        let Some(staged) = self
+            .staged_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+
+        if let Some(feishu_weak) = staged.candidate_feishu {
+            let mut guard = self
+                .tracked_feishu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.push(feishu_weak);
+        }
+        if let Some(webhook_weak) = staged.candidate_webhook {
+            let mut guard = self
+                .tracked_webhooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.push(webhook_weak);
+        }
+
         *self
             .shared_permission_config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_permission_config;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.permission_config;
         self.permission_config_reload_epoch
             .fetch_add(1, Ordering::Release);
         *self
             .shared_dreaming_config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded_channels.dreaming;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.dreaming_config;
+    }
 
+    fn build_initial_factories_daemon(
+        &self,
+        ctx: &PrepareContext,
+    ) -> Result<(Vec<ChannelPluginFactory>, SignalConfig), DaemonError> {
+        let factories = self.prepare_reload_daemon(ctx)?;
+        let signal_config = self
+            .staged_signal_config()
+            .map_err(DaemonError::InvalidInput)?;
+        self.commit_staged();
+        Ok((factories, signal_config))
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_initial_factories(
+        &self,
+        ctx: &PrepareContext,
+    ) -> Result<(Vec<ChannelPluginFactory>, SignalConfig), String> {
+        self.build_initial_factories_daemon(ctx)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    fn build_factories(&self, ctx: &PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> {
+        let factories = self.prepare_reload(ctx)?;
+        self.commit_staged();
         Ok(factories)
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_feishu_plugin(&self) -> Option<Arc<FeishuChannelPlugin>> {
+        let mut guard = self
+            .tracked_feishu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|weak| weak.strong_count() > 0);
+        guard.iter().rev().filter_map(Weak::upgrade).next()
+    }
+
+    pub(super) fn reload_hooks(
+        &self,
+    ) -> (ChannelFactoryReloadFn, SignalConfigReloadFn, ReloadCommitFn) {
+        let d_chan = self.clone();
+        let d_sig = self.clone();
+        let d_commit = self.clone();
+        (
+            Arc::new(move |ctx| d_chan.prepare_reload(ctx)),
+            Arc::new(move || d_sig.staged_signal_config()),
+            Arc::new(move || d_commit.commit_staged()),
+        )
     }
 }
 
@@ -1317,6 +1472,9 @@ async fn run_single_daemon_worker(
 
     let tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let tracked_feishu: Arc<Mutex<Vec<Weak<FeishuChannelPlugin>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let staged_reload: Arc<Mutex<Option<StagedChannelReload>>> = Arc::new(Mutex::new(None));
     let shared_permission_config = Arc::new(RwLock::new(PermissionConfig::new(
         permission_mode_override.unwrap_or_default(),
         PermissionRuleSet::default(),
@@ -1335,6 +1493,8 @@ async fn run_single_daemon_worker(
         permission_config_reload_epoch: Arc::clone(&permission_config_reload_epoch),
         shared_dreaming_config: Arc::clone(&shared_dreaming_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
+        tracked_feishu: Arc::clone(&tracked_feishu),
+        staged_reload: Arc::clone(&staged_reload),
         log_writer: Some(Arc::clone(&log_writer)),
     };
 
@@ -1355,9 +1515,8 @@ async fn run_single_daemon_worker(
         }
     }
 
-    let initial_factories = discovery
-        .build_factories(&prepare_context)
-        .map_err(DaemonError::InvalidInput)?;
+    let (initial_factories, initial_signals) =
+        discovery.build_initial_factories_daemon(&prepare_context)?;
     let channel_driver = Arc::new(
         ChannelPluginDriver::prepare(&prepare_context, initial_factories)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?,
@@ -1369,13 +1528,20 @@ async fn run_single_daemon_worker(
         .with_permission_config_reload_epoch(Arc::clone(&permission_config_reload_epoch))
         .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config))
         .with_log_sink(Arc::clone(&log_writer) as Arc<dyn ChannelLogSink>);
+    let signal_router = Arc::new(SignalRouter::new(
+        initial_signals,
+        runner.inbox().clone(),
+        runner.outbox().clone(),
+    ));
+    runner = runner.with_signal_router(Arc::clone(&signal_router));
     let rule_persister = runner.rule_persister();
+    let (channel_reload_fn, signal_reload_fn, reload_commit_fn) = discovery.reload_hooks();
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
-        channel_reload_fn: Some(Arc::new({
-            let discovery = discovery.clone();
-            move |ctx| discovery.build_factories(ctx)
-        })),
+        channel_reload_fn: Some(channel_reload_fn),
+        signal_reload_fn: Some(signal_reload_fn),
+        reload_commit_fn: Some(reload_commit_fn),
+        signal_router: Some(Arc::clone(&signal_router)),
         webhook_addr_probe: Some(Arc::new({
             let tracked_webhooks = Arc::clone(&tracked_webhooks);
             move || {
@@ -2146,6 +2312,8 @@ mod tests {
             permission_config_reload_epoch: Arc::clone(&perm_reload_epoch),
             shared_dreaming_config: Arc::clone(&shared_dream),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
+            tracked_feishu: Arc::new(Mutex::new(Vec::new())),
+            staged_reload: Arc::new(Mutex::new(None)),
             log_writer: None,
         };
         discovery

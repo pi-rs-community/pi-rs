@@ -1986,3 +1986,266 @@ async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_li
     );
     assert!(!log_contents.contains(SENTINEL_SECRET));
 }
+
+#[tokio::test]
+async fn cli_daemon_signals_list_pause_resume_and_webhook_signals_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("First CI signal analyzed."),
+        ScriptedTurn::Reply("Resumed CI signal analyzed."),
+    ])
+    .await;
+
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-cli-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "test-model",
+                        "contextWindow": 100000,
+                        "maxTokens": 1024
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-cli-fixture",
+            "defaultModel": "test-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let signals_path = agent_dir.join("signals.json");
+    fs::write(
+        &signals_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "ci-rule",
+                    "enabled": true,
+                    "source": {
+                        "channel": "local-webhook",
+                        "conversationId": "ci",
+                        "label": "Local CI Webhook"
+                    },
+                    "match": {
+                        "keywordsAny": ["FAILED"]
+                    },
+                    "coalesce": {
+                        "windowSeconds": 0
+                    },
+                    "dispatch": "wake",
+                    "ceiling": {
+                        "permissionMode": "plan",
+                        "workspaceAccess": "none",
+                        "replyPolicy": "alwaysReport",
+                        "outputTarget": "ownerDm"
+                    },
+                    "limits": {
+                        "cooldownSeconds": 0,
+                        "maxWakesPerDay": 20
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&signals_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: project_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--direct",
+            "--webhook-addr",
+            "127.0.0.1:0",
+            "--webhook-secret",
+            "signals-e2e-secret",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    let webhook_addr: SocketAddr = start_json["webhookListenAddr"]
+        .as_str()
+        .expect("webhookListenAddr")
+        .parse()
+        .unwrap();
+
+    // 1. `pi daemon signals list --json` returns ci-rule (unpaused, 0 wakes today).
+    let list_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &["daemon", "signals", "list", "--json"],
+    );
+    assert!(
+        list_out.status.success(),
+        "signals list failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&list_out.stdout),
+        String::from_utf8_lossy(&list_out.stderr),
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let rules = list_json.as_array().expect("signals list JSON array");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["ruleId"], "ci-rule");
+    assert_eq!(rules[0]["paused"], false);
+    assert_eq!(rules[0]["wakesToday"], 0);
+
+    // 2. POST /v1/signals/ci matches and wakes session.
+    let (code1, body1) = post_webhook_json(
+        webhook_addr,
+        "/v1/signals/ci",
+        "signals-e2e-secret",
+        &json!({
+            "title": "Pipeline #1",
+            "body": "Rust check FAILED on main",
+            "senderIsBot": true,
+            "dedupeKey": "ci-sig-1"
+        }),
+    )
+    .await;
+    assert_eq!(code1, 202, "POST /v1/signals/ci failed: {body1}");
+    let resp1: Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(resp1["status"], "queued");
+
+    let ipc_client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = ipc_client.status().await.unwrap();
+        if status.inbox.completed >= 1 && status.inbox.claimed == 0 && status.inbox.pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for first signal wake: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(provider.captured_request_count(), 1);
+
+    // 3. `pi daemon signals pause ci-rule --json` -> subsequent POST /v1/signals/ci returns `dropped`.
+    let pause_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &["daemon", "signals", "pause", "ci-rule", "--json"],
+    );
+    assert!(
+        pause_out.status.success(),
+        "signals pause failed: {}",
+        String::from_utf8_lossy(&pause_out.stderr)
+    );
+    let pause_json: Value = serde_json::from_slice(&pause_out.stdout).unwrap();
+    assert_eq!(pause_json["ruleId"], "ci-rule");
+    assert_eq!(pause_json["paused"], true);
+
+    let (code2, body2) = post_webhook_json(
+        webhook_addr,
+        "/v1/signals/ci",
+        "signals-e2e-secret",
+        &json!({
+            "title": "Pipeline #2",
+            "body": "Rust check FAILED again",
+            "senderIsBot": true,
+            "dedupeKey": "ci-sig-2"
+        }),
+    )
+    .await;
+    assert_eq!(code2, 202, "POST /v1/signals/ci while paused: {body2}");
+    let resp2: Value = serde_json::from_str(&body2).unwrap();
+    assert_eq!(resp2["status"], "dropped");
+    assert_eq!(resp2["ignored"], true);
+    assert_eq!(provider.captured_request_count(), 1);
+
+    // 4. `pi daemon signals resume ci-rule --json` -> restores routing.
+    let resume_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &["daemon", "signals", "resume", "ci-rule", "--json"],
+    );
+    assert!(
+        resume_out.status.success(),
+        "signals resume failed: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let resume_json: Value = serde_json::from_slice(&resume_out.stdout).unwrap();
+    assert_eq!(resume_json["ruleId"], "ci-rule");
+    assert_eq!(resume_json["paused"], false);
+
+    let (code3, body3) = post_webhook_json(
+        webhook_addr,
+        "/v1/signals/ci",
+        "signals-e2e-secret",
+        &json!({
+            "title": "Pipeline #3",
+            "body": "Rust check FAILED third",
+            "senderIsBot": true,
+            "dedupeKey": "ci-sig-3"
+        }),
+    )
+    .await;
+    assert_eq!(code3, 202, "POST /v1/signals/ci after resume: {body3}");
+    let resp3: Value = serde_json::from_str(&body3).unwrap();
+    assert_eq!(resp3["status"], "queued");
+
+    let resume_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = ipc_client.status().await.unwrap();
+        if status.inbox.completed >= 2 && status.inbox.claimed == 0 && status.inbox.pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < resume_deadline,
+            "timed out waiting for resumed signal wake"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(provider.captured_request_count(), 2);
+
+    let stop_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+}

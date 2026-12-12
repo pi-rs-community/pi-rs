@@ -56,6 +56,14 @@ pub type LiveEventSink = Arc<dyn Fn(DaemonLiveEvent) + Send + Sync>;
 pub type ChannelFactoryReloadFn =
     Arc<dyn Fn(&PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> + Send + Sync>;
 
+/// Reload callback invoked on [`crate::IpcRequest::Reload`] to stage a candidate
+/// [`crate::SignalConfig`] before committing channel and signal generations.
+pub type SignalConfigReloadFn = Arc<dyn Fn() -> Result<crate::SignalConfig, String> + Send + Sync>;
+
+/// Commit hook invoked on [`crate::IpcRequest::Reload`] only after channel generation swap
+/// and candidate [`crate::SignalConfig`] staging both succeed.
+pub type ReloadCommitFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Dynamic query closure returning the bound `local-webhook` loopback address, when active.
 pub type WebhookAddrProbe = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
@@ -209,6 +217,8 @@ pub struct DaemonEngineOptions {
     pub channel_drain_timeout: Duration,
     pub prepare_context: PrepareContext,
     pub channel_reload_fn: Option<ChannelFactoryReloadFn>,
+    pub signal_reload_fn: Option<SignalConfigReloadFn>,
+    pub reload_commit_fn: Option<ReloadCommitFn>,
     pub webhook_addr_probe: Option<WebhookAddrProbe>,
     pub permission_mode_probe: Option<PermissionModeProbe>,
     pub permission_rules_probe: Option<PermissionRulesProbe>,
@@ -247,6 +257,8 @@ impl Default for DaemonEngineOptions {
             channel_drain_timeout: Duration::from_secs(5),
             prepare_context: PrepareContext::default(),
             channel_reload_fn: None,
+            signal_reload_fn: None,
+            reload_commit_fn: None,
             webhook_addr_probe: None,
             permission_mode_probe: None,
             permission_rules_probe: None,
@@ -802,6 +814,7 @@ pub(super) struct EngineSharedState {
     pub(super) host: Arc<dyn DaemonSessionHost>,
     pub(super) timer_ticker: Option<GlobalTimerTicker>,
     pub(super) options: DaemonEngineOptions,
+    pub(super) reload_lock: tokio::sync::Mutex<()>,
     pub(super) wake_notify: Arc<Notify>,
     pub(super) live_events_tx: broadcast::Sender<DaemonLiveEvent>,
     pub(super) stop_handle: AbortHandle,
@@ -1425,6 +1438,7 @@ impl DaemonEngine {
             host,
             timer_ticker,
             options,
+            reload_lock: tokio::sync::Mutex::new(()),
             wake_notify: Arc::new(Notify::new()),
             live_events_tx,
             stop_handle,

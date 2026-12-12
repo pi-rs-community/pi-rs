@@ -506,12 +506,12 @@ crates/pi-core                  messages, models, tool data and shared Pi v4 wir
 crates/pi-plugin                Plugin/ProviderPlugin/ChannelPlugin contracts, prepare factories,
                                 capabilities, registries, drivers and ModelRuntime
 domains/daemon/kernel             domain-neutral Always-On daemon kernel (`PrivateDaemonDir`, SQLite WAL
-                                `state.db`, Inbox/Timers/Memory & Dreaming/Permissions/Outbox,
+                                `state.db`, Inbox/Timers/Signals/Memory & Dreaming/Permissions/Outbox,
                                 `daemon.sock` IPC, supervisor)
 domains/daemon                    Always-On daemon Coding host composition (`DaemonSessionRunner`,
-                                `workspace_enter`, worktrees, Lean Wakeup, `dreaming_runner`)
+                                `workspace_enter`, worktrees, Lean Wakeup, `dreaming_runner`, signal playbooks)
 domains/daemon/plugins/channels/pi-plugin-feishu
-                                pure-Rust Feishu/Lark ChannelPlugin (WSS pbbp2, CardKit v1 + PATCH fallback, attachments)
+                                pure-Rust Feishu/Lark ChannelPlugin (WSS pbbp2, watch_groups passive signals, CardKit v1 + PATCH fallback, attachments)
 crates/pi-agent                 Agent façade, AgentLoop, StreamAssembler, ToolScheduler
 crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
@@ -5046,8 +5046,8 @@ idle session RAM between discrete wakes:
   `pi-utils`, bundled `rusqlite` WAL, `fs2`, and `axum`—never on `pi-coding` or `pi-workspace`,
   while `domains/coding` (`pi-coding`) has zero `pi-daemon` or `pi-daemon-kernel` edges (both
   directions enforced by `crates/pi/tests/dependency_graph.rs`). `pi-daemon-kernel` owns
-  `storage/`, `inbox/`, `timers/`, `memory/`, `permissions/`, `outbox/`, and `runtime/` (defining
-  the `DaemonSessionHost` port and NDJSON IPC DTOs `pi_daemon_kernel::ipc`). `domains/daemon`
+  `storage/`, `inbox/`, `timers/`, `signals/`, `memory/`, `permissions/`, `outbox/`, and
+  `runtime/` (defining the `DaemonSessionHost` port and NDJSON IPC DTOs `pi_daemon_kernel::ipc`). `domains/daemon`
   (`pi-daemon`) re-exports `pi_daemon_kernel::*` and implements `DaemonSessionHost` on
   `host::DaemonSessionRunner` (preserving `CodingDaemonSessionRunner` as a compatibility alias),
   starting Owner sessions in `<agent_dir>/daemon/home`, running strictly native-Rust-only (skipping
@@ -5057,7 +5057,7 @@ idle session RAM between discrete wakes:
   `.thread.json` / `.workspace.json` sidecars on disk for seamless rehydration. `apps/pi-cli`
   composes `DaemonEngine`, `DaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`), and
   `ChannelPluginDriver` behind
-  `pi daemon <start|run|service|status|stop|reload|pair|handoff|worktree|dream|logs|doctor>`,
+  `pi daemon <start|run|service|status|stop|reload|pair|handoff|worktree|dream|logs|doctor|signals>`,
   `pi approve`, and `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`,
   `approve`, and `reject` directly to the native `pi` binary (or NAPI `runPi` with a disabled
   callback) without booting the Node `ExtensionHost`.
@@ -5075,7 +5075,8 @@ idle session RAM between discrete wakes:
   logging across `DaemonSessionRunner`, `DaemonEngine`, `OutboxDispatcher`, and
   `ChannelRuntimeContext::log` (`ChannelLogSink`), consumed read-only without acquiring `daemon.lock`
   by `pi daemon logs [-n <lines>] [-f|--follow]` (tracking `(dev, ino)` + byte offset across
-  rotation/truncation) and `pi daemon doctor [--online] [--json]` (7 offline checks + optional live
+  rotation/truncation) and `pi daemon doctor [--online] [--json]` (7 offline checks including
+  `signals.json` permissions/schema + optional live
   `probe_connectivity`, using `DaemonStore::inspect_readonly` and `SqliteBudgetStore::open_readonly`
   so diagnosis runs cleanly while the daemon is live). `run_supervisor` supervises the daemon worker
   with `1s, 2s, 4s, 8s, 16s, 30s` exponential backoff (resetting after a `60s` healthy uptime window)
@@ -5088,7 +5089,7 @@ idle session RAM between discrete wakes:
   (`~/.config/systemd/user/pi-daemon[-short-hash].service` with `RestartPreventExitStatus=64 75 77 78`
   and `loginctl` Linger diagnostics); `pi daemon start` delegates to the installed OS service unless
   `--direct` is passed.
-- **Five Always-On primitives (`<agent_dir>/daemon/state.db`, SQLite WAL schema v4):**
+- **Five Always-On primitives (`<agent_dir>/daemon/state.db`, SQLite WAL schema v5):**
   1. **`DurableInbox` & `PairingService`:** Intercepts one-time 6-digit owner pairing codes (`10m`
      TTL, `5`-guess lockout), recomputes `sender.is_verified_owner` exclusively from authoritative
      `owner_pairings` in `state.db` (dropping unallowlisted non-owner messages before any session
@@ -5140,16 +5141,39 @@ idle session RAM between discrete wakes:
      deliveries, and a `<3,500`-byte 48-hour rolling notification + `TaskCheckpoint` prompt summary
      injected via `before_agent_start` (evicting dead-lettered items so failed alerts are never
      suppressed).
+  7. **Orthogonal Proactive Signal Router & Fail-Closed Execution Ceilings (`signals/`,
+     `DaemonSessionRunner`):** SQLite schema v5 adds `signal_rule_state`, `signal_card_handoffs`,
+     and persisted `signal_policy_json` / `output_target_json` on `inbox_events` and
+     `pending_approvals`. `SignalConfig` (`<agent_dir>/signals.json`, `0600`, no symlinks, shallow
+     `presets`, bounded compiled regexes, mandatory positive filter unless `allowMatchAll: true`)
+     feeds `SignalRouter` in `NotifyingInboxSink::admit` for `InboundKind::ObservedSignal`.
+     Non-matching chatter drops with 0 SQLite writes and 0 LLM tokens; first-match wins stops
+     even on paused, cooled-down, or daily-capped (`maxWakesPerDay` in local timezone) rules.
+     `dispatch: forward` runs a 0-Token burst-coalescing fast path directly from `BoundDaemonEngine`
+     to `DurableOutbox`; `dispatch: wake` runs in an isolated session thread
+     (`ThreadKey::thread("signal", rule_id, Some(coalesce_bucket_id))`) fenced by orthogonal
+     `SignalExecutionPolicy` ceilings (`intersect_permission_mode`, global `permissions.allow`
+     ignored, non-worktree writes hard-denied even under `AcceptEdits`, `<agent_dir>/signals.json`
+     and `daemon/home/{index.md, notes/**, playbooks/**}` strictly read-only, `channel_thread_context`
+     locked to the original `source_thread`, approval cards pinned to `default_owner_route()`
+     with `ApproveForSession` omitted and rejected server-side, `<untrusted_signal>` prompt fence,
+     and full `ApprovalDecision` ceiling/target restoration across eviction and restart). Delivering
+     an `ownerDm` signal report or approval card records `(owner_channel, owner_dm, card_msg_id)`
+     in `signal_card_handoffs`; the Owner's first quote-reply in DM atomically executes
+     **Transfer & Detach**—migrating session/`.workspace.json`/worktree ownership to the DM
+     quoted thread in interactive Owner mode while rotating `coalesce_bucket_id` so subsequent
+     group signals stay isolated.
 - **Strict single-owner admission:** Every channel message from an unpaired or non-owner principal
   is dropped silently at `DurableInbox` admission (0 LLM tokens, 0 sessions, 0 pending approvals).
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 4):** Touchpoint adapters
-  (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/inbox/{source}`,
-  first-party `pi-plugin-feishu`, and external native `cdylib` plugins such as Slack/Telegram)
-  implement `pi_plugin::channel::ChannelPlugin` (`NativePluginKind::Channel = 3`,
-  `CHANNEL_PLUGIN_ABI_VERSION = 4` adding `ControlPanel` IR, `ControlAction::{Command, PanelAction}`,
-  `InboxReceipt::sync_reply`, `OutboundDelivery::control_panel`,
-  `ChannelCapabilities::control_panel`, and `ChannelLogSink` / `ChannelRuntimeContext::log` on top of
-  ABI 3 `ApproveForSession` and ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v45`,
+- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 5):** Touchpoint adapters
+  (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/signals/{source}`
+  alongside backward-compatible `POST /v1/inbox/{source}`, first-party `pi-plugin-feishu`, and
+  external native `cdylib` plugins such as Slack/Telegram) implement `pi_plugin::channel::ChannelPlugin`
+  (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION = 5` adding
+  `InboundKind::ObservedSignal` and per-channel `watch_groups` support on top of ABI 4 `ControlPanel`
+  IR, `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`, `OutboundDelivery::control_panel`,
+  `ChannelCapabilities::control_panel`, and `ChannelLogSink` / `ChannelRuntimeContext::log`, ABI 3
+  `ApproveForSession`, ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v45`,
   `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
   active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete
@@ -5162,7 +5186,9 @@ idle session RAM between discrete wakes:
   while budget-blocked or queued). `domains/daemon/src/host/control_panel.rs` serves `/panel`,
   `/status`, `/mode`, `/model` (offline via `pi_coding::load_offline_model_catalog`), `/workspace`
   (read-only preset switching), `/budget` (`BudgetService`), `/dream [force]`, `/approvals`, `/jobs`
-  (read-only `pi-plugin-schedule` listing), and `/help`, returning a `ControlReply { toast,
+  (read-only `pi-plugin-schedule` listing), `/signals` (`panel:view("signals")` + Owner-only
+  `panel:signal_toggle` persisted in `SignalRuleStore` without mutating `signals.json`, capped at 6
+  priority toggle buttons with CLI hint), and `/help`, returning a `ControlReply { toast,
   updated_panel, fallback_markdown }` synchronously within `<3s` for `card.action.trigger` callbacks
   or enqueueing a `DirectReply` carrying `OutboundDelivery::control_panel` (`outbox_items.control_panel_json`).
 - **First-party pure-Rust Feishu/Lark channel (`domains/daemon/plugins/channels/pi-plugin-feishu`) & host bridges:**
@@ -5176,11 +5202,16 @@ idle session RAM between discrete wakes:
     `FeishuChannelPlugin` depends strictly on `pi-plugin` (`features = ["channel"]`) and standard
     HTTP/WS crates (never `pi-daemon` or `pi-coding`), and also supports external `cdylib` packaging
     via `examples/feishu_cdylib.rs` (`--features native`).
-  - **1A/2A routing, Schema 2.0 `/panel` cards & 3s synchronous card callbacks:** P2P messages default
+  - **1A/2A routing, passive `watch_groups`, Schema 2.0 `/panel` cards & 3s synchronous card callbacks:** P2P messages default
     to the main session and fork on `root_id`; group messages verify `@Bot` against cached
-    `bot_open_id` (`GET /bot/v3/info`) and reply with `reply_in_thread: true`. Inbound slash
+    `bot_open_id` (`GET /bot/v3/info`) and reply with `reply_in_thread: true`. For groups listed in
+    `FeishuOptions.watch_groups`, non-`@Bot` messages (including third-party app bots carrying
+    `app_id` / `open_id` / `user_id`) pass fail-closed self-loop checks (ignoring self `app_id`,
+    cached `bot_open_id`, or unidentifiable `app` senders), extract text/`post`/simplified+Schema-2.0
+    `interactive` cards via shared `extract_interactive_card_title_and_body`, and emit
+    `InboundKind::ObservedSignal` while preserving interactive `@Bot` priority for humans. Inbound slash
     shortcuts (`/panel`, `/status`, `/mode`, `/model`, `/workspace`, `/budget`, `/dream`,
-    `/approvals`, `/jobs`, `/help`, `/stop`, `/adopt <id>`) bypass LLM queuing via
+    `/approvals`, `/jobs`, `/signals`, `/help`, `/stop`, `/adopt <id>`) bypass LLM queuing via
     `InboundKind::Control`, `build_control_panel_card_json` renders `ControlPanel` IR into Schema 2.0
     `column_set` / `select_static` cards, and `card.action.trigger` handles both Schema 2.0 approval
     buttons (`Approve` / `Reject` / embedded `revise_form`), live Stop buttons, and `kind: "panel"`
@@ -5207,17 +5238,20 @@ idle session RAM between discrete wakes:
     roots and block sensitive paths (`~/.ssh`, `~/.aws`, `auth.json`, `mcp-auth.json`,
     `channels.json`, `state.db`, `.env*`) before uploading via `POST /im/v1/images` (embedded `img`
     in card) or `POST /im/v1/files` (follow-up `file` message).
-  - **`<agent_dir>/channels.json` (`0600`) & env fallback (`apps/pi-cli`):** `apps/pi-cli` loads
-    `<agent_dir>/channels.json` inside `ChannelDiscoveryConfig::build_factories` (rejecting
-    symlinks, non-regular files, and Unix modes with `mode & 0o077 != 0` with exit code `64`
-    without echoing secrets, defaulting `attachment_dir` to `<agent_dir>/daemon/attachments/feishu`,
-    and falling back to `FEISHU_APP_ID`/`FEISHU_APP_SECRET`/`FEISHU_DOMAIN`/`FEISHU_CARD_MODE`
-    when no `"feishu"` section is configured), loading `"daemon": { "permissionMode": ..., "dreaming": { ... } }`
-    and participating in atomic `pi daemon reload` hot-reloading and rollback without clobbering
-    active webhook handles.
+  - **`<agent_dir>/channels.json` + `<agent_dir>/signals.json` (`0600`), `watch_groups` sync & atomic reload (`apps/pi-cli`):**
+    `apps/pi-cli` loads `<agent_dir>/channels.json` and `<agent_dir>/signals.json` inside
+    `ChannelDiscoveryConfig` (rejecting symlinks, non-regular files, and Unix modes with
+    `mode & 0o077 != 0`, auto-deriving `FeishuOptions.watch_groups` via
+    `SignalConfig::watch_conversations_for_channel`, defaulting `attachment_dir` to
+    `<agent_dir>/daemon/attachments/feishu`, and falling back to
+    `FEISHU_APP_ID`/`FEISHU_APP_SECRET`/`FEISHU_DOMAIN`/`FEISHU_CARD_MODE` when no `"feishu"`
+    section is configured). During `IpcRequest::Reload` (`pi daemon reload`), candidate channels
+    and candidate `SignalConfig` are validated and staged *before* `ChannelPluginDriver::swap_generation`;
+    live `SignalRouter` and `watch_groups` commit only after swap succeeds, guaranteeing atomic
+    rollback with zero split-brain on any validation or plugin error.
 - **`daemon.sock` NDJSON streaming & takeover seam:** Beyond management requests (`Status`,
   `Reload`, `Stop`, `Pair`, `Approve`, `Reject`, `Revise`, `Handoff`, `WorktreeList`,
-  `WorktreePrune`, `TriggerDream`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial
+  `WorktreePrune`, `TriggerDream`, `ListSignals`, `SetSignalPaused`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial
   `DaemonSessionSnapshot` followed by live `TextDelta`, `MessageAdded`, `ToolStart`, `ToolEnd`,
   `ApprovalRequested`, `ApprovalResolved`, `RunStarted`, and `RunFinished` frames until client
   detach), `SteerSession`, `InterruptSession`, and `ReleaseSessionLease` (aborting/awaiting any

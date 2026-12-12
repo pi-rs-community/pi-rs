@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi_coding::load_offline_model_catalog;
-use pi_daemon::{DaemonError, DaemonIpcClient, DaemonStore, SCHEMA_VERSION, redact_sensitive_text};
+use pi_daemon::{
+    DaemonError, DaemonIpcClient, DaemonStore, SCHEMA_VERSION, SIGNALS_CONFIG_FILE_NAME,
+    load_signals_config, redact_sensitive_text,
+};
 use pi_plugin::{AbortHandle, AbortSignal};
 use pi_plugin_budget::{
     AgentDirSubscriptionClassifier, BudgetConfigStore, BudgetRule, BudgetService, BudgetStore,
@@ -805,6 +808,33 @@ fn check_permissions(agent_dir: &Path) -> DoctorCheck {
         &mut details,
     );
 
+    let signals_path = agent_dir.join(SIGNALS_CONFIG_FILE_NAME);
+    if !matches!(fs::symlink_metadata(&signals_path), Err(ref err) if err.kind() == ErrorKind::NotFound)
+    {
+        check_private_path(
+            &signals_path,
+            SIGNALS_CONFIG_FILE_NAME,
+            false,
+            0o600,
+            false,
+            &mut status,
+            &mut details,
+        );
+    }
+    let playbooks_dir = daemon_dir.join("home").join("playbooks");
+    if !matches!(fs::symlink_metadata(&playbooks_dir), Err(ref err) if err.kind() == ErrorKind::NotFound)
+    {
+        check_private_path(
+            &playbooks_dir,
+            "daemon/home/playbooks",
+            true,
+            0o700,
+            false,
+            &mut status,
+            &mut details,
+        );
+    }
+
     let summary = match status {
         CheckLevel::Pass => format!(
             "private daemon permissions verified under {}",
@@ -852,9 +882,48 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
         }
     }
 
+    let signals_path = agent_dir.join(SIGNALS_CONFIG_FILE_NAME);
+    let mut signals_present = false;
+    let mut signals_mode_warn = false;
+    match fs::symlink_metadata(&signals_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Ok(meta) => {
+            signals_present = true;
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode == 0o600 {
+                        details.push(format!("{} permissions: 0600", signals_path.display()));
+                    } else if (mode & 0o077) == 0 {
+                        signals_mode_warn = true;
+                        details.push(format!(
+                            "{} permissions: {:04o} (expected 0600)",
+                            signals_path.display(),
+                            mode
+                        ));
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            signals_present = true;
+        }
+    }
+    let signals_validation = if signals_present {
+        Some(load_signals_config(agent_dir))
+    } else {
+        None
+    };
+
     match load_channels_config(agent_dir) {
         Err(err) => {
             let safe_err = redact_sensitive_text(&err, known_secrets);
+            if let Some(Err(sig_err)) = signals_validation {
+                let safe_sig = redact_sensitive_text(&sig_err.to_string(), known_secrets);
+                details.push(format!("{SIGNALS_CONFIG_FILE_NAME}: invalid ({safe_sig})"));
+            }
             DoctorCheck {
                 id: "channels_config",
                 status: CheckLevel::Fail,
@@ -863,6 +932,26 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
             }
         }
         Ok(loaded) => {
+            if let Some(Err(sig_err)) = signals_validation {
+                let safe_err = redact_sensitive_text(&sig_err.to_string(), known_secrets);
+                return DoctorCheck {
+                    id: "channels_config",
+                    status: CheckLevel::Fail,
+                    summary: format!(
+                        "invalid {SIGNALS_CONFIG_FILE_NAME} configuration: {safe_err}"
+                    ),
+                    details,
+                };
+            }
+            if let Some(Ok(Some(sig_cfg))) = signals_validation {
+                let enabled_rules = sig_cfg.rules.iter().filter(|r| r.enabled).count();
+                details.push(format!(
+                    "{SIGNALS_CONFIG_FILE_NAME}: valid ({} rule(s), {enabled_rules} enabled)",
+                    sig_cfg.rules.len()
+                ));
+            }
+            let effective_mode_warn = mode_warn || signals_mode_warn;
+
             if let Some(mode) = loaded.daemon_permission_mode {
                 details.push(format!("daemon.permissionMode: {}", mode.as_str()));
             }
@@ -887,7 +976,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                 } else {
                     "environment variables"
                 };
-                let status = if mode_warn {
+                let status = if effective_mode_warn {
                     CheckLevel::Warn
                 } else {
                     CheckLevel::Pass
@@ -902,7 +991,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                     details,
                 }
             } else if file_present {
-                let status = if mode_warn {
+                let status = if effective_mode_warn {
                     CheckLevel::Warn
                 } else {
                     CheckLevel::Pass
@@ -2606,5 +2695,144 @@ mod tests {
             .find(|c| c.id == "permissions")
             .unwrap();
         assert_eq!(perm_sock.status, CheckLevel::Fail, "{perm_sock:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_validates_signals_json_permissions_and_schema_preserving_7_check_ids() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let agent_dir = root.join("agent");
+        let work_dir = root.join("work");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+        let _store = DaemonStore::open(&daemon_dir).unwrap();
+        drop(daemon_dir);
+
+        let channels_path = agent_dir.join("channels.json");
+        fs::write(&channels_path, r#"{"feishu":{"enabled":false}}"#).unwrap();
+        fs::set_permissions(&channels_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let signals_path = agent_dir.join("signals.json");
+        fs::write(
+            &signals_path,
+            serde_json::json!({
+                "schema": 1,
+                "rules": [{
+                    "id": "r1",
+                    "enabled": true,
+                    "source": { "channel": "feishu", "conversationId": "oc_1" },
+                    "match": { "keywordsAny": ["P0"] },
+                    "dispatch": "forward"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&signals_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg = pi_coding::Config::new(work_dir, agent_dir.clone());
+        let valid_report = collect_doctor_report(&cfg, false).await;
+        assert_eq!(valid_report.checks.len(), 7);
+        let perm_ok = valid_report
+            .checks
+            .iter()
+            .find(|c| c.id == "permissions")
+            .unwrap();
+        assert_eq!(perm_ok.status, CheckLevel::Pass, "{perm_ok:?}");
+        let chan_ok = valid_report
+            .checks
+            .iter()
+            .find(|c| c.id == "channels_config")
+            .unwrap();
+        assert_eq!(chan_ok.status, CheckLevel::Pass, "{chan_ok:?}");
+        assert!(
+            chan_ok
+                .details
+                .iter()
+                .any(|d| d.contains("signals.json: valid (1 rule(s), 1 enabled)")),
+            "{chan_ok:?}"
+        );
+
+        // 0644 signals.json must fail both permissions and channels_config checks.
+        fs::set_permissions(&signals_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_perm_report = collect_doctor_report(&cfg, false).await;
+        assert_eq!(bad_perm_report.checks.len(), 7);
+        assert_eq!(
+            bad_perm_report
+                .checks
+                .iter()
+                .find(|c| c.id == "permissions")
+                .unwrap()
+                .status,
+            CheckLevel::Fail
+        );
+        assert_eq!(
+            bad_perm_report
+                .checks
+                .iter()
+                .find(|c| c.id == "channels_config")
+                .unwrap()
+                .status,
+            CheckLevel::Fail
+        );
+
+        // 0600 with invalid regex must fail channels_config cleanly.
+        fs::set_permissions(&signals_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &signals_path,
+            serde_json::json!({
+                "schema": 1,
+                "rules": [{
+                    "id": "bad",
+                    "enabled": true,
+                    "source": { "channel": "feishu", "conversationId": "oc_1" },
+                    "match": { "regex": "([unclosed" },
+                    "dispatch": "forward"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad_regex_report = collect_doctor_report(&cfg, false).await;
+        let chan_regex = bad_regex_report
+            .checks
+            .iter()
+            .find(|c| c.id == "channels_config")
+            .unwrap();
+        assert_eq!(chan_regex.status, CheckLevel::Fail, "{chan_regex:?}");
+        assert!(
+            chan_regex.summary.contains("invalid signals.json"),
+            "{chan_regex:?}"
+        );
+
+        // Symlinked signals.json must fail permissions and channels_config.
+        fs::remove_file(&signals_path).unwrap();
+        let decoy = root.join("decoy.json");
+        fs::write(&decoy, "{}").unwrap();
+        symlink(&decoy, &signals_path).unwrap();
+        let sym_report = collect_doctor_report(&cfg, false).await;
+        assert_eq!(
+            sym_report
+                .checks
+                .iter()
+                .find(|c| c.id == "permissions")
+                .unwrap()
+                .status,
+            CheckLevel::Fail
+        );
+        assert_eq!(
+            sym_report
+                .checks
+                .iter()
+                .find(|c| c.id == "channels_config")
+                .unwrap()
+                .status,
+            CheckLevel::Fail
+        );
     }
 }

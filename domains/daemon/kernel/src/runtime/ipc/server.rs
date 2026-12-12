@@ -173,25 +173,46 @@ async fn dispatch_ipc_request(
             })
         }
         IpcRequest::Reload => {
+            let _reload_guard = state.reload_lock.lock().await;
             let mut diagnostics = Vec::new();
             let reload_res: Result<(u64, Vec<String>), DaemonError> = async {
-                let channel_generation =
+                let candidate_factories =
                     if let Some(ref reload_fn) = state.options.channel_reload_fn {
-                        let factories = reload_fn(&state.options.prepare_context)
-                            .map_err(DaemonError::InvalidInput)?;
-                        state
-                            .channel_driver
-                            .swap_generation(
-                                &state.options.prepare_context,
-                                factories,
-                                state.channel_runtime_context(),
-                                state.options.channel_drain_timeout,
-                            )
-                            .await
-                            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
+                        Some(
+                            reload_fn(&state.options.prepare_context)
+                                .map_err(DaemonError::InvalidInput)?,
+                        )
                     } else {
-                        state.channel_driver.generation()
+                        None
                     };
+                let candidate_signals =
+                    if let Some(ref signal_reload_fn) = state.options.signal_reload_fn {
+                        Some(signal_reload_fn().map_err(DaemonError::InvalidInput)?)
+                    } else {
+                        None
+                    };
+                let channel_generation = if let Some(factories) = candidate_factories {
+                    state
+                        .channel_driver
+                        .swap_generation(
+                            &state.options.prepare_context,
+                            factories,
+                            state.channel_runtime_context(),
+                            state.options.channel_drain_timeout,
+                        )
+                        .await
+                        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
+                } else {
+                    state.channel_driver.generation()
+                };
+                if let (Some(router), Some(next_signals)) =
+                    (&state.options.signal_router, candidate_signals)
+                {
+                    router.reload(next_signals);
+                }
+                if let Some(ref commit_fn) = state.options.reload_commit_fn {
+                    commit_fn();
+                }
                 diagnostics.extend(state.host.reload_host().await?);
                 diagnostics.extend(
                     state
@@ -406,6 +427,47 @@ async fn dispatch_ipc_request(
                 ),
             );
             Ok(IpcResponse::DreamReport(report))
+        }
+        IpcRequest::ListSignals => {
+            let signals = match state.options.signal_router {
+                Some(ref router) => router.list_rule_statuses(now_ms)?,
+                None => Vec::new(),
+            };
+            Ok(IpcResponse::Signals { signals })
+        }
+        IpcRequest::SetSignalPaused { rule_id, paused } => {
+            let trimmed = rule_id.trim();
+            if trimmed.is_empty() {
+                return Err(DaemonError::InvalidInput(
+                    "signal rule_id must not be empty".to_owned(),
+                ));
+            }
+            let Some(ref router) = state.options.signal_router else {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown signal rule `{trimmed}` (no signals.json loaded)"
+                )));
+            };
+            let cfg = router.config_snapshot();
+            if cfg.rule(trimmed).is_none() {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown signal rule `{trimmed}`"
+                )));
+            }
+            router.rule_store().set_paused(trimmed, paused, now_ms)?;
+            let updated = router
+                .list_rule_statuses(now_ms)?
+                .into_iter()
+                .find(|snap| snap.rule_id == trimmed)
+                .ok_or_else(|| {
+                    DaemonError::InvalidInput(format!("unknown signal rule `{trimmed}`"))
+                })?;
+            log_daemon_event(
+                &state.options.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.signals",
+                &format!("set signal rule `{trimmed}` paused={paused}"),
+            );
+            Ok(IpcResponse::SignalUpdated { signal: updated })
         }
     }
 }
