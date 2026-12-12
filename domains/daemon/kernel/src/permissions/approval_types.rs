@@ -7,7 +7,7 @@ use pi_plugin::AbortSignal;
 use pi_plugin::channel::ThreadKey;
 use serde::{Deserialize, Serialize};
 
-use crate::DaemonError;
+use crate::{DaemonError, OutboxTarget, SignalExecutionPolicy};
 
 /// Callback invoked when the owner chooses to remember an approval as a persistent
 /// `permissions.allow` rule (for example, appending to global `settings.json` and updating
@@ -90,6 +90,10 @@ pub struct PendingApproval {
     pub resolved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_policy: Option<SignalExecutionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_target: Option<OutboxTarget>,
 }
 
 /// One-time execution ticket minted when an owner approves a [`PendingApproval`].

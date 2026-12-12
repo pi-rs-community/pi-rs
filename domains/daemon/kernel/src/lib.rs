@@ -54,7 +54,8 @@ pub use permissions::{
     PendingApproval, PermissionConfig, PermissionRule, PermissionRuleCounts, PermissionRuleSet,
     PolicyDecision, RiskClassifier, RulePersister, SESSION_TOOL_WILDCARD_HASH, UnattendedPolicy,
     canonical_args_hash, canonical_json_string, detect_builtin_high_risk,
-    is_safe_readonly_shell_command, resume_prompt_for_approval_resolution, suggest_allow_rule,
+    intersect_permission_mode, is_safe_readonly_shell_command,
+    resume_prompt_for_approval_resolution, suggest_allow_rule,
 };
 pub use runtime::{
     BoundDaemonEngine, ChannelFactoryReloadFn, DaemonControlContext, DaemonEngine,

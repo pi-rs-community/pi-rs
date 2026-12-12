@@ -21,8 +21,17 @@ use crate::outbox::clean_opt_string;
 use crate::storage::classify_sqlite_error;
 use crate::{
     DaemonError, DaemonStore, DurableOutbox, OutboxEnqueueRequest, OutboxRecord, OutboxTarget,
-    RunOutboxContext,
+    PairingService, RunOutboxContext, SignalExecutionPolicy, SignalHandoffMetadata,
+    SignalOutputTarget,
 };
+
+const PENDING_APPROVAL_SELECT_COLUMNS: &str = "
+    approval_id, session_id, run_id, tool_call_id, tool_name,
+    canonical_args_json, canonical_args_hash, summary, thread_json,
+    workspace, status, created_at_ms, expires_at_ms,
+    resolved_at_ms, resolved_by, resolution_note,
+    signal_policy_json, output_target_json
+";
 
 /// SQLite-backed manager for [`PendingApproval`] records, one-time [`ApprovalGrant`] tickets,
 /// and live [`InlineApprover`] session bindings.
@@ -137,12 +146,11 @@ impl ApprovalService {
         }
         self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                        canonical_args_json, canonical_args_hash, summary, thread_json,
-                        workspace, status, created_at_ms, expires_at_ms,
-                        resolved_at_ms, resolved_by, resolution_note
-                 FROM pending_approvals
-                 WHERE approval_id = ?1",
+                &format!(
+                    "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
+                     FROM pending_approvals
+                     WHERE approval_id = ?1"
+                ),
                 params![approval_id],
                 |row| Ok(decode_pending_approval_row(row)),
             )
@@ -231,12 +239,11 @@ impl ApprovalService {
         let outcome = self.store.with_immediate_tx(|tx| {
             let existing = tx
                 .query_row(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
-                     FROM pending_approvals
-                     WHERE approval_id = ?1",
+                    &format!(
+                        "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
+                         FROM pending_approvals
+                         WHERE approval_id = ?1"
+                    ),
                     params![approval_id],
                     |row| Ok(decode_pending_approval_row(row)),
                 )
@@ -345,12 +352,11 @@ impl ApprovalService {
         let outcome = self.store.with_immediate_tx(|tx| {
             let existing = tx
                 .query_row(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
-                     FROM pending_approvals
-                     WHERE approval_id = ?1",
+                    &format!(
+                        "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
+                         FROM pending_approvals
+                         WHERE approval_id = ?1"
+                    ),
                     params![approval_id],
                     |row| Ok(decode_pending_approval_row(row)),
                 )
@@ -691,17 +697,33 @@ impl ApprovalService {
             run_ctx,
             fallback_target,
             fallback_workspace,
+            signal_policy,
             now_ms,
         } = params;
         let approval_id = Uuid::now_v7().to_string();
         let expires_at_ms = now_ms.saturating_add(self.pending_ttl_ms);
 
-        let effective_target =
-            run_ctx.map_or_else(|| fallback_target.clone(), |ctx| ctx.target().clone());
-        let thread = match &effective_target {
-            OutboxTarget::Thread { thread } => Some(thread.clone()),
-            OutboxTarget::DefaultOwner => {
-                run_ctx.and_then(RunOutboxContext::source_thread).cloned()
+        let effective_target = if signal_policy.is_some() {
+            OutboxTarget::DefaultOwner
+        } else {
+            run_ctx.map_or_else(|| fallback_target.clone(), |ctx| ctx.target().clone())
+        };
+        let thread = if let Some(sig) = signal_policy {
+            run_ctx
+                .and_then(RunOutboxContext::source_thread)
+                .cloned()
+                .or_else(|| {
+                    sig.coalesce_bucket_id
+                        .as_deref()
+                        .map(|bucket| ThreadKey::thread("signal", &sig.rule_id, bucket))
+                })
+                .or_else(|| Some(sig.source_thread.clone()))
+        } else {
+            match &effective_target {
+                OutboxTarget::Thread { thread } => Some(thread.clone()),
+                OutboxTarget::DefaultOwner => {
+                    run_ctx.and_then(RunOutboxContext::source_thread).cloned()
+                }
             }
         };
         let workspace = run_ctx
@@ -711,10 +733,40 @@ impl ApprovalService {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let resolved_output_target = match signal_policy {
+            Some(sig) => match sig.output_target {
+                SignalOutputTarget::SourceThread => {
+                    Some(OutboxTarget::thread(sig.source_thread.clone()))
+                }
+                SignalOutputTarget::OwnerDm => {
+                    let owner_route =
+                        PairingService::new(self.store.clone()).default_owner_route()?;
+                    Some(owner_route.map_or(OutboxTarget::DefaultOwner, OutboxTarget::thread))
+                }
+            },
+            None => None,
+        };
+
         let thread_json = match &thread {
             Some(t) => Some(serde_json::to_string(t).map_err(|error| {
                 DaemonError::FatalStorage(format!(
                     "failed to serialize PendingApproval ThreadKey: {error}"
+                ))
+            })?),
+            None => None,
+        };
+        let signal_policy_json = match signal_policy {
+            Some(policy) => Some(serde_json::to_string(policy).map_err(|error| {
+                DaemonError::FatalStorage(format!(
+                    "failed to serialize PendingApproval signal_policy: {error}"
+                ))
+            })?),
+            None => None,
+        };
+        let output_target_json = match &resolved_output_target {
+            Some(target) => Some(serde_json::to_string(target).map_err(|error| {
+                DaemonError::FatalStorage(format!(
+                    "failed to serialize PendingApproval output_target: {error}"
                 ))
             })?),
             None => None,
@@ -737,6 +789,8 @@ impl ApprovalService {
             resolved_at_ms: None,
             resolved_by: None,
             resolution_note: None,
+            signal_policy: signal_policy.cloned(),
+            output_target: resolved_output_target,
         };
 
         self.store.with_immediate_tx(|tx| {
@@ -745,12 +799,14 @@ impl ApprovalService {
                     approval_id, session_id, run_id, tool_call_id, tool_name,
                     canonical_args_json, canonical_args_hash, summary, thread_json,
                     workspace, status, created_at_ms, expires_at_ms,
-                    resolved_at_ms, resolved_by, resolution_note
+                    resolved_at_ms, resolved_by, resolution_note,
+                    signal_policy_json, output_target_json
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13,
-                    NULL, NULL, NULL
+                    NULL, NULL, NULL,
+                    ?14, ?15
                  )",
                 params![
                     pending.approval_id,
@@ -766,6 +822,8 @@ impl ApprovalService {
                     pending.status.as_sql(),
                     pending.created_at_ms,
                     pending.expires_at_ms,
+                    signal_policy_json,
+                    output_target_json,
                 ],
             )
             .map_err(classify_sqlite_error)?;
@@ -775,7 +833,11 @@ impl ApprovalService {
         let args_preview = truncate_preview(&pending.canonical_args_json, 800);
         let parsed_args =
             serde_json::from_str::<Value>(&pending.canonical_args_json).unwrap_or(Value::Null);
-        let suggested_rule = suggest_allow_rule(&pending.tool_name, &parsed_args);
+        let suggested_rule = if signal_policy.is_some() {
+            None
+        } else {
+            suggest_allow_rule(&pending.tool_name, &parsed_args)
+        };
         let rule_line = suggested_rule
             .as_deref()
             .map(|rule| format!("\n- **Remember rule**: `{rule}`"))
@@ -824,9 +886,37 @@ impl ApprovalService {
             request = request.with_workspace(ws);
         }
 
-        let enqueue_result = match run_ctx {
-            Some(ctx) => self.outbox.enqueue_for_run(ctx, request, now_ms),
-            None => self.outbox.enqueue(request, now_ms),
+        let enqueue_result = if let Some(sig) = signal_policy {
+            let signal_thread = pending
+                .thread
+                .clone()
+                .unwrap_or_else(|| sig.source_thread.clone());
+            let source_sid = run_ctx
+                .and_then(RunOutboxContext::source_session_id)
+                .unwrap_or(session_id);
+            let handoff = run_ctx
+                .and_then(RunOutboxContext::signal_handoff)
+                .cloned()
+                .unwrap_or_else(|| SignalHandoffMetadata {
+                    signal_thread,
+                    rule_id: sig.rule_id.clone(),
+                    coalesce_key: sig.coalesce_key.clone(),
+                });
+            request = request
+                .with_source_session_id(source_sid)
+                .with_signal_handoff(handoff);
+            let res = self.outbox.enqueue(request, now_ms);
+            if res.is_ok()
+                && let Some(ctx) = run_ctx
+            {
+                ctx.record_explicit_send();
+            }
+            res
+        } else {
+            match run_ctx {
+                Some(ctx) => self.outbox.enqueue_for_run(ctx, request, now_ms),
+                None => self.outbox.enqueue(request, now_ms),
+            }
         };
 
         match enqueue_result {
@@ -857,6 +947,7 @@ pub(crate) struct DeferApprovalParams<'a> {
     pub run_ctx: Option<&'a RunOutboxContext>,
     pub fallback_target: &'a OutboxTarget,
     pub fallback_workspace: Option<&'a str>,
+    pub signal_policy: Option<&'a SignalExecutionPolicy>,
     pub now_ms: i64,
 }
 
@@ -884,6 +975,12 @@ fn resolve_action_in_tx(
             Ok((ApprovalStatus::Approved, None, Some(grant)))
         }
         ApprovalAction::ApproveForSession => {
+            if existing.signal_policy.is_some() {
+                return Err(DaemonError::InvalidInput(
+                    "remembering a persistent permission rule (`ApproveForSession`) is not permitted for signal-triggered approvals; approve this call once instead"
+                        .to_owned(),
+                ));
+            }
             let parsed_args =
                 serde_json::from_str::<Value>(&existing.canonical_args_json).unwrap_or(Value::Null);
             let Some(suggested_rule) = suggest_allow_rule(&existing.tool_name, &parsed_args) else {
@@ -1007,15 +1104,12 @@ fn query_approvals_in_conn(
     match (session_id, status) {
         (Some(sid), Some(st)) => {
             let mut stmt = conn
-                .prepare(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
+                .prepare(&format!(
+                    "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE session_id = ?1 AND status = ?2
-                     ORDER BY created_at_ms ASC, seq ASC",
-                )
+                     ORDER BY created_at_ms ASC, seq ASC"
+                ))
                 .map_err(classify_sqlite_error)?;
             let rows = stmt
                 .query_map(params![sid, st.as_sql()], |row| {
@@ -1028,15 +1122,12 @@ fn query_approvals_in_conn(
         }
         (None, Some(st)) => {
             let mut stmt = conn
-                .prepare(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
+                .prepare(&format!(
+                    "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE status = ?1
-                     ORDER BY created_at_ms ASC, seq ASC",
-                )
+                     ORDER BY created_at_ms ASC, seq ASC"
+                ))
                 .map_err(classify_sqlite_error)?;
             let rows = stmt
                 .query_map(params![st.as_sql()], |row| {
@@ -1049,15 +1140,12 @@ fn query_approvals_in_conn(
         }
         (Some(sid), None) => {
             let mut stmt = conn
-                .prepare(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
+                .prepare(&format!(
+                    "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE session_id = ?1
-                     ORDER BY seq ASC",
-                )
+                     ORDER BY seq ASC"
+                ))
                 .map_err(classify_sqlite_error)?;
             let rows = stmt
                 .query_map(params![sid], |row| Ok(decode_pending_approval_row(row)))
@@ -1068,14 +1156,11 @@ fn query_approvals_in_conn(
         }
         (None, None) => {
             let mut stmt = conn
-                .prepare(
-                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
-                            canonical_args_json, canonical_args_hash, summary, thread_json,
-                            workspace, status, created_at_ms, expires_at_ms,
-                            resolved_at_ms, resolved_by, resolution_note
+                .prepare(&format!(
+                    "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
-                     ORDER BY seq ASC",
-                )
+                     ORDER BY seq ASC"
+                ))
                 .map_err(classify_sqlite_error)?;
             let rows = stmt
                 .query_map([], |row| Ok(decode_pending_approval_row(row)))
@@ -1098,6 +1183,24 @@ fn decode_pending_approval_row(row: &rusqlite::Row<'_>) -> Result<PendingApprova
     };
     let status_raw: String = row.get(10).map_err(classify_sqlite_error)?;
     let status = ApprovalStatus::from_sql(&status_raw)?;
+    let signal_policy_json: Option<String> = row.get(16).map_err(classify_sqlite_error)?;
+    let signal_policy = match signal_policy_json {
+        Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "corrupt pending_approvals.signal_policy_json: {error}"
+            ))
+        })?),
+        None => None,
+    };
+    let output_target_json: Option<String> = row.get(17).map_err(classify_sqlite_error)?;
+    let output_target = match output_target_json {
+        Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "corrupt pending_approvals.output_target_json: {error}"
+            ))
+        })?),
+        None => None,
+    };
 
     Ok(PendingApproval {
         approval_id: row.get(0).map_err(classify_sqlite_error)?,
@@ -1116,6 +1219,8 @@ fn decode_pending_approval_row(row: &rusqlite::Row<'_>) -> Result<PendingApprova
         resolved_at_ms: row.get(13).map_err(classify_sqlite_error)?,
         resolved_by: row.get(14).map_err(classify_sqlite_error)?,
         resolution_note: row.get(15).map_err(classify_sqlite_error)?,
+        signal_policy,
+        output_target,
     })
 }
 

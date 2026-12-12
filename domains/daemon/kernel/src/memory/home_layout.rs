@@ -10,6 +10,7 @@ pub const MAX_INDEX_MD_PROMPT_BYTES: usize = 4_096;
 
 const HOME_DIRNAME: &str = "home";
 const NOTES_DIRNAME: &str = "notes";
+const PLAYBOOKS_DIRNAME: &str = "playbooks";
 const INSTRUCTIONS_FILENAME: &str = "instructions.md";
 const INDEX_FILENAME: &str = "index.md";
 
@@ -41,6 +42,8 @@ pub enum DaemonHomePathKind {
     Instructions,
     /// `<daemon_dir>/home/index.md`, `<daemon_dir>/home/notes`, or a non-escaping path inside `notes/`.
     PersonalNotes,
+    /// `<daemon_dir>/home/playbooks`, or a non-escaping path inside `playbooks/`.
+    Playbooks,
     /// Any other non-escaping path inside `<daemon_dir>/home/`.
     OtherHome,
     /// Outside `<daemon_dir>/home/` or escaping via symlink / traversal.
@@ -74,6 +77,9 @@ impl DaemonHomeMemory {
         let notes_dir = home_dir.join(NOTES_DIRNAME);
         ensure_private_dir_0700(&notes_dir, "daemon home notes")?;
 
+        let playbooks_dir = home_dir.join(PLAYBOOKS_DIRNAME);
+        ensure_private_dir_0700(&playbooks_dir, "daemon home playbooks")?;
+
         let instructions_path = home_dir.join(INSTRUCTIONS_FILENAME);
         ensure_default_private_file(
             &instructions_path,
@@ -106,6 +112,33 @@ impl DaemonHomeMemory {
 
     pub fn notes_dir(&self) -> PathBuf {
         self.home_dir.join(NOTES_DIRNAME)
+    }
+
+    pub fn playbooks_dir(&self) -> PathBuf {
+        self.home_dir.join(PLAYBOOKS_DIRNAME)
+    }
+
+    /// Returns `<agent_dir>/signals.json` derived from `<agent_dir>/daemon/home`, if available.
+    pub fn signals_config_path(&self) -> Option<PathBuf> {
+        self.home_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|agent_dir| agent_dir.join(crate::SIGNALS_CONFIG_FILE_NAME))
+    }
+
+    pub(crate) fn canonical_agent_dir(&self) -> Option<&Path> {
+        self.canonical_home_dir.parent().and_then(Path::parent)
+    }
+
+    pub(crate) fn is_signals_config_tool_path(&self, base_cwd: &Path, raw_path: &str) -> bool {
+        let Some(expected) = self
+            .canonical_agent_dir()
+            .map(|agent_dir| agent_dir.join(crate::SIGNALS_CONFIG_FILE_NAME))
+        else {
+            return false;
+        };
+        self.resolve_tool_physical_path(base_cwd, raw_path)
+            .is_some_and(|resolved| resolved == expected)
     }
 
     /// Reads `<home>/instructions.md` when present and non-empty, rejecting symlinks and non-files.
@@ -220,6 +253,11 @@ impl DaemonHomeMemory {
             || resolved.starts_with(&canonical_notes)
         {
             return DaemonHomePathKind::PersonalNotes;
+        }
+
+        let canonical_playbooks = canonical_home.join(PLAYBOOKS_DIRNAME);
+        if resolved == canonical_playbooks || resolved.starts_with(&canonical_playbooks) {
+            return DaemonHomePathKind::Playbooks;
         }
 
         DaemonHomePathKind::OtherHome

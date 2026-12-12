@@ -1378,6 +1378,7 @@ fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pe
                 thread: thread_ws.clone(),
             },
             fallback_workspace: Some("ws-stale-with-pending"),
+            signal_policy: None,
             now_ms: now_ms - 10_000,
         })
         .unwrap();
@@ -1406,6 +1407,7 @@ fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pe
                 thread: thread_ws.clone(),
             },
             fallback_workspace: Some("ws-stale-expired-approval"),
+            signal_policy: None,
             now_ms: now_ms - 5_000, // expires_at_ms = now_ms - 4_000 <= now_ms
         })
         .unwrap();
@@ -1487,6 +1489,7 @@ fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pe
                 thread: thread_ws.clone(),
             },
             fallback_workspace: Some("ws-stale-with-pending-null-ws"),
+            signal_policy: None,
             now_ms: now_ms - 10_000,
         })
         .unwrap();
@@ -1516,6 +1519,7 @@ fn prune_stale_checkpoints_removes_entries_older_than_7d_unless_workspace_has_pe
             run_ctx: Some(&run_ctx_ws),
             fallback_target: &crate::OutboxTarget::Thread { thread: thread_ws },
             fallback_workspace: None,
+            signal_policy: None,
             now_ms: now_ms - 10_000,
         })
         .unwrap();

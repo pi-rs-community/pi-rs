@@ -146,20 +146,12 @@ impl PermissionRuleSet {
 
     /// Returns the first matching rule string in `deny`, if any.
     pub fn match_deny(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
-        self.deny.iter().map(String::as_str).find(|raw| {
-            PermissionRule::parse(raw).is_some_and(|rule| {
-                rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict)
-            })
-        })
+        match_restrict_rules(&self.deny, tool_name, canonical_args)
     }
 
     /// Returns the first matching rule string in `ask`, if any.
     pub fn match_ask(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
-        self.ask.iter().map(String::as_str).find(|raw| {
-            PermissionRule::parse(raw).is_some_and(|rule| {
-                rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict)
-            })
-        })
+        match_restrict_rules(&self.ask, tool_name, canonical_args)
     }
 
     /// Returns the first matching rule string in `allow`, if any.
@@ -169,6 +161,17 @@ impl PermissionRuleSet {
                 .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
         })
     }
+}
+
+pub(super) fn match_restrict_rules<'a>(
+    rules: &'a [String],
+    tool_name: &str,
+    canonical_args: &Value,
+) -> Option<&'a str> {
+    rules.iter().map(String::as_str).find(|raw| {
+        PermissionRule::parse(raw)
+            .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+    })
 }
 
 /// Complete live permission configuration shared between host reload, `ApprovalService` rule

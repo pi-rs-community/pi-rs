@@ -175,7 +175,17 @@ fn is_sensitive_attachment_path(canonical_path: &Path, agent_dir: Option<&Path>)
 
     if let Some(file_name) = normal_components.last().map(String::as_str)
         && (file_name.starts_with(".env")
-            || matches!(file_name, "auth.json" | "mcp-auth.json" | "channels.json"))
+            || matches!(
+                file_name,
+                "auth.json" | "mcp-auth.json" | "channels.json" | "signals.json"
+            ))
+    {
+        return true;
+    }
+
+    if normal_components
+        .windows(3)
+        .any(|window| window == ["daemon", "home", "playbooks"])
     {
         return true;
     }
@@ -231,10 +241,12 @@ fn is_sensitive_agent_dir_relative(rel_components: &[&str]) -> bool {
         ["auth.json"]
             | ["mcp-auth.json"]
             | ["channels.json"]
+            | ["signals.json"]
             | [
                 "daemon",
                 "state.db" | "state.db-wal" | "state.db-shm" | "daemon.lock"
             ]
+            | ["daemon", "home", "playbooks", ..]
     )
 }
 

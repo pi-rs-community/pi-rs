@@ -7,19 +7,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::home_guard::{
-    is_mutating_file_tool, is_personal_notes_file_call, tool_mutates_daemon_instructions,
+    ProtectedHomeTarget, is_mutating_file_tool, is_personal_notes_file_call,
+    tool_mutates_background_protected, tool_mutates_daemon_instructions,
     tool_targets_instructions_md_stateless,
 };
 use super::rules::{
     OwnerPermissionMode, PermissionConfig, PermissionRuleSet, canonicalize_rule_tool_name,
-    extract_file_paths, normalize_path_for_match,
+    extract_file_paths, match_restrict_rules, normalize_path_for_match,
 };
 use super::shell_classifier::{
     basename_of, extract_git_subcommand, extract_shell_segments, is_safe_readonly_shell_command,
     loose_shell_words, matches_allowlisted_build_command, split_shell_outside_quotes,
     suggest_safe_bash_allow_rule, unwrap_command_program,
 };
-use crate::{AccessProfile, DaemonHomeMemory};
+use crate::{AccessProfile, DaemonHomeMemory, SignalExecutionPolicy, SignalWorkspaceAccess};
 
 /// Optional pluggable risk classifier invoked in [`OwnerPermissionMode::Auto`] for direct Owner
 /// turns after explicit `deny`/`ask`/`allow` rules and built-in deterministic high-risk guardrails.
@@ -65,6 +66,38 @@ impl PolicyDecision {
     }
 }
 
+/// Intersects a global [`OwnerPermissionMode`] with a signal rule's permission ceiling.
+///
+/// Always clamps [`OwnerPermissionMode::Bypass`] to [`OwnerPermissionMode::Auto`] first, then
+/// applies strictness order: `Plan` > `DontAsk` > `Default` > `AcceptEdits` > `Auto` (only
+/// tightens, never widens).
+pub fn intersect_permission_mode(
+    global: OwnerPermissionMode,
+    ceiling: OwnerPermissionMode,
+) -> OwnerPermissionMode {
+    let clamp = |mode| match mode {
+        OwnerPermissionMode::Bypass => OwnerPermissionMode::Auto,
+        other => other,
+    };
+    let g = clamp(global);
+    let c = clamp(ceiling);
+    if g == OwnerPermissionMode::Plan || c == OwnerPermissionMode::Plan {
+        return OwnerPermissionMode::Plan;
+    }
+    if g == OwnerPermissionMode::DontAsk || c == OwnerPermissionMode::DontAsk {
+        return OwnerPermissionMode::DontAsk;
+    }
+    let rank = |mode| match mode {
+        OwnerPermissionMode::Default => 0_u8,
+        OwnerPermissionMode::AcceptEdits => 1,
+        OwnerPermissionMode::Auto => 2,
+        OwnerPermissionMode::Plan | OwnerPermissionMode::DontAsk | OwnerPermissionMode::Bypass => {
+            unreachable!("Plan, DontAsk, and Bypass handled above")
+        }
+    };
+    if rank(g) <= rank(c) { g } else { c }
+}
+
 /// Orthogonal unattended permission evaluator combining:
 /// 1. Background-wake anti-self-escalation clamps,
 /// 2. Declarative `deny` > `ask` > `allow` [`PermissionRuleSet`] rules,
@@ -77,6 +110,7 @@ pub struct UnattendedPolicy {
     risk_classifier: Option<Arc<dyn RiskClassifier>>,
     daemon_home: Option<DaemonHomeMemory>,
     cwd: Option<PathBuf>,
+    signal_policy: Option<SignalExecutionPolicy>,
 }
 
 impl fmt::Debug for UnattendedPolicy {
@@ -87,6 +121,7 @@ impl fmt::Debug for UnattendedPolicy {
             .field("has_risk_classifier", &self.risk_classifier.is_some())
             .field("daemon_home", &self.daemon_home)
             .field("cwd", &self.cwd)
+            .field("signal_policy", &self.signal_policy)
             .finish()
     }
 }
@@ -165,6 +200,22 @@ impl UnattendedPolicy {
         self
     }
 
+    /// Attaches a fail-closed [`SignalExecutionPolicy`] ceiling for signal-triggered wakes.
+    pub fn with_signal_policy(mut self, policy: SignalExecutionPolicy) -> Self {
+        self.signal_policy = Some(policy);
+        self
+    }
+
+    /// Attaches or clears an optional [`SignalExecutionPolicy`].
+    pub fn with_optional_signal_policy(mut self, policy: Option<SignalExecutionPolicy>) -> Self {
+        self.signal_policy = policy;
+        self
+    }
+
+    pub fn signal_policy(&self) -> Option<&SignalExecutionPolicy> {
+        self.signal_policy.as_ref()
+    }
+
     pub fn evaluate(
         &self,
         profile: &AccessProfile,
@@ -178,8 +229,10 @@ impl UnattendedPolicy {
                 allowlisted_build_commands,
                 is_background_wake,
             } => {
+                let effective_bg = *is_background_wake || self.signal_policy.is_some();
+
                 // Step 1: Background wakes never self-escalate standing schedules, and clamp Bypass -> Auto.
-                if *is_background_wake && tool == "schedule" {
+                if effective_bg && tool == "schedule" {
                     match canonical_args.get("action").and_then(Value::as_str) {
                         Some("follow_up" | "list" | "history") => {}
                         Some(action) => {
@@ -197,26 +250,52 @@ impl UnattendedPolicy {
                     }
                 }
 
-                let effective_mode =
-                    if *is_background_wake && self.config.mode == OwnerPermissionMode::Bypass {
+                let effective_mode = match self.signal_policy {
+                    Some(ref sig) => {
+                        intersect_permission_mode(self.config.mode, sig.permission_mode)
+                    }
+                    None if *is_background_wake
+                        && self.config.mode == OwnerPermissionMode::Bypass =>
+                    {
                         OwnerPermissionMode::Auto
-                    } else {
-                        self.config.mode
-                    };
+                    }
+                    None => self.config.mode,
+                };
 
-                // Step 2: Top-tier constitutional guard protecting `<daemon_dir>/home/instructions.md`
-                // above user `allow` rules and (on background wakes) above `Bypass`.
+                // Step 2: Top-tier constitutional guard protecting `instructions.md` (and on
+                // background wakes `playbooks/**` and `signals.json`; plus `index.md`/`notes/**`
+                // read-only on signal wakes) above user `allow` rules and `Bypass`.
                 if let Some(ref home) = self.daemon_home {
                     let base_cwd = self.cwd.as_deref().unwrap_or_else(|| home.home_dir());
-                    if tool_mutates_daemon_instructions(home, base_cwd, tool, canonical_args) {
-                        if *is_background_wake {
-                            return PolicyDecision::Deny {
-                                reason: format!(
+                    if effective_bg {
+                        if let Some(target) = tool_mutates_background_protected(
+                            home,
+                            base_cwd,
+                            tool,
+                            canonical_args,
+                            self.signal_policy.is_some(),
+                        ) {
+                            let reason = match target {
+                                ProtectedHomeTarget::Instructions => format!(
                                     "Modifying protected daemon instructions `{}` is denied during background wakes.",
                                     home.instructions_path().display()
                                 ),
+                                ProtectedHomeTarget::Playbooks => format!(
+                                    "Modifying protected daemon playbooks `{}` is denied during background wakes.",
+                                    home.playbooks_dir().display()
+                                ),
+                                ProtectedHomeTarget::SignalsConfig => {
+                                    "Modifying protected daemon signals configuration `signals.json` is denied during background wakes."
+                                        .to_owned()
+                                }
+                                ProtectedHomeTarget::PersonalNotes => format!(
+                                    "Tool `{tool}` cannot modify personal notes (`index.md`/`notes/**`) during signal wakes (read-only)."
+                                ),
                             };
+                            return PolicyDecision::Deny { reason };
                         }
+                    } else if tool_mutates_daemon_instructions(home, base_cwd, tool, canonical_args)
+                    {
                         if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
                             return PolicyDecision::Deny {
                                 reason: format!(
@@ -256,6 +335,41 @@ impl UnattendedPolicy {
                     };
                 }
 
+                // Step 3b: Signal rule extra `deny` / `ask` overlays and fail-closed non-worktree
+                // write fence (prevents non-worktree file writes from ever being allowed or asked).
+                if let Some(ref sig) = self.signal_policy {
+                    if let Some(rule) = match_restrict_rules(&sig.extra_deny, tool, canonical_args)
+                    {
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "Tool `{tool}` is denied by signal rule `{}` `extraDeny` (`{rule}`).",
+                                sig.rule_id
+                            ),
+                        };
+                    }
+                    if !*in_isolated_worktree && is_mutating_file_tool(tool) {
+                        let target_hint = canonical_args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
+                            .unwrap_or_default();
+                        return PolicyDecision::Deny {
+                            reason: format!(
+                                "File modification via `{tool}`{target_hint} outside an isolated worktree is denied during signal wakes."
+                            ),
+                        };
+                    }
+                    if let Some(rule) = match_restrict_rules(&sig.extra_ask, tool, canonical_args) {
+                        return finalize_ask(
+                            effective_mode,
+                            format!(
+                                "Tool `{tool}` matched signal rule `{}` `extraAsk` (`{rule}`) and requires owner approval.",
+                                sig.rule_id
+                            ),
+                        );
+                    }
+                }
+
                 // Step 4: Explicit user `ask` rules override `allow` and mode defaults
                 // (skipped only in Bypass on direct Owner turns; becomes Deny in Plan/DontAsk).
                 if effective_mode != OwnerPermissionMode::Bypass
@@ -270,29 +384,38 @@ impl UnattendedPolicy {
                 }
 
                 // Step 4b: Personal-note exemption (`index.md`, `notes/**`) after user deny/ask
-                // rules and respecting `OwnerPermissionMode::Plan` read-only enforcement.
+                // rules, keeping them strictly read-only in `Plan` mode and on signal wakes.
                 if let Some(ref home) = self.daemon_home {
                     let base_cwd = self.cwd.as_deref().unwrap_or_else(|| home.home_dir());
                     if is_personal_notes_file_call(home, base_cwd, tool, canonical_args) {
-                        if effective_mode == OwnerPermissionMode::Plan
+                        if (effective_mode == OwnerPermissionMode::Plan
+                            || self.signal_policy.is_some())
                             && is_mutating_file_tool(tool)
                         {
                             return PolicyDecision::Deny {
-                                reason: format!(
-                                    "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
-                                ),
+                                reason: if self.signal_policy.is_some() {
+                                    format!(
+                                        "Tool `{tool}` cannot modify personal notes (`index.md`/`notes/**`) during signal wakes (read-only)."
+                                    )
+                                } else {
+                                    format!(
+                                        "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
+                                    )
+                                },
                             };
                         }
                         return PolicyDecision::Allow;
                     }
                 }
 
-                // Step 5: Explicit user `allow` rules (Plan mode remains strictly read-only).
-                if self
-                    .config
-                    .rules
-                    .match_allow(tool, canonical_args)
-                    .is_some()
+                // Step 5: Explicit user `allow` rules — skipped completely on signal wakes so
+                // interactive DM `allow` rules can never bypass signal ceilings or worktree isolation.
+                if self.signal_policy.is_none()
+                    && self
+                        .config
+                        .rules
+                        .match_allow(tool, canonical_args)
+                        .is_some()
                 {
                     if effective_mode == OwnerPermissionMode::Plan
                         && !self.is_plan_readonly_call(tool, canonical_args)
@@ -319,6 +442,12 @@ impl UnattendedPolicy {
                     return PolicyDecision::Allow;
                 }
 
+                if let Some(ref sig) = self.signal_policy
+                    && tool == "workspace_enter"
+                {
+                    return evaluate_signal_workspace_enter(sig, effective_mode, canonical_args);
+                }
+
                 if effective_mode == OwnerPermissionMode::Plan {
                     if self.is_plan_readonly_call(tool, canonical_args) {
                         return PolicyDecision::Allow;
@@ -340,7 +469,7 @@ impl UnattendedPolicy {
                 }
 
                 let direct_owner_auto =
-                    effective_mode == OwnerPermissionMode::Auto && !*is_background_wake;
+                    effective_mode == OwnerPermissionMode::Auto && !effective_bg;
 
                 match tool {
                     "schedule" => match canonical_args.get("action").and_then(Value::as_str) {
@@ -361,6 +490,18 @@ impl UnattendedPolicy {
                         ),
                     },
                     "write" | "edit" | "hashline_edit" | "apply_patch" => {
+                        if self.signal_policy.is_some() && !*in_isolated_worktree {
+                            let target_hint = canonical_args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
+                                .unwrap_or_default();
+                            return PolicyDecision::Deny {
+                                reason: format!(
+                                    "File modification via `{tool}`{target_hint} outside an isolated worktree is denied during signal wakes."
+                                ),
+                            };
+                        }
                         if effective_mode == OwnerPermissionMode::AcceptEdits || *in_isolated_worktree
                         {
                             return PolicyDecision::Allow;
@@ -456,6 +597,12 @@ impl UnattendedPolicy {
     }
 
     fn is_plan_readonly_call(&self, tool: &str, canonical_args: &Value) -> bool {
+        if tool == "workspace_enter"
+            && let Some(ref sig) = self.signal_policy
+        {
+            return evaluate_signal_workspace_enter(sig, OwnerPermissionMode::Plan, canonical_args)
+                .is_allow();
+        }
         if is_core_readonly_builtin(tool)
             || matches!(
                 tool,
@@ -494,6 +641,63 @@ impl UnattendedPolicy {
         self.risk_classifier
             .as_ref()
             .and_then(|classifier| classifier.classify(profile, tool_name, canonical_args))
+    }
+}
+
+fn evaluate_signal_workspace_enter(
+    sig: &SignalExecutionPolicy,
+    effective_mode: OwnerPermissionMode,
+    canonical_args: &Value,
+) -> PolicyDecision {
+    if sig.workspace_access == SignalWorkspaceAccess::None {
+        return PolicyDecision::Deny {
+            reason: format!(
+                "`workspace_enter` is denied by signal rule `{}` (`workspaceAccess: none`).",
+                sig.rule_id
+            ),
+        };
+    }
+    if let Some(ref allowed) = sig.allowed_workspace {
+        let requested_ws = canonical_args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if requested_ws != allowed.trim() {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "`workspace_enter` for workspace `{requested_ws}` is denied by signal rule `{}` (restricted to `{allowed}`).",
+                    sig.rule_id
+                ),
+            };
+        }
+    }
+    let mode = canonical_args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    match mode {
+        Some("read_only") => PolicyDecision::Allow,
+        Some("isolated_worktree") => {
+            if effective_mode == OwnerPermissionMode::Plan
+                || sig.workspace_access != SignalWorkspaceAccess::IsolatedWorktree
+            {
+                PolicyDecision::Deny {
+                    reason: format!(
+                        "`workspace_enter` with mode `isolated_worktree` is denied by signal rule `{}` (effective mode `{effective_mode}`, workspaceAccess `{:?}`).",
+                        sig.rule_id, sig.workspace_access
+                    ),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+        _ => PolicyDecision::Deny {
+            reason: format!(
+                "`workspace_enter` requires mode `read_only` or `isolated_worktree` under signal rule `{}`.",
+                sig.rule_id
+            ),
+        },
     }
 }
 
