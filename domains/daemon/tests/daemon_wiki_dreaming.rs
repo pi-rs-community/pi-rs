@@ -11,8 +11,7 @@ use pi_daemon::{
 };
 use pi_plugin::channel::ThreadKey;
 use pi_plugin_memory_wiki::{
-    CursorTable, SessionCursorStatus, StagingRunStatus, find_pending_review_report,
-    save_inbox_note,
+    CursorTable, SessionCursorStatus, StagingRunStatus, find_pending_review_report, save_inbox_note,
 };
 use serde_json::{Value, json};
 
@@ -27,8 +26,7 @@ struct MockRouteResult {
     usage: Option<(u64, u64)>,
 }
 
-type RouteHandler =
-    Arc<dyn Fn(&Value, usize) -> MockRouteResult + Send + Sync + 'static>;
+type RouteHandler = Arc<dyn Fn(&Value, usize) -> MockRouteResult + Send + Sync + 'static>;
 
 struct RouterMockServer {
     base_url: String,
@@ -944,7 +942,15 @@ async fn test_phase3_auto_repair_for_dead_link_and_hard_reject_for_secret() {
         .unwrap();
     assert_eq!(rep_a.status, DreamOutcomeStatus::Completed);
     assert!(*repair_prompt_seen.lock().unwrap());
-    assert_eq!(runner.wiki_store().current_revision().unwrap().unwrap().revision, 1);
+    assert_eq!(
+        runner
+            .wiki_store()
+            .current_revision()
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
 
     // Subcase B: plaintext secret -> hard reject (0 repair turns), rev stays 1, staging preserved
     *scenario.lock().unwrap() = "secret";
@@ -964,7 +970,12 @@ async fn test_phase3_auto_repair_for_dead_link_and_hard_reject_for_secret() {
         "SecretDetected must be a hard reject with zero repair turns"
     );
     assert_eq!(
-        runner.wiki_store().current_revision().unwrap().unwrap().revision,
+        runner
+            .wiki_store()
+            .current_revision()
+            .unwrap()
+            .unwrap()
+            .revision,
         1,
         "live revision must remain at rev-1 when Phase 3 hard-rejects"
     );
@@ -1113,20 +1124,12 @@ async fn test_three_gates_automatic_trigger_respects_min_sessions_pending_review
     )
     .unwrap();
     runner.dreaming_scheduler().reset_scan_throttle();
-    assert!(
-        runner
-            .should_run_idle_dream(t1 + 140_000, 0, t1)
-            .unwrap()
-    );
+    assert!(runner.should_run_idle_dream(t1 + 140_000, 0, t1).unwrap());
     fs::remove_file(&note_path).unwrap();
 
     // Removing the inbox note drops back below minSessions=3
     runner.dreaming_scheduler().reset_scan_throttle();
-    assert!(
-        !runner
-            .should_run_idle_dream(t1 + 210_000, 0, t1)
-            .unwrap()
-    );
+    assert!(!runner.should_run_idle_dream(t1 + 210_000, 0, t1).unwrap());
 
     // Adding a 3rd session satisfies minSessions=3 -> triggers automatic Dream in review mode
     write_session_jsonl(
@@ -1181,13 +1184,388 @@ async fn test_three_gates_automatic_trigger_respects_min_sessions_pending_review
         .unwrap();
     assert_eq!(applied.revision, Some(1));
     assert_eq!(
-        runner.wiki_store().current_revision().unwrap().unwrap().revision,
+        runner
+            .wiki_store()
+            .current_revision()
+            .unwrap()
+            .unwrap()
+            .revision,
         1
     );
     assert!(
         find_pending_review_report(runner.wiki_store().store_dir())
             .unwrap()
             .is_none()
+    );
+
+    runner.shutdown().await.unwrap();
+}
+
+#[test]
+fn test_abi_and_sqlite_schema_versions_unchanged() {
+    assert_eq!(pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+    assert_eq!(pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
+    assert_eq!(pi_daemon::SCHEMA_VERSION, 5);
+}
+
+#[tokio::test]
+async fn test_dry_run_and_focus_do_not_publish_and_pass_focus_to_organizer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let organizer_saw_focus = Arc::new(Mutex::new(false));
+    let focus_cb = Arc::clone(&organizer_saw_focus);
+
+    let server = RouterMockServer::start(Arc::new(move |req, idx| {
+        let users = request_user_messages(req);
+        let first_user = users.first().map(String::as_str).unwrap_or("");
+        let tool_replies = count_tool_messages(req);
+
+        if first_user.contains("You are `transcript-analyzer`") {
+            let cand_path =
+                extract_backticked_after(first_user, "Sole writable output file:").unwrap();
+            if tool_replies == 0 {
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![(
+                        format!("dry-an-{idx}"),
+                        "write".to_owned(),
+                        json!({
+                            "path": cand_path,
+                            "content": "- 2025-06-21: Pulse triage query pattern\n"
+                        }),
+                    )]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Analyzer dry-run done.".to_owned()),
+                usage: None,
+            };
+        }
+
+        if first_user.contains("You are `memory-organizer`") {
+            if first_user.contains("pulse triage") {
+                *focus_cb.lock().unwrap() = true;
+            }
+            let ws_root =
+                extract_backticked_after(first_user, "Writable Staging Wiki root:").unwrap();
+            if tool_replies == 0 {
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![
+                        (
+                            format!("dry-p-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/pages/pulse.md"),
+                                "content": "# Pulse Triage\n\nDry-run candidate page.\n"
+                            }),
+                        ),
+                        (
+                            format!("dry-i-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/index.md"),
+                                "content": "# Memory Wiki Index\n\n- [Pulse Triage](pages/pulse.md)\n"
+                            }),
+                        ),
+                    ]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Dry-run staging complete.".to_owned()),
+                usage: None,
+            };
+        }
+
+        panic!("unexpected prompt: {first_user}");
+    }))
+    .await;
+
+    write_models_json(&agent_dir, &server.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        json!({
+            "version": 1,
+            "enabled": true,
+            "provider": "wiki",
+            "providers": {
+                "wiki": {
+                    "dreaming": {
+                        "minSessions": 1,
+                        "publishMode": "auto"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let runner = DaemonSessionRunner::new(base_config(&cwd, &agent_dir), store).unwrap();
+
+    write_session_jsonl(
+        &agent_dir.join("daemon/sessions/dry-s1.jsonl"),
+        "dry-s1",
+        &[
+            ("user", "How to triage pulse p99?"),
+            ("assistant", "Filter by cluster and upstream latency."),
+        ],
+    );
+    let inbox_note = save_inbox_note(
+        &runner.wiki_store(),
+        "pulse",
+        "Check error rate before p99",
+        &["pulse".to_owned()],
+        Some("dry-s1"),
+        1_750_000_000_000,
+    )
+    .unwrap();
+
+    let report = runner
+        .run_dream_with_request(
+            DreamRunRequest {
+                force: true,
+                focus: Some("pulse triage".to_owned()),
+                dry_run: true,
+            },
+            1_750_000_100_000,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.status, DreamOutcomeStatus::DryRun);
+    assert!(*organizer_saw_focus.lock().unwrap());
+    let run_id = report
+        .run_id
+        .as_deref()
+        .expect("dry-run should return run_id");
+    assert!(report.published_revision.is_none());
+    assert!(report.added_pages.iter().any(|p| p == "pages/pulse.md"));
+
+    let staging_dir = runner.wiki_store().staging_root().join(run_id);
+    assert!(staging_dir.join("diff.md").is_file());
+    let staging_rep =
+        pi_plugin_memory_wiki::load_staging_report(runner.wiki_store().store_dir(), run_id)
+            .unwrap()
+            .expect("report.json must exist");
+    assert_eq!(staging_rep.status, StagingRunStatus::DryRun);
+
+    // Live revision, inbox-notes, and committed cursors must stay untouched on dry-run
+    assert!(runner.wiki_store().current_revision().unwrap().is_none());
+    assert!(inbox_note.is_file(), "dry-run must NOT consume inbox-notes");
+    let cursors = CursorTable::load(runner.wiki_store().store_dir()).unwrap();
+    assert!(
+        cursors.sessions.is_empty(),
+        "dry-run must NOT advance cursors.json"
+    );
+
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_review_mode_e2e_apply_and_discard_and_force_focus_reanalysis() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let analyzer_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prompts_cb = Arc::clone(&analyzer_prompts);
+
+    let server = RouterMockServer::start(Arc::new(move |req, idx| {
+        let users = request_user_messages(req);
+        let first_user = users.first().map(String::as_str).unwrap_or("");
+        let tool_replies = count_tool_messages(req);
+
+        if first_user.contains("You are `transcript-analyzer`") {
+            let cand_path =
+                extract_backticked_after(first_user, "Sole writable output file:").unwrap();
+            if tool_replies == 0 {
+                prompts_cb.lock().unwrap().push(first_user.to_owned());
+                let tag = if first_user.contains("new topic") {
+                    "focused-new-topic"
+                } else {
+                    "initial-pass"
+                };
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![(
+                        format!("rev-an-{idx}"),
+                        "write".to_owned(),
+                        json!({
+                            "path": cand_path,
+                            "content": format!("- 2025-06-21: Extracted {tag} finding\n")
+                        }),
+                    )]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply("Analyzed.".to_owned()),
+                usage: None,
+            };
+        }
+
+        if first_user.contains("You are `memory-organizer`") {
+            let ws_root =
+                extract_backticked_after(first_user, "Writable Staging Wiki root:").unwrap();
+            let focus_marker = if first_user.contains("new topic") {
+                "FOCUSED_REVISION"
+            } else {
+                "INITIAL_REVISION"
+            };
+            if tool_replies == 0 {
+                return MockRouteResult {
+                    turn: MockTurn::ToolCalls(vec![
+                        (
+                            format!("rev-p-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/pages/review.md"),
+                                "content": format!("# Review Page\n\n{focus_marker}\n")
+                            }),
+                        ),
+                        (
+                            format!("rev-i-{idx}"),
+                            "write".to_owned(),
+                            json!({
+                                "path": format!("{ws_root}/index.md"),
+                                "content": "# Memory Wiki Index\n\n- [Review Page](pages/review.md)\n"
+                            }),
+                        ),
+                    ]),
+                    usage: None,
+                };
+            }
+            return MockRouteResult {
+                turn: MockTurn::Reply(format!("Prepared {focus_marker}.")),
+                usage: None,
+            };
+        }
+
+        panic!("unexpected prompt: {first_user}");
+    }))
+    .await;
+
+    write_models_json(&agent_dir, &server.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        json!({
+            "version": 1,
+            "enabled": true,
+            "provider": "wiki",
+            "providers": {
+                "wiki": {
+                    "dreaming": {
+                        "minSessions": 1,
+                        "publishMode": "review"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    pairing
+        .bind_owner(
+            "feishu",
+            "ou_owner",
+            &ThreadKey::new("feishu", "dm-owner"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let runner = DaemonSessionRunner::new(base_config(&cwd, &agent_dir), store).unwrap();
+
+    write_session_jsonl(
+        &agent_dir.join("daemon/sessions/reanalyze-s1.jsonl"),
+        "reanalyze-s1",
+        &[
+            ("user", "Discuss both alpha and new topic"),
+            ("assistant", "Documented new topic architecture."),
+        ],
+    );
+
+    // 1. First review-mode run stages run #1 and enqueues Owner control panel approval card.
+    let rep1 = runner
+        .run_dream_with_request(DreamRunRequest::default(), 1_750_000_100_000)
+        .await
+        .unwrap();
+    assert_eq!(rep1.status, DreamOutcomeStatus::PendingReview);
+    let run1_id = rep1.run_id.clone().expect("run1 id");
+    let outbox_records = runner.outbox().list_records().unwrap();
+    let review_card = outbox_records
+        .iter()
+        .find_map(|rec| rec.control_panel.as_ref())
+        .expect("review mode must enqueue an interactive approval ControlPanel card");
+    let has_apply_btn = review_card.rows.iter().any(|row| match row {
+        pi_plugin::channel::ControlPanelRow::Buttons { buttons, .. } => buttons
+            .iter()
+            .any(|b| b.action_id == "panel:dream_apply" && b.value.as_deref() == Some(&run1_id)),
+        _ => false,
+    });
+    let has_discard_btn = review_card.rows.iter().any(|row| match row {
+        pi_plugin::channel::ControlPanelRow::Buttons { buttons, .. } => buttons
+            .iter()
+            .any(|b| b.action_id == "panel:dream_discard" && b.value.as_deref() == Some(&run1_id)),
+        _ => false,
+    });
+    assert!(has_apply_btn && has_discard_btn);
+
+    // 2. `--force --focus "new topic"` supersedes run #1 and re-analyzes `reanalyze-s1` from `pre_run_committed_offsets`!
+    analyzer_prompts.lock().unwrap().clear();
+    let rep2 = runner
+        .run_dream_with_request(
+            DreamRunRequest {
+                force: true,
+                focus: Some("new topic".to_owned()),
+                dry_run: false,
+            },
+            1_750_000_200_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep2.status, DreamOutcomeStatus::PendingReview);
+    let run2_id = rep2.run_id.clone().expect("run2 id");
+    assert_ne!(run1_id, run2_id);
+
+    let old_rep =
+        pi_plugin_memory_wiki::load_staging_report(runner.wiki_store().store_dir(), &run1_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(old_rep.status, StagingRunStatus::Superseded);
+
+    let reanalyzed = analyzer_prompts.lock().unwrap().clone();
+    assert_eq!(
+        reanalyzed.len(),
+        1,
+        "`--force --focus` must re-analyze session from pre_run_committed_offsets"
+    );
+    assert!(reanalyzed[0].contains("new topic"));
+    assert!(reanalyzed[0].contains("reanalyze-s1"));
+
+    // 3. Applying run #2 publishes FOCUSED_REVISION to rev-1.
+    let applied = runner
+        .apply_dream_run(&run2_id, 1_750_000_300_000)
+        .await
+        .unwrap();
+    assert_eq!(applied.revision, Some(1));
+    let rev_dir = runner.wiki_store().current_revision_dir().unwrap().unwrap();
+    assert!(
+        fs::read_to_string(rev_dir.join("pages/review.md"))
+            .unwrap()
+            .contains("FOCUSED_REVISION")
     );
 
     runner.shutdown().await.unwrap();

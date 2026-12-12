@@ -2400,7 +2400,10 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
             modified_pages: Vec::new(),
             removed_pages: Vec::new(),
             analyzed_sessions: vec!["s-apply".to_owned()],
-            pre_run_committed_offsets: std::collections::BTreeMap::from([("s-apply".to_owned(), 0)]),
+            pre_run_committed_offsets: std::collections::BTreeMap::from([(
+                "s-apply".to_owned(),
+                0,
+            )]),
             inbox_snapshot: snap1,
             created_at_ms: 3_000,
             resolved_at_ms: None,
@@ -2482,7 +2485,10 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
         }),
         _ => false,
     });
-    assert!(has_apply && has_discard, "expected Apply & Discard buttons in {main_panel:?}");
+    assert!(
+        has_apply && has_discard,
+        "expected Apply & Discard buttons in {main_panel:?}"
+    );
 
     // 2. Non-Owner clicking `panel:dream_apply` is rejected and leaves rev-1 untouched.
     let non_owner = runtime
@@ -2606,7 +2612,10 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
             modified_pages: Vec::new(),
             removed_pages: Vec::new(),
             analyzed_sessions: vec!["s-discard".to_owned()],
-            pre_run_committed_offsets: std::collections::BTreeMap::from([("s-discard".to_owned(), 0)]),
+            pre_run_committed_offsets: std::collections::BTreeMap::from([(
+                "s-discard".to_owned(),
+                0,
+            )]),
             inbox_snapshot: snap2,
             created_at_ms: 5_000,
             resolved_at_ms: None,

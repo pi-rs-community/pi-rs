@@ -860,7 +860,9 @@ where
                     .and_then(serde_json::Value::as_object)
                 {
                     let fb = LegacyDreamingFallback {
-                        enabled: dream_obj.get("enabled").and_then(serde_json::Value::as_bool),
+                        enabled: dream_obj
+                            .get("enabled")
+                            .and_then(serde_json::Value::as_bool),
                         interval_ms: dream_obj
                             .get("intervalMs")
                             .and_then(serde_json::Value::as_i64),
@@ -1789,6 +1791,13 @@ fn format_dreaming_timestamp(ts_ms: i64) -> String {
 }
 
 fn count_daemon_notes(agent_dir: &Path) -> usize {
+    if let Ok(cfg) = load_wiki_config_for_daemon(agent_dir, None)
+        && let Ok(store) = pi_plugin_memory_wiki::WikiMemoryStore::open(cfg)
+        && let Ok(Some(_)) = store.current_revision()
+        && let Ok(pages) = store.current_page_count()
+    {
+        return pages;
+    }
     let notes_dir = agent_dir.join("daemon").join("home").join("notes");
     count_markdown_files_recursive(&notes_dir)
 }

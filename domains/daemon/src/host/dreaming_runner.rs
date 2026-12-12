@@ -152,11 +152,10 @@ impl DaemonSessionRunner {
         }
 
         // Gate 1: enabled, idle window, empty DurableInbox, cooldown, interval, 60s scan throttle.
-        if !self.dreaming_scheduler.poll_automatic_time_and_inbox_ready(
-            now_ms,
-            active_runs,
-            last_ordinary_activity_ms,
-        )? {
+        if !self
+            .dreaming_scheduler
+            .poll_automatic_time_and_inbox_ready(now_ms, active_runs, last_ordinary_activity_ms)?
+        {
             return Ok(false);
         }
 
@@ -186,7 +185,9 @@ impl DaemonSessionRunner {
                 None,
             )
             .map_err(map_wiki_err)?;
-            let evidence_count = discovered.len().saturating_add(cursors.pending_reduce_count());
+            let evidence_count = discovered
+                .len()
+                .saturating_add(cursors.pending_reduce_count());
             if evidence_count < wiki_cfg.dreaming.min_sessions {
                 return Ok(false);
             }
@@ -282,12 +283,9 @@ impl DaemonSessionRunner {
         let wiki_store = self.wiki_store();
         let result = apply_staging_run_in_store(&wiki_store, run_id, now_ms)?;
         let _ = self.dreaming_scheduler.prune_stale_checkpoints(now_ms);
-        let _ = self.dreaming_scheduler.record_completed(
-            now_ms,
-            run_id,
-            now_ms,
-            Some(&result.message),
-        );
+        let _ =
+            self.dreaming_scheduler
+                .record_completed(now_ms, run_id, now_ms, Some(&result.message));
         Ok(result)
     }
 
@@ -301,12 +299,9 @@ impl DaemonSessionRunner {
         let _dream_guard = self.dream_lock.lock().await;
         let wiki_store = self.wiki_store();
         let result = discard_staging_run_in_store(&wiki_store, run_id, now_ms)?;
-        let _ = self.dreaming_scheduler.record_completed(
-            now_ms,
-            run_id,
-            0,
-            Some(&result.message),
-        );
+        let _ = self
+            .dreaming_scheduler
+            .record_completed(now_ms, run_id, 0, Some(&result.message));
         Ok(result)
     }
 
@@ -437,7 +432,9 @@ pub fn apply_staging_run_in_store(
         let lock = acquire_publish_lock(store_dir).map_err(map_wiki_err)?;
         let mut cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
         cursors.commit_run_sessions(&report.analyzed_sessions, now_ms);
-        cursors.save_locked(store_dir, &lock).map_err(map_wiki_err)?;
+        cursors
+            .save_locked(store_dir, &lock)
+            .map_err(map_wiki_err)?;
         report.status = StagingRunStatus::Applied;
         report.published_revision = Some(ptr.revision);
         report.resolved_at_ms = Some(now_ms);
@@ -477,7 +474,9 @@ pub fn discard_staging_run_in_store(
         let lock = acquire_publish_lock(store_dir).map_err(map_wiki_err)?;
         let mut cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
         cursors.discard_run_sessions(&report.analyzed_sessions, now_ms);
-        cursors.save_locked(store_dir, &lock).map_err(map_wiki_err)?;
+        cursors
+            .save_locked(store_dir, &lock)
+            .map_err(map_wiki_err)?;
         report.status = StagingRunStatus::Discarded;
         report.resolved_at_ms = Some(now_ms);
         save_staging_report(store_dir, &report).map_err(map_wiki_err)?;
@@ -530,23 +529,20 @@ pub fn build_wiki_status_snapshot(
     let pending_inbox_notes = count_inbox_notes(store_dir).map_err(map_wiki_err)?;
     let pending_review = find_pending_review_report(store_dir).map_err(map_wiki_err)?;
     let cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
-    let discovered = discover_incremental_sessions(
-        agent_dir,
-        &cfg.dreaming,
-        &cursors,
-        active_session_ids,
-        None,
-    )
-    .map_err(map_wiki_err)?;
+    let discovered =
+        discover_incremental_sessions(agent_dir, &cfg.dreaming, &cursors, active_session_ids, None)
+            .map_err(map_wiki_err)?;
 
     Ok(WikiDreamStatusSnapshot {
         current_revision,
         page_count,
         pending_inbox_notes,
         pending_review_run_id: pending_review.as_ref().map(|r| r.run_id.clone()),
-        pending_review_summary: pending_review
-            .as_ref()
-            .and_then(|r| r.summary_markdown.clone().or_else(|| r.diff_markdown.clone())),
+        pending_review_summary: pending_review.as_ref().and_then(|r| {
+            r.summary_markdown
+                .clone()
+                .or_else(|| r.diff_markdown.clone())
+        }),
         unanalyzed_sessions: discovered.len(),
         analyzed_pending_reduce_sessions: cursors.pending_reduce_count(),
         publish_mode: cfg.dreaming.publish_mode,
@@ -638,7 +634,8 @@ async fn run_orchestrated_dream(
     let mut superseded_report: Option<StagingReport> = None;
     let mut force_reanalyze_offsets: Option<BTreeMap<String, u64>> = None;
     if !req.dry_run
-        && let Some(existing_pending) = find_pending_review_report(&store_dir).map_err(map_wiki_err)?
+        && let Some(existing_pending) =
+            find_pending_review_report(&store_dir).map_err(map_wiki_err)?
     {
         if !req.force {
             return Err(DaemonError::InvalidInput(format!(
@@ -646,7 +643,8 @@ async fn run_orchestrated_dream(
                 existing_pending.run_id
             )));
         }
-        let superseded = mark_pending_review_superseded(&store_dir, now_ms).map_err(map_wiki_err)?;
+        let superseded =
+            mark_pending_review_superseded(&store_dir, now_ms).map_err(map_wiki_err)?;
         if let Some(old) = superseded {
             if clean_focus.is_some() && !old.pre_run_committed_offsets.is_empty() {
                 force_reanalyze_offsets = Some(old.pre_run_committed_offsets.clone());
@@ -678,10 +676,8 @@ async fn run_orchestrated_dream(
     )
     .map_err(map_wiki_err)?;
 
-    let reanalyzed_ids: BTreeSet<String> = discovered
-        .iter()
-        .map(|w| w.session_id.clone())
-        .collect();
+    let reanalyzed_ids: BTreeSet<String> =
+        discovered.iter().map(|w| w.session_id.clone()).collect();
 
     let carried_over: Vec<(String, PathBuf)> = cursors_before
         .pending_reduce_candidates()
@@ -1113,7 +1109,8 @@ async fn run_orchestrated_dream(
                 .gc_old_revisions_and_staging(dream_cfg.max_snapshots);
             match ctx.daemon_hooks {
                 Some(ref hooks) => {
-                    pruned_checkpoints = hooks.dreaming_scheduler.prune_stale_checkpoints(now_ms)?;
+                    pruned_checkpoints =
+                        hooks.dreaming_scheduler.prune_stale_checkpoints(now_ms)?;
                     hooks.dreaming_scheduler.record_completed(
                         now_ms,
                         &run_id,
@@ -1260,9 +1257,8 @@ async fn run_orchestrated_dream(
     let mut organizer_summary = extract_assistant_text(&org_outcome, false);
 
     // Phase 3: Deterministic verification gate + at most 1 auto-repair turn for repairable issues.
-    let mut verify_report =
-        verify_staging_workspace(&workspace_dir, wiki_cfg.max_index_bytes, &[])
-            .map_err(map_wiki_err)?;
+    let mut verify_report = verify_staging_workspace(&workspace_dir, wiki_cfg.max_index_bytes, &[])
+        .map_err(map_wiki_err)?;
 
     if verify_report.is_repairable_only() {
         let repair_prompt = build_repair_prompt(
@@ -1283,7 +1279,9 @@ async fn run_orchestrated_dream(
                     report.error = Some(budget_reason.clone());
                     let _ = save_staging_report(&store_dir, &report);
                     let next_state = match ctx.daemon_hooks {
-                        Some(ref hooks) => hooks.dreaming_scheduler.record_skipped_budget(now_ms)?,
+                        Some(ref hooks) => {
+                            hooks.dreaming_scheduler.record_skipped_budget(now_ms)?
+                        }
                         None => current_state,
                     };
                     return Ok(DaemonDreamReport {
@@ -1338,7 +1336,10 @@ async fn run_orchestrated_dream(
     }
 
     // Phase 4: Compute diff, persist diff.md + report.json, and execute DryRun / Auto / Review.
-    let base_dir = ctx.wiki_store.current_revision_dir().map_err(map_wiki_err)?;
+    let base_dir = ctx
+        .wiki_store
+        .current_revision_dir()
+        .map_err(map_wiki_err)?;
     let diff = compute_staging_diff(base_dir.as_deref(), &workspace_dir).map_err(map_wiki_err)?;
     let diff_path = ctx.wiki_store.staging_root().join(&run_id).join("diff.md");
     atomic_write_private_file_0600(&diff_path, diff.diff_markdown.as_bytes())
@@ -1350,7 +1351,11 @@ async fn run_orchestrated_dream(
     report.diff_markdown = Some(diff.diff_markdown.clone());
     report.summary_markdown = organizer_summary.clone();
 
-    let combined_summary = match organizer_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let combined_summary = match organizer_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(text) => format!("{text}\n\n{}", diff.diff_markdown),
         None => diff.diff_markdown.clone(),
     };
@@ -1427,7 +1432,9 @@ async fn run_orchestrated_dream(
         let lock = acquire_publish_lock(&store_dir).map_err(map_wiki_err)?;
         let mut cursors = CursorTable::load(&store_dir).map_err(map_wiki_err)?;
         cursors.commit_run_sessions(&session_id_list, now_ms);
-        cursors.save_locked(&store_dir, &lock).map_err(map_wiki_err)?;
+        cursors
+            .save_locked(&store_dir, &lock)
+            .map_err(map_wiki_err)?;
         report.status = StagingRunStatus::Applied;
         report.published_revision = Some(ptr.revision);
         report.resolved_at_ms = Some(now_ms);
@@ -1512,11 +1519,11 @@ fn fail_staging_run(
     let _ = save_staging_report(store_dir, report);
 
     let next_state = match ctx.daemon_hooks {
-        Some(ref hooks) => hooks.dreaming_scheduler.record_failed(
-            now_ms,
-            Some(&report.run_id),
-            Some(&err_msg),
-        )?,
+        Some(ref hooks) => {
+            hooks
+                .dreaming_scheduler
+                .record_failed(now_ms, Some(&report.run_id), Some(&err_msg))?
+        }
         None => fallback_state,
     };
     Ok(DaemonDreamReport {

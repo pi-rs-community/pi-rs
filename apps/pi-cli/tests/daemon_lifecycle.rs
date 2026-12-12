@@ -1604,20 +1604,17 @@ async fn cli_daemon_dream_force_status_and_channels_json_dreaming_hot_reload() {
     fs::create_dir_all(&agent_dir).unwrap();
     fs::create_dir_all(&project_dir).unwrap();
 
-    let note_path = agent_dir.join("daemon/home/notes/cli-dream.md");
-    let index_path = agent_dir.join("daemon/home/index.md");
-
     let provider = MockOpenAiServer::start(vec![
         ScriptedTurn::ToolCalls(vec![
             (
                 "cli-dream-write-note",
                 "write",
-                json!({ "path": &note_path, "content": "# CLI Dream\nConsolidated.\n" }),
+                json!({ "path": "pages/cli-dream.md", "content": "# CLI Dream\nConsolidated.\n" }),
             ),
             (
                 "cli-dream-write-idx",
                 "write",
-                json!({ "path": &index_path, "content": "# Personal Notes Index\n- [notes/cli-dream.md]: CLI dream note\n" }),
+                json!({ "path": "index.md", "content": "# Memory Wiki Index\n- [CLI Dream](pages/cli-dream.md): CLI dream note\n" }),
             ),
         ]),
         ScriptedTurn::Reply("CLI Dreaming force pass completed."),
@@ -1732,16 +1729,18 @@ async fn cli_daemon_dream_force_status_and_channels_json_dreaming_hot_reload() {
     );
     let force_json: Value = serde_json::from_slice(&force_out.stdout).unwrap();
     assert_eq!(force_json["status"], "completed");
+    assert_eq!(force_json["publishedRevision"], 1);
     assert_eq!(provider.captured_request_count(), 2);
+    let rev_dir = agent_dir.join("memory/wiki-store/revisions/rev-000001");
     assert!(
-        fs::read_to_string(&note_path)
+        fs::read_to_string(rev_dir.join("pages/cli-dream.md"))
             .unwrap()
             .contains("Consolidated.")
     );
     assert!(
-        fs::read_to_string(&index_path)
+        fs::read_to_string(rev_dir.join("index.md"))
             .unwrap()
-            .contains("notes/cli-dream.md")
+            .contains("pages/cli-dream.md")
     );
 
     // 3. Human `pi daemon status` prints Dreaming summary and notes count.

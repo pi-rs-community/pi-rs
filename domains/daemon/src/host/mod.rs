@@ -45,9 +45,7 @@ use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
 };
 use pi_plugin_bash::BashToolOptions;
-use pi_plugin_memory_wiki::{
-    WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon,
-};
+use pi_plugin_memory_wiki::{WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
     resolve_preset_spec,

@@ -251,7 +251,10 @@ impl Plugin for WikiMemoryPlugin {
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
         let tool_name = event.tool_call.name.as_str();
-        if !matches!(tool_name, "write" | "edit" | "hashline_edit" | "apply_patch") {
+        if !matches!(
+            tool_name,
+            "write" | "edit" | "hashline_edit" | "apply_patch"
+        ) {
             return Ok(ToolCallPatch::default());
         }
         let Ok(parsed) = serde_json::from_str::<Value>(event.validated_args.get()) else {
@@ -337,8 +340,7 @@ mod tests {
         AgentContext, AssistantMessage, Environment, ModelId, ProviderId, RunId, ToolCall,
     };
     use pi_plugin::{
-        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt,
-        SystemPromptResolver,
+        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
     };
     use serde_json::json;
 
@@ -464,7 +466,10 @@ mod tests {
                 "hashline_edit",
                 json!({ "path": format!("file://{}", store_dir.join("staging/run1/diff.md").display()) }),
             ),
-            ("write", json!({ "file_path": "../wiki-store/cursors.json" })),
+            (
+                "write",
+                json!({ "file_path": "../wiki-store/cursors.json" }),
+            ),
             (
                 "apply_patch",
                 json!({ "patch": format!("*** Begin Patch\n*** Update File: {}\n*** End Patch", store_dir.join("revisions/rev-000001/index.md").display()) }),

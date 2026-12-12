@@ -527,6 +527,8 @@ domains/coding/plugins/features/pi-plugin-workspace
                                 WorkspacePlugin (`pi.workspace`), Project/worktree mapping, and locked ProjectStore
 domains/coding/plugins/features/pi-plugin-{hashline-edit,codemode,memory-hermes,schedule,session-transfer}
                                 Coding feature plugins: hashline edit, sandboxed script runtime, local memory, cron schedules, and session transfer
+plugins/features/pi-plugin-memory-wiki
+                                Domain-neutral immutable read-only Wiki memory library (`WikiMemoryStore`, `wiki_note_save`, two-phase `cursors.json`, staging verification & diff)
 domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
@@ -3891,6 +3893,20 @@ search, raw anchor search), `skills/` (skill library, project scoping, read guar
 Per-file locks, conflict checks, atomic replacement, content scanning, and the derived SQLite FTS
 index remain in the store.
 
+Alongside `hermes` (retained as the default terminal provider), `plugins/features/pi-plugin-memory-wiki`
+provides a domain-neutral, read-only Wiki memory library (`provider: "wiki"` in `<agent-dir>/memory.json`)
+with zero dependencies on `pi-coding`, `pi-daemon`, `pi-daemon-kernel`, or `pi-plugin-memory-hermes`.
+Its single-truth store (`<agent-dir>/memory/wiki-store/`, `0700`/`0600`, symlink-free) holds immutable published
+revisions (`revisions/rev-XXXXXX/{index.md, pages/**, manifest.json}` with SHA-256 digests), an atomic
+pointer (`current-revision.json`), an online staging inbox (`inbox-notes/<ts>-<id>.md` written via
+`wiki_note_save`), two-phase session byte cursors (`cursors.json`), and isolated Dreaming staging runs
+(`staging/<run_id>/{candidates/, workspace/, diff.md, report.json}`) serialized under `.publish.lock`
+(`fs2`). Online sessions mount published Wiki revisions strictly read-only (`before_agent_start` injects
+bounded `index.md` + pending `inbox-notes/`, while `tool_call` blocks direct mutations to `revisions/**`,
+`current-revision.json`, `cursors.json`, `staging/**`, and `.publish.lock`). Both `pi daemon dream ...`
+(online IPC) and `pi memory ...` (online IPC with automatic offline fallback via `run_offline_wiki_dream`)
+operate against this same store.
+
 Tier 2 session search uses SQLite schema v5 (`sessions` with `source`, `parent_session_id`, and
 `title`; `messages` with monotonic `seq`, `role IN ('user','assistant','system','tool')`,
 `tool_name`, `tool_call_id`, and bounded `tool_args`; `message_fts` `trigram-v2` indexing
@@ -5106,8 +5122,8 @@ idle session RAM between discrete wakes:
      inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
      alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 8` and
      reset to `0` on any human `Prompt` or `ApprovalDecision`).
-  3. **Lean Wakeup memory, `notes/` navigation, `checkpoint_save`, & 24h idle Dreaming (`DaemonHomeMemory`, `DreamingScheduler`, `dreaming_runner`):**
-     `DaemonHomeMemory` idempotently initializes `0700`/`0600` `<agent_dir>/daemon/home/{instructions.md, index.md, notes/}` without overwriting existing files or following symlinks. `DaemonSessionRunner` disables `pi-plugin-memory-hermes` (`features.memory = false`) to avoid dual-memory writes, reshapes the base system prompt into a lean Always-On prefix (replacing the stock interactive CLI preamble, stripping TUI `<docs>` wakeup tax and static `<cwd>`, and freezing `<daemon_runtime>`'s three-outcomes/no-polling contract), sanitizes and freezes optional read-only `<agent_dir>/SOUL.md` (or `pi-hermes-memory/SOUL.md`), `pi-hermes-memory/USER.md`, and `instructions.md` right after `<daemon_runtime>` for Prefix Cache stability, and appends live per-wake sections (`## Active Wake Context`, `index.md` truncated at `<= 4,096` UTF-8 bytes alongside `notes/` guidance, and 48h Outbox/`TaskCheckpoint` context) in `before_agent_start`. Sessions can write/edit `index.md` and `notes/**` without approval even inside `read_only` repositories (respecting explicit `deny`/`ask` rules and `Plan` mode), while `instructions.md` writes are constitutionally hard-denied on background wakes (`is_background_wake = true`) and gated by explicit approval for direct prompts. Models persist progress before sleeping via `checkpoint_save` (`task_checkpoints` in `state.db`). When `DaemonEngine` is idle (`active_runs == 0`, empty inbox, `min_idle_ms = 300_000` elapsed, `interval_ms = 86_400_000`, `60s` disk-scan throttle) and new non-Dreaming `.jsonl` activity exists since `last_reviewed_mtime_ms` (0-token skip otherwise), `dreaming_runner` prunes `>7d` stale `task_checkpoints` lacking an active `pending_approval`, opens a fresh single-turn `<sessions_dir>/dreaming.jsonl` (excluded from `.thread.json`, `ListSessions`, and delta scans) under `Auto` permissions + `is_background_wake = true`, consolidates insights into `notes/` + `index.md` silently (0 Outbox messages), and updates `dreaming_state`—or sets a `cooldown_until_ms = now_ms + interval_ms` retry guard if `pi-plugin-budget` aborts at 0 HTTP requests.
+  3. **Lean Wakeup Wiki memory, `wiki_note_save`, `checkpoint_save`, & Three-Phase Dynamic Dreaming (`WikiMemoryStore`, `DreamingScheduler`, `dreaming_runner`, `dreaming_sandbox`):**
+     `DaemonHomeMemory` retains `0700`/`0600` `<agent_dir>/daemon/home/instructions.md` (and optional playbooks), while `WikiMemoryStore` (`<agent_dir>/memory/wiki-store/`, auto-migrating legacy `daemon/home/{index.md, notes/}` losslessly into `rev-000001` on first startup without touching `instructions.md`) owns all Always-On Wiki knowledge. `DaemonSessionRunner` disables `pi-plugin-memory-hermes` (`features.memory = false`), reshapes the base system prompt into a lean Always-On prefix (freezing `<daemon_runtime>`, sanitized `SOUL.md`, `USER.md`, and `instructions.md` for Prefix Cache stability), and dynamically appends the live read-only Wiki `index.md` (bounded `<= maxIndexBytes`), pending `inbox-notes/`, and 48h Outbox/`TaskCheckpoint` context on every wake. Published Wiki revisions are strictly read-only in online sessions (readable even inside `read_only` workspaces); Owner sessions record durable notes into `inbox-notes/` via `wiki_note_save` (disabled in `Plan` mode and during untrusted signal wakes), while `instructions.md` remains constitutionally hard-denied on background wakes. Models persist progress before sleeping via `checkpoint_save` (`task_checkpoints` in `state.db`). Background Dreaming is gated by Three Gates (`Gate 1`: time/idle/empty-inbox/cooldown/60s throttle; `Gate 2`: non-empty `inbox-notes/` OR `unanalyzed + analyzed_pending_reduce >= minSessions`; `Gate 3`: `dream_lock` & no `pending_review` in `review` mode) and runs an ephemeral (`SessionPersistenceConfig::Ephemeral`, zero `.jsonl` persisted), zero-shell (`AnalyzerSandboxPlugin` / `OrganizerSandboxPlugin` with zero `bash`/`powershell`/`codemode`/`outbox_send`/`schedule`/`workspace_enter`) three-phase Map → Global Reduce → Deterministic Verification & Auto-Repair (`index.md` ceiling, relative Markdown link check with at most 1 repair turn, linear-time secret hard-reject) → Atomic Publish (`auto` with Digest + `[↩ 回滚]` button, or `review` with `[✅ 应用更新]` / `[❌ 丢弃]` ControlPanel card and Owner auth) pipeline with two-phase `cursors.json` resume across mid-batch `BudgetService` aborts.
   4. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
      wakes stay in `<agent_dir>/daemon/home` with zero Git overhead. Calling `workspace_enter`
      promotes an Owner session into `read_only` or `isolated_worktree` mode

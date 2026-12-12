@@ -1432,7 +1432,11 @@ async fn test_coding_provider_hermes_and_disabled_preserve_existing_behavior() {
     let default_rt = build_runtime_with_first_party_memory(&config, &settings)
         .await
         .expect("default hermes runtime");
-    let default_tools: Vec<String> = default_rt.tool_specs().into_iter().map(|s| s.name).collect();
+    let default_tools: Vec<String> = default_rt
+        .tool_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     assert!(default_tools.iter().any(|t| t == "memory"));
     assert!(!default_tools.iter().any(|t| t == "wiki_note_save"));
 

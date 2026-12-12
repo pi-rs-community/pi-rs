@@ -16,8 +16,8 @@ use pi_plugin::channel::{
 use pi_plugin_workspace::resolve_preset_spec;
 use pi_session_jsonl::read_jsonl;
 
-use super::dreaming_runner::DreamRunRequest;
 use super::DaemonSessionRunner;
+use super::dreaming_runner::DreamRunRequest;
 use super::workspace_tool::read_persisted_workspace_state;
 
 const MAX_SELECT_OPTIONS: usize = 60;
@@ -593,7 +593,8 @@ impl DaemonSessionRunner {
                 }
             }
             action
-                if action == "panel:dream_discard" || action.starts_with("panel:dream_discard:") =>
+                if action == "panel:dream_discard"
+                    || action.starts_with("panel:dream_discard:") =>
             {
                 let suffix = action.strip_prefix("panel:dream_discard:");
                 let run_id = value

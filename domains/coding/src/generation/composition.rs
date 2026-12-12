@@ -675,9 +675,9 @@ fn is_known_registered_first_party_tool(
     memory: ActiveMemoryFlags,
 ) -> bool {
     is_ordinary_builtin_tool(name)
-        || FEATURE_DEFAULT_TOOLS.iter().any(|(tool, activation)| {
-            *tool == name && activation.is_active(features, memory)
-        })
+        || FEATURE_DEFAULT_TOOLS
+            .iter()
+            .any(|(tool, activation)| *tool == name && activation.is_active(features, memory))
 }
 
 fn initial_configured_tools(
@@ -743,8 +743,7 @@ fn resolve_active_tools(
             Some(&registered_tools),
         );
         for spec in runtime.default_tool_specs() {
-            if (!is_first_party_builtin_tool(&spec.name)
-                || spec.name == WIKI_NOTE_SAVE_TOOL_NAME)
+            if (!is_first_party_builtin_tool(&spec.name) || spec.name == WIKI_NOTE_SAVE_TOOL_NAME)
                 && seen.insert(spec.name.clone())
             {
                 active_tools.push(spec.name);

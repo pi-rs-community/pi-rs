@@ -165,10 +165,7 @@ impl DaemonSessionState {
         self
     }
 
-    pub(super) fn with_wiki_store(
-        mut self,
-        wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
-    ) -> Self {
+    pub(super) fn with_wiki_store(mut self, wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>) -> Self {
         self.wiki_store = wiki_store;
         self
     }

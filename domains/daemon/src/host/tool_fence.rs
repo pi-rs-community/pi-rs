@@ -71,6 +71,7 @@ fn is_signals_config_path(
         .is_some_and(|resolved| resolved == expected_resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_daemon_tool_confinement(
     ws_state: &DaemonWorkspaceState,
     home_memory: &DaemonHomeMemory,
