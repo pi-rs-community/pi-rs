@@ -1317,18 +1317,43 @@ fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
 
 fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorCheck {
     let models_path = config.agent_dir.join("models.json");
-    if let Ok(meta) = fs::symlink_metadata(&models_path)
-        && meta.file_type().is_symlink()
-    {
-        return DoctorCheck {
-            id: "models",
-            status: CheckLevel::Fail,
-            summary: format!(
-                "models.json ({}) must not be a symbolic link",
-                models_path.display()
-            ),
-            details: Vec::new(),
-        };
+    match fs::symlink_metadata(&models_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return DoctorCheck {
+                    id: "models",
+                    status: CheckLevel::Fail,
+                    summary: format!(
+                        "models.json ({}) must not be a symbolic link",
+                        models_path.display()
+                    ),
+                    details: Vec::new(),
+                };
+            }
+            if !meta.is_file() {
+                return DoctorCheck {
+                    id: "models",
+                    status: CheckLevel::Fail,
+                    summary: format!(
+                        "models.json ({}) is not a regular file",
+                        models_path.display()
+                    ),
+                    details: Vec::new(),
+                };
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return DoctorCheck {
+                id: "models",
+                status: CheckLevel::Fail,
+                summary: format!(
+                    "failed inspecting models.json ({}): {err}",
+                    models_path.display()
+                ),
+                details: Vec::new(),
+            };
+        }
     }
 
     let snapshot = load_offline_model_catalog(config);
@@ -1350,7 +1375,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
     details.extend(diagnostics.iter().cloned());
 
     if snapshot.entries.is_empty() {
-        let has_models_file_error = models_path.exists()
+        let has_models_file_error = models_path.is_file()
             && diagnostics.iter().any(|d| {
                 let lower = d.to_ascii_lowercase();
                 lower.contains("models.json")
@@ -1511,6 +1536,20 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
     let client = DaemonIpcClient::for_agent_dir(agent_dir);
     let sock_path = client.socket_path().to_path_buf();
 
+    if let Ok(meta) = fs::symlink_metadata(&sock_path)
+        && meta.file_type().is_symlink()
+    {
+        return DoctorCheck {
+            id: "runtime_process",
+            status: CheckLevel::Fail,
+            summary: format!(
+                "daemon.sock ({}) must not be a symbolic link",
+                sock_path.display()
+            ),
+            details: vec![format!("socket: {}", sock_path.display())],
+        };
+    }
+
     match client.status().await {
         Ok(status) => {
             let mut check_status = CheckLevel::Pass;
@@ -1566,14 +1605,17 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
-            let stale_note = if sock_path.exists() {
-                " (stale daemon.sock present)"
-            } else {
-                ""
+            let (check_status, stale_note) = match fs::symlink_metadata(&sock_path) {
+                Ok(meta) if meta.file_type().is_symlink() => (
+                    CheckLevel::Fail,
+                    " (daemon.sock is a symbolic link — symlinks are not allowed)",
+                ),
+                Ok(_) => (CheckLevel::Warn, " (stale daemon.sock present)"),
+                Err(_) => (CheckLevel::Warn, ""),
             };
             DoctorCheck {
                 id: "runtime_process",
-                status: CheckLevel::Warn,
+                status: check_status,
                 summary: format!("daemon is not running{stale_note}; start with `pi daemon start`"),
                 details: vec![format!("socket: {}", sock_path.display())],
             }
@@ -2382,5 +2424,187 @@ mod tests {
             let json_str = serde_json::to_string(&bad_report).unwrap();
             assert!(!json_str.contains(PERM_SECRET));
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_refuses_non_regular_models_json_directory_and_fifo_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let agent_dir = root.join("agent");
+        let work_dir = root.join("work");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let models_path = agent_dir.join("models.json");
+        fs::create_dir(&models_path).unwrap();
+        let cfg = pi_coding::Config::new(work_dir, agent_dir);
+        let dir_report = collect_doctor_report(&cfg, false).await;
+        let dir_models = dir_report.checks.iter().find(|c| c.id == "models").unwrap();
+        assert_eq!(dir_models.status, CheckLevel::Fail, "{dir_models:?}");
+        assert!(
+            dir_models.summary.contains("not a regular file"),
+            "{dir_models:?}"
+        );
+        fs::remove_dir(&models_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("mkfifo")
+                .arg(&models_path)
+                .status()
+                .expect("create FIFO at models.json");
+            assert!(status.success(), "mkfifo failed: {status}");
+
+            let started = Instant::now();
+            let fifo_report = collect_doctor_report(&cfg, false).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "doctor check_models blocked on FIFO!"
+            );
+            let fifo_models = fifo_report
+                .checks
+                .iter()
+                .find(|c| c.id == "models")
+                .unwrap();
+            assert_eq!(fifo_models.status, CheckLevel::Fail, "{fifo_models:?}");
+            assert!(
+                fifo_models.summary.contains("not a regular file"),
+                "{fifo_models:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logs_and_doctor_refuse_symlinks_and_detect_dangling_socket_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let agent_dir = root.join("agent");
+        let work_dir = root.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+        let decoy = root.join("decoy.txt");
+        write_0600_file(&decoy, "decoy contents\n");
+
+        // 1. Symlinked daemon.log refused by read_last_n_lines, follow_log_stream, and doctor.
+        let log_path = daemon_dir.log_path();
+        symlink(&decoy, &log_path).unwrap();
+        let tail_err = read_last_n_lines(&log_path, 10).expect_err("symlink daemon.log must fail");
+        assert!(tail_err.contains("symbolic link"), "{tail_err}");
+        let mut buf = SharedBufWriter::default();
+        let (_abort, cancel) = AbortHandle::new();
+        let follow_err = follow_log_stream(&log_path, 10, &mut buf, cancel)
+            .expect_err("follow symlink daemon.log must fail");
+        assert!(follow_err.contains("symbolic link"), "{follow_err}");
+        drop(daemon_dir);
+
+        let cfg = pi_coding::Config::new(work_dir, agent_dir.clone());
+        let log_report = collect_doctor_report(&cfg, false).await;
+        let perms = log_report
+            .checks
+            .iter()
+            .find(|c| c.id == "permissions")
+            .unwrap();
+        assert_eq!(perms.status, CheckLevel::Fail, "{perms:?}");
+        assert!(
+            perms.details.iter().any(|d| d.contains("symbolic link")),
+            "{perms:?}"
+        );
+        fs::remove_file(&log_path).unwrap();
+
+        // 2. Symlinked budget.json refused by doctor budget check.
+        let budget_json = agent_dir.join("budget.json");
+        symlink(&decoy, &budget_json).unwrap();
+        let bjson_report = collect_doctor_report(&cfg, false).await;
+        let bjson_check = bjson_report
+            .checks
+            .iter()
+            .find(|c| c.id == "budget")
+            .unwrap();
+        assert_eq!(bjson_check.status, CheckLevel::Fail, "{bjson_check:?}");
+        assert!(
+            bjson_check.summary.contains("symbolic link"),
+            "{bjson_check:?}"
+        );
+        fs::remove_file(&budget_json).unwrap();
+
+        // 3. Symlinked budget.db refused by doctor budget check.
+        let budget_db = agent_dir.join("budget.db");
+        symlink(&decoy, &budget_db).unwrap();
+        let bdb_report = collect_doctor_report(&cfg, false).await;
+        let bdb_check = bdb_report.checks.iter().find(|c| c.id == "budget").unwrap();
+        assert_eq!(bdb_check.status, CheckLevel::Fail, "{bdb_check:?}");
+        assert!(bdb_check.summary.contains("symbolic link"), "{bdb_check:?}");
+        fs::remove_file(&budget_db).unwrap();
+
+        // 4. Real budget.db with symlinked budget.db-wal refused by doctor budget check.
+        {
+            let store = SqliteBudgetStore::open(&budget_db).unwrap();
+            store
+                .record_spend(&SpendEvent {
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    provider_id: "openai".to_owned(),
+                    model_id: "m".to_owned(),
+                    is_subscription: false,
+                    session_id: None,
+                    run_id: None,
+                    origin: "daemon".to_owned(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_usd: 1.0,
+                    cost_from_provider: false,
+                })
+                .unwrap();
+        }
+        let budget_wal = agent_dir.join("budget.db-wal");
+        let _ = fs::remove_file(&budget_wal);
+        symlink(&decoy, &budget_wal).unwrap();
+        let wal_report = collect_doctor_report(&cfg, false).await;
+        let wal_check = wal_report.checks.iter().find(|c| c.id == "budget").unwrap();
+        assert_eq!(wal_check.status, CheckLevel::Fail, "{wal_check:?}");
+        assert!(wal_check.summary.contains("symbolic link"), "{wal_check:?}");
+        fs::remove_file(&budget_wal).unwrap();
+
+        // 5. Symlinked models.json refused by doctor models check.
+        let models_path = agent_dir.join("models.json");
+        symlink(&decoy, &models_path).unwrap();
+        let models_report = collect_doctor_report(&cfg, false).await;
+        let models_check = models_report
+            .checks
+            .iter()
+            .find(|c| c.id == "models")
+            .unwrap();
+        assert_eq!(models_check.status, CheckLevel::Fail, "{models_check:?}");
+        assert!(
+            models_check.summary.contains("symbolic link"),
+            "{models_check:?}"
+        );
+        fs::remove_file(&models_path).unwrap();
+
+        // 6. Dangling symlink on daemon.sock detected by doctor runtime_process and permissions checks.
+        let sock_path = agent_dir.join("daemon").join("daemon.sock");
+        let missing_target = root.join("nonexistent-target.sock");
+        symlink(&missing_target, &sock_path).unwrap();
+        let sock_report = collect_doctor_report(&cfg, false).await;
+        let runtime_check = sock_report
+            .checks
+            .iter()
+            .find(|c| c.id == "runtime_process")
+            .unwrap();
+        assert_eq!(runtime_check.status, CheckLevel::Fail, "{runtime_check:?}");
+        assert!(
+            runtime_check.summary.contains("symbolic link"),
+            "{runtime_check:?}"
+        );
+        let perm_sock = sock_report
+            .checks
+            .iter()
+            .find(|c| c.id == "permissions")
+            .unwrap();
+        assert_eq!(perm_sock.status, CheckLevel::Fail, "{perm_sock:?}");
     }
 }

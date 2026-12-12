@@ -292,22 +292,62 @@ pub struct FeishuProbeReport {
     pub steps: Vec<FeishuProbeStep>,
 }
 
+fn sanitize_probe_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        return parsed.as_str().trim_end_matches('/').to_owned();
+    }
+    redact_url_userinfo_in_text(trimmed)
+}
+
+fn redact_url_userinfo_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while let Some(rel_idx) = raw[cursor..].find("://") {
+        let authority_start = cursor + rel_idx + 3;
+        let rest = &raw[authority_start..];
+        let authority_end_rel = rest
+            .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '?' | '#' | '`'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end_rel];
+        if let Some(at_idx) = authority.rfind('@') {
+            out.push_str(&raw[cursor..authority_start]);
+            out.push_str("<redacted>@");
+            cursor = authority_start + at_idx + 1;
+        } else {
+            out.push_str(&raw[cursor..authority_start]);
+            cursor = authority_start;
+        }
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
 /// Probes Feishu Open Platform connectivity (`tenant_access_token`, `bot/v3/info`, and
 /// `/callback/ws/endpoint`) with all secrets and bearer tokens redacted from outputs.
 pub async fn probe_connectivity(options: &FeishuOptions, cancel: AbortSignal) -> FeishuProbeReport {
+    let raw_domain = options.domain.trim();
     let base_url = options
         .resolve_base_url()
-        .unwrap_or_else(|_| options.domain.trim().to_owned());
+        .unwrap_or_else(|_| sanitize_probe_base_url(raw_domain));
 
     let auth = match FeishuAuthClient::from_options(options) {
         Ok(client) => client,
         Err(err) => {
             let inline_secret = options.app_secret.as_deref().unwrap_or_default();
             let resolved_secret = options.resolve_app_secret().unwrap_or_default();
-            let detail = redact_secrets_in_text(
+            let mut detail = redact_secrets_in_text(
                 &err.to_string(),
                 &[inline_secret, resolved_secret.as_str()],
             );
+            if !raw_domain.is_empty() && raw_domain != base_url {
+                detail = detail.replace(raw_domain, &base_url);
+            }
+            detail = redact_url_userinfo_in_text(&detail);
             return FeishuProbeReport {
                 ok: false,
                 base_url,
@@ -1308,5 +1348,29 @@ mod tests {
         assert!(!invalid_report.ok);
         let invalid_json = serde_json::to_string(&invalid_report).unwrap();
         assert!(!invalid_json.contains(PROBE_SECRET));
+    }
+
+    #[tokio::test]
+    async fn probe_connectivity_redacts_embedded_domain_userinfo_on_invalid_base_url() {
+        for raw_domain in [
+            "https://alice:topsecret@open.feishu.cn",
+            "https://alice:topsecret@invalid host/feishu",
+        ] {
+            let opts = FeishuOptions {
+                domain: raw_domain.to_owned(),
+                app_id: "cli_probe_userinfo".to_owned(),
+                app_secret: Some("sec_userinfo_test".to_owned()),
+                ..FeishuOptions::default()
+            };
+            let (_abort, cancel) = AbortHandle::new();
+            let report = probe_connectivity(&opts, cancel).await;
+            assert!(!report.ok);
+            let serialized = serde_json::to_string(&report).unwrap();
+            assert!(
+                !serialized.contains("alice") && !serialized.contains("topsecret"),
+                "probe report leaked embedded URL credentials for `{raw_domain}`: {serialized}"
+            );
+            assert!(!serialized.contains("sec_userinfo_test"));
+        }
     }
 }

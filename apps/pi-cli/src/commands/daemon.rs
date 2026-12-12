@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -1016,6 +1016,7 @@ struct ChannelDiscoveryConfig {
     webhook_secret: Option<String>,
     permission_mode_override: Option<OwnerPermissionMode>,
     shared_permission_config: Arc<RwLock<PermissionConfig>>,
+    permission_config_reload_epoch: Arc<AtomicU64>,
     shared_dreaming_config: Arc<RwLock<DreamingConfig>>,
     tracked_webhooks: Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>,
     log_writer: Option<Arc<DaemonLogWriter>>,
@@ -1110,6 +1111,8 @@ impl ChannelDiscoveryConfig {
             .shared_permission_config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_permission_config;
+        self.permission_config_reload_epoch
+            .fetch_add(1, Ordering::Release);
         *self
             .shared_dreaming_config
             .write()
@@ -1318,6 +1321,7 @@ async fn run_single_daemon_worker(
         permission_mode_override.unwrap_or_default(),
         PermissionRuleSet::default(),
     )));
+    let permission_config_reload_epoch = Arc::new(AtomicU64::new(0));
     let shared_dreaming_config = Arc::new(RwLock::new(DreamingConfig::default()));
     let discovery = ChannelDiscoveryConfig {
         cwd: config.cwd.clone(),
@@ -1328,6 +1332,7 @@ async fn run_single_daemon_worker(
         webhook_secret: webhook_secret.clone(),
         permission_mode_override,
         shared_permission_config: Arc::clone(&shared_permission_config),
+        permission_config_reload_epoch: Arc::clone(&permission_config_reload_epoch),
         shared_dreaming_config: Arc::clone(&shared_dreaming_config),
         tracked_webhooks: Arc::clone(&tracked_webhooks),
         log_writer: Some(Arc::clone(&log_writer)),
@@ -1361,6 +1366,7 @@ async fn run_single_daemon_worker(
     let mut runner = DaemonSessionRunner::new(config, store.clone())?
         .with_channel_driver(Arc::clone(&channel_driver))
         .with_shared_permission_config(Arc::clone(&shared_permission_config))
+        .with_permission_config_reload_epoch(Arc::clone(&permission_config_reload_epoch))
         .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config))
         .with_log_sink(Arc::clone(&log_writer) as Arc<dyn ChannelLogSink>);
     let rule_persister = runner.rule_persister();
@@ -2126,6 +2132,7 @@ mod tests {
         assert_eq!(loaded_dream.dreaming.max_transcript_excerpt_bytes, 8_192);
 
         let shared_perm = Arc::new(RwLock::new(PermissionConfig::default()));
+        let perm_reload_epoch = Arc::new(AtomicU64::new(0));
         let shared_dream = Arc::new(RwLock::new(DreamingConfig::default()));
         let discovery = ChannelDiscoveryConfig {
             cwd: agent_dir.to_path_buf(),
@@ -2136,6 +2143,7 @@ mod tests {
             webhook_secret: None,
             permission_mode_override: None,
             shared_permission_config: Arc::clone(&shared_perm),
+            permission_config_reload_epoch: Arc::clone(&perm_reload_epoch),
             shared_dreaming_config: Arc::clone(&shared_dream),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
             log_writer: None,
@@ -2143,6 +2151,7 @@ mod tests {
         discovery
             .build_factories(&PrepareContext::default())
             .expect("initial build_factories");
+        assert_eq!(perm_reload_epoch.load(Ordering::Acquire), 1);
         assert!(!shared_dream.read().unwrap().enabled);
         assert_eq!(shared_dream.read().unwrap().interval_ms, 120_000);
 
@@ -2162,6 +2171,7 @@ mod tests {
         discovery
             .build_factories(&PrepareContext::default())
             .expect("hot-reload build_factories");
+        assert_eq!(perm_reload_epoch.load(Ordering::Acquire), 2);
         assert!(shared_dream.read().unwrap().enabled);
         assert_eq!(shared_dream.read().unwrap().interval_ms, 3_600_000);
 
@@ -2175,6 +2185,7 @@ mod tests {
             .err()
             .expect("negative intervalMs must fail atomically");
         assert!(bad_dream.contains("invalid `daemon` configuration"));
+        assert_eq!(perm_reload_epoch.load(Ordering::Acquire), 2);
         assert_eq!(shared_dream.read().unwrap().interval_ms, 3_600_000);
     }
 }

@@ -288,6 +288,38 @@ fn render_dream_completion_summary(report: &DaemonDreamReport) -> String {
     lines.join("\n\n")
 }
 
+fn render_dream_outcome_message(
+    outcome: Result<DaemonDreamReport, DaemonError>,
+    log_sink: Option<&Arc<dyn pi_plugin::channel::ChannelLogSink>>,
+) -> String {
+    match outcome {
+        Ok(report) => {
+            if let Some(sink) = log_sink {
+                sink.log(
+                    ChannelLogLevel::Info,
+                    "daemon.dream",
+                    &format!(
+                        "manual dream finished (status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
+                        report.status, report.reviewed_sessions, report.pruned_checkpoints
+                    ),
+                );
+            }
+            render_dream_completion_summary(&report)
+        }
+        Err(err) => {
+            let redacted = redact_sensitive_text(&err.to_string(), &[]);
+            if let Some(sink) = log_sink {
+                sink.log(
+                    ChannelLogLevel::Error,
+                    "daemon.dream",
+                    &format!("manual dream failed: {redacted}"),
+                );
+            }
+            format!("🧠 Dreaming 执行失败: {redacted}")
+        }
+    }
+}
+
 impl DaemonSessionRunner {
     /// Handles a synchronous zero-Token control command or interactive panel callback.
     pub async fn handle_control_action(
@@ -507,6 +539,20 @@ impl DaemonSessionRunner {
             }
         };
 
+        let thread_gate = self.thread_turn_gate(thread);
+        let Ok(turn_guard) = thread_gate.try_lock_owned() else {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.control",
+                &format!(
+                    "rejected model switch to `{provider}/{model_id}` while thread={thread} has an in-flight turn"
+                ),
+            );
+            return Ok(warning_reply(
+                "当前会话正在执行任务，请等待完成或先 /stop 后再切换模型",
+            ));
+        };
+
         let cached_entry = self
             .cache
             .lock()
@@ -561,6 +607,7 @@ impl DaemonSessionRunner {
             );
             format!("已设定模型 {provider}/{model_id}（将在下次唤醒时生效）")
         };
+        drop(turn_guard);
 
         self.build_main_reply_with_catalog(
             thread,
@@ -612,6 +659,18 @@ impl DaemonSessionRunner {
             Some(preset.name)
         } else {
             None
+        };
+
+        let thread_gate = self.thread_turn_gate(thread);
+        let Ok(turn_guard) = thread_gate.try_lock_owned() else {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.control",
+                &format!("rejected workspace switch while thread={thread} has an in-flight turn"),
+            );
+            return Ok(warning_reply(
+                "当前会话正在执行任务，请等待完成或先 /stop 后再切换工作区",
+            ));
         };
 
         let cached_entry = self
@@ -682,6 +741,7 @@ impl DaemonSessionRunner {
                 }
             }
         };
+        drop(turn_guard);
 
         self.build_main_reply(
             thread,
@@ -742,31 +802,7 @@ impl DaemonSessionRunner {
             let _guard = owned_guard;
             let outcome = worker.run_dream_locked(force, now_ms).await;
             let finished_ms = pi_utils::time::unix_timestamp_ms().max(now_ms);
-            let message = match outcome {
-                Ok(report) => {
-                    if let Some(ref sink) = worker.log_sink {
-                        sink.log(
-                            ChannelLogLevel::Info,
-                            "daemon.dream",
-                            &format!(
-                                "manual dream finished (status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
-                                report.status, report.reviewed_sessions, report.pruned_checkpoints
-                            ),
-                        );
-                    }
-                    render_dream_completion_summary(&report)
-                }
-                Err(err) => {
-                    if let Some(ref sink) = worker.log_sink {
-                        sink.log(
-                            ChannelLogLevel::Error,
-                            "daemon.dream",
-                            &format!("manual dream failed: {err}"),
-                        );
-                    }
-                    format!("🧠 Dreaming 执行失败: {err}")
-                }
-            };
+            let message = render_dream_outcome_message(outcome, worker.log_sink.as_ref());
             let req =
                 OutboxEnqueueRequest::to_thread(target_thread, OutboundLevel::DirectReply, message)
                     .with_title("🧠 Dreaming 整理结果");
@@ -1268,6 +1304,60 @@ impl DaemonSessionRunner {
             }),
             updated_panel: Some(panel),
             fallback_markdown: Some(help_markdown),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use pi_daemon_kernel::DaemonError;
+    use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+
+    use super::render_dream_outcome_message;
+
+    #[derive(Default)]
+    struct CaptureSink {
+        entries: Mutex<Vec<(ChannelLogLevel, String, String)>>,
+    }
+
+    impl ChannelLogSink for CaptureSink {
+        fn log(&self, level: ChannelLogLevel, component: &str, message: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .push((level, component.to_owned(), message.to_owned()));
+        }
+    }
+
+    #[test]
+    fn dream_failure_summary_and_logs_redact_sensitive_credentials() {
+        let sink = Arc::new(CaptureSink::default());
+        let sink_dyn: Arc<dyn ChannelLogSink> = Arc::clone(&sink) as Arc<dyn ChannelLogSink>;
+        let err = DaemonError::TransientStorage(
+            "upstream failure Authorization: Bearer tok-secret-999 api_key=my_secret_key_123 sk-supersecretvalue".to_owned(),
+        );
+
+        let message = render_dream_outcome_message(Err(err), Some(&sink_dyn));
+        assert!(message.starts_with("🧠 Dreaming 执行失败: "));
+        for secret in ["tok-secret-999", "my_secret_key_123", "sk-supersecretvalue"] {
+            assert!(
+                !message.contains(secret),
+                "dream failure summary leaked {secret}: {message}"
+            );
+        }
+
+        let logged = sink.entries.lock().unwrap();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].0, ChannelLogLevel::Error);
+        assert_eq!(logged[0].1, "daemon.dream");
+        for secret in ["tok-secret-999", "my_secret_key_123", "sk-supersecretvalue"] {
+            assert!(
+                !logged[0].2.contains(secret),
+                "dream failure log leaked {secret}: {}",
+                logged[0].2
+            );
         }
     }
 }

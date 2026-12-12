@@ -385,52 +385,63 @@ impl DaemonSessionRunner {
                 .map(str::to_owned)
         });
         let mut run_ctx = RunOutboxContext::from_claim(claim).with_now_ms(now_ms);
+        let mut resolved_approval_prompts: Vec<Option<String>> = vec![None; claim.envelopes.len()];
+
+        for (idx, envelope) in claim.envelopes.iter().enumerate() {
+            if let InboundKind::ApprovalDecision {
+                approval_id,
+                decision,
+                actor_id,
+            } = &envelope.kind
+            {
+                let resolution = self.approvals.resolve_or_load_for_claim(
+                    approval_id,
+                    decision.clone(),
+                    actor_id,
+                    &claim.event_id,
+                    claim.recovered_from_crash,
+                    now_ms,
+                )?;
+                if let Some(bound_thread) = self
+                    .lookup_thread_for_session_id(&resolution.approval.session_id)
+                    .or_else(|| resolution.approval.thread.clone())
+                {
+                    target_thread = bound_thread.clone();
+                    target_access_profile = AccessProfile::owner();
+                    if bound_thread.channel_id == TIMER_CHANNEL_ID {
+                        run_ctx = RunOutboxContext::silent_unless_actionable()
+                            .with_source_thread(bound_thread)
+                            .with_now_ms(now_ms);
+                    } else {
+                        run_ctx =
+                            RunOutboxContext::conversational(bound_thread).with_now_ms(now_ms);
+                    }
+                } else if claim.thread.channel_id != TIMER_CHANNEL_ID {
+                    run_ctx =
+                        RunOutboxContext::conversational(claim.thread.clone()).with_now_ms(now_ms);
+                }
+                if let Some(ref ws) = resolution.approval.workspace {
+                    run_ctx = run_ctx.with_workspace(ws.clone());
+                }
+                resolved_approval_prompts[idx] =
+                    Some(resume_prompt_for_approval_resolution(&resolution));
+            }
+        }
+
+        // Hold the per-thread turn gate from before `render_inbound_envelope` and
+        // `acquire_session_for_thread` through completion so `/panel` model/workspace switches
+        // cannot race with cold-boot, pending overrides, or `reload()`.
+        let _thread_turn_guard = self.thread_turn_gate(&target_thread).lock_owned().await;
+
         let mut prompt_sections = Vec::new();
         let mut inbound_images: Vec<ImageContent> = Vec::new();
-
-        for envelope in &claim.envelopes {
-            match &envelope.kind {
-                InboundKind::ApprovalDecision {
-                    approval_id,
-                    decision,
-                    actor_id,
-                } => {
-                    let resolution = self.approvals.resolve_or_load_for_claim(
-                        approval_id,
-                        decision.clone(),
-                        actor_id,
-                        &claim.event_id,
-                        claim.recovered_from_crash,
-                        now_ms,
-                    )?;
-                    if let Some(bound_thread) = self
-                        .lookup_thread_for_session_id(&resolution.approval.session_id)
-                        .or_else(|| resolution.approval.thread.clone())
-                    {
-                        target_thread = bound_thread.clone();
-                        target_access_profile = AccessProfile::owner();
-                        if bound_thread.channel_id == TIMER_CHANNEL_ID {
-                            run_ctx = RunOutboxContext::silent_unless_actionable()
-                                .with_source_thread(bound_thread)
-                                .with_now_ms(now_ms);
-                        } else {
-                            run_ctx =
-                                RunOutboxContext::conversational(bound_thread).with_now_ms(now_ms);
-                        }
-                    } else if claim.thread.channel_id != TIMER_CHANNEL_ID {
-                        run_ctx = RunOutboxContext::conversational(claim.thread.clone())
-                            .with_now_ms(now_ms);
-                    }
-                    if let Some(ref ws) = resolution.approval.workspace {
-                        run_ctx = run_ctx.with_workspace(ws.clone());
-                    }
-                    prompt_sections.push(resume_prompt_for_approval_resolution(&resolution));
-                }
-                _ => {
-                    let (rendered, mut images) = render_inbound_envelope(envelope).await;
-                    prompt_sections.push(rendered);
-                    inbound_images.append(&mut images);
-                }
+        for (idx, envelope) in claim.envelopes.iter().enumerate() {
+            if let Some(approval_prompt) = resolved_approval_prompts[idx].take() {
+                prompt_sections.push(approval_prompt);
+            } else {
+                let (rendered, mut images) = render_inbound_envelope(envelope).await;
+                prompt_sections.push(rendered);
+                inbound_images.append(&mut images);
             }
         }
 

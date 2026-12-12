@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1347,9 +1348,11 @@ async fn shared_permission_config_reload_and_slash_shortcuts_work_via_host_trait
         OwnerPermissionMode::Plan,
         PermissionRuleSet::default(),
     )));
+    let reload_epoch = Arc::new(AtomicU64::new(1));
     let runner = DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "model-a"), store)
         .unwrap()
-        .with_shared_permission_config(Arc::clone(&shared_cfg));
+        .with_shared_permission_config(Arc::clone(&shared_cfg))
+        .with_permission_config_reload_epoch(Arc::clone(&reload_epoch));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
     let ctx = control_ctx(&thread);
 
@@ -1414,8 +1417,9 @@ async fn shared_permission_config_reload_and_slash_shortcuts_work_via_host_trait
     );
 
     // Simulate `ChannelDiscoveryConfig::build_factories` updating `shared_cfg` from disk to `Default`
-    // right before `reload_host()` runs (Pre-flight Ruling #2).
+    // and bumping the shared reload epoch right before `reload_host()` runs.
     shared_cfg.write().unwrap().mode = OwnerPermissionMode::Default;
+    reload_epoch.fetch_add(1, Ordering::Release);
     host.reload_host().await.unwrap();
     assert_eq!(
         shared_cfg.read().unwrap().mode,
@@ -1488,4 +1492,230 @@ async fn shared_permission_config_reload_and_slash_shortcuts_work_via_host_trait
             .unwrap();
         assert!(reply.updated_panel.is_some(), "expected panel for {cmd}");
     }
+}
+
+#[tokio::test]
+async fn reload_host_distinguishes_standalone_revert_from_factory_reload_matching_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent_dir = temp.path().join("agent");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    write_models_json(&agent_dir, "http://127.0.0.1:9/v1", &["model-a"]);
+
+    let dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let shared_cfg = Arc::new(std::sync::RwLock::new(PermissionConfig::new(
+        OwnerPermissionMode::Plan,
+        PermissionRuleSet::default(),
+    )));
+    let reload_epoch = Arc::new(AtomicU64::new(1));
+    let runner = DaemonSessionRunner::new(base_coding_config(&cwd, &agent_dir, "model-a"), store)
+        .unwrap()
+        .with_shared_permission_config(Arc::clone(&shared_cfg))
+        .with_permission_config_reload_epoch(Arc::clone(&reload_epoch));
+
+    let thread = ThreadKey::new("feishu", "chat-reload");
+    let ctx = control_ctx(&thread);
+
+    // (a) Standalone reload_host() (epoch unchanged) reverts runtime Bypass -> Plan and clears override.
+    runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:mode".to_owned(),
+                value: Some("bypass".to_owned()),
+            },
+            &ctx,
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Bypass);
+    assert!(runner.is_permission_mode_runtime_override());
+
+    runner.reload_host().await.unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Plan);
+    assert_eq!(shared_cfg.read().unwrap().mode, OwnerPermissionMode::Plan);
+    assert!(!runner.is_permission_mode_runtime_override());
+
+    // (b) Runtime override to Bypass followed by operator persisting Bypass and running factory reload
+    //     (shared_cfg.mode = Bypass + epoch.fetch_add(1)) MUST adopt Bypass as the new baseline.
+    runner
+        .handle_control_action(
+            &thread,
+            ControlAction::PanelAction {
+                action_id: "panel:mode".to_owned(),
+                value: Some("bypass".to_owned()),
+            },
+            &ctx,
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Bypass);
+    assert!(runner.is_permission_mode_runtime_override());
+
+    shared_cfg.write().unwrap().mode = OwnerPermissionMode::Bypass;
+    reload_epoch.fetch_add(1, Ordering::Release);
+    runner.reload_host().await.unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Bypass);
+    assert_eq!(shared_cfg.read().unwrap().mode, OwnerPermissionMode::Bypass);
+    assert!(!runner.is_permission_mode_runtime_override());
+
+    // Verify Bypass actually became the new configured baseline by switching to Default and running
+    // a standalone reload_host() (epoch unchanged) -> reverts back to Bypass, not Plan!
+    runner
+        .handle_control_action(
+            &thread,
+            ControlAction::Command {
+                command: "/mode default".to_owned(),
+            },
+            &ctx,
+            3_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Default);
+    assert!(runner.is_permission_mode_runtime_override());
+
+    runner.reload_host().await.unwrap();
+    assert_eq!(runner.permission_mode(), OwnerPermissionMode::Bypass);
+    assert!(!runner.is_permission_mode_runtime_override());
+}
+
+#[tokio::test]
+async fn control_panel_rejects_model_and_workspace_switches_while_thread_turn_gate_held_before_cache_insert()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let cwd = root.join("cwd");
+    let ws_alpha = root.join("ws-alpha");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&ws_alpha).unwrap();
+
+    let server = MockOpenAiServer::start(vec![ScriptedTurn::Reply("still on model-a")]).await;
+    write_models_json(&agent_dir, &server.base_url, &["model-a", "model-b"]);
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "alpha", "primaryRoot": ws_alpha }]).to_string(),
+    )
+    .unwrap();
+
+    let (_, _, inbox, runner) = setup_daemon(&cwd, &agent_dir, "model-a");
+    let cold_thread = ThreadKey::new("feishu", "cold-startup-race");
+    let ctx = control_ctx(&cold_thread);
+    assert!(runner.active_sessions().is_empty());
+
+    // Simulate in-flight cold-boot / pre-prompt claim execution BEFORE `cache` contains `cold_thread`.
+    let turn_gate_guard = runner.lock_thread_turn_gate(&cold_thread).await;
+
+    let started = Instant::now();
+    let model_reply = runner
+        .handle_control_action(
+            &cold_thread,
+            ControlAction::PanelAction {
+                action_id: "panel:model".to_owned(),
+                value: Some("daemon-fixture/model-b".to_owned()),
+            },
+            &ctx,
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert_eq!(
+        model_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(model_reply.updated_panel.is_none());
+
+    let started_ws = Instant::now();
+    let ws_reply = runner
+        .handle_control_action(
+            &cold_thread,
+            ControlAction::PanelAction {
+                action_id: "panel:workspace".to_owned(),
+                value: Some("alpha".to_owned()),
+            },
+            &ctx,
+            2_050,
+        )
+        .await
+        .unwrap();
+    assert!(started_ws.elapsed() < Duration::from_millis(100));
+    assert_eq!(
+        ws_reply.toast.as_ref().map(|t| t.level),
+        Some(ControlToastLevel::Warning)
+    );
+    assert!(ws_reply.updated_panel.is_none());
+
+    // Non-mutating panel views/refresh/mode must remain responsive without deadlocking on the turn gate.
+    let panel_while_held = runner
+        .handle_control_action(
+            &cold_thread,
+            ControlAction::PanelAction {
+                action_id: "panel:refresh".to_owned(),
+                value: None,
+            },
+            &ctx,
+            2_080,
+        )
+        .await
+        .unwrap();
+    assert!(panel_while_held.updated_panel.is_some());
+
+    drop(turn_gate_guard);
+
+    // Neither `pending_model_overrides` nor `pending_workspace_overrides` was mutated.
+    let after_panel = runner
+        .handle_control_action(
+            &cold_thread,
+            ControlAction::Command {
+                command: "/panel".to_owned(),
+            },
+            &ctx,
+            2_100,
+        )
+        .await
+        .unwrap()
+        .updated_panel
+        .unwrap();
+    assert!(
+        after_panel
+            .summary_markdown
+            .contains("`daemon-fixture/model-a`")
+    );
+    assert!(!after_panel.summary_markdown.contains("model-b"));
+    assert!(!after_panel.summary_markdown.contains("alpha"));
+    assert!(!after_panel.summary_markdown.contains("待生效"));
+
+    // Executing a real claim now still uses `model-a` and `home` (`active_workspace == None`).
+    let pairing = PairingService::new(runner.store().clone());
+    pairing
+        .bind_owner("feishu", "ou_owner", &cold_thread, true, 2_150)
+        .unwrap();
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                cold_thread.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "hello".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("gate-check-1"),
+            2_200,
+        )
+        .unwrap();
+    let claim = inbox.claim_next_ready(2_200, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    assert_eq!(outcome.active_workspace, None);
+    assert_eq!(
+        server.captured_requests()[0]["model"].as_str(),
+        Some("model-a")
+    );
 }
