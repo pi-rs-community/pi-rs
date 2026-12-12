@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_plugin::channel::{
-    ChannelPluginDriver, InboundEnvelope, InboundKind, OutboundActionButton, OutboundAttachment,
-    OutboundDelivery, OutboundLevel, ReplyPolicy, ThreadKey,
+    ChannelPluginDriver, ControlPanel, InboundEnvelope, InboundKind, OutboundActionButton,
+    OutboundAttachment, OutboundDelivery, OutboundLevel, ReplyPolicy, ThreadKey,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,8 @@ pub struct OutboxRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_panel: Option<ControlPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -149,7 +151,7 @@ impl OutboxRecord {
             approval_id: self.approval_id.clone(),
             actions: self.actions.clone(),
             attachments: self.attachments.clone(),
-            control_panel: None,
+            control_panel: self.control_panel.clone(),
             topic_key: self.topic_key.clone(),
             workspace: self.workspace.clone(),
         })
@@ -177,6 +179,8 @@ pub struct OutboxEnqueueRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<OutboundAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_panel: Option<ControlPanel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -194,6 +198,7 @@ impl OutboxEnqueueRequest {
             approval_id: None,
             actions: Vec::new(),
             attachments: Vec::new(),
+            control_panel: None,
             topic_key: None,
             workspace: None,
         }
@@ -237,6 +242,11 @@ impl OutboxEnqueueRequest {
         self
     }
 
+    pub fn with_control_panel(mut self, panel: ControlPanel) -> Self {
+        self.control_panel = Some(panel);
+        self
+    }
+
     pub fn with_topic_key(mut self, topic_key: impl Into<String>) -> Self {
         self.topic_key = Some(topic_key.into());
         self
@@ -261,6 +271,7 @@ impl From<OutboundDelivery> for OutboxEnqueueRequest {
             approval_id: delivery.approval_id,
             actions: delivery.actions,
             attachments: delivery.attachments,
+            control_panel: delivery.control_panel,
             topic_key: delivery.topic_key,
             workspace: delivery.workspace,
         }
@@ -583,6 +594,7 @@ impl DurableOutbox {
         let body = req.body;
         let actions = req.actions;
         let attachments = req.attachments;
+        let control_panel = req.control_panel;
 
         let explicit_thread = match req.target {
             OutboxTarget::DefaultOwner => None,
@@ -626,6 +638,7 @@ impl DurableOutbox {
                 approval_id,
                 actions,
                 attachments,
+                control_panel,
                 topic_key,
                 workspace,
                 status,
@@ -791,7 +804,7 @@ impl DurableOutbox {
 
 pub(crate) const OUTBOX_SELECT_COLUMNS: &str = "
     delivery_id, target_json, level, title, body, reply_to_message_id,
-    approval_id, actions_json, attachments_json, topic_key, workspace, status, attempt_count,
+    approval_id, actions_json, attachments_json, control_panel_json, topic_key, workspace, status, attempt_count,
     next_attempt_at_ms, created_at_ms, updated_at_ms, delivered_at_ms,
     external_message_id, last_error, merged_into_delivery_id
 ";
@@ -894,18 +907,24 @@ pub(crate) fn insert_outbox_record_in_tx(
             "failed to serialize OutboundAttachment list: {error}"
         ))
     })?;
+    let control_panel_json = match &record.control_panel {
+        Some(panel) => Some(serde_json::to_string(panel).map_err(|error| {
+            DaemonError::FatalStorage(format!("failed to serialize ControlPanel: {error}"))
+        })?),
+        None => None,
+    };
 
     tx.execute(
         "INSERT INTO outbox_items (
             delivery_id, target_thread_key, target_json, level, title, body,
-            reply_to_message_id, approval_id, actions_json, attachments_json, topic_key, workspace,
-            status, attempt_count, next_attempt_at_ms, created_at_ms, updated_at_ms,
-            delivered_at_ms, external_message_id, last_error, merged_into_delivery_id
+            reply_to_message_id, approval_id, actions_json, attachments_json, control_panel_json,
+            topic_key, workspace, status, attempt_count, next_attempt_at_ms, created_at_ms,
+            updated_at_ms, delivered_at_ms, external_message_id, last_error, merged_into_delivery_id
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22
          )",
         params![
             record.delivery_id,
@@ -918,6 +937,7 @@ pub(crate) fn insert_outbox_record_in_tx(
             record.approval_id,
             actions_json,
             attachments_json,
+            control_panel_json,
             record.topic_key,
             record.workspace,
             record.status.as_sql(),
@@ -945,17 +965,18 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
     let approval_id: Option<String> = row.get(6).map_err(classify_sqlite_error)?;
     let actions_json: String = row.get(7).map_err(classify_sqlite_error)?;
     let attachments_json: String = row.get(8).map_err(classify_sqlite_error)?;
-    let topic_key: Option<String> = row.get(9).map_err(classify_sqlite_error)?;
-    let workspace: Option<String> = row.get(10).map_err(classify_sqlite_error)?;
-    let status_sql: String = row.get(11).map_err(classify_sqlite_error)?;
-    let attempt_count_i64: i64 = row.get(12).map_err(classify_sqlite_error)?;
-    let next_attempt_at_ms: i64 = row.get(13).map_err(classify_sqlite_error)?;
-    let created_at_ms: i64 = row.get(14).map_err(classify_sqlite_error)?;
-    let updated_at_ms: i64 = row.get(15).map_err(classify_sqlite_error)?;
-    let delivered_at_ms: Option<i64> = row.get(16).map_err(classify_sqlite_error)?;
-    let external_message_id: Option<String> = row.get(17).map_err(classify_sqlite_error)?;
-    let last_error: Option<String> = row.get(18).map_err(classify_sqlite_error)?;
-    let merged_into_delivery_id: Option<String> = row.get(19).map_err(classify_sqlite_error)?;
+    let control_panel_json: Option<String> = row.get(9).map_err(classify_sqlite_error)?;
+    let topic_key: Option<String> = row.get(10).map_err(classify_sqlite_error)?;
+    let workspace: Option<String> = row.get(11).map_err(classify_sqlite_error)?;
+    let status_sql: String = row.get(12).map_err(classify_sqlite_error)?;
+    let attempt_count_i64: i64 = row.get(13).map_err(classify_sqlite_error)?;
+    let next_attempt_at_ms: i64 = row.get(14).map_err(classify_sqlite_error)?;
+    let created_at_ms: i64 = row.get(15).map_err(classify_sqlite_error)?;
+    let updated_at_ms: i64 = row.get(16).map_err(classify_sqlite_error)?;
+    let delivered_at_ms: Option<i64> = row.get(17).map_err(classify_sqlite_error)?;
+    let external_message_id: Option<String> = row.get(18).map_err(classify_sqlite_error)?;
+    let last_error: Option<String> = row.get(19).map_err(classify_sqlite_error)?;
+    let merged_into_delivery_id: Option<String> = row.get(20).map_err(classify_sqlite_error)?;
 
     let target: Option<ThreadKey> = match target_json {
         Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
@@ -982,6 +1003,14 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
                 "corrupt outbox_items.attachments_json for {delivery_id}: {error}"
             ))
         })?;
+    let control_panel: Option<ControlPanel> = match control_panel_json {
+        Some(raw) => Some(serde_json::from_str(&raw).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "corrupt outbox_items.control_panel_json for {delivery_id}: {error}"
+            ))
+        })?),
+        None => None,
+    };
     let status = OutboxStatus::from_sql(&status_sql)?;
 
     Ok(OutboxRecord {
@@ -994,6 +1023,7 @@ pub(crate) fn decode_outbox_row(row: &rusqlite::Row<'_>) -> Result<OutboxRecord,
         approval_id,
         actions,
         attachments,
+        control_panel,
         topic_key,
         workspace,
         status,

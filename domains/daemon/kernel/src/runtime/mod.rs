@@ -7,34 +7,46 @@ pub mod supervisor;
 mod tests;
 pub mod webhook_channel;
 
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_plugin::channel::{
-    ChannelPluginDriver, ChannelPluginFactory, ChannelRuntimeContext, ControlAction,
+    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPluginFactory,
+    ChannelRuntimeContext, ControlAction, ControlReply, ControlToast, ControlToastLevel,
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundLevel,
     ThreadKey,
 };
 use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use self::ipc::server::handle_ipc_connection;
 use self::ipc::{
     DaemonDreamReport, DaemonHandoffReport, DaemonLiveEvent, DaemonSessionSnapshot,
-    DaemonSessionSummary, DaemonWorktreeInfo, SessionLeaseRelease,
+    DaemonSessionSummary, DaemonWorktreeInfo, InboxQueueCounts, OutboxStatusCounts,
+    SessionLeaseRelease,
 };
 use self::progress_bridge::{AbortOnDrop, run_live_progress_bridge};
+use crate::inbox::pairing::require_non_empty;
+use crate::storage::DaemonLogWriter;
 use crate::{
     AdmitOutcome, ApprovalService, DaemonError, DaemonStore, DreamOutcomeStatus, DreamingState,
     DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim, OutboxDispatcher,
     OutboxEnqueueRequest, PairingService, PrivateDaemonDir, TimerRunOutcome,
 };
+
+const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CONTROL_DEDUPE_TTL_MS: i64 = 60_000;
+const CONTROL_DEDUPE_MAX_ENTRIES: usize = 512;
+const CONTROL_TIMEOUT_TOAST_MESSAGE: &str = "控制指令处理超时，请稍后重试";
 
 /// Callback invoked whenever a running session emits a live transcript/tool/approval event.
 pub type LiveEventSink = Arc<dyn Fn(DaemonLiveEvent) + Send + Sync>;
@@ -51,6 +63,18 @@ pub type PermissionModeProbe = Arc<dyn Fn() -> crate::OwnerPermissionMode + Send
 
 /// Dynamic query closure returning the currently active declarative [`crate::PermissionRuleCounts`].
 pub type PermissionRulesProbe = Arc<dyn Fn() -> crate::PermissionRuleCounts + Send + Sync>;
+
+/// Live daemon runtime snapshot supplied to [`DaemonSessionHost::handle_control_action`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonControlContext {
+    pub started_at_ms: i64,
+    pub channel_generation: u64,
+    pub active_channels: Vec<String>,
+    pub default_owner_route: Option<ThreadKey>,
+    pub inbox_counts: InboxQueueCounts,
+    pub outbox_counts: OutboxStatusCounts,
+}
 
 /// Execution summary returned by [`DaemonSessionHost::execute_claim`].
 #[derive(Debug, Clone)]
@@ -112,6 +136,23 @@ pub trait DaemonSessionHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn handle_control_action(
+        &self,
+        _thread: &ThreadKey,
+        _action: ControlAction,
+        _ctx: &DaemonControlContext,
+        _now_ms: i64,
+    ) -> Result<ControlReply, DaemonError> {
+        Ok(ControlReply {
+            toast: Some(ControlToast {
+                level: ControlToastLevel::Info,
+                message: "Control action is not supported by this host".to_owned(),
+            }),
+            updated_panel: None,
+            fallback_markdown: Some("Control action is not supported by this host.".to_owned()),
+        })
+    }
+
     async fn run_dream(
         &self,
         _force: bool,
@@ -171,6 +212,7 @@ pub struct DaemonEngineOptions {
     pub permission_mode_probe: Option<PermissionModeProbe>,
     pub permission_rules_probe: Option<PermissionRulesProbe>,
     pub rule_persister: Option<crate::RulePersister>,
+    pub log_writer: Option<Arc<DaemonLogWriter>>,
 }
 
 impl std::fmt::Debug for DaemonEngineOptions {
@@ -186,6 +228,7 @@ impl std::fmt::Debug for DaemonEngineOptions {
                 &self.progress_throttle_interval,
             )
             .field("channel_drain_timeout", &self.channel_drain_timeout)
+            .field("has_log_writer", &self.log_writer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -205,7 +248,66 @@ impl Default for DaemonEngineOptions {
             permission_mode_probe: None,
             permission_rules_probe: None,
             rule_persister: None,
+            log_writer: None,
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ControlDedupeCache {
+    entries: HashMap<(String, String), (String, i64)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl ControlDedupeCache {
+    fn prune_expired(&mut self, now_ms: i64) {
+        self.entries
+            .retain(|_, (_, expires_at)| *expires_at > now_ms);
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    fn lookup_or_reserve(
+        &mut self,
+        channel_id: &str,
+        dedupe_key: &str,
+        new_receipt_id: &str,
+        now_ms: i64,
+    ) -> Option<String> {
+        self.prune_expired(now_ms);
+        let key = (channel_id.to_owned(), dedupe_key.to_owned());
+        if let Some((existing_receipt_id, _)) = self.entries.get(&key) {
+            return Some(existing_receipt_id.clone());
+        }
+        while self.entries.len() >= CONTROL_DEDUPE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let expires_at = now_ms.saturating_add(CONTROL_DEDUPE_TTL_MS);
+        self.order.push_back(key.clone());
+        self.entries
+            .insert(key, (new_receipt_id.to_owned(), expires_at));
+        None
+    }
+
+    fn remove(&mut self, channel_id: &str, dedupe_key: &str) {
+        let key = (channel_id.to_owned(), dedupe_key.to_owned());
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|existing| existing != &key);
+        }
+    }
+}
+
+pub(super) fn log_daemon_event(
+    log_writer: &Option<Arc<DaemonLogWriter>>,
+    level: ChannelLogLevel,
+    component: &str,
+    message: &str,
+) {
+    if let Some(writer) = log_writer {
+        writer.write_entry(level, component, message);
     }
 }
 
@@ -214,12 +316,48 @@ pub(super) struct NotifyingInboxSink {
     pub(super) outbox: DurableOutbox,
     pub(super) host: Arc<dyn DaemonSessionHost>,
     pub(super) wake_notify: Arc<Notify>,
+    pub(super) started_at_ms: i64,
+    pub(super) channel_driver: Arc<ChannelPluginDriver>,
+    pub(super) log_writer: Option<Arc<DaemonLogWriter>>,
+    control_dedupe: Mutex<ControlDedupeCache>,
 }
 
-#[async_trait]
-impl InboxSink for NotifyingInboxSink {
-    async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+impl NotifyingInboxSink {
+    pub(super) fn new(
+        inbox: DurableInbox,
+        outbox: DurableOutbox,
+        host: Arc<dyn DaemonSessionHost>,
+        wake_notify: Arc<Notify>,
+        started_at_ms: i64,
+        channel_driver: Arc<ChannelPluginDriver>,
+        log_writer: Option<Arc<DaemonLogWriter>>,
+    ) -> Self {
+        Self {
+            inbox,
+            outbox,
+            host,
+            wake_notify,
+            started_at_ms,
+            channel_driver,
+            log_writer,
+            control_dedupe: Mutex::new(ControlDedupeCache::default()),
+        }
+    }
+
+    pub(super) async fn admit_with_now_ms(
+        &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<InboxReceipt, InboxAdmitError> {
+        if matches!(
+            envelope.kind,
+            InboundKind::Control {
+                action: ControlAction::Command { .. } | ControlAction::PanelAction { .. }
+            }
+        ) {
+            return self.admit_sync_control(envelope, now_ms).await;
+        }
+
         let reply_to_message_id = envelope
             .external_message_id
             .as_deref()
@@ -269,12 +407,20 @@ impl InboxSink for NotifyingInboxSink {
             ..
         } = outcome
         {
+            log_daemon_event(
+                &self.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.lifecycle",
+                &format!("owner pairing confirmed for channel={channel_id}"),
+            );
             let mut req = OutboxEnqueueRequest::to_thread(
                 default_route.clone(),
                 OutboundLevel::DirectReply,
                 format!(
                     "Owner pairing confirmed for channel `{channel_id}` (owner `{owner_user_id}`).\n\n\
                      Available shortcuts:\n\
+                     - `/panel` — open the interactive daemon control panel\n\
+                     - `/help` — list all daemon control commands\n\
                      - `/stop` — interrupt the active run in this thread\n\
                      - `/adopt <session_id>` — bind this thread to an existing Pi session"
                 ),
@@ -290,6 +436,278 @@ impl InboxSink for NotifyingInboxSink {
             self.wake_notify.notify_one();
         }
         Ok(receipt)
+    }
+
+    async fn admit_sync_control(
+        &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<InboxReceipt, InboxAdmitError> {
+        let channel_id = require_non_empty(&envelope.thread.channel_id, "thread.channel_id")
+            .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+            .to_owned();
+        let conversation_id =
+            require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")
+                .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+                .to_owned();
+        let thread_id = envelope
+            .thread
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let normalized_thread = ThreadKey {
+            channel_id: channel_id.clone(),
+            conversation_id,
+            thread_id,
+        };
+        let sender_id =
+            require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")
+                .map_err(|err| InboxAdmitError::Rejected(err.to_string()))?
+                .to_owned();
+        let reply_to_message_id = envelope
+            .external_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let dedupe_key = envelope
+            .dedupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+
+        let (normalized_action, is_panel_action, audit_label) = match envelope.kind {
+            InboundKind::Control {
+                action: ControlAction::Command { command },
+            } => {
+                let trimmed = command.trim();
+                if trimmed.is_empty() {
+                    return Err(InboxAdmitError::Rejected(
+                        "control command must not be empty".to_owned(),
+                    ));
+                }
+                let verb = trimmed.split_whitespace().next().unwrap_or("/");
+                (
+                    ControlAction::Command {
+                        command: trimmed.to_owned(),
+                    },
+                    false,
+                    format!("command:{verb}"),
+                )
+            }
+            InboundKind::Control {
+                action: ControlAction::PanelAction { action_id, value },
+            } => {
+                let trimmed_id = action_id.trim();
+                if trimmed_id.is_empty() {
+                    return Err(InboxAdmitError::Rejected(
+                        "panel action_id must not be empty".to_owned(),
+                    ));
+                }
+                let trimmed_val = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+                (
+                    ControlAction::PanelAction {
+                        action_id: trimmed_id.to_owned(),
+                        value: trimmed_val,
+                    },
+                    true,
+                    format!("panel:{trimmed_id}"),
+                )
+            }
+            _ => unreachable!("admit_sync_control only handles Command and PanelAction"),
+        };
+
+        // 1. Verify Owner strictly against SQLite `owner_pairings`.
+        let is_owner = self
+            .inbox
+            .pairing()
+            .is_owner(&channel_id, &sender_id)
+            .map_err(|err| InboxAdmitError::Storage(err.to_string()))?;
+        if !is_owner {
+            log_daemon_event(
+                &self.log_writer,
+                ChannelLogLevel::Warn,
+                "daemon.control",
+                &format!("ignored non-owner {audit_label} on channel={channel_id}"),
+            );
+            return Ok(InboxReceipt::ignored());
+        }
+
+        // 2. Check 60s bounded in-memory TTL `dedupe_key` map.
+        let receipt_id = Uuid::now_v7().to_string();
+        if let Some(ref key) = dedupe_key {
+            let duplicate = self
+                .control_dedupe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lookup_or_reserve(&channel_id, key, &receipt_id, now_ms);
+            if let Some(existing_receipt_id) = duplicate {
+                return Ok(InboxReceipt {
+                    receipt_id: existing_receipt_id,
+                    deduplicated: true,
+                    coalesced: false,
+                    ignored: false,
+                    sync_reply: None,
+                });
+            }
+        }
+
+        let release_dedupe_on_err = |key_opt: &Option<String>| {
+            if let Some(key) = key_opt {
+                self.control_dedupe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&channel_id, key);
+            }
+        };
+
+        // 3. Build `DaemonControlContext` from live engine state.
+        let default_owner_route = match self.inbox.pairing().default_owner_route() {
+            Ok(route) => route,
+            Err(err) => {
+                release_dedupe_on_err(&dedupe_key);
+                return Err(InboxAdmitError::Storage(err.to_string()));
+            }
+        };
+        let inbox_counts = match self.inbox.queue_counts() {
+            Ok(counts) => counts,
+            Err(err) => {
+                release_dedupe_on_err(&dedupe_key);
+                return Err(InboxAdmitError::Storage(err.to_string()));
+            }
+        };
+        let outbox_counts = match self.outbox.status_counts() {
+            Ok(counts) => counts,
+            Err(err) => {
+                release_dedupe_on_err(&dedupe_key);
+                return Err(InboxAdmitError::Storage(err.to_string()));
+            }
+        };
+        let ctx = DaemonControlContext {
+            started_at_ms: self.started_at_ms,
+            channel_generation: self.channel_driver.generation(),
+            active_channels: self.channel_driver.channel_ids(),
+            default_owner_route,
+            inbox_counts,
+            outbox_counts,
+        };
+
+        // 4. Execute synchronously on host within 2.5s timeout.
+        let reply = match tokio::time::timeout(
+            CONTROL_ACTION_TIMEOUT,
+            self.host
+                .handle_control_action(&normalized_thread, normalized_action, &ctx, now_ms),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => {
+                log_daemon_event(
+                    &self.log_writer,
+                    ChannelLogLevel::Info,
+                    "daemon.control",
+                    &format!("handled {audit_label} on channel={channel_id}"),
+                );
+                reply
+            }
+            Err(_elapsed) => {
+                log_daemon_event(
+                    &self.log_writer,
+                    ChannelLogLevel::Warn,
+                    "daemon.control",
+                    &format!("timed out {audit_label} after 2500ms on channel={channel_id}"),
+                );
+                ControlReply {
+                    toast: Some(ControlToast {
+                        level: ControlToastLevel::Warning,
+                        message: CONTROL_TIMEOUT_TOAST_MESSAGE.to_owned(),
+                    }),
+                    updated_panel: None,
+                    fallback_markdown: Some(CONTROL_TIMEOUT_TOAST_MESSAGE.to_owned()),
+                }
+            }
+            Ok(Err(err)) => {
+                release_dedupe_on_err(&dedupe_key);
+                log_daemon_event(
+                    &self.log_writer,
+                    ChannelLogLevel::Error,
+                    "daemon.control",
+                    &format!("failed {audit_label} on channel={channel_id}: {err}"),
+                );
+                return Err(match err {
+                    DaemonError::InvalidInput(msg) => InboxAdmitError::Rejected(msg),
+                    other => InboxAdmitError::Storage(other.to_string()),
+                });
+            }
+        };
+
+        // 5. Return synchronous receipt (`PanelAction`) or enqueue Outbox card (`Command`).
+        if is_panel_action {
+            return Ok(InboxReceipt::accepted(receipt_id).with_sync_reply(reply));
+        }
+
+        let fallback_body = reply
+            .fallback_markdown
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                reply.updated_panel.as_ref().and_then(|panel| {
+                    let summary = panel.summary_markdown.trim();
+                    if !summary.is_empty() {
+                        Some(summary.to_owned())
+                    } else {
+                        let title = panel.title.trim();
+                        (!title.is_empty()).then(|| title.to_owned())
+                    }
+                })
+            })
+            .or_else(|| {
+                reply
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.message.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Control command executed.".to_owned());
+
+        let mut req = OutboxEnqueueRequest::to_thread(
+            normalized_thread,
+            OutboundLevel::DirectReply,
+            fallback_body,
+        );
+        if let Some(ref panel) = reply.updated_panel {
+            let title = panel.title.trim();
+            if !title.is_empty() {
+                req = req.with_title(title);
+            }
+        }
+        if let Some(panel) = reply.updated_panel {
+            req = req.with_control_panel(panel);
+        }
+        if let Some(msg_id) = reply_to_message_id {
+            req = req.with_reply_to_message_id(msg_id);
+        }
+        if let Err(err) = self.outbox.enqueue(req, now_ms) {
+            release_dedupe_on_err(&dedupe_key);
+            return Err(match err {
+                DaemonError::InvalidInput(msg) => InboxAdmitError::Rejected(msg),
+                other => InboxAdmitError::Storage(other.to_string()),
+            });
+        }
+        self.wake_notify.notify_one();
+        Ok(InboxReceipt::accepted(receipt_id))
+    }
+}
+
+#[async_trait]
+impl InboxSink for NotifyingInboxSink {
+    async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
+        self.admit_with_now_ms(envelope, pi_utils::time::unix_timestamp_ms())
+            .await
     }
 }
 
@@ -327,13 +745,21 @@ pub(super) struct EngineSharedState {
 
 impl EngineSharedState {
     pub(super) fn channel_runtime_context(&self) -> ChannelRuntimeContext {
-        let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink {
-            inbox: self.inbox.clone(),
-            outbox: self.outbox.clone(),
-            host: Arc::clone(&self.host),
-            wake_notify: Arc::clone(&self.wake_notify),
-        });
-        ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone())
+        let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink::new(
+            self.inbox.clone(),
+            self.outbox.clone(),
+            Arc::clone(&self.host),
+            Arc::clone(&self.wake_notify),
+            self.started_at_ms,
+            Arc::clone(&self.channel_driver),
+            self.options.log_writer.clone(),
+        ));
+        let mut ctx =
+            ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone());
+        if let Some(ref writer) = self.options.log_writer {
+            ctx = ctx.with_log_sink(Arc::clone(writer) as Arc<dyn ChannelLogSink>);
+        }
+        ctx
     }
 }
 
@@ -517,6 +943,17 @@ impl BoundDaemonEngine {
             .start_all(state.channel_runtime_context())
             .await;
 
+        log_daemon_event(
+            &state.options.log_writer,
+            ChannelLogLevel::Info,
+            "daemon.lifecycle",
+            &format!(
+                "daemon engine started (channel_generation={}, active_channels=[{}], recovered_claims={recovered_claims})",
+                state.channel_driver.generation(),
+                state.channel_driver.channel_ids().join(",")
+            ),
+        );
+
         if recovered_claims > 0 {
             state.wake_notify.notify_one();
         }
@@ -691,10 +1128,34 @@ impl BoundDaemonEngine {
                         let recheck_activity_ms = dream_state
                             .last_ordinary_activity_ms
                             .load(Ordering::Acquire);
-                        let _ = dream_state
+                        match dream_state
                             .host
                             .poll_idle_dream(recheck_now_ms, 0, recheck_activity_ms)
-                            .await;
+                            .await
+                        {
+                            Ok(Some(report)) => {
+                                log_daemon_event(
+                                    &dream_state.options.log_writer,
+                                    ChannelLogLevel::Info,
+                                    "daemon.dream",
+                                    &format!(
+                                        "idle dream finished (status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
+                                        report.status,
+                                        report.reviewed_sessions,
+                                        report.pruned_checkpoints
+                                    ),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                log_daemon_event(
+                                    &dream_state.options.log_writer,
+                                    ChannelLogLevel::Warn,
+                                    "daemon.dream",
+                                    &format!("idle dream failed: {err}"),
+                                );
+                            }
+                        }
                         dream_state.wake_notify.notify_one();
                     }));
                 }
@@ -764,6 +1225,12 @@ impl BoundDaemonEngine {
         let _ = progress_bridge_task.await;
 
         // 4. Unlink `daemon.sock` BEFORE releasing `daemon.lock`.
+        log_daemon_event(
+            &state.options.log_writer,
+            ChannelLogLevel::Info,
+            "daemon.lifecycle",
+            "daemon engine stopped",
+        );
         drop(socket_cleanup);
         drop(daemon_dir);
 
@@ -832,7 +1299,8 @@ impl DaemonEngine {
         let pairing = PairingService::new(store.clone());
         let inbox = DurableInbox::new(store.clone(), pairing.clone());
         let outbox = DurableOutbox::new(store.clone(), pairing.clone());
-        let outbox_dispatcher = OutboxDispatcher::new(outbox.clone());
+        let outbox_dispatcher = OutboxDispatcher::new(outbox.clone())
+            .with_optional_log_writer(options.log_writer.clone());
         let mut approvals = ApprovalService::new(store, outbox.clone());
         if let Some(ref persister) = options.rule_persister {
             approvals = approvals.with_rule_persister(Arc::clone(persister));

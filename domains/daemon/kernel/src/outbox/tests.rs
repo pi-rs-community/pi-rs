@@ -1189,3 +1189,152 @@ async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks() {
         .expect("to_outbound_delivery");
     assert_eq!(delivery.attachments, expected_attachments);
 }
+
+#[tokio::test]
+async fn outbox_enqueue_and_dispatch_preserves_control_panel() {
+    use pi_plugin::channel::{
+        ControlPanel, ControlPanelButton, ControlPanelRow, ControlSelectOption, OutboundButtonStyle,
+    };
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let outbox = DurableOutbox::new(store, pairing.clone());
+    let dispatcher = OutboxDispatcher::new(outbox.clone());
+
+    let owner_dm = ThreadKey::new("feishu", "dm-panel");
+    pairing
+        .bind_owner("feishu", "owner", &owner_dm, true, 1_000)
+        .expect("bind owner");
+
+    let panel = ControlPanel {
+        title: "Pi Control Panel".to_owned(),
+        badge: Some("auto".to_owned()),
+        summary_markdown: "Uptime 42s | Mode: auto".to_owned(),
+        rows: vec![
+            ControlPanelRow::Buttons {
+                label: Some("Permission Mode".to_owned()),
+                buttons: vec![ControlPanelButton {
+                    action_id: "panel:mode".to_owned(),
+                    value: Some("bypass".to_owned()),
+                    label: "Bypass".to_owned(),
+                    style: OutboundButtonStyle::Danger,
+                    active: true,
+                }],
+            },
+            ControlPanelRow::Select {
+                action_id: "panel:model".to_owned(),
+                label: Some("Model".to_owned()),
+                placeholder: "Select model".to_owned(),
+                selected_value: Some("openai/gpt-5".to_owned()),
+                options: vec![ControlSelectOption {
+                    label: "openai/gpt-5".to_owned(),
+                    value: "openai/gpt-5".to_owned(),
+                }],
+            },
+        ],
+    };
+
+    let enqueued = outbox
+        .enqueue(
+            OutboxEnqueueRequest::to_thread(
+                owner_dm.clone(),
+                OutboundLevel::DirectReply,
+                "Fallback panel markdown",
+            )
+            .with_delivery_id("del-panel-1")
+            .with_reply_to_message_id("om_cmd_1")
+            .with_control_panel(panel.clone()),
+            2_000,
+        )
+        .expect("enqueue control panel");
+    assert_eq!(enqueued.control_panel.as_ref(), Some(&panel));
+
+    let reloaded = outbox
+        .get_record("del-panel-1")
+        .expect("get_record")
+        .expect("record exists");
+    assert_eq!(reloaded.control_panel.as_ref(), Some(&panel));
+
+    let channel = Arc::new(ScriptedChannel::new("feishu"));
+    let driver = ChannelPluginDriver::new(vec![channel.clone()]).expect("build driver");
+    let report = dispatcher
+        .dispatch_due(&driver, 2_000)
+        .await
+        .expect("dispatch control panel");
+    assert_eq!(report.delivered, 1);
+
+    let deliveries = channel.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target, owner_dm);
+    assert_eq!(deliveries[0].body, "Fallback panel markdown");
+    assert_eq!(
+        deliveries[0].reply_to_message_id.as_deref(),
+        Some("om_cmd_1")
+    );
+    assert_eq!(deliveries[0].control_panel, Some(panel));
+}
+
+#[tokio::test]
+async fn outbox_dispatcher_logs_redacted_retry_and_dead_letter_transitions() {
+    use crate::storage::{DaemonLogOptions, DaemonLogWriter};
+
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    let pairing = PairingService::new(store.clone());
+    let outbox = DurableOutbox::new(store, pairing.clone());
+    let log_writer = Arc::new(
+        DaemonLogWriter::open(&dir, DaemonLogOptions::default()).expect("open DaemonLogWriter"),
+    );
+    log_writer.register_secret("super_secret_feishu_key");
+
+    let dispatcher = OutboxDispatcher::new(outbox.clone())
+        .with_retry_policy(OutboxRetryPolicy {
+            max_attempts: 2,
+            base_backoff_ms: 100,
+            max_backoff_ms: 1_000,
+        })
+        .with_log_writer(Arc::clone(&log_writer));
+
+    let owner_dm = ThreadKey::new("feishu", "dm-log");
+    pairing
+        .bind_owner("feishu", "owner", &owner_dm, true, 1_000)
+        .expect("bind owner");
+
+    let channel = Arc::new(ScriptedChannel::new("feishu"));
+    channel.push_outcome(Err(ChannelDeliveryError::retryable(
+        "429 failed with Bearer tok_live_123 and super_secret_feishu_key",
+        Some(100),
+    )));
+    channel.push_outcome(Err(ChannelDeliveryError::permanent(
+        "400 rejected token t-g104live999",
+    )));
+    let driver = ChannelPluginDriver::new(vec![channel]).expect("build driver");
+
+    outbox
+        .enqueue(
+            OutboxEnqueueRequest::to_default_owner(
+                OutboundLevel::Urgent,
+                "SENSITIVE_USER_BODY_MUST_NOT_APPEAR_IN_LOGS",
+            )
+            .with_delivery_id("del-log-1"),
+            10_000,
+        )
+        .expect("enqueue item");
+
+    let r1 = dispatcher.dispatch_due(&driver, 10_000).await.unwrap();
+    assert_eq!(r1.retried, 1);
+    let r2 = dispatcher.dispatch_due(&driver, 10_100).await.unwrap();
+    assert_eq!(r2.dead_lettered, 1);
+
+    let log_contents = std::fs::read_to_string(dir.log_path()).expect("read daemon.log");
+    assert!(log_contents.contains("[WARN] [daemon.outbox]"));
+    assert!(log_contents.contains("[ERROR] [daemon.outbox]"));
+    assert!(log_contents.contains("del-log-1"));
+    assert!(!log_contents.contains("tok_live_123"));
+    assert!(!log_contents.contains("super_secret_feishu_key"));
+    assert!(!log_contents.contains("t-g104live999"));
+    assert!(!log_contents.contains("SENSITIVE_USER_BODY_MUST_NOT_APPEAR_IN_LOGS"));
+}
