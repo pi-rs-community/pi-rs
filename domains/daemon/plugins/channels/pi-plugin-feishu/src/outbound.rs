@@ -20,8 +20,9 @@ use crate::auth::{FeishuApiError, FeishuAuthClient};
 use crate::cards::{
     ASSISTANT_BODY_ELEMENT_ID, EmbeddedCardImage, MAX_CARD_MARKDOWN_BYTES,
     PROGRESS_STATUS_ELEMENT_ID, build_approval_card_json, build_continuation_card_json,
-    build_final_reply_card_json, build_streaming_progress_card_json, format_progress_body_markdown,
-    format_progress_status_markdown, is_terminal_progress_stage, split_markdown_chunks,
+    build_control_panel_card_json, build_final_reply_card_json, build_streaming_progress_card_json,
+    format_progress_body_markdown, format_progress_status_markdown, is_terminal_progress_stage,
+    split_markdown_chunks,
 };
 use crate::inbound::FeishuInboundRouter;
 use crate::{FeishuCardMode, FeishuOptions};
@@ -353,6 +354,28 @@ impl FeishuOutbound {
     ) -> Result<OutboundReceipt, ChannelDeliveryError> {
         if signal.is_aborted() {
             return Err(ChannelDeliveryError::Aborted);
+        }
+
+        if let Some(panel) = delivery.control_panel.as_ref() {
+            let dest =
+                resolve_destination(&delivery.target, delivery.reply_to_message_id.as_deref());
+            let card = build_control_panel_card_json(&delivery.target, panel);
+            let card_str = serialize_card_json(&card)?;
+            let primary_message_id = self
+                .send_im_message(&dest, "interactive", &card_str, &signal)
+                .await
+                .map_err(|err| self.map_api_error("send_control_panel_card", &err))?;
+
+            if delivery.target.thread_id.is_some() {
+                self.shared
+                    .inbound
+                    .record_active_bot_thread(&delivery.target);
+            }
+
+            return Ok(OutboundReceipt {
+                external_message_id: Some(primary_message_id),
+                delivered_at_ms: Some(current_unix_ms()),
+            });
         }
 
         let mut image_attachments: Vec<&OutboundAttachment> = Vec::new();
@@ -1373,8 +1396,10 @@ mod tests {
     use axum::{Json, Router};
     use pi_plugin::AbortHandle;
     use pi_plugin::channel::{
-        ChannelDeliveryError, LiveProgressTarget, OutboundAttachment, OutboundAttachmentKind,
-        OutboundDelivery, OutboundLevel, RunProgressStage, RunProgressView, ThreadKey,
+        ChannelDeliveryError, ControlPanel, ControlPanelButton, ControlPanelRow,
+        ControlSelectOption, LiveProgressTarget, OutboundAttachment, OutboundAttachmentKind,
+        OutboundButtonStyle, OutboundDelivery, OutboundLevel, RunProgressStage, RunProgressView,
+        ThreadKey,
     };
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -3391,5 +3416,131 @@ mod tests {
             assert!(!msg.contains(TEST_SECRET), "log leaked app_secret: {msg}");
             assert!(!msg.contains(TEST_TOKEN), "log leaked token: {msg}");
         }
+    }
+
+    #[tokio::test]
+    async fn deliver_control_panel_sends_single_schema_2_card_without_streaming() {
+        let state = MockOutboundState::default();
+        let base_url = spawn_mock_outbound_server(state.clone()).await;
+        let tmp = TempTestDir::new("deliver-control-panel");
+        let outbound = build_outbound(base_url, tmp.path(), FeishuCardMode::Auto, 0);
+
+        let thread = ThreadKey::thread("feishu", "oc_panel_1", "om_root_panel_1");
+        let (_abort, signal) = AbortHandle::new();
+
+        // Pre-populate a completed CardKit progress card in the slot to verify `/panel`
+        // sends a standalone interactive card and does NOT overwrite the recent progress card!
+        let target = LiveProgressTarget {
+            thread: thread.clone(),
+            external_message_id: Some("om_user_prev".to_owned()),
+            run_id: "run-prev-1".to_owned(),
+        };
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Thinking,
+                    headline: Some("Working".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .expect("create progress card");
+        outbound
+            .update_live_progress(
+                &target,
+                &RunProgressView {
+                    stage: RunProgressStage::Completed,
+                    headline: Some("Done".to_owned()),
+                    assistant_preview: Some("Finished previous task".to_owned()),
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .expect("complete progress card");
+        let calls_before = state.calls().await.len();
+
+        let panel = ControlPanel {
+            title: "🎛️ Pi 控制面板".to_owned(),
+            badge: Some("auto（配置默认）".to_owned()),
+            summary_markdown: "- **权限模式**：`auto`".to_owned(),
+            rows: vec![
+                ControlPanelRow::Buttons {
+                    label: Some("权限模式".to_owned()),
+                    buttons: vec![
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("plan".to_owned()),
+                            label: "Plan".to_owned(),
+                            style: OutboundButtonStyle::Secondary,
+                            active: false,
+                        },
+                        ControlPanelButton {
+                            action_id: "panel:mode".to_owned(),
+                            value: Some("auto".to_owned()),
+                            label: "Auto".to_owned(),
+                            style: OutboundButtonStyle::Primary,
+                            active: true,
+                        },
+                    ],
+                },
+                ControlPanelRow::Select {
+                    action_id: "panel:model".to_owned(),
+                    label: Some("切换模型".to_owned()),
+                    placeholder: "选择会话模型".to_owned(),
+                    selected_value: Some("openai/gpt-5".to_owned()),
+                    options: vec![ControlSelectOption {
+                        label: "openai/gpt-5".to_owned(),
+                        value: "openai/gpt-5".to_owned(),
+                    }],
+                },
+            ],
+        };
+
+        // Include a >28KB fallback body to prove control_panel does not chunk Markdown into continuation cards.
+        let large_fallback = "x".repeat(MAX_CARD_MARKDOWN_BYTES + 4_096);
+        let delivery = OutboundDelivery::new(
+            "del-panel-1",
+            thread,
+            OutboundLevel::DirectReply,
+            large_fallback,
+        )
+        .with_title("🎛️ Pi 控制面板")
+        .with_control_panel(panel);
+
+        let receipt = outbound
+            .deliver(delivery, signal)
+            .await
+            .expect("deliver standalone control panel card");
+        assert!(receipt.external_message_id.is_some());
+
+        let calls_after = state.calls().await;
+        let new_calls = &calls_after[calls_before..];
+        assert_eq!(
+            new_calls.len(),
+            1,
+            "control_panel must send exactly 1 standalone message with zero CardKit calls and zero chunking: {new_calls:?}"
+        );
+        assert_eq!(new_calls[0].method, "POST");
+        assert!(
+            new_calls[0].path.contains("/open-apis/im/v1/messages"),
+            "unexpected path: {}",
+            new_calls[0].path
+        );
+        assert_eq!(new_calls[0].body["msg_type"], "interactive");
+        let card: Value = serde_json::from_str(
+            new_calls[0].body["content"]
+                .as_str()
+                .expect("card content string"),
+        )
+        .expect("parse control panel card JSON");
+        assert_eq!(card["schema"], "2.0");
+        assert_eq!(card["config"]["update_multi"], true);
+        let card_str = card.to_string();
+        assert!(card_str.contains("column_set"));
+        assert!(card_str.contains("select_static"));
+        assert!(card_str.contains("✓ Auto"));
     }
 }
