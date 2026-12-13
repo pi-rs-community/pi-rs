@@ -805,3 +805,101 @@ async fn max_turns_stops_runaway_tool_loop_resets_per_step_and_rejects_zero() {
         run.observation.errors
     );
 }
+
+#[tokio::test]
+async fn max_turns_resets_before_invoke_command_step() {
+    struct SubmitCommand;
+
+    #[async_trait]
+    impl pi_plugin::Command for SubmitCommand {
+        fn spec(&self) -> pi_plugin::CommandSpec {
+            pi_plugin::CommandSpec {
+                name: "follow".into(),
+                description: "Submit a follow-up prompt".into(),
+                argument_hint: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: pi_plugin::CommandContext,
+            arguments: String,
+        ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+            Ok(pi_plugin::CommandOutcome::TransformInput(arguments))
+        }
+    }
+
+    struct FollowCommandPlugin;
+
+    #[pi_plugin::plugin]
+    impl Plugin for FollowCommandPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("follow-command")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_command(Arc::new(SubmitCommand))?;
+            context.register_tool(Arc::new(ReserveOrder))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let runner = EvalRunner::new(ArtifactStore::new(root.path().join("artifacts")).unwrap());
+    let providers = Arc::new(Mutex::new(Vec::<Arc<ScriptedProvider>>::new()));
+    let case = EvalCase::new("limits/invoke-command-reset", "Reset turns before command")
+        .active_tools(["reserve_order"])
+        .max_turns(2)
+        .plugin(|| FollowCommandPlugin)
+        .step(EvalStep::Prompt("Step 1".into()))
+        .step(EvalStep::InvokeCommand {
+            name: "follow".into(),
+            arguments: "Step 2 via command".into(),
+        })
+        .grader(ExactOutputGrader::new("Command done."));
+
+    let run = runner
+        .run(&case, "cmd-capped", 1, {
+            let providers = Arc::clone(&providers);
+            move |context| async move {
+                let harness =
+                    AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
+                        .active_tools(context.active_tools.unwrap())
+                        .provider_factory(move || {
+                            let plugin = ScriptedProviderPlugin::scripted([
+                                // Step 1 hits max_turns=2
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "c1",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-1"})),
+                                )]),
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "c2",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-2"})),
+                                )]),
+                                // Step 2 (InvokeCommand) MUST reset turns so turn 1 tool call runs
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "c3",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-3"})),
+                                )]),
+                                ScriptedTurn::Text("Command done.".into()),
+                            ]);
+                            providers.lock().unwrap().push(plugin.provider());
+                            plugin
+                        })
+                        .build();
+                Ok(PreparedEvalTarget::new(
+                    harness.sessions().clone(),
+                    "scripted",
+                    "test",
+                ))
+            }
+        })
+        .await
+        .unwrap();
+
+    assert!(run.passed, "{run:#?}");
+    assert_eq!(providers.lock().unwrap()[0].requests().len(), 4);
+    assert_eq!(run.observation.final_response, "Command done.");
+}

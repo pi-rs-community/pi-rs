@@ -73,10 +73,13 @@ GIT_DIFF_EXCLUDE_PATHSPECS = [
     ":(glob,exclude).venv/**",
     ":(glob,exclude)**/.venv/**",
     ":(glob,exclude)venv/**",
+    ":(glob,exclude)**/venv/**",
     ":(glob,exclude)node_modules/**",
     ":(glob,exclude)**/node_modules/**",
     ":(glob,exclude).tox/**",
+    ":(glob,exclude)**/.tox/**",
     ":(glob,exclude).eggs/**",
+    ":(glob,exclude)**/.eggs/**",
     ":(glob,exclude)**/*.egg-info/**",
 ]
 
@@ -251,9 +254,12 @@ def filter_instances(
 
 
 def _run_git(args: list[str], *, cwd: Optional[Path] = None, input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
+        env=env,
         input=input_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -575,6 +581,8 @@ def run_swebench(args: argparse.Namespace) -> int:
         raise ValueError("--step-timeout must be > 0")
     if args.max_turns < 0:
         raise ValueError("--max-turns must be >= 0")
+    if args.resume and args.artifact_dir is None:
+        raise ValueError("--resume requires an explicit --artifact-dir")
 
     provider = (args.provider or os.environ.get("PI_PROVIDER") or "").strip()
     model = (args.model or os.environ.get("PI_MODEL") or "").strip()
@@ -661,20 +669,29 @@ def run_swebench(args: argparse.Namespace) -> int:
         stats["attempted"] += 1
         print(f"[swebench] ({index}/{len(selected)}) running {instance_id} ({repo}@{base_commit[:10]})")
 
-        mirror = ensure_cached_commit(
-            repo=repo,
-            base_commit=base_commit,
-            cache_dir=cache_dir,
-            repo_base_url=args.repo_base_url,
-            offline=args.offline,
-        )
-
         scratch_dir = Path(tempfile.mkdtemp(prefix="pi-swebench-ws-"))
         ws_dir = scratch_dir / "workspace"
         prompt_file = scratch_dir / "prompt.txt"
         result_out = scratch_dir / "result.json"
         try:
-            materialize_workspace(mirror, base_commit, ws_dir)
+            try:
+                mirror = ensure_cached_commit(
+                    repo=repo,
+                    base_commit=base_commit,
+                    cache_dir=cache_dir,
+                    repo_base_url=args.repo_base_url,
+                    offline=args.offline,
+                )
+                materialize_workspace(mirror, base_commit, ws_dir)
+            except Exception as prep_error:
+                stats["errored"] += 1
+                print(
+                    f"[swebench] ERROR {instance_id}: workspace setup failed (retriable with --resume): {prep_error}",
+                    file=sys.stderr,
+                )
+                if args.fail_fast:
+                    break
+                continue
             prompt_file.write_text(
                 build_prompt(row, include_hints=args.include_hints),
                 encoding="utf-8",
