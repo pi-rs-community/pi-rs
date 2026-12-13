@@ -134,3 +134,46 @@ cargo run --bin pi-eval -- compare \
 Local runs check patch sanity (non-empty unified diff applying cleanly to
 `base_commit`) and emit official `predictions.jsonl` ready for cloud grading
 with `sb-cli submit` (or local Docker `swebench.harness.run_evaluation`).
+
+### Terminal-Bench 2.0 via Harbor (`scripts/tbench-eval.py`)
+
+Terminal-Bench 2.0 (`terminal-bench@2.0`, 89 containerized CLI tasks with
+built-in deterministic official verifiers) runs the compiled static Linux `pi`
+binary directly inside each task container through Harbor's
+`BaseInstalledAgent` adapter (`scripts/harbor_pi_rs.py`).
+
+#### Prerequisites (macOS Apple Silicon)
+
+```bash
+brew install colima docker uv
+colima start --vm-type=vz --vz-rosetta --cpu 4 --memory 6 --disk 40
+docker info
+```
+
+#### Running tasks
+
+```bash
+# Dry-run: inspect resolved provider/model (from ~/.pi/agent/settings.json) and Harbor flags
+./scripts/tbench-eval.py --limit 1 --dry-run
+
+# Build static Linux `pi` (cached in Docker volumes) and run 1 live Terminal-Bench 2.0 task
+./scripts/tbench-eval.py --limit 1 --jobs-dir .eval/tbench-smoke
+
+# Compare variants (e.g. default vs --feature hashline) on specific tasks
+./scripts/tbench-eval.py --task <task-name> --job-name baseline
+./scripts/tbench-eval.py --task <task-name> --feature hashline --job-name hashline
+```
+
+Notes:
+
+- `scripts/build-pi-linux.sh` compiles static Linux `pi` binaries into
+  `.eval/bin/pi-linux-{aarch64,x86_64}` using persistent Cargo Docker volumes.
+  `scripts/tbench-eval.py` builds the host architecture on demand, and
+  `PiRsAgent` lazily builds the other architecture under a file lock if a task
+  image uses `linux/amd64` on Apple Silicon (disable with `--no-auto-build`).
+- When `~/.pi/agent/models.json` points to a host loopback gateway (such as
+  `http://127.0.0.1:8790/v1`), `scripts/tbench-eval.py` opens an ephemeral
+  private-peer-only TCP relay for the run and rewrites container URLs to the
+  VM gateway (`host.lima.internal` / `host.docker.internal`).
+- Each trial writes Harbor's official `reward.txt` / `result.json` plus Pi v4
+  session logs and ATIF-v1.7 `trajectory.json` under `<jobs-dir>/<job-name>/`.
