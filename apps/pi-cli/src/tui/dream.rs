@@ -15,9 +15,9 @@ use pi_plugin_memory::{
 };
 
 use crate::commands::memory::{
-    apply_memory_dream, discard_memory_dream, is_daemon_online, query_memory_history,
-    query_memory_status, rollback_memory_wiki, trigger_memory_dream, unix_now_ms,
-    wiki_output_to_report,
+    apply_memory_dream, discard_memory_dream, is_daemon_online, is_terminal_memory_feature_enabled,
+    query_memory_history, query_memory_status, rollback_memory_wiki, trigger_memory_dream,
+    unix_now_ms, wiki_output_to_report,
 };
 
 use super::slash_commands::CommandSuggestion;
@@ -264,7 +264,7 @@ pub(in crate::tui) async fn execute_dream_slash_action(
     let agent_dir = config.agent_dir.clone();
 
     let res = match action {
-        DreamSlashAction::Status => format_status_action(&agent_dir, now_ms).await,
+        DreamSlashAction::Status => format_status_action(&config, now_ms).await,
         DreamSlashAction::History => format_history_action(&agent_dir, now_ms).await,
         DreamSlashAction::Apply { run_id } => {
             apply_memory_dream(&agent_dir, run_id.as_deref(), now_ms)
@@ -302,11 +302,15 @@ pub(in crate::tui) async fn execute_dream_slash_action(
 
 pub(in crate::tui) async fn evaluate_coding_auto_dream_readiness(
     agent_dir: &Path,
+    terminal_memory_feature_enabled: bool,
     active_session_ids: &BTreeSet<String>,
     idle_elapsed: Duration,
     now_ms: i64,
     daemon_online_override: Option<bool>,
 ) -> Result<Option<LocalAutoDreamLease>, String> {
+    if !terminal_memory_feature_enabled {
+        return Ok(None);
+    }
     let daemon_online = match daemon_online_override {
         Some(v) => v,
         None => is_daemon_online(agent_dir).await,
@@ -354,11 +358,14 @@ impl Drop for InFlightResetGuard {
 }
 
 async fn format_status_action(
-    agent_dir: &Path,
+    config: &Config,
     now_ms: i64,
 ) -> Result<(Option<String>, String), String> {
+    let agent_dir = &config.agent_dir;
     let terminal_profile =
         load_memory_profile_for_terminal(agent_dir).map_err(|e| e.to_string())?;
+    let feature_enabled = is_terminal_memory_feature_enabled(config);
+    let effective_enabled = feature_enabled && terminal_profile.terminal_enabled;
     let (daemon_online, report) = query_memory_status(agent_dir, now_ms).await?;
 
     let rev_text = report
@@ -369,9 +376,18 @@ async fn format_status_action(
         Some(id) => format!("{id} (run `/dream apply {id}` or `/dream discard {id}`)"),
         None => "none".to_owned(),
     };
+    let provider_state_label = if !feature_enabled {
+        "disabled — enable `features.memory`"
+    } else if !terminal_profile.terminal_enabled {
+        "disabled in memory.json"
+    } else {
+        "enabled"
+    };
     let auto_dream_label = if daemon_online {
         "daemon-managed"
-    } else if terminal_profile.terminal_enabled
+    } else if !feature_enabled {
+        "manual only (enable `features.memory` in settings.json or `/features` for coding auto-dream)"
+    } else if effective_enabled
         && terminal_profile.provider == WIKI_MEMORY_PROVIDER_ID
         && terminal_profile
             .wiki
@@ -385,7 +401,7 @@ async fn format_status_action(
 
     let body = format!(
         "Wiki Memory & Dreaming Status\n\n\
-         - Terminal provider: `{}` ({})\n\
+         - Terminal provider: `{}` ({provider_state_label})\n\
          - Daemon: `{}` · Auto-dream: {auto_dream_label}\n\
          - Current Wiki: `{rev_text}`\n\
          - Publish mode: `{}`\n\
@@ -393,11 +409,6 @@ async fn format_status_action(
          - Unanalyzed sessions: {} (pending reduce: {})\n\
          - Pending review: {}",
         terminal_profile.provider,
-        if terminal_profile.terminal_enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
         if daemon_online { "online" } else { "offline" },
         report.publish_mode,
         report.pending_inbox_notes,
@@ -634,6 +645,7 @@ mod tests {
         assert!(
             evaluate_coding_auto_dream_readiness(
                 &agent_dir,
+                true,
                 &BTreeSet::new(),
                 Duration::from_secs(10),
                 1_750_000_000_000,
@@ -646,8 +658,58 @@ mod tests {
         assert!(
             evaluate_coding_auto_dream_readiness(
                 &agent_dir,
+                true,
                 &BTreeSet::new(),
                 Duration::from_secs(10),
+                1_750_000_000_000,
+                Some(false),
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_coding_auto_dream_requires_terminal_memory_feature_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let agent_dir = root.join("agent");
+        fs::create_dir_all(agent_dir.join("sessions/proj")).unwrap();
+        // No `memory.json` on disk -> defaults to `"wiki"` (`minSessions = 3`).
+        for sid in ["s1", "s2", "s3"] {
+            fs::write(
+                agent_dir.join(format!("sessions/proj/{sid}.jsonl")),
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"session","version":4,"id":sid,"timestamp":"2025-06-21T00:00:00Z","cwd":&root}),
+                    json!({"type":"message","id":"m1","timestamp":"2025-06-21T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"fact"}]}})
+                ),
+            )
+            .unwrap();
+        }
+
+        // `features.memory == false` MUST skip background Auto-Dream even though default provider is `"wiki"`.
+        assert!(
+            evaluate_coding_auto_dream_readiness(
+                &agent_dir,
+                false,
+                &BTreeSet::new(),
+                Duration::from_secs(600),
+                1_750_000_000_000,
+                Some(false),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        // Once `features.memory == true`, default `"wiki"` passes all Three Gates with zero `memory.json`.
+        assert!(
+            evaluate_coding_auto_dream_readiness(
+                &agent_dir,
+                true,
+                &BTreeSet::new(),
+                Duration::from_secs(600),
                 1_750_000_000_000,
                 Some(false),
             )
@@ -663,6 +725,44 @@ mod tests {
         let root = fs::canonicalize(temp.path()).unwrap();
         let agent_dir = root.join("agent");
         fs::create_dir_all(&agent_dir).unwrap();
+
+        // 0. Default (no `memory.json`, no `settings.json`): provider is `wiki`, gated by `features.memory`.
+        let config = Config::new(root.clone(), agent_dir.clone());
+        let flag = Arc::new(AtomicBool::new(true));
+        let default_status =
+            execute_dream_slash_action(config.clone(), DreamSlashAction::Status, flag).await;
+        let default_text = default_status.notice.as_deref().unwrap_or("");
+        assert!(
+            default_text
+                .contains("Terminal provider: `wiki` (disabled — enable `features.memory`)"),
+            "unexpected status: {default_text}"
+        );
+        assert!(
+            default_text.contains(
+                "manual only (enable `features.memory` in settings.json or `/features` for coding auto-dream)"
+            ),
+            "unexpected status: {default_text}"
+        );
+
+        // Enabling `features.memory: true` in `settings.json` enables coding auto-dream with zero `memory.json`.
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({ "features": { "memory": true } }).to_string(),
+        )
+        .unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let enabled_status =
+            execute_dream_slash_action(config.clone(), DreamSlashAction::Status, flag).await;
+        let enabled_text = enabled_status.notice.as_deref().unwrap_or("");
+        assert!(
+            enabled_text.contains("Terminal provider: `wiki` (enabled)"),
+            "unexpected status: {enabled_text}"
+        );
+        assert!(
+            enabled_text.contains("coding auto-dream enabled"),
+            "unexpected status: {enabled_text}"
+        );
+
         fs::write(
             agent_dir.join("memory.json"),
             json!({

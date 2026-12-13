@@ -33,7 +33,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 ### Goals
 - **独立领域中立插件 `plugins/features/pi-plugin-memory`**：
   - 同时被 `domains/coding`（交互式终端 `pi`）与 `domains/daemon`（常驻分身）向内依赖，零环、零 `pi-daemon` 反向耦合；
-  - 接入 `<agent_dir>/memory.json` 现有 `provider` 选择机制：新增 `"provider": "wiki"`，保留 `"provider": "hermes"` 为缺省向后兼容选项；
+  - 接入 `<agent_dir>/memory.json` 现有 `provider` 选择机制：注册 `"wiki"` provider（注：已在 `2026-12-13-wiki-default-memory-provider-design.md` 中将缺省 `provider` 切换为 `"wiki"`，`"hermes"` 保留为显式配置可选项）；
   - 管理统一共享知识库 `<agent_dir>/memory/wiki-store/`（权限 `0700`/`0600`、零软链接逃逸），采用**不可变版本目录 `revisions/rev-<N>/` + 原子指针文件 `current-revision.json`**，实现零并发撕裂的原子发布与毫秒级一键回滚。
 - **严格在线只读 Wiki + 轻量 `inbox-notes/` 写缓冲（策略 1）**：
   - 已发布的 `revisions/rev-<N>/{index.md, pages/**}` 对所有在线会话（终端 `pi`、飞书私聊、定时任务、外部信号值守）**强制只读**；
@@ -135,7 +135,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 ### 5.2 `<agent_dir>/memory.json` 配置模型与终端 / Daemon 双端挂载
 
 #### 5.2.1 统一配置 Schema（`<agent_dir>/memory.json`）
-沿用现有外层文档结构，注册 `"wiki"` provider（未建 `memory.json` 时仍默认 `"hermes"` 保证存量零改动）：
+沿用现有外层文档结构，注册 `"wiki"` provider（注：自 `2026-12-13-wiki-default-memory-provider-design.md` 起，未建 `memory.json` 或省略 `provider` 时默认 `"wiki"`；显式设置 `"provider": "hermes"` 可切换至 Hermes）：
 
 ```json
 {

@@ -385,10 +385,9 @@ Default layout:
 ├── SYSTEM.md            # Optional global system prompt
 ├── APPEND_SYSTEM.md     # Optional global appended prompt
 ├── skills/              # Global skills
-├── pi-hermes-memory/    # Default Hermes memory directory
-│   ├── MEMORY.md        # Durable facts and notes
-│   ├── USER.md          # User preferences and profile
-│   └── skills/          # Global skills created by the memory plugin
+├── memory/              # Persistent memory stores
+│   ├── wiki-store/      # Default read-only Wiki revisions, inbox-notes/, and Dreaming staging
+│   └── hermes/          # Opt-in Hermes MEMORY.md, USER.md, and managed global skills
 ├── schedule/            # Persisted scheduled prompts and run history
 ├── prompts/             # Global Markdown prompt templates
 ├── extensions/          # Global JS/TS extensions
@@ -457,8 +456,11 @@ See [feature configuration](apps/pi-cli/README.md#runtime-feature-switches) for 
 
 ## Memory and skill curation
 
-Hermes is the default memory provider. `MEMORY.md` and `USER.md` under
-`<agent-dir>/pi-hermes-memory/` store durable facts and preferences, alongside optional global
+When `features.memory` is enabled in `settings.json` (or `/features`), `wiki` (`pi-plugin-memory`)
+is the default memory provider, sharing `<agent-dir>/memory/wiki-store/` across interactive Coding
+(`/dream`, `wiki_note_save`, and idle Auto-Dream) and `pi-daemon`. To opt into Hermes memory instead,
+set `"provider": "hermes"` in `<agent-dir>/memory.json`. Under Hermes, `MEMORY.md` and `USER.md` in
+`<agent-dir>/memory/hermes/` (automatically migrating legacy `<agent-dir>/pi-hermes-memory/`) store durable facts and preferences, alongside optional global
 `SOUL.md` (`soulPath` → `<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md`) and `STANDING.md`; each
 session receives a frozen prompt snapshot. Successful writes persist immediately but do not replace
 that session's snapshot. By default, `backgroundDeleteGate` is enabled so background review
@@ -519,9 +521,9 @@ eligible for archive after 90. Model-backed consolidation defaults off. Configur
 
 If present, `hermes-memory-config.json` in the agent directory takes precedence over the Hermes
 provider options above; `memoryDir` can change the global memory directory. Set `enabled: false`
-at the top level of `memory.json` to disable the memory provider. The former `local` provider and
-its evaluation crate have been removed; existing configurations selecting `local` must be changed
-to `hermes` or disabled.
+at the top level of `memory.json` to disable the terminal memory provider. The former `local`
+provider and its evaluation crate have been removed; existing configurations selecting `local` must
+be changed to `wiki`, `hermes`, or disabled.
 
 The standalone `pi curator ...` accepts the same maintenance arguments. Inspection, local pruning,
 and backup/restore need no model; `--consolidate` uses the normal provider setup. To preview a
