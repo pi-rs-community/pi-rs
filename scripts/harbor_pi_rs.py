@@ -10,15 +10,17 @@ Loaded by Harbor under Python 3.12+ via:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
+import re
 import shlex
-import subprocess
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, override
 
-from pydantic import AliasChoices, Field
+from pydantic import Field
 
 from harbor.agents.agent_auth_resolution import MissingModelCredentialError
 from harbor.agents.capabilities import AgentCapabilities
@@ -110,8 +112,7 @@ class PiRsOptions(InstalledAgentOptions):
     )
     thinking: Literal["off", "minimal", "low", "medium", "high", "xhigh"] | None = Field(
         default=None,
-        validation_alias=AliasChoices("reasoning_effort", "thinking"),
-        description="Thinking level passed to pi --thinking.",
+        description="Thinking level passed to pi --thinking (overrides reasoning_effort).",
     )
 
 
@@ -140,18 +141,28 @@ class PiRsAgent(BaseInstalledAgent):
         connection: Any,
         *,
         kwargs: dict[str, Any] | None = None,
-        env: dict[str, str] | None = None,
-        explicit_env: dict[str, str] | None = None,
+        env: Mapping[str, str] | None = None,
+        explicit_env: Mapping[str, str] | None = None,
     ) -> None:
-        raw_model = getattr(connection, "model_name", None)
-        if not raw_model:
+        if getattr(connection, "api_key", None):
             return
-        provider, model_id = parse_provider_and_model(raw_model)
+        provider = getattr(connection, "provider", None)
+        model_id = getattr(connection, "model_id", None)
+        if not provider and not model_id:
+            raw_model = getattr(connection, "model_name", None)
+            if not raw_model:
+                return
+            provider, model_id = parse_provider_and_model(raw_model)
+        if not model_id:
+            return
         agent_dir_opt = (kwargs or {}).get("agent_dir")
         source_agent_dir = _default_source_agent_dir(
             str(agent_dir_opt) if agent_dir_opt is not None else None
         )
         merged_env = dict(os.environ)
+        conn_env = getattr(connection, "env", None)
+        if isinstance(conn_env, Mapping):
+            merged_env.update(conn_env)
         if env:
             merged_env.update(env)
         if explicit_env:
@@ -175,12 +186,17 @@ class PiRsAgent(BaseInstalledAgent):
     def _bin_dir(self) -> Path:
         return _default_bin_dir(self.options.bin_dir if self.options else None)
 
-    def _lazy_build_binary(self, normalized_arch: str, bin_dir: Path) -> Path:
+    async def _lazy_build_binary(self, normalized_arch: str, bin_dir: Path) -> Path:
         bin_dir.mkdir(parents=True, exist_ok=True)
         arch_flag = build_arch_flag(normalized_arch)
         lock_path = bin_dir / f".build-{arch_flag}.lock"
         with lock_path.open("w", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.25)
             try:
                 return resolve_binary_for_uname(normalized_arch, bin_dir)
             except FileNotFoundError:
@@ -188,23 +204,34 @@ class PiRsAgent(BaseInstalledAgent):
                 self.logger.info(
                     "Building missing Linux pi binary (%s) via %s", arch_flag, builder
                 )
-                proc = subprocess.run(
-                    [
-                        str(builder),
-                        "--arch",
-                        arch_flag,
-                        "--output-dir",
-                        str(bin_dir),
-                    ],
+                proc = await asyncio.create_subprocess_exec(
+                    str(builder),
+                    "--arch",
+                    arch_flag,
+                    "--output-dir",
+                    str(bin_dir),
                     cwd=str(REPO_ROOT),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
+                try:
+                    _stdout, stderr_bytes = await proc.communicate()
+                except BaseException:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+                    raise
                 if proc.returncode != 0:
+                    stderr_text = stderr_bytes.decode("utf-8", errors="replace")[-2000:]
                     raise RuntimeError(
                         f"failed to auto-build Linux pi binary for {arch_flag} "
-                        f"(exit {proc.returncode}): {proc.stderr[-2000:]}"
+                        f"(exit {proc.returncode}): {stderr_text}"
                     )
                 return resolve_binary_for_uname(normalized_arch, bin_dir)
 
@@ -222,9 +249,7 @@ class PiRsAgent(BaseInstalledAgent):
         except FileNotFoundError:
             if not (self.options and self.options.auto_build):
                 raise
-            binary_path = await asyncio.to_thread(
-                self._lazy_build_binary, normalized_arch, bin_dir
-            )
+            binary_path = await self._lazy_build_binary(normalized_arch, bin_dir)
 
         await environment.upload_file(binary_path, REMOTE_PI_BIN)
         await self.exec_as_root(
@@ -301,10 +326,60 @@ class PiRsAgent(BaseInstalledAgent):
                 filename=filename,
             )
 
-    def _classify_terminal_error(self, message: str) -> Exception:
-        for pattern in self.ERROR_PATTERNS:
-            if pattern.pattern.search(message):
-                return pattern.error_cls(message)
+        # Minimal containers (e.g. stripped Ubuntu images without `ca-certificates`)
+        # lack `/etc/ssl/certs`, which causes rustls-native-certs inside static `pi`
+        # to fail `reqwest::Client::builder().build()` with a builder error. Upload
+        # certifi's Mozilla CA bundle into the isolated agent dir when system CAs
+        # are absent and pass it via `SSL_CERT_FILE` on the `pi` invocation only.
+        self._ssl_cert_file: str | None = None
+        ca_probe = await environment.exec(
+            command=(
+                "test -s /etc/ssl/certs/ca-certificates.crt "
+                "-o -s /etc/pki/tls/certs/ca-bundle.crt "
+                "-o -s /etc/ssl/cert.pem"
+            )
+        )
+        if getattr(ca_probe, "return_code", 1) != 0:
+            ca_bundle = self._host_ca_bundle()
+            if ca_bundle is not None:
+                remote_ca = str(PurePosixPath(REMOTE_AGENT_DIR) / "cacert.pem")
+                await environment.upload_file(ca_bundle, remote_ca)
+                chmod_cmd = f"chmod 644 {shlex.quote(remote_ca)}"
+                if environment.default_user is not None:
+                    owner = shlex.quote(str(environment.default_user))
+                    chmod_cmd = (
+                        f"chown {owner} {shlex.quote(remote_ca)} && "
+                        f"chmod 600 {shlex.quote(remote_ca)}"
+                    )
+                await self.exec_as_root(environment, command=chmod_cmd)
+                self._ssl_cert_file = remote_ca
+
+    @staticmethod
+    def _host_ca_bundle() -> Path | None:
+        try:
+            import certifi
+
+            candidate = Path(certifi.where())
+            if candidate.is_file():
+                return candidate
+        except Exception:
+            pass
+        for fallback in (
+            Path("/etc/ssl/certs/ca-certificates.crt"),
+            Path("/etc/pki/tls/certs/ca-bundle.crt"),
+        ):
+            if fallback.is_file():
+                return fallback
+        return None
+
+    def _classify_terminal_error(self, message: str) -> NonZeroAgentExitCodeError:
+        last_match: tuple[int, type[NonZeroAgentExitCodeError]] | None = None
+        for entry in self.ERROR_PATTERNS:
+            for match in re.finditer(entry.pattern, message, re.IGNORECASE):
+                if last_match is None or match.end() > last_match[0]:
+                    last_match = (match.end(), entry.exception)
+        if last_match is not None:
+            return last_match[1](message)
         return NonZeroAgentExitCodeError(message)
 
     @override
@@ -318,7 +393,11 @@ class PiRsAgent(BaseInstalledAgent):
         provider, model_id = parse_provider_and_model(self.model_name)
         output_path = self.environment_logs_dir / self._OUTPUT_FILENAME
         session_dir = self.environment_logs_dir / self._SESSIONS_DIRECTORY
-        thinking = self.options.thinking if self.options else None
+        thinking = (
+            (self.options.thinking or self.options.reasoning_effort)
+            if self.options
+            else None
+        )
 
         command, env = build_pi_run_command(
             instruction=instruction,
@@ -327,12 +406,19 @@ class PiRsAgent(BaseInstalledAgent):
             session_dir=str(session_dir),
             log_path=str(output_path),
             thinking=thinking,
+            ssl_cert_file=getattr(self, "_ssl_cert_file", None),
         )
         await self.exec_as_agent(environment, command=command, env=env)
 
-        # `pi --print --mode json` exits 0 even on terminal provider/gateway errors;
-        # inspect the persisted session/NDJSON logs immediately and raise so Harbor
-        # records an agent/API failure instead of silently scoring reward = 0.0.
+        # `pi --print --mode json` exits 0 even on terminal provider/gateway errors.
+        # Harbor downloads `/logs/agent` in `_sync_agent_output()` *after* `run()`
+        # returns, so pull `pi.jsonl` now if not already synced to host `logs_dir`.
+        local_output = self.logs_dir / self._OUTPUT_FILENAME
+        if not local_output.is_file():
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(Exception):
+                await environment.download_file(str(output_path), local_output)
+
         parsed = extract_usage_and_steps(self.logs_dir)
         if parsed.terminal_error is not None:
             raise self._classify_terminal_error(parsed.terminal_error)

@@ -12,7 +12,7 @@ Options:
   --arch <arm64|amd64|all>   Target Linux architecture (default: host arch)
   --profile <release|debug>  Cargo build profile (default: release)
   --output-dir <DIR>         Output directory (default: .eval/bin)
-  --rust-image <IMAGE>       Base Rust Docker image (default: rust:1.98-alpine)
+  --rust-image <IMAGE>       Base Rust Docker image (default: rust:1.98.0-alpine)
   -h, --help                 Show this help message
 EOF
 }
@@ -28,7 +28,7 @@ esac
 ARCH="$DEFAULT_ARCH"
 PROFILE="release"
 OUTPUT_DIR="$ROOT/.eval/bin"
-RUST_IMAGE="rust:1.98-alpine"
+RUST_IMAGE="rust:1.98.0-alpine"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -88,22 +88,9 @@ fi
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)
 
-ensure_builder_image() {
-  local platform="$1"
-  local tag="$2"
-  if docker image inspect "$tag" >/dev/null 2>&1; then
-    return 0
-  fi
-  echo "[build-pi-linux] building cached builder image $tag ($platform from $RUST_IMAGE) ..."
-  docker build --platform "$platform" -t "$tag" - <<EOF
-FROM ${RUST_IMAGE}
-RUN apk add --no-cache musl-dev gcc perl make
-EOF
-}
-
 build_one() {
   local target_arch="$1"
-  local platform rust_target out_name builder_tag cargo_profile_flag target_subdir
+  local platform rust_target out_name cargo_profile_flag target_subdir
 
   case "$target_arch" in
     arm64)
@@ -118,9 +105,6 @@ build_one() {
       ;;
   esac
 
-  builder_tag="pi-rs-linux-builder:1.98-${target_arch}"
-  ensure_builder_image "$platform" "$builder_tag"
-
   if [ "$PROFILE" = "release" ]; then
     cargo_profile_flag="--release"
     target_subdir="release"
@@ -132,7 +116,7 @@ build_one() {
   local out_path="${OUTPUT_DIR}/${out_name}"
   local tmp_name=".${out_name}.tmp.$$"
 
-  echo "[build-pi-linux] compiling pi ($rust_target, $PROFILE) ..."
+  echo "[build-pi-linux] compiling pi ($rust_target, $PROFILE) using $RUST_IMAGE ..."
   docker run --rm \
     --platform "$platform" \
     -v "${ROOT}:/src:ro" \
@@ -143,7 +127,7 @@ build_one() {
     -w /src \
     -e CARGO_TARGET_DIR=/target \
     -e RUSTFLAGS="-C target-feature=+crt-static" \
-    "$builder_tag" \
+    "$RUST_IMAGE" \
     sh -eu -c "
       cargo build --locked --bin pi ${cargo_profile_flag} --target ${rust_target}
       cp /target/${rust_target}/${target_subdir}/pi /out/${tmp_name}

@@ -56,18 +56,142 @@ def is_allowed_peer_ip(ip_str: str) -> bool:
     return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
 
 
-def _pump_socket(src: socket.socket, dst: socket.socket) -> None:
+_HTTP_METHODS = (
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"PATCH ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+)
+_MAX_HTTP_HEADER_BYTES = 65536
+
+
+def _could_be_http_method(prefix: bytes) -> bool:
+    for method in _HTTP_METHODS:
+        if method.startswith(prefix) or prefix.startswith(method):
+            return True
+    return False
+
+
+def _rewrite_http_head(header_bytes: bytes, target_host: str, target_port: int) -> bytes:
+    lines = header_bytes.split(b"\r\n")
+    if not lines:
+        return header_bytes
+    req_line = lines[0]
+    parts = req_line.split(b" ")
+    if len(parts) != 3 or not parts[2].startswith(b"HTTP/1."):
+        return header_bytes
+    host_val = f"{target_host}:{target_port}".encode("ascii")
+    out_lines = [req_line]
+    saw_host = False
+    saw_connection = False
+    for line in lines[1:]:
+        low = line.lower()
+        if low.startswith(b"host:"):
+            out_lines.append(b"Host: " + host_val)
+            saw_host = True
+        elif low.startswith(b"connection:"):
+            out_lines.append(b"Connection: close")
+            saw_connection = True
+        else:
+            out_lines.append(line)
+    if not saw_host:
+        out_lines.append(b"Host: " + host_val)
+    if not saw_connection:
+        out_lines.append(b"Connection: close")
+    return b"\r\n".join(out_lines)
+
+
+def _could_be_http_response(prefix: bytes) -> bool:
+    return b"HTTP/1.".startswith(prefix) or prefix.startswith(b"HTTP/1.")
+
+
+def _rewrite_http_response_head(header_bytes: bytes) -> bytes:
+    lines = header_bytes.split(b"\r\n")
+    if not lines or not lines[0].startswith(b"HTTP/1."):
+        return header_bytes
+    out_lines = [lines[0]]
+    saw_connection = False
+    for line in lines[1:]:
+        if line.lower().startswith(b"connection:"):
+            out_lines.append(b"Connection: close")
+            saw_connection = True
+        else:
+            out_lines.append(line)
+    if not saw_connection:
+        out_lines.append(b"Connection: close")
+    return b"\r\n".join(out_lines)
+
+
+def _pump_upstream_to_client(upstream: socket.socket, client: socket.socket) -> None:
     try:
-        while True:
-            chunk = src.recv(65536)
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < _MAX_HTTP_HEADER_BYTES:
+            chunk = upstream.recv(65536)
             if not chunk:
                 break
-            dst.sendall(chunk)
+            buf += chunk
+            if not _could_be_http_response(buf):
+                break
+        if buf:
+            if b"\r\n\r\n" in buf and buf.startswith(b"HTTP/1."):
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                rewritten = _rewrite_http_response_head(head) + b"\r\n\r\n" + rest
+                client.sendall(rewritten)
+            else:
+                client.sendall(buf)
+        while True:
+            chunk = upstream.recv(65536)
+            if not chunk:
+                break
+            client.sendall(chunk)
     except OSError:
         pass
     finally:
         try:
-            dst.shutdown(socket.SHUT_WR)
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _pump_client_to_upstream(
+    client: socket.socket,
+    upstream: socket.socket,
+    target_host: str,
+    target_port: int,
+) -> None:
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < _MAX_HTTP_HEADER_BYTES:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if not _could_be_http_method(buf):
+                break
+        if buf:
+            if b"\r\n\r\n" in buf and any(buf.startswith(m) for m in _HTTP_METHODS):
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                rewritten = (
+                    _rewrite_http_head(head, target_host, target_port)
+                    + b"\r\n\r\n"
+                    + rest
+                )
+                upstream.sendall(rewritten)
+            else:
+                upstream.sendall(buf)
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            upstream.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            upstream.shutdown(socket.SHUT_WR)
         except OSError:
             pass
 
@@ -105,12 +229,17 @@ class _LoopbackRelayHandler(socketserver.BaseRequestHandler):
             upstream.settimeout(None)
             self.request.settimeout(None)
             t = threading.Thread(
-                target=_pump_socket,
+                target=_pump_upstream_to_client,
                 args=(upstream, self.request),
                 daemon=True,
             )
             t.start()
-            _pump_socket(self.request, upstream)
+            _pump_client_to_upstream(
+                self.request,
+                upstream,
+                server.target_host,
+                server.target_port,
+            )
             t.join(timeout=5.0)
         finally:
             try:
@@ -232,10 +361,17 @@ def _host_arch_flag() -> str:
 def _ensure_linux_binaries(
     *,
     arch_choice: str,
+    dataset: str,
     bin_dir: Path,
     rebuild: bool,
 ) -> None:
-    if arch_choice == "host":
+    if arch_choice == "auto":
+        host = _host_arch_flag()
+        if dataset.startswith("terminal-bench") and host == "arm64":
+            targets = ["arm64", "amd64"]
+        else:
+            targets = [host]
+    elif arch_choice == "host":
         targets = [_host_arch_flag()]
     elif arch_choice == "all":
         targets = ["arm64", "amd64"]
@@ -308,7 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--task",
         action="append",
         default=[],
-        help="Specific task name/glob filter (repeatable, Harbor -t).",
+        help="Dataset task name/glob filter (repeatable, Harbor -i / --include-task-name).",
     )
     parser.add_argument(
         "--n-concurrent",
@@ -324,9 +460,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--job-name", default=None, help="Optional Harbor job name.")
     parser.add_argument(
         "--arch",
-        choices=("host", "arm64", "amd64", "all"),
-        default="host",
-        help="Linux binary architecture to pre-build (default: host).",
+        choices=("auto", "host", "arm64", "amd64", "all"),
+        default="auto",
+        help="Linux binary architecture to pre-build (default: auto; builds arm64+amd64 for terminal-bench on Apple Silicon).",
     )
     parser.add_argument(
         "--bin-dir",
@@ -401,6 +537,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.dry_run and not args.skip_build:
         _ensure_linux_binaries(
             arch_choice=args.arch,
+            dataset=args.dataset,
             bin_dir=bin_dir,
             rebuild=args.rebuild,
         )
@@ -446,7 +583,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cmd.extend(["-l", str(args.limit)])
         for task_name in args.task:
             if task_name.strip():
-                cmd.extend(["-t", task_name.strip()])
+                cmd.extend(["-i", task_name.strip()])
         if args.job_name:
             cmd.extend(["--job-name", args.job_name])
 

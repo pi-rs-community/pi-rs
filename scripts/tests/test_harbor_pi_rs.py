@@ -233,6 +233,17 @@ class HarborPiRsCoreTests(unittest.TestCase):
         self.assertIn(f"unset {env_key}", cmd)
         self.assertIn("printf '%s'", cmd)
 
+        cmd_with_ca, env_with_ca = core.build_pi_run_command(
+            instruction="hi",
+            provider="ferry-openai",
+            model_id="ferry-gpt-6-2-sol",
+            session_dir="/logs/agent/pi/sessions",
+            log_path="/logs/agent/pi.jsonl",
+            ssl_cert_file="/tmp/harbor-pi-rs-agent/cacert.pem",
+        )
+        self.assertIn("SSL_CERT_FILE=/tmp/harbor-pi-rs-agent/cacert.pem", cmd_with_ca)
+        self.assertEqual(len(env_with_ca), 1)
+
     def test_extract_usage_and_steps_parses_session_jsonl_ndjson_fallback_and_terminal_errors(
         self,
     ) -> None:
@@ -387,6 +398,51 @@ class HarborPiRsCoreTests(unittest.TestCase):
             self.assertEqual(parsed.assistant_count, 0)
             self.assertIsNotNone(parsed.terminal_error)
 
+        # 5. Pi v4 {"kind": "header"} session_id + fallback to pi.jsonl when session lacks assistant
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            sessions_dir = logs_dir / "pi" / "sessions"
+            sessions_dir.mkdir(parents=True)
+            (sessions_dir / "v4.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"kind": "header", "version": 4, "id": "v4-sess-id"}),
+                        json.dumps(
+                            {
+                                "kind": "entry",
+                                "type": "message",
+                                "timestamp": "2026-12-13T00:00:01Z",
+                                "message": {
+                                    "role": "user",
+                                    "content": [{"type": "text", "text": "task"}],
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "pi.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "error",
+                            "errorMessage": "provider protocol error: test",
+                            "content": [],
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = core.extract_usage_and_steps(logs_dir)
+            self.assertEqual(parsed.session_id, "v4-sess-id")
+            self.assertEqual(parsed.assistant_count, 1)
+            self.assertIn("provider protocol error: test", parsed.terminal_error or "")
+
     def test_build_pi_linux_script_help_and_validation(self) -> None:
         script = SCRIPTS_DIR / "build-pi-linux.sh"
         self.assertTrue(script.is_file(), f"missing {script}")
@@ -442,6 +498,60 @@ class HarborPiRsCoreTests(unittest.TestCase):
             echo_server.shutdown()
             echo_server.server_close()
 
+        # Verify HTTP Host header rewriting to loopback (required by local gateways like ferry)
+        seen_hosts: list[str] = []
+
+        class HostCheckingHttpHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                header_text = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+                host_val = ""
+                for line in header_text.splitlines()[1:]:
+                    if line.lower().startswith("host:"):
+                        host_val = line.split(":", 1)[1].strip()
+                seen_hosts.append(host_val)
+                expected = f"127.0.0.1:{self.server.server_address[1]}"
+                if host_val == expected:
+                    self.request.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nconnection: keep-alive\r\n\r\nok"
+                    )
+                else:
+                    self.request.sendall(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny"
+                    )
+
+        http_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), HostCheckingHttpHandler)
+        http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        http_thread.start()
+        try:
+            http_port = http_server.server_address[1]
+            with mod.LoopbackTcpRelay(target_port=http_port, bind_host="127.0.0.1") as relay:
+                for _ in range(2):
+                    with socket.create_connection(("127.0.0.1", relay.listen_port), timeout=5) as sock:
+                        req = (
+                            f"POST /v1/responses HTTP/1.1\r\n"
+                            f"Host: host.lima.internal:{relay.listen_port}\r\n"
+                            f"Connection: keep-alive\r\n"
+                            f"Content-Length: 2\r\n"
+                            f"\r\n"
+                            f"{{}}"
+                        ).encode("latin1")
+                        sock.sendall(req)
+                        resp = sock.recv(4096)
+                    self.assertIn(b"200 OK", resp)
+                    self.assertIn(b"Connection: close", resp)
+                    self.assertNotIn(b"keep-alive", resp.lower())
+                    self.assertTrue(resp.endswith(b"ok"))
+            self.assertEqual(seen_hosts, [f"127.0.0.1:{http_port}"] * 2)
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+
     def test_tbench_eval_dry_run_resolves_defaults_and_harbor_flags(self) -> None:
         script_path = SCRIPTS_DIR / "tbench-eval.py"
         self.assertTrue(script_path.is_file(), f"missing {script_path}")
@@ -494,6 +604,8 @@ class HarborPiRsCoreTests(unittest.TestCase):
             self.assertIn("--dataset terminal-bench@2.0", out)
             self.assertIn("--agent harbor_pi_rs:PiRsAgent", out)
             self.assertIn("--model ferry-openai/ferry-gpt-6-2-sol", out)
+            self.assertIn("-i hello-world", out)
+            self.assertNotIn(" -t hello-world", out)
             self.assertIn("features=hashline", out)
             self.assertIn("tools=read,write,edit,bash", out)
             self.assertIn("PYTHONPATH=", out)

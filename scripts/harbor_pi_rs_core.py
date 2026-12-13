@@ -399,6 +399,7 @@ def build_pi_run_command(
     session_dir: str,
     log_path: str,
     thinking: Optional[str] = None,
+    ssl_cert_file: Optional[str] = None,
 ) -> tuple[str, dict[str, str]]:
     token = uuid.uuid4().hex
     shell_var = f"pi_instruction_{token}"
@@ -423,6 +424,8 @@ def build_pi_run_command(
         pi_args.extend(["--thinking", thinking])
 
     quoted_cmd = " ".join(shlex.quote(arg) for arg in pi_args)
+    if ssl_cert_file:
+        quoted_cmd = f"SSL_CERT_FILE={shlex.quote(ssl_cert_file)} {quoted_cmd}"
     quoted_session_dir = shlex.quote(session_dir)
     quoted_log_path = shlex.quote(log_path)
 
@@ -629,24 +632,28 @@ def extract_usage_and_steps(logs_dir: Path) -> ParsedPiRun:
     sessions_dir = logs_dir / "pi" / "sessions"
     session_files = sorted(sessions_dir.glob("*.jsonl")) if sessions_dir.is_dir() else []
 
-    entries: list[tuple[Optional[str], dict[str, Any]]] = []
+    session_entries: list[tuple[Optional[str], dict[str, Any]]] = []
     session_id: Optional[str] = None
 
     if session_files:
         for path in session_files:
             for rec in _iter_jsonl(path):
                 rec_type = rec.get("type")
-                if rec_type == "session" and session_id is None:
+                rec_kind = rec.get("kind")
+                if (rec_kind == "header" or rec_type == "session") and session_id is None:
                     raw_id = rec.get("id")
                     if isinstance(raw_id, str) and raw_id:
                         session_id = raw_id
                 elif rec_type == "message" and isinstance(rec.get("message"), dict):
                     ts = rec.get("timestamp")
-                    entries.append((ts if isinstance(ts, str) else None, rec["message"]))
-        if entries:
-            return _parse_messages(entries, session_id)
+                    session_entries.append((ts if isinstance(ts, str) else None, rec["message"]))
+        if session_entries:
+            parsed_session = _parse_messages(session_entries, session_id)
+            if parsed_session.assistant_count > 0:
+                return parsed_session
 
     # Fallback: parse raw NDJSON stream emitted by `pi --print --mode json`.
+    ndjson_entries: list[tuple[Optional[str], dict[str, Any]]] = []
     ndjson_path = logs_dir / "pi.jsonl"
     for rec in _iter_jsonl(ndjson_path):
         rec_type = rec.get("type")
@@ -656,5 +663,7 @@ def extract_usage_and_steps(logs_dir: Path) -> ParsedPiRun:
                 session_id = raw_id
         elif rec_type == "message_end" and isinstance(rec.get("message"), dict):
             ts = rec.get("timestamp")
-            entries.append((ts if isinstance(ts, str) else None, rec["message"]))
-    return _parse_messages(entries, session_id)
+            ndjson_entries.append((ts if isinstance(ts, str) else None, rec["message"]))
+    if ndjson_entries:
+        return _parse_messages(ndjson_entries, session_id)
+    return _parse_messages(session_entries, session_id)
