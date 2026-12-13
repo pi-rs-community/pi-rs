@@ -19,6 +19,7 @@ use crate::skills::SkillLibraryStore;
 use crate::{HermesMemoryPlugin, config::HermesMemoryConfig, sync_markdown_memories};
 
 const PROVIDER_ID: &str = "hermes";
+const WIKI_PROVIDER_ID: &str = "wiki";
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// User configuration overrides. Hermes reads its own profile when an override is
@@ -63,12 +64,12 @@ pub(super) fn prepare(
         .require_cwd()
         .map_err(|error| PrepareError::initialization(error.to_string()))?;
     let document = read_document(&agent_dir)?;
-    if !document.enabled {
+    if !document.enabled || document.provider == WIKI_PROVIDER_ID {
         return Ok(None);
     }
     if document.provider != PROVIDER_ID {
         return Err(PrepareError::InvalidOptions(format!(
-            "memory.json selects unknown provider {}; registered providers: {PROVIDER_ID}",
+            "memory.json selects unknown provider {}; registered providers: {PROVIDER_ID}, {WIKI_PROVIDER_ID}",
             document.provider
         )));
     }
@@ -197,7 +198,7 @@ impl Default for MemoryConfigDocument {
         Self {
             version: 1,
             enabled: true,
-            provider: PROVIDER_ID.to_string(),
+            provider: WIKI_PROVIDER_ID.to_string(),
             providers: BTreeMap::new(),
             recall: MemoryRecallDocument::default(),
         }

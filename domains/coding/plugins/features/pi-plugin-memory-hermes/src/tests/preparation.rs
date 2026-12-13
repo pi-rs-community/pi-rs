@@ -18,22 +18,41 @@ fn write_profile(root: &Path, raw: &str) {
 fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_effects() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
-    assert!(HermesMemoryPlugin::configured_enabled(&agent).unwrap());
+    // Missing `memory.json` defaults to `wiki` without touching disk.
+    assert!(!HermesMemoryPlugin::configured_enabled(&agent).unwrap());
     assert!(!agent.exists());
+    assert!(
+        HermesMemoryPlugin::prepare(&context(root.path()), Default::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!agent.join("memory/hermes").exists());
 
     for raw in [
+        r#"{}"#,
+        r#"{"providers":{"hermes":{"memoryCharLimit":99}}}"#,
+        r#"{"provider":"wiki"}"#,
         r#"{"enabled":false}"#,
+        r#"{"enabled":false,"provider":"hermes"}"#,
         r#"{"enabled":false,"provider":"local"}"#,
     ] {
         write_profile(root.path(), raw);
-        assert!(!HermesMemoryPlugin::configured_enabled(&agent).unwrap());
+        assert!(
+            !HermesMemoryPlugin::configured_enabled(&agent).unwrap(),
+            "raw={raw}"
+        );
         assert!(
             HermesMemoryPlugin::prepare(&context(root.path()), Default::default())
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "raw={raw}"
         );
-        assert!(!agent.join("memory/hermes").exists());
+        assert!(!agent.join("memory/hermes").exists(), "raw={raw}");
     }
+
+    write_profile(root.path(), r#"{"provider":"hermes"}"#);
+    assert!(HermesMemoryPlugin::configured_enabled(&agent).unwrap());
+    assert!(!agent.join("memory/hermes").exists());
 
     for provider in ["local", "remote"] {
         write_profile(root.path(), &json!({"provider": provider}).to_string());
@@ -45,7 +64,8 @@ fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_e
         assert!(
             error
                 .to_string()
-                .contains(&format!("unknown provider {provider}"))
+                .contains(&format!("unknown provider {provider}; registered providers: hermes, wiki")),
+            "{error}"
         );
         assert!(!agent.join("memory/hermes").exists());
     }
@@ -55,6 +75,7 @@ fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_e
 fn factory_preserves_profile_defaults_precedence_and_session_roots() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
+    write_profile(root.path(), r#"{"provider":"hermes"}"#);
     let prepare = || {
         HermesMemoryPlugin::prepare(
             &context(root.path()),
@@ -76,7 +97,6 @@ fn factory_preserves_profile_defaults_precedence_and_session_roots() {
         plugin.index.session_roots(),
         &[agent.join("sessions"), root.path().join("isolated")]
     );
-    assert!(!agent.join("memory.json").exists());
     assert!(plugin.live_index.lock().unwrap().is_none());
     assert!(plugin.backfill.lock().unwrap().is_none());
     assert!(plugin.curator_worker.lock().unwrap().is_none());
@@ -90,6 +110,7 @@ fn factory_preserves_profile_defaults_precedence_and_session_roots() {
     write_profile(
         root.path(),
         r#"{
+        "provider":"hermes",
         "providers":{"local":["ignored"],"hermes":{"memoryCharLimit":99}},
         "recall":{"maxRecords":12,"tokenBudget":2400,"timeoutMs":0}
     }"#,
@@ -110,7 +131,7 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
     let external = root.path().join("external-sessions");
     write_profile(
         root.path(),
-        &json!({"providers":{"hermes":{"sessionRoots":[
+        &json!({"provider":"hermes","providers":{"hermes":{"sessionRoots":[
             "archive", external, "sessions", "archive"
         ]}}})
         .to_string(),
@@ -149,7 +170,7 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
         let invalid = tempfile::tempdir().unwrap();
         write_profile(
             invalid.path(),
-            &json!({"providers":{"hermes":{"sessionRoots":session_roots}}}).to_string(),
+            &json!({"provider":"hermes","providers":{"hermes":{"sessionRoots":session_roots}}}).to_string(),
         );
         let error = HermesMemoryPlugin::prepare(&context(invalid.path()), Default::default())
             .err()
@@ -194,6 +215,7 @@ fn factory_uses_workspace_cwd_and_explicit_project_trust() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     std::fs::create_dir_all(project.join(".git")).unwrap();
+    write_profile(root.path(), r#"{"provider":"hermes"}"#);
     let context = |trusted| {
         pi_workspace::coding_prepare_context(
             pi_workspace::WorkspaceSpec::from_cwd(&project).snapshot(),
@@ -230,7 +252,7 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
     let root = tempfile::tempdir().unwrap();
     write_profile(
         root.path(),
-        r#"{"providers":{"hermes":{"memoryCharLimit":80}}}"#,
+        r#"{"provider":"hermes","providers":{"hermes":{"memoryCharLimit":80}}}"#,
     );
     let runtime = pi_runtime::PiRuntime::builder()
         .env(pi_workspace::coding_environment(
@@ -267,7 +289,7 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
 
     write_profile(
         root.path(),
-        r#"{"providers":{"hermes":{"memoryCharLimit":200}}}"#,
+        r#"{"provider":"hermes","providers":{"hermes":{"memoryCharLimit":200}}}"#,
     );
     runtime.reload().await.unwrap();
     assert!(!execute().await.is_error);
