@@ -1,4 +1,6 @@
 mod catalog;
+mod compare;
+mod exec;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,11 +50,21 @@ enum Command {
         #[arg(long = "native-plugin")]
         native_plugins: Vec<PathBuf>,
     },
+    /// Execute one external benchmark task in a caller-prepared workspace.
+    Exec(exec::ExecArgs),
+    /// Build a paired comparison report from an existing runs.jsonl artifact directory.
+    Compare(compare::CompareArgs),
 }
 
 pub async fn run_from_env() -> Result<(), String> {
     dotenvy::dotenv().ok();
     execute(Cli::parse(), None).await
+}
+
+/// Runs the eval CLI with explicit arguments (excluding the executable name).
+pub async fn run_args(arguments: Vec<String>) -> Result<(), String> {
+    dotenvy::dotenv().ok();
+    parse_and_execute(arguments, None).await
 }
 
 /// Runs the eval CLI while Node owns JavaScript/TypeScript extension loading.
@@ -62,6 +74,13 @@ pub async fn run_with_js_host(
     host: Arc<dyn JsPluginHost>,
 ) -> Result<(), String> {
     dotenvy::dotenv().ok();
+    parse_and_execute(arguments, Some(host)).await
+}
+
+async fn parse_and_execute(
+    arguments: Vec<String>,
+    js_plugin_host: Option<Arc<dyn JsPluginHost>>,
+) -> Result<(), String> {
     let cli = match Cli::try_parse_from(std::iter::once("pi-eval".to_string()).chain(arguments)) {
         Ok(cli) => cli,
         Err(error)
@@ -75,7 +94,7 @@ pub async fn run_with_js_host(
         }
         Err(error) => return Err(error.to_string()),
     };
-    execute(cli, Some(host)).await
+    execute(cli, js_plugin_host).await
 }
 
 async fn execute(cli: Cli, js_plugin_host: Option<Arc<dyn JsPluginHost>>) -> Result<(), String> {
@@ -160,6 +179,8 @@ async fn execute(cli: Cli, js_plugin_host: Option<Arc<dyn JsPluginHost>>) -> Res
             }
             Ok(())
         }
+        Command::Exec(args) => exec::execute(args, js_plugin_host).await,
+        Command::Compare(args) => compare::execute(args),
     }
 }
 
@@ -190,7 +211,7 @@ fn select_variants(
     Ok(plan)
 }
 
-fn product_config(
+pub(crate) fn product_config(
     cwd: &std::path::Path,
     source_agent_dir: &std::path::Path,
     provider: &str,
@@ -212,7 +233,7 @@ fn product_config(
     config
 }
 
-fn print_run(run: &EvalRun) {
+pub(crate) fn print_run(run: &EvalRun) {
     println!(
         "[eval] passed={} tokens={} latency={}ms run={}",
         run.passed, run.observation.usage.total_tokens, run.duration_ms, run.run_id
@@ -228,7 +249,7 @@ fn print_run(run: &EvalRun) {
     }
 }
 
-fn resolve_selection(
+pub(crate) fn resolve_selection(
     explicit: Option<String>,
     environment_name: &str,
     flag: &str,
@@ -240,7 +261,7 @@ fn resolve_selection(
         .ok_or_else(|| format!("select {flag} or set {environment_name}"))
 }
 
-fn default_artifact_directory() -> PathBuf {
+pub(crate) fn default_artifact_directory() -> PathBuf {
     if let Some(path) = std::env::var_os("PI_EVAL_ARTIFACT_DIR") {
         return PathBuf::from(path);
     }
