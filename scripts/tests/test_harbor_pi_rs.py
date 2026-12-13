@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import ast
 import copy
+import importlib.util
 import json
 import py_compile
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -403,6 +407,96 @@ class HarborPiRsCoreTests(unittest.TestCase):
         classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
         self.assertIn("PiRsOptions", classes)
         self.assertIn("PiRsAgent", classes)
+
+    def test_loopback_tcp_relay_forwards_bytes_and_blocks_public_peer_ips(self) -> None:
+        script_path = SCRIPTS_DIR / "tbench-eval.py"
+        self.assertTrue(script_path.is_file(), f"missing {script_path}")
+        spec = importlib.util.spec_from_file_location("tbench_eval", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for allowed in ("127.0.0.1", "10.0.2.2", "172.17.0.2", "192.168.5.2", "::1", "fe80::1"):
+            self.assertTrue(mod.is_allowed_peer_ip(allowed), f"should allow {allowed}")
+        for blocked in ("8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"):
+            self.assertFalse(mod.is_allowed_peer_ip(blocked), f"should block {blocked}")
+
+        class EchoHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                data = self.request.recv(1024)
+                if data:
+                    self.request.sendall(b"echo:" + data)
+
+        echo_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), EchoHandler)
+        echo_thread = threading.Thread(target=echo_server.serve_forever, daemon=True)
+        echo_thread.start()
+        try:
+            echo_port = echo_server.server_address[1]
+            with mod.LoopbackTcpRelay(target_port=echo_port, bind_host="127.0.0.1") as relay:
+                with socket.create_connection(("127.0.0.1", relay.listen_port), timeout=5) as sock:
+                    sock.sendall(b"ping")
+                    sock.shutdown(socket.SHUT_WR)
+                    response = sock.recv(1024)
+                self.assertEqual(response, b"echo:ping")
+        finally:
+            echo_server.shutdown()
+            echo_server.server_close()
+
+    def test_tbench_eval_dry_run_resolves_defaults_and_harbor_flags(self) -> None:
+        script_path = SCRIPTS_DIR / "tbench-eval.py"
+        self.assertTrue(script_path.is_file(), f"missing {script_path}")
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp)
+            (agent_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "defaultProvider": "ferry-openai",
+                        "defaultModel": "ferry-gpt-6-2-sol",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (agent_dir / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "ferry-openai": {
+                                "baseUrl": "http://127.0.0.1:8790/v1",
+                                "apiKey": "k",
+                                "models": [{"id": "ferry-gpt-6-2-sol"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--agent-dir",
+                    str(agent_dir),
+                    "--limit",
+                    "2",
+                    "--task",
+                    "hello-world",
+                    "--feature",
+                    "hashline",
+                    "--tools",
+                    "read,write,edit,bash",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            out = proc.stdout
+            self.assertIn("--dataset terminal-bench@2.0", out)
+            self.assertIn("--agent harbor_pi_rs:PiRsAgent", out)
+            self.assertIn("--model ferry-openai/ferry-gpt-6-2-sol", out)
+            self.assertIn("features=hashline", out)
+            self.assertIn("tools=read,write,edit,bash", out)
+            self.assertIn("PYTHONPATH=", out)
 
 
 if __name__ == "__main__":
