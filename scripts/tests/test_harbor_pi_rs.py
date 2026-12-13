@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+
+class HarborPiRsCoreTests(unittest.TestCase):
+    def test_arch_normalization_and_binary_resolution(self) -> None:
+        import harbor_pi_rs_core as core
+
+        self.assertEqual(core.normalize_arch("aarch64"), "aarch64")
+        self.assertEqual(core.normalize_arch("arm64\n"), "aarch64")
+        self.assertEqual(core.normalize_arch("x86_64"), "x86_64")
+        self.assertEqual(core.normalize_arch("amd64"), "x86_64")
+        with self.assertRaises(ValueError):
+            core.normalize_arch("riscv64")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            arm_bin = bin_dir / "pi-linux-aarch64"
+            arm_bin.write_bytes(b"\x7fELF")
+            self.assertEqual(core.resolve_binary_for_uname("aarch64", bin_dir), arm_bin)
+            with self.assertRaises(FileNotFoundError) as ctx:
+                core.resolve_binary_for_uname("x86_64", bin_dir)
+            self.assertIn("./scripts/build-pi-linux.sh --arch amd64", str(ctx.exception))
+
+    def test_rewrite_models_json_loopback_ipv4_localhost_ipv6_and_port_map(self) -> None:
+        import harbor_pi_rs_core as core
+
+        original = {
+            "providers": {
+                "p1": {
+                    "baseUrl": "http://127.0.0.1:8790/v1?x=1",
+                    "apiKey": "k1",
+                    "models": [{"id": "m1"}],
+                },
+                "p2": {
+                    "baseUrl": "http://localhost:8790/v1",
+                    "apiKey": "k2",
+                    "models": [{"id": "m2", "baseUrl": "http://[::1]:8790/custom"}],
+                },
+                "ext": {
+                    "baseUrl": "https://api.openai.com/v1",
+                    "apiKey": "k3",
+                    "models": [{"id": "gpt-5"}],
+                },
+            }
+        }
+        snapshot = copy.deepcopy(original)
+
+        self.assertEqual(core.extract_loopback_ports(original), [8790])
+        self.assertEqual(core.extract_loopback_ports(original, provider="ext"), [])
+
+        rewritten = core.rewrite_models_json_for_container(
+            original,
+            host_gateway="host.lima.internal",
+            port_map={8790: 54321},
+        )
+        self.assertEqual(original, snapshot, "must not mutate input dict")
+        self.assertEqual(
+            rewritten["providers"]["p1"]["baseUrl"],
+            "http://host.lima.internal:54321/v1?x=1",
+        )
+        self.assertEqual(
+            rewritten["providers"]["p2"]["baseUrl"],
+            "http://host.lima.internal:54321/v1",
+        )
+        self.assertEqual(
+            rewritten["providers"]["p2"]["models"][0]["baseUrl"],
+            "http://host.lima.internal:54321/custom",
+        )
+        self.assertEqual(
+            rewritten["providers"]["ext"]["baseUrl"],
+            "https://api.openai.com/v1",
+        )
+
+    def test_build_container_agent_files_materializes_env_credentials_and_settings(self) -> None:
+        import harbor_pi_rs_core as core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp)
+            (agent_dir / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "ferry-openai": {
+                                "baseUrl": "http://127.0.0.1:8790/v1",
+                                "apiKey": "$FERRY_TOKEN",
+                                "headers": {"X-Custom": "Bearer ${CUSTOM_HDR}"},
+                                "models": [{"id": "ferry-gpt-6-2-sol"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "FERRY_TOKEN": "secret-ferry",
+                "CUSTOM_HDR": "hdr-val",
+                "OPENAI_API_KEY": "sk-env-openai",
+            }
+
+            files = core.build_container_agent_files(
+                agent_dir,
+                provider="openai",
+                host_gateway="host.lima.internal",
+                port_map={8790: 51234},
+                tools="read,write,edit,bash,grep,find,ls",
+                features="hashline,prompt-templates=false,session_transfer=true",
+                env=env,
+            )
+
+            models = json.loads(files["models.json"])
+            self.assertEqual(
+                models["providers"]["ferry-openai"]["baseUrl"],
+                "http://host.lima.internal:51234/v1",
+            )
+            self.assertEqual(models["providers"]["ferry-openai"]["apiKey"], "secret-ferry")
+            self.assertEqual(
+                models["providers"]["ferry-openai"]["headers"]["X-Custom"],
+                "Bearer hdr-val",
+            )
+
+            auth = json.loads(files["auth.json"])
+            self.assertEqual(auth["openai"], {"type": "api_key", "key": "sk-env-openai"})
+
+            settings = json.loads(files["settings.json"])
+            self.assertEqual(
+                settings["defaultTools"],
+                ["read", "write", "edit", "bash", "grep", "find", "ls"],
+            )
+            self.assertEqual(
+                settings["features"],
+                {
+                    "hashline": True,
+                    "promptTemplates": False,
+                    "sessionTransfer": True,
+                },
+            )
+            memory = json.loads(files["memory.json"])
+            self.assertEqual(memory, {"version": 1, "enabled": False})
+
+            files_mem = core.build_container_agent_files(
+                agent_dir,
+                provider="ferry-openai",
+                host_gateway="host.lima.internal",
+                port_map=None,
+                tools=None,
+                features="memory=true",
+                env=env,
+            )
+            self.assertEqual(json.loads(files_mem["memory.json"])["enabled"], True)
+
+    def test_validate_local_credentials_accepts_models_auth_env_and_rejects_missing(self) -> None:
+        import harbor_pi_rs_core as core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp)
+            (agent_dir / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "ferry-openai": {
+                                "baseUrl": "http://127.0.0.1:8790/v1",
+                                "apiKey": "literal-key",
+                                "models": [{"id": "ferry-gpt-6-2-sol"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (agent_dir / "auth.json").write_text(
+                json.dumps({"custom-auth": {"type": "api_key", "key": "k"}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(
+                core.validate_local_credentials("ferry-openai", "ferry-gpt-6-2-sol", agent_dir, {})
+            )
+            self.assertIsNone(
+                core.validate_local_credentials("custom-auth", "m1", agent_dir, {})
+            )
+            self.assertIsNone(
+                core.validate_local_credentials(
+                    "anthropic", "claude-sonnet-4", agent_dir, {"ANTHROPIC_API_KEY": "sk-ant"}
+                )
+            )
+            err = core.validate_local_credentials("unknown-provider", "m1", agent_dir, {})
+            self.assertIsNotNone(err)
+            self.assertIn("unknown-provider", err or "")
+
+    def test_build_pi_run_command_hides_instruction_from_argv_and_omits_cli_tools(self) -> None:
+        import harbor_pi_rs_core as core
+
+        secret_instruction = "Fix the secret-task-marker bug in /app"
+        cmd, env = core.build_pi_run_command(
+            instruction=secret_instruction,
+            provider="ferry-openai",
+            model_id="ferry-gpt-6-2-sol",
+            session_dir="/logs/agent/pi/sessions",
+            log_path="/logs/agent/pi.jsonl",
+            thinking="high",
+        )
+        self.assertNotIn(secret_instruction, cmd)
+        self.assertNotIn("--tools", cmd)
+        self.assertIn("--print", cmd)
+        self.assertIn("--mode json", cmd)
+        self.assertIn(f"--agent-dir {core.REMOTE_AGENT_DIR}", cmd)
+        self.assertIn("--no-approve", cmd)
+        self.assertIn("--no-extensions", cmd)
+        self.assertIn("--thinking high", cmd)
+        self.assertIn("exec 3>&1", cmd)
+        self.assertEqual(len(env), 1)
+        env_key, env_val = next(iter(env.items()))
+        self.assertTrue(env_key.startswith("PI_TBENCH_INSTRUCTION_"))
+        self.assertEqual(env_val, secret_instruction)
+        self.assertIn(f"unset {env_key}", cmd)
+        self.assertIn("printf '%s'", cmd)
+
+    def test_extract_usage_and_steps_parses_session_jsonl_ndjson_fallback_and_terminal_errors(
+        self,
+    ) -> None:
+        import harbor_pi_rs_core as core
+
+        # 1. Realistic Pi v4 session jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            sessions_dir = logs_dir / "pi" / "sessions"
+            sessions_dir.mkdir(parents=True)
+            entries = [
+                {"type": "session", "version": 4, "id": "sess-1", "timestamp": "2026-12-13T00:00:00Z"},
+                {
+                    "type": "message",
+                    "id": "m1",
+                    "timestamp": "2026-12-13T00:00:01Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Solve task"}],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "m2",
+                    "timestamp": "2026-12-13T00:00:02Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "ferry-gpt-6-2-sol",
+                        "stopReason": "toolUse",
+                        "content": [
+                            {"type": "thinking", "thinking": "Let me inspect."},
+                            {"type": "text", "text": "Running ls."},
+                            {
+                                "type": "toolCall",
+                                "id": "tc-1",
+                                "name": "bash",
+                                "arguments": {"command": "ls"},
+                            },
+                        ],
+                        "usage": {
+                            "input": 100,
+                            "output": 25,
+                            "cacheRead": 40,
+                            "cacheWrite": 10,
+                            "cost": {"total": 0.012},
+                        },
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "m3",
+                    "timestamp": "2026-12-13T00:00:03Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-1",
+                        "toolName": "bash",
+                        "content": [{"type": "text", "text": "app.py\n"}],
+                        "isError": False,
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "m4",
+                    "timestamp": "2026-12-13T00:00:04Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "ferry-gpt-6-2-sol",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "Done!"}],
+                        "usage": {
+                            "input": 200,
+                            "output": 15,
+                            "cacheRead": 50,
+                            "cacheWrite": 0,
+                            "cost": {"total": 0.008},
+                        },
+                    },
+                },
+            ]
+            (sessions_dir / "sess-1.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8"
+            )
+            parsed = core.extract_usage_and_steps(logs_dir)
+            self.assertEqual(parsed.assistant_count, 2)
+            self.assertIsNone(parsed.terminal_error)
+            self.assertEqual(parsed.n_input_tokens, 100 + 40 + 10 + 200 + 50)
+            self.assertEqual(parsed.n_cache_tokens, 90)
+            self.assertEqual(parsed.n_output_tokens, 40)
+            self.assertAlmostEqual(parsed.cost_usd or 0.0, 0.020, places=6)
+            self.assertEqual([s["source"] for s in parsed.steps], ["user", "agent", "agent"])
+            self.assertEqual(parsed.steps[1]["tool_calls"][0]["function_name"], "bash")
+            self.assertEqual(
+                parsed.steps[1]["observation"]["results"][0]["content"], "app.py\n"
+            )
+
+        # 2. Recovery after earlier transient error -> terminal_error must be None
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            sessions_dir = logs_dir / "pi" / "sessions"
+            sessions_dir.mkdir(parents=True)
+            entries = [
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "errorMessage": "transient 429",
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "Recovered"}],
+                        "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                },
+            ]
+            (sessions_dir / "rec.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8"
+            )
+            parsed = core.extract_usage_and_steps(logs_dir)
+            self.assertIsNone(parsed.terminal_error)
+
+        # 3. Terminal stopReason == error -> terminal_error populated
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            (logs_dir / "pi.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "error",
+                            "errorMessage": "API Error: 500 Internal server error",
+                            "content": [],
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = core.extract_usage_and_steps(logs_dir)
+            self.assertEqual(parsed.assistant_count, 1)
+            self.assertIn("500 Internal server error", parsed.terminal_error or "")
+
+        # 4. Empty logs -> zero assistant messages flagged as terminal_error
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = core.extract_usage_and_steps(Path(tmp))
+            self.assertEqual(parsed.assistant_count, 0)
+            self.assertIsNotNone(parsed.terminal_error)
+
+
+if __name__ == "__main__":
+    unittest.main()
