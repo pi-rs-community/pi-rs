@@ -760,7 +760,9 @@ Extra pre-compaction/shutdown flushes are opt-in, off by default.
 See [architecture](../../docs/architecture.md#memory-systems) for the pinned baseline, verified
 mechanisms, and remaining Rust-specific adaptations; this is not a byte-for-byte Hermes port.
 
-`<agent-dir>/memory.json` selects the provider; `settings.json` does not own durable-memory policy:
+`<agent-dir>/memory.json` selects the provider (defaulting to `"wiki"` when `features.memory` is
+enabled; set `"provider": "hermes"` to opt into Hermes memory); `settings.json` gates terminal
+activation via `features.memory` (`false` by default) and does not own durable-memory policy:
 
 ```json
 {

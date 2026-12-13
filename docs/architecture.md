@@ -2128,9 +2128,9 @@ is intentionally not project-overridable. UI-only theme and selector settings ar
 not create a second renderer settings implementation.
 Memory provider configuration follows the same generation publication boundary but lives outside
 the `settings.json` schema; only its feature gate is selected by `features.memory`.
-The global `<agent-dir>/memory.json` document selects one registered memory provider and owns the
-host recall limits; project settings never merge into it or redirect durable memory. The bundled
-factory id is `local`, and automatic capture remains off.
+The global `<agent-dir>/memory.json` document selects one registered memory provider (defaulting to
+`"wiki"` when `features.memory` is enabled; `"hermes"` is opt-in) and owns the host recall limits;
+project settings never merge into it or redirect durable memory.
 Built-in provider credential loading, selected-provider overrides, and factory registration sit
 behind `BuiltinProviderSet`, which also owns preparation of the shared generation-local transport;
 the session-construction Adapter does not contain provider-name construction branches. The set applies explicit credentials only to the
@@ -3847,8 +3847,11 @@ waits behind that guard, then drains and closes every managed handle.
 
 ## Memory systems
 
-pi-rs has two deliberately separate persistent-memory mechanisms. The default provider,
-`pi-plugin-memory-hermes`, now targets **NousResearch/hermes-agent**, pinned to
+pi-rs has two deliberately separate persistent-memory mechanisms. The default provider
+(`provider: "wiki"`, via `plugins/features/pi-plugin-memory`) mounts an immutable versioned
+read-only Wiki shared between Coding sessions (when `features.memory` is enabled) and `pi-daemon`;
+the opt-in `pi-plugin-memory-hermes` provider (`provider: "hermes"` in `<agent-dir>/memory.json`)
+targets **NousResearch/hermes-agent**, pinned to
 [`e629c900`](https://github.com/NousResearch/hermes-agent/tree/e629c900a87622ddcc31f67a4b4a756b239fbaf0).
 It no longer uses the Pi-Hermes extension's policy-only prompt, correction regex, or
 direct-completion/CLI review protocol.
@@ -3893,8 +3896,9 @@ search, raw anchor search), `skills/` (skill library, project scoping, read guar
 Per-file locks, conflict checks, atomic replacement, content scanning, and the derived SQLite FTS
 index remain in the store.
 
-Alongside `hermes` (retained as the default terminal provider), `plugins/features/pi-plugin-memory`
-provides a domain-neutral, read-only Wiki memory library (`provider: "wiki"` in `<agent-dir>/memory.json`)
+As the default memory provider (alongside opt-in `hermes`), `plugins/features/pi-plugin-memory`
+provides a domain-neutral, read-only Wiki memory library (`provider: "wiki"` in `<agent-dir>/memory.json`,
+default when `memory.json` is absent or omits `"provider"`)
 with zero dependencies on `pi-coding`, `pi-daemon`, `pi-daemon-kernel`, or `pi-plugin-memory-hermes`.
 Its single-truth store (`<agent-dir>/memory/wiki-store/`, `0700`/`0600`, symlink-free) holds immutable published
 revisions (`revisions/rev-XXXXXX/{index.md, pages/**, manifest.json}` with SHA-256 digests), an atomic
@@ -4202,12 +4206,13 @@ activation and Hermes-managed Skills use the same enablement decision. It shares
 ordinary Plugin instance between Agent and Session callbacks, and repeats preparation for every
 candidate product generation. Failed preparation leaves the previous generation published.
 
-Hermes owns the existing `<agent-dir>/memory.json` document, including validation of its outer
-shape. Generic `settings.json` parsing neither decodes nor merges memory policy, and project
-settings cannot redirect durable memory. The versioned document retains `enabled`, `provider`,
-`providers.<id>` and `recall`. Missing configuration defaults to Hermes; `enabled: false` skips
-storage initialization. An enabled unknown provider, including the retired `"local"` id, rejects
-preparation instead of falling back or migrating data. Unselected provider subtrees remain opaque
+Both `pi-plugin-memory` and `pi-plugin-memory-hermes` validate the `<agent-dir>/memory.json`
+document's outer shape. Generic `settings.json` parsing neither decodes nor merges memory policy,
+and project settings cannot redirect durable memory. The versioned document retains `enabled`,
+`provider`, `providers.<id>` and `recall`. Missing configuration (or an omitted `provider`) defaults
+to `"wiki"` (`HermesMemoryPlugin::prepare` returns `Ok(None)` on `"wiki"` and initializes storage
+only when `"provider": "hermes"` is explicitly configured); `enabled: false` skips storage
+initialization. An enabled unknown provider, including the retired `"local"` id, rejects preparation instead of falling back or migrating data. Unselected provider subtrees remain opaque
 and ignored. Legacy recall budgets are still parsed and validated for configuration compatibility;
 Hermes did not consume them, and they no longer have a public runtime options type.
 `hermes-memory-config.json` retains precedence over `providers.hermes`. This is a Rust product

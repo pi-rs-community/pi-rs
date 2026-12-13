@@ -27,7 +27,7 @@ const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) async fn run_memory(cli: &Cli, command: &MemoryCommand) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     match command {
-        MemoryCommand::Status { json } => run_memory_status(&agent_dir, *json).await,
+        MemoryCommand::Status { json } => run_memory_status(cli, &agent_dir, *json).await,
         MemoryCommand::Dream {
             force,
             focus,
@@ -333,15 +333,41 @@ async fn resolve_pending_review_run_id(
         .ok_or_else(|| "no pending_review Dreaming run found".to_owned())
 }
 
-async fn run_memory_status(agent_dir: &Path, json_output: bool) -> Result<i32, String> {
+pub(crate) fn is_terminal_memory_feature_enabled(config: &CodingConfig) -> bool {
+    let settings = pi_settings::SettingsManager::new(&config.agent_dir);
+    let initial = settings.load(&config.settings_context(false));
+    let default_trust = initial.default_project_trust();
+    let project_trusted = pi_coding::ProjectTrustService::new(
+        &config.agent_dir,
+        config.trust_override,
+        false,
+        default_trust,
+    )
+    .ok()
+    .and_then(|(trust, _)| trust.evaluate(&config.cwd).ok())
+    .is_some_and(|eval| matches!(eval, pi_coding::ProjectTrustEvaluation::Known(true)));
+    let snapshot = if project_trusted {
+        settings.load(&config.settings_context(true))
+    } else {
+        initial
+    };
+    config.effective_features(snapshot.effective()).memory
+}
+
+async fn run_memory_status(cli: &Cli, agent_dir: &Path, json_output: bool) -> Result<i32, String> {
     let terminal_profile =
         load_memory_profile_for_terminal(agent_dir).map_err(|e| e.to_string())?;
+    let feature_enabled = resolve_app_config(cli)
+        .map(|cfg| is_terminal_memory_feature_enabled(&cfg))
+        .unwrap_or(false);
+    let effective_terminal_enabled = feature_enabled && terminal_profile.terminal_enabled;
     let now_ms = unix_now_ms();
     let (daemon_online, status) = query_memory_status(agent_dir, now_ms).await?;
 
     if json_output {
         let payload = json!({
-            "terminalEnabled": terminal_profile.terminal_enabled,
+            "terminalFeatureEnabled": feature_enabled,
+            "terminalEnabled": effective_terminal_enabled,
             "terminalProvider": terminal_profile.provider,
             "daemonOnline": daemon_online,
             "currentRevision": status.current_revision,
@@ -359,14 +385,16 @@ async fn run_memory_status(agent_dir: &Path, json_output: bool) -> Result<i32, S
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
         );
     } else {
+        let state_label = if !feature_enabled {
+            "disabled — enable `features.memory`"
+        } else if !terminal_profile.terminal_enabled {
+            "disabled in memory.json"
+        } else {
+            "enabled"
+        };
         println!(
-            "Memory provider (terminal): {} ({})",
+            "Memory provider (terminal): {} ({state_label})",
             terminal_profile.provider,
-            if terminal_profile.terminal_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
         );
         println!(
             "Daemon status:              {}",

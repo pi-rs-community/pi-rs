@@ -39,6 +39,26 @@ fn test_offline_pi_memory_status_history_apply_discard_rollback_without_daemon()
     fs::create_dir_all(&agent_dir).unwrap();
     fs::create_dir_all(&cwd).unwrap();
 
+    // 0. Default (no `memory.json`, no `settings.json`): `terminalProvider` defaults to `"wiki"`,
+    //    while `terminalFeatureEnabled` and `terminalEnabled` reflect `features.memory == false`.
+    let default_status =
+        parse_stdout_json(&run_pi(&cwd, &agent_dir, &["memory", "status", "--json"]));
+    assert_eq!(default_status["terminalProvider"], "wiki");
+    assert_eq!(default_status["terminalFeatureEnabled"], false);
+    assert_eq!(default_status["terminalEnabled"], false);
+
+    // Enabling `features.memory: true` activates terminal Wiki memory without `memory.json`.
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "features": { "memory": true } }).to_string(),
+    )
+    .unwrap();
+    let enabled_status =
+        parse_stdout_json(&run_pi(&cwd, &agent_dir, &["memory", "status", "--json"]));
+    assert_eq!(enabled_status["terminalProvider"], "wiki");
+    assert_eq!(enabled_status["terminalFeatureEnabled"], true);
+    assert_eq!(enabled_status["terminalEnabled"], true);
+
     fs::write(
         agent_dir.join("memory.json"),
         json!({

@@ -273,10 +273,9 @@ TUI 中使用 `/model` 查看和切换当前 generation 注册的模型。修改
 ├── SYSTEM.md            # 全局系统 prompt（可选）
 ├── APPEND_SYSTEM.md     # 全局追加 prompt（可选）
 ├── skills/              # 全局 Skills
-├── pi-hermes-memory/    # 默认 Hermes 记忆目录
-│   ├── MEMORY.md        # 持久化事实和笔记
-│   ├── USER.md          # 用户偏好和信息
-│   └── skills/          # 记忆插件创建的全局 Skills
+├── memory/              # 持久化记忆存储目录
+│   ├── wiki-store/      # 默认只读版本化 Wiki、inbox-notes/ 与 Dreaming 暂存目录
+│   └── hermes/          # 可选 Hermes MEMORY.md、USER.md 与托管全局 Skills
 ├── schedule/            # 持久化定时 Prompt 与执行历史
 ├── prompts/             # 全局 Markdown prompt templates
 ├── extensions/          # 全局 JS/TS extensions
@@ -341,7 +340,11 @@ project/
 
 ## 记忆与 Skill 整理
 
-Hermes 是默认记忆 Provider。`<agent-dir>/pi-hermes-memory/` 下的 `MEMORY.md` 和
+在 `settings.json`（或 `/features`）启用 `features.memory` 后，默认记忆 Provider 为 `wiki`
+（`pi-plugin-memory`），终端（`/dream`、`wiki_note_save` 与空闲 Auto-Dream）与 `pi-daemon`
+共享 `<agent-dir>/memory/wiki-store/`。如需使用 Hermes 记忆，可在 `<agent-dir>/memory.json`
+显式设置 `"provider": "hermes"`。在 Hermes 模式下，`<agent-dir>/memory/hermes/`（自动迁移旧
+`<agent-dir>/pi-hermes-memory/`）下的 `MEMORY.md` 和
 `USER.md` 保存持久化事实和用户偏好，同时支持全局 `SOUL.md`（按 `soulPath` →
 `<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md` 顺序发现，不扫描项目目录）与可选
 `STANDING.md`，每个会话启动时读取冻结的 prompt 快照。写入成功后立即持久化，但不会替换当前
@@ -400,8 +403,8 @@ Hermes 是默认记忆 Provider。`<agent-dir>/pi-hermes-memory/` 下的 `MEMORY
 
 如果 Agent 目录中存在 `hermes-memory-config.json`，它优先于上述 Hermes Provider
 配置；`memoryDir` 可以修改全局记忆目录。在 `memory.json` 顶层设置 `enabled: false`
-可禁用记忆 Provider。原 `local` Provider 及其评测 crate 已移除；仍选择 `local` 的旧配置
-需要改为 `hermes` 或禁用。
+可禁用终端记忆 Provider。原 `local` Provider 及其评测 crate 已移除；仍选择 `local` 的旧配置
+需要改为 `wiki`、`hermes` 或禁用。
 
 独立的 `pi curator ...` 支持相同维护参数。检查、本地整理和备份/恢复不需要模型，
 `--consolidate` 则使用正常的 Provider 配置。命令行显式预览指定项目：

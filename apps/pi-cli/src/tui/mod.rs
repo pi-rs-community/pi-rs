@@ -914,9 +914,15 @@ async fn run_loop(
                 }
             }
             _ = auto_dream_tick.tick(), if !app.awaiting_assistant && !app.is_running && !app.quit && !dream_in_flight.load(Ordering::Acquire) => {
-                if dream_in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                let wiki_plugin_active = session
+                    .catalog()
+                    .plugin_order()
+                    .iter()
+                    .any(|id| id.as_str() == pi_plugin_memory::WIKI_MEMORY_PLUGIN_ID);
+                if wiki_plugin_active
+                    && dream_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
                 {
                     let idle_elapsed = last_user_activity.elapsed();
                     let active_session_ids: BTreeSet<String> = session
@@ -934,6 +940,7 @@ async fn run_loop(
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         match dream::evaluate_coding_auto_dream_readiness(
                             &dir,
+                            wiki_plugin_active,
                             &active_session_ids,
                             idle_elapsed,
                             now_ms,
