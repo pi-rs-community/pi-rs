@@ -743,7 +743,7 @@ fn resolve_active_tools(
             Some(&registered_tools),
         );
         for spec in runtime.default_tool_specs() {
-            if (!is_first_party_builtin_tool(&spec.name) || spec.name == WIKI_NOTE_SAVE_TOOL_NAME)
+            if !is_known_registered_first_party_tool(&spec.name, features, memory)
                 && seen.insert(spec.name.clone())
             {
                 active_tools.push(spec.name);

@@ -452,7 +452,8 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     for invalid in [
         "not json",
         r#"{"provider":"local"}"#,
-        r#"{"providers":{"hermes":{"sessionRoots":[""]}}}"#,
+        r#"{"provider":"hermes","providers":{"hermes":{"sessionRoots":[""]}}}"#,
+        r#"{"providers":{"wiki":{"maxIndexBytes":128}}}"#,
     ] {
         fs::write(&profile_path, invalid).unwrap();
         assert!(session.reload().await.is_err());

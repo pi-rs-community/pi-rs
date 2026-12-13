@@ -405,6 +405,11 @@ async fn product_runtime_registers_hermes_memory_tools_commands_and_skills() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(directory.path().join("memory/hermes/skills/deploy-demo")).unwrap();
     std::fs::write(
+        directory.path().join("memory.json"),
+        r#"{"version": 1, "provider": "hermes"}"#,
+    )
+    .unwrap();
+    std::fs::write(
         directory
             .path()
             .join("memory/hermes/skills/deploy-demo/SKILL.md"),
@@ -1155,12 +1160,43 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
     );
 
     // `defaultTools: []` selects zero ordinary base tools while keeping all enabled feature tools.
+    // Default (no `memory.json`) activates `WikiMemory` (`wiki_note_save`), while explicit
+    // `"provider": "hermes"` activates the six Hermes memory tools.
     let mut empty_base_all_features = GenerationSettings::default();
     empty_base_all_features.values.default_tools = Some(Vec::new());
     empty_base_all_features.values.features.hashline = true;
     empty_base_all_features.values.features.subagents = true;
     empty_base_all_features.values.features.memory = true;
     empty_base_all_features.values.features.schedule = true;
+    let default_memory_runtime =
+        build_runtime_with_first_party_memory(&config, &empty_base_all_features)
+            .await
+            .unwrap();
+    assert_eq!(
+        default_memory_runtime.active_tools(),
+        [
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+            "wiki_note_save",
+            "schedule",
+        ]
+    );
+    assert!(
+        additional_active_tools(&default_memory_runtime, None, &[]).is_empty(),
+        "first-party wiki feature tool must not be treated as a third-party addition on session resume"
+    );
+
+    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    std::fs::write(
+        config.agent_dir.join("memory.json"),
+        r#"{"version":1,"provider":"hermes"}"#,
+    )
+    .unwrap();
     let memory_runtime = build_runtime_with_first_party_memory(&config, &empty_base_all_features)
         .await
         .unwrap();
@@ -1419,33 +1455,69 @@ async fn test_coding_provider_wiki_mounts_wiki_plugin_and_excludes_hermes_tools_
 }
 
 #[tokio::test]
-async fn test_coding_provider_hermes_and_disabled_preserve_existing_behavior() {
+async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_disabled() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = app_config(directory.path(), None);
     config.features = crate::Features {
         memory: true,
+        skills: true,
         ..crate::Features::none()
     };
+    std::fs::create_dir_all(config.agent_dir.join("memory/hermes/skills/hermes-managed")).unwrap();
+    std::fs::write(
+        config
+            .agent_dir
+            .join("memory/hermes/skills/hermes-managed/SKILL.md"),
+        "---\nname: hermes-managed\ndescription: Managed by Hermes only\n---\nBody\n",
+    )
+    .unwrap();
+
     let mut settings = GenerationSettings::default();
     settings.values.features.memory = true;
+    settings.values.features.skills = true;
 
-    // Default (no memory.json) keeps Hermes active
+    // 1. Default (no memory.json) activates WikiMemoryPlugin and excludes Hermes tools/skills
     let default_rt = build_runtime_with_first_party_memory(&config, &settings)
         .await
-        .expect("default hermes runtime");
+        .expect("default wiki runtime");
     let default_tools: Vec<String> = default_rt
         .tool_specs()
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert!(default_tools.iter().any(|t| t == "memory"));
-    assert!(!default_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(default_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(!default_tools.iter().any(|t| t == "memory"));
+    assert!(!default_tools.iter().any(|t| t == "skill_manage"));
+    assert!(
+        !default_rt
+            .command_specs()
+            .into_iter()
+            .any(|cmd| cmd.name == "skill:hermes-managed")
+    );
 
-    // Explicit enabled: false disables terminal memory completely
-    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    // 2. Explicit `"provider": "hermes"` activates HermesMemoryPlugin
     std::fs::write(
         config.agent_dir.join("memory.json"),
-        r#"{"version":1,"enabled":false,"provider":"wiki"}"#,
+        r#"{"version":1,"enabled":true,"provider":"hermes"}"#,
+    )
+    .unwrap();
+    let hermes_rt = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .expect("explicit hermes runtime");
+    let hermes_tools: Vec<String> = hermes_rt.tool_specs().into_iter().map(|s| s.name).collect();
+    assert!(hermes_tools.iter().any(|t| t == "memory"));
+    assert!(!hermes_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(
+        hermes_rt
+            .command_specs()
+            .into_iter()
+            .any(|cmd| cmd.name == "skill:hermes-managed")
+    );
+
+    // 3. Explicit `enabled: false` disables terminal memory completely
+    std::fs::write(
+        config.agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
     )
     .unwrap();
     let disabled_rt = build_runtime_with_first_party_memory(&config, &settings)
