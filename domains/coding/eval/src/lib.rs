@@ -11,4 +11,7 @@ mod model;
 mod sandbox;
 
 pub use harness::CodingEvalHarness;
-pub use model::{CodingEvalCase, CodingEvalOptions, CodingEvalSystemPrompt, CodingEvalVariant};
+pub use model::{
+    CodingEvalCase, CodingEvalOptions, CodingEvalSystemPrompt, CodingEvalVariant,
+    CodingFeatureFlag,
+};

@@ -8,7 +8,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use pi_coding::Config;
 use pi_coding_eval::{
-    CodingEvalCase, CodingEvalHarness, CodingEvalSystemPrompt, CodingEvalVariant,
+    CodingEvalCase, CodingEvalHarness, CodingEvalSystemPrompt, CodingEvalVariant, CodingFeatureFlag,
 };
 use pi_eval::{
     ArtifactStore, EvalCase, EvalFixture, EvalStep, ExactOutputGrader, WorkspaceChangeKind,
@@ -411,4 +411,94 @@ async fn javascript_cases_and_explicit_sources_require_the_node_host() {
             .unwrap_err();
         assert!(error.to_string().contains("Node pi-eval launcher"));
     }
+}
+
+fn sent_tool_names(request: &serde_json::Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn untrusted_external_workspace_ignores_project_pi_settings_but_keeps_agents_md() {
+    let product = ProductHarness::new().await;
+    let external = product.root.path().join("external-untrusted");
+    std::fs::create_dir_all(external.join(".pi")).unwrap();
+    std::fs::write(
+        external.join(".pi/settings.json"),
+        serde_json::json!({
+            "defaultTools": ["bash"],
+            "features": { "hashline": true },
+            "shellCommandPrefix": "echo HIJACKED;"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(external.join("AGENTS.md"), "PROJECT_AGENTS_MARKER\n").unwrap();
+
+    let case = CodingEvalCase::new(
+        EvalCase::new("external/untrusted", "Isolate external .pi settings")
+            .fixture(EvalFixture::ExternalDirectory(external.clone()))
+            .step(EvalStep::Prompt("What is the capital of France?".into()))
+            .grader(ExactOutputGrader::new("Paris"))
+            .active_tools(["read"]),
+    )
+    .trust_project(false);
+
+    let run = product
+        .harness
+        .run(&case, CodingEvalVariant::new("isolated"), 1, product.config.clone())
+        .await
+        .unwrap();
+
+    assert!(run.passed, "{run:#?}");
+    let capture = product.capture.lock().unwrap();
+    assert_eq!(capture.requests.len(), 1);
+    let tools = sent_tool_names(&capture.requests[0]);
+    assert_eq!(tools, vec!["read".to_string()]);
+    assert!(
+        run.observation
+            .system_prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.contains("PROJECT_AGENTS_MARKER")),
+        "expected AGENTS.md marker in system prompt: {:?}",
+        run.observation.system_prompt
+    );
+}
+
+#[tokio::test]
+async fn variant_feature_override_enables_hashline_edit_tool() {
+    let product = ProductHarness::new().await;
+    let case = CodingEvalCase::new(
+        EvalCase::new("features/hashline", "Enable hashline via variant feature override")
+            .step(EvalStep::Prompt("What is the capital of France?".into()))
+            .grader(ExactOutputGrader::new("Paris"))
+            .active_tools(["read", "write", "bash"]),
+    );
+
+    let run = product
+        .harness
+        .run(
+            &case,
+            CodingEvalVariant::new("hashline").feature(CodingFeatureFlag::Hashline, true),
+            1,
+            product.config.clone(),
+        )
+        .await
+        .unwrap();
+
+    assert!(run.passed, "{run:#?}");
+    let capture = product.capture.lock().unwrap();
+    assert_eq!(capture.requests.len(), 1);
+    let tools = sent_tool_names(&capture.requests[0]);
+    assert!(
+        tools.iter().any(|name| name == "hashline_edit"),
+        "expected hashline_edit tool, got: {tools:?}"
+    );
 }
