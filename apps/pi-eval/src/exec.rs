@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueEnum};
 use pi_coding_eval::{
-    CodingEvalCase, CodingEvalHarness, CodingEvalSystemPrompt, CodingEvalVariant,
-    CodingFeatureFlag,
+    CodingEvalCase, CodingEvalHarness, CodingEvalSystemPrompt, CodingEvalVariant, CodingFeatureFlag,
 };
 use pi_eval::{
     ArtifactStore, EvalCase, EvalExecutionOutcome, EvalFixture, EvalLimits, EvalRun, EvalStep,
@@ -217,10 +216,7 @@ pub(crate) async fn execute(
     }
 
     if run.execution_outcome != EvalExecutionOutcome::Completed {
-        return Err(format!(
-            "eval exec ended with {:?}",
-            run.execution_outcome
-        ));
+        return Err(format!("eval exec ended with {:?}", run.execution_outcome));
     }
     Ok(())
 }

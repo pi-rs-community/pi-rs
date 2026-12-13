@@ -453,7 +453,12 @@ async fn untrusted_external_workspace_ignores_project_pi_settings_but_keeps_agen
 
     let run = product
         .harness
-        .run(&case, CodingEvalVariant::new("isolated"), 1, product.config.clone())
+        .run(
+            &case,
+            CodingEvalVariant::new("isolated"),
+            1,
+            product.config.clone(),
+        )
         .await
         .unwrap();
 
@@ -476,10 +481,13 @@ async fn untrusted_external_workspace_ignores_project_pi_settings_but_keeps_agen
 async fn variant_feature_override_enables_hashline_edit_tool() {
     let product = ProductHarness::new().await;
     let case = CodingEvalCase::new(
-        EvalCase::new("features/hashline", "Enable hashline via variant feature override")
-            .step(EvalStep::Prompt("What is the capital of France?".into()))
-            .grader(ExactOutputGrader::new("Paris"))
-            .active_tools(["read", "write", "bash"]),
+        EvalCase::new(
+            "features/hashline",
+            "Enable hashline via variant feature override",
+        )
+        .step(EvalStep::Prompt("What is the capital of France?".into()))
+        .grader(ExactOutputGrader::new("Paris"))
+        .active_tools(["read", "write", "bash"]),
     );
 
     let run = product
