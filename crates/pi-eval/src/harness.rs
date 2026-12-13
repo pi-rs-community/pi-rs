@@ -13,6 +13,7 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
+use crate::limits::{MaxTurnsPlugin, max_turns_error_message};
 use crate::model::EVAL_RUN_SCHEMA_VERSION;
 use crate::snapshot::{changes, copy_fixture, snapshot_workspace};
 use crate::{
@@ -113,18 +114,42 @@ impl EvalRunner {
             .prefix("pi-eval-")
             .tempdir()
             .map_err(|error| EvalError::Fixture(format!("cannot create eval root: {error}")))?;
-        let workspace = temporary.path().join("workspace");
         let sessions_dir = temporary.path().join("sessions");
-        std::fs::create_dir_all(&workspace)
-            .and_then(|_| std::fs::create_dir_all(&sessions_dir))
-            .map_err(|error| {
-                EvalError::Fixture(format!("cannot prepare eval directories: {error}"))
-            })?;
-        if let EvalFixture::Directory(source) = &case.fixture {
-            copy_fixture(source, &workspace, &self.ignored_directories)?;
-        }
+        std::fs::create_dir_all(&sessions_dir).map_err(|error| {
+            EvalError::Fixture(format!("cannot prepare eval directories: {error}"))
+        })?;
+        let workspace = match &case.fixture {
+            EvalFixture::Empty => {
+                let workspace = temporary.path().join("workspace");
+                std::fs::create_dir_all(&workspace).map_err(|error| {
+                    EvalError::Fixture(format!("cannot prepare eval workspace: {error}"))
+                })?;
+                workspace
+            }
+            EvalFixture::Directory(source) => {
+                let workspace = temporary.path().join("workspace");
+                std::fs::create_dir_all(&workspace).map_err(|error| {
+                    EvalError::Fixture(format!("cannot prepare eval workspace: {error}"))
+                })?;
+                copy_fixture(source, &workspace, &self.ignored_directories)?;
+                workspace
+            }
+            EvalFixture::ExternalDirectory(path) => {
+                if !path.is_dir() {
+                    return Err(EvalError::Fixture(format!(
+                        "external workspace directory does not exist: {}",
+                        path.display()
+                    )));
+                }
+                path.clone()
+            }
+        };
         // Preparers may create domain resources in the workspace; retain those changes.
-        let before = snapshot_workspace(&workspace, &self.ignored_directories)?;
+        let before = if case.capture_workspace_snapshot {
+            Some(snapshot_workspace(&workspace, &self.ignored_directories)?)
+        } else {
+            None
+        };
         let session_path = sessions_dir.join("session.jsonl");
         let started_at_ms = now_ms();
         let started = Instant::now();
@@ -156,6 +181,11 @@ impl EvalRunner {
                     })
                 }
             });
+            let max_turns_plugin = case.max_turns.map(MaxTurnsPlugin::new);
+            if let Some(plugin) = &max_turns_plugin {
+                let plugin = plugin.clone();
+                overlay = overlay.with_plugin(move || Arc::new(plugin.clone()));
+            }
             let session = target
                 .manager
                 .create_session(
@@ -174,6 +204,9 @@ impl EvalRunner {
             for step in &case.steps {
                 let result = match step {
                     EvalStep::Prompt(prompt) => {
+                        if let Some(plugin) = &max_turns_plugin {
+                            plugin.reset_turns();
+                        }
                         run_submission(
                             &session,
                             prompt.clone(),
@@ -183,6 +216,9 @@ impl EvalRunner {
                         .await
                     }
                     EvalStep::PromptTemplate(prompt) => {
+                        if let Some(plugin) = &max_turns_plugin {
+                            plugin.reset_turns();
+                        }
                         match render_prompt_template(prompt, &target.template_bindings) {
                             Ok(prompt) => {
                                 run_submission(
@@ -285,12 +321,23 @@ impl EvalRunner {
                     None => {}
                 }
             }
-            let after = snapshot_workspace(&workspace, &self.ignored_directories)?;
+            if let Some(plugin) = &max_turns_plugin
+                && plugin.reached_limit()
+            {
+                errors.push(max_turns_error_message(plugin.max_turns()));
+            }
+            let workspace_changes = match &before {
+                Some(before) => {
+                    let after = snapshot_workspace(&workspace, &self.ignored_directories)?;
+                    changes(before, &after)
+                }
+                None => Vec::new(),
+            };
             let mut observation = observe(
                 &state.messages,
                 captured_prompt.system_prompt,
                 model_has_pricing,
-                changes(&before, &after),
+                workspace_changes,
             );
             observation.errors.extend(errors);
             let grades = case
