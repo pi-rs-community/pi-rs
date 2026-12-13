@@ -1338,6 +1338,7 @@ fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batc
         allowed_workspace: None,
         extra_deny: Vec::new(),
         extra_ask: Vec::new(),
+        allow_read_only: Vec::new(),
         reply_policy: SignalReplyPolicy::SilentUnlessActionable,
         output_target: SignalOutputTarget::OwnerDm,
         playbook: Some(SignalPlaybook {
@@ -1581,6 +1582,7 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
         allowed_workspace: Some("repo-a".to_owned()),
         extra_deny: Vec::new(),
         extra_ask: Vec::new(),
+        allow_read_only: Vec::new(),
         reply_policy: SignalReplyPolicy::SilentUnlessActionable,
         output_target: SignalOutputTarget::OwnerDm,
         playbook: None,
