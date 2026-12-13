@@ -15,7 +15,7 @@ use super::home_guard::{
 };
 use super::rules::{
     OwnerPermissionMode, PermissionConfig, PermissionRuleSet, canonicalize_rule_tool_name,
-    extract_file_paths, match_restrict_rules, normalize_path_for_match,
+    extract_file_paths, match_allow_rules, match_restrict_rules, normalize_path_for_match,
 };
 use super::shell_classifier::{
     basename_of, extract_git_subcommand, extract_shell_segments, is_safe_readonly_shell_command,
@@ -501,6 +501,28 @@ impl UnattendedPolicy {
                     && let Some(risk_reason) = detect_builtin_high_risk(tool, canonical_args)
                 {
                     return Decided(finalize_ask(effective_mode, risk_reason));
+                }
+
+                // Step 6b: Explicit per-rule signal `allowReadOnly` rules (strictly after
+                // constitutional guards, global/signal deny/ask, non-worktree write fence, and
+                // Step 6 high-risk guardrails). Effective even under `Plan` mode.
+                if let Some(ref sig) = self.signal_policy
+                    && !sig.allow_read_only.is_empty()
+                    && !is_mutating_file_tool(tool)
+                    && !matches!(
+                        tool,
+                        "workspace_enter"
+                            | "schedule"
+                            | "outbox_send"
+                            | "wiki_note_save"
+                            | "codemode"
+                            | "spawn_agent"
+                            | "send_message"
+                            | "followup_task"
+                    )
+                    && match_allow_rules(&sig.allow_read_only, tool, canonical_args).is_some()
+                {
+                    return Decided(PolicyDecision::Allow);
                 }
 
                 // Step 7: Orthogonal mode fallback (+ optional RiskClassifier in Auto).

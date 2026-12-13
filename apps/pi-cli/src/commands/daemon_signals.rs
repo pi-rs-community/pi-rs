@@ -159,8 +159,13 @@ fn format_rule_status_line(rule: &SignalRuleStatusSnapshot) -> String {
         .as_deref()
         .map(|ws| format!(":{ws}"))
         .unwrap_or_default();
+    let allow_ro = if rule.ceiling.allow_read_only.is_empty() {
+        String::new()
+    } else {
+        format!("  allow: {}", rule.ceiling.allow_read_only.len())
+    };
     format!(
-        "{:<20} {:<8} {:<8} {}:{} {label}\n  ceiling: {} / {:?}{workspace}  target: {:?}  wakes: {}/{}  cooldown: {cooldown}",
+        "{:<20} {:<8} {:<8} {}:{} {label}\n  ceiling: {} / {:?}{workspace}{allow_ro}  target: {:?}  wakes: {}/{}  cooldown: {cooldown}",
         redact_sensitive_text(&rule.rule_id, &[]),
         state,
         dispatch,
@@ -249,6 +254,12 @@ pub(crate) async fn run_daemon_signals(
                     eval.result.ceiling.permission_mode.as_str(),
                     eval.result.ceiling.workspace_access,
                 );
+                if !eval.result.ceiling.allow_read_only.is_empty() {
+                    println!(
+                        "Allow read-only:      {}",
+                        eval.result.ceiling.allow_read_only.join(", ")
+                    );
+                }
                 if let Some(ref path) = eval.playbook_path {
                     println!(
                         "Playbook path:        {} ({})",
@@ -859,6 +870,83 @@ mod tests {
         assert_eq!(
             eval_dont_ask.effective_permission_mode,
             pi_daemon::OwnerPermissionMode::Plan
+        );
+    }
+
+    #[test]
+    fn format_rule_status_line_and_test_eval_display_allow_read_only() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let cwd = sandbox.path().join("repo");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let signals_json = json!({
+            "schema": 1,
+            "rules": [{
+                "id": "mention-me",
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_team",
+                    "label": "Team"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "keywordsAny": ["@Alice"]
+                },
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "readOnly",
+                    "allowReadOnly": [
+                        "Bash(lark-cli calendar +agenda *)",
+                        "Bash(lark-cli task +get-my-tasks *)"
+                    ]
+                }
+            }]
+        });
+        write_0600(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+        let eval = super::evaluate_signal_test_offline(
+            &agent_dir,
+            &cwd,
+            "mention-me",
+            None,
+            "@Alice what meetings are tomorrow?",
+            false,
+            &[],
+        )
+        .expect("offline eval with allowReadOnly");
+        assert_eq!(
+            eval.result.ceiling.allow_read_only,
+            vec![
+                "Bash(lark-cli calendar +agenda *)".to_owned(),
+                "Bash(lark-cli task +get-my-tasks *)".to_owned(),
+            ]
+        );
+
+        let snap = pi_daemon::SignalRuleStatusSnapshot {
+            rule_id: "mention-me".to_owned(),
+            enabled: true,
+            paused: false,
+            source: pi_daemon::SignalSource {
+                channel: "feishu".to_owned(),
+                conversation_id: "oc_team".to_owned(),
+                label: Some("Team".to_owned()),
+            },
+            dispatch: pi_daemon::SignalDispatch::Wake,
+            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            ceiling: eval.result.ceiling.clone(),
+            limits: pi_daemon::SignalLimits::default(),
+            wakes_today: 0,
+            wake_date_local: None,
+            last_matched_at_ms: None,
+            last_triggered_at_ms: None,
+            cooldown_remaining_ms: 0,
+        };
+        let status_line = super::format_rule_status_line(&snap);
+        assert!(
+            status_line.contains("allow: 2"),
+            "status line should summarize allowReadOnly count: {status_line}"
         );
     }
 }
