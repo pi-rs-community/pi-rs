@@ -502,6 +502,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
+        let effective_features = config.effective_features(&settings.values);
+        let memory_flags = memory
+            .as_ref()
+            .map(composition::ActiveMemoryPlugin::flags)
+            .unwrap_or_default();
         let mut session_options = session_options(
             &settings.values,
             initial_model_request(
@@ -515,6 +520,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
         .settings_writer(Arc::new(CodingSessionSettings(self.settings.clone())))
         .additional_active_tools(additional_active_tools(
             &runtime,
+            effective_features,
+            memory_flags,
             reload_registered_tools.as_deref(),
             &reload_added_base_tools,
         ))

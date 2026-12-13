@@ -365,7 +365,6 @@ async fn format_status_action(
     let terminal_profile =
         load_memory_profile_for_terminal(agent_dir).map_err(|e| e.to_string())?;
     let feature_enabled = is_terminal_memory_feature_enabled(config);
-    let effective_enabled = feature_enabled && terminal_profile.terminal_enabled;
     let (daemon_online, report) = query_memory_status(agent_dir, now_ms).await?;
 
     let rev_text = report
@@ -387,16 +386,18 @@ async fn format_status_action(
         "daemon-managed"
     } else if !feature_enabled {
         "manual only (enable `features.memory` in settings.json or `/features` for coding auto-dream)"
-    } else if effective_enabled
-        && terminal_profile.provider == WIKI_MEMORY_PROVIDER_ID
-        && terminal_profile
-            .wiki
-            .as_ref()
-            .is_some_and(|w| w.dreaming.enabled)
+    } else if !terminal_profile.terminal_enabled {
+        "manual only (enable `enabled: true` in memory.json for coding auto-dream)"
+    } else if terminal_profile.provider != WIKI_MEMORY_PROVIDER_ID {
+        "manual only (enable `provider: \"wiki\"` in memory.json for coding auto-dream)"
+    } else if terminal_profile
+        .wiki
+        .as_ref()
+        .is_some_and(|w| w.dreaming.enabled)
     {
         "coding auto-dream enabled"
     } else {
-        "manual only (enable `provider: \"wiki\"` in memory.json for coding auto-dream)"
+        "manual only (enable `providers.wiki.dreaming.enabled` in memory.json for coding auto-dream)"
     };
 
     let body = format!(
@@ -835,5 +836,82 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(true));
         let hist_done = execute_dream_slash_action(config, DreamSlashAction::History, flag).await;
         assert!(hist_done.notice.as_deref().unwrap_or("").contains("rev-1"));
+    }
+
+    #[tokio::test]
+    async fn test_status_action_stays_lock_free_and_distinguishes_disabled_memory_and_dreaming_hints()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let agent_dir = root.join("agent");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".pi")).unwrap();
+        fs::write(
+            project_dir.join(".pi/settings.json"),
+            json!({ "features": { "memory": true } }).to_string(),
+        )
+        .unwrap();
+
+        // 1. Read-only `/dream status` on an untrusted project with `.pi/settings.json` must NOT
+        //    create `trust.json.lock` as a side effect.
+        let mut config = Config::new(project_dir.clone(), agent_dir.clone());
+        let flag = Arc::new(AtomicBool::new(true));
+        let untrusted_done =
+            execute_dream_slash_action(config.clone(), DreamSlashAction::Status, flag).await;
+        assert!(
+            !agent_dir.join("trust.json.lock").exists(),
+            "read-only status check must not create trust.json.lock"
+        );
+        assert!(
+            untrusted_done
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("disabled — enable `features.memory`")
+        );
+
+        // 2. With `features.memory: true` (via session trust override) and `memory.json` `enabled: false`,
+        //    status must point to `enabled: true` rather than telling the user to set `provider: "wiki"`.
+        config.trust_override = Some(true);
+        fs::write(
+            agent_dir.join("memory.json"),
+            json!({ "version": 1, "enabled": false }).to_string(),
+        )
+        .unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let mem_disabled =
+            execute_dream_slash_action(config.clone(), DreamSlashAction::Status, flag).await;
+        let mem_disabled_text = mem_disabled.notice.as_deref().unwrap_or("");
+        assert!(
+            mem_disabled_text.contains(
+                "manual only (enable `enabled: true` in memory.json for coding auto-dream)"
+            ),
+            "unexpected status: {mem_disabled_text}"
+        );
+
+        // 3. With `enabled: true`, `provider: "wiki"`, and `dreaming.enabled: false`, status must
+        //    point to `providers.wiki.dreaming.enabled`.
+        fs::write(
+            agent_dir.join("memory.json"),
+            json!({
+                "version": 1,
+                "enabled": true,
+                "provider": "wiki",
+                "providers": { "wiki": { "dreaming": { "enabled": false } } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let dream_disabled =
+            execute_dream_slash_action(config, DreamSlashAction::Status, flag).await;
+        let dream_disabled_text = dream_disabled.notice.as_deref().unwrap_or("");
+        assert!(
+            dream_disabled_text.contains(
+                "manual only (enable `providers.wiki.dreaming.enabled` in memory.json for coding auto-dream)"
+            ),
+            "unexpected status: {dream_disabled_text}"
+        );
     }
 }

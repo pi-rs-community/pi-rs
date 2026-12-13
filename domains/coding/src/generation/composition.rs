@@ -77,9 +77,9 @@ enum FeatureToolActivation {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ActiveMemoryFlags {
-    hermes: bool,
-    wiki_note_save: bool,
+pub(super) struct ActiveMemoryFlags {
+    pub(super) hermes: bool,
+    pub(super) wiki_note_save: bool,
 }
 
 impl FeatureToolActivation {
@@ -120,10 +120,6 @@ fn is_feature_tool_name(name: &str) -> bool {
     FEATURE_DEFAULT_TOOLS.iter().any(|(tool, _)| *tool == name)
 }
 
-fn is_first_party_builtin_tool(name: &str) -> bool {
-    is_ordinary_builtin_tool(name) || is_feature_tool_name(name)
-}
-
 /// Selected first-party memory plugin for a Coding candidate generation.
 pub(super) enum ActiveMemoryPlugin {
     Hermes(Arc<HermesMemoryPlugin>),
@@ -138,7 +134,7 @@ impl ActiveMemoryPlugin {
         }
     }
 
-    fn flags(&self) -> ActiveMemoryFlags {
+    pub(super) fn flags(&self) -> ActiveMemoryFlags {
         match self {
             Self::Hermes(_) => ActiveMemoryFlags {
                 hermes: true,
@@ -760,6 +756,8 @@ fn resolve_active_tools(
 /// Product extension activation policy; managed children retain their tool ceiling.
 pub(super) fn additional_active_tools(
     runtime: &PiRuntime,
+    features: Features,
+    memory: ActiveMemoryFlags,
     reload_registered_tools: Option<&[String]>,
     reload_added_base_tools: &[String],
 ) -> Vec<String> {
@@ -770,7 +768,7 @@ pub(super) fn additional_active_tools(
         .active_tools()
         .into_iter()
         .filter(|name| {
-            !is_first_party_builtin_tool(name)
+            !is_known_registered_first_party_tool(name, features, memory)
                 || reload_registered_tools.is_some_and(|previous| !previous.contains(name))
                 || reload_added_base_tools.contains(name)
         })

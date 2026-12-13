@@ -2228,6 +2228,44 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
     )
     .unwrap();
 
+    // Pre-materialize a session on disk BEFORE installing the JS extension (so persisted
+    // `ActiveToolsChange` lists `read`/`wiki_note_save` and does NOT list `"memory"`).
+    let resume_path = agent_dir.join("sessions/pre-ext.jsonl");
+    std::fs::create_dir_all(resume_path.parent().unwrap()).unwrap();
+    pi_session_jsonl::create_jsonl(
+        &resume_path,
+        pi_workspace::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("pre-ext"),
+            &project,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let (pre_trust, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(true),
+            false,
+            pi_settings::DefaultProjectTrust::Always,
+        )
+        .unwrap();
+        let mut pre_cfg = app_config(&agent_dir, None);
+        pre_cfg.cwd = project.clone();
+        pre_cfg.session_path = resume_path.clone();
+        let pre_factory =
+            ProductSessionFactory::new(pre_cfg, pre_trust, SettingsManager::new(&agent_dir))
+                .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
+        let pre_manager = MultiSessionManager::new(pre_factory);
+        let pre_session = pre_manager
+            .open_session(&resume_path, Default::default())
+            .await
+            .unwrap();
+        let pre_tools = pre_session.current().snapshot().agent.active_tools;
+        assert!(!pre_tools.iter().any(|name| name == "memory"));
+        pre_session.current().set_active_tools(pre_tools).unwrap();
+        pre_manager.shutdown().await.unwrap();
+    }
+
     let (trust, _) = ProjectTrustService::new(
         &agent_dir,
         Some(true),
@@ -2242,6 +2280,24 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
         .with_js_plugin_host(Arc::new(MemoryOverrideJsHost));
     let manager = MultiSessionManager::new(factory);
+
+    // Resuming the pre-extension `.jsonl` session under default `"wiki"` MUST activate `"memory"`.
+    let resumed_session = manager
+        .open_session(&resume_path, Default::default())
+        .await
+        .expect("resuming pre-extension session with JS memory tool must succeed");
+    assert!(
+        resumed_session
+            .current()
+            .snapshot()
+            .agent
+            .active_tools
+            .iter()
+            .any(|name| name == "memory"),
+        "resumed session under default wiki must activate newly added JS memory tool"
+    );
+    manager.close_session(&resumed_session).await.unwrap();
+
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(

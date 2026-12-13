@@ -344,7 +344,7 @@ pub(crate) fn is_terminal_memory_feature_enabled(config: &CodingConfig) -> bool 
         default_trust,
     )
     .ok()
-    .and_then(|(trust, _)| trust.evaluate(&config.cwd).ok())
+    .and_then(|(trust, _)| trust.evaluate_resource_access(&config.cwd).ok())
     .is_some_and(|eval| matches!(eval, pi_coding::ProjectTrustEvaluation::Known(true)));
     let snapshot = if project_trusted {
         settings.load(&config.settings_context(true))
