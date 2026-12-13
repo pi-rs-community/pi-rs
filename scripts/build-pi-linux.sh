@@ -88,6 +88,14 @@ fi
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)
 
+_CURRENT_TMP_PATH=""
+cleanup_tmp() {
+  if [ -n "${_CURRENT_TMP_PATH:-}" ]; then
+    rm -f "$_CURRENT_TMP_PATH"
+  fi
+}
+trap cleanup_tmp EXIT INT TERM
+
 build_one() {
   local target_arch="$1"
   local platform rust_target out_name cargo_profile_flag target_subdir
@@ -115,9 +123,11 @@ build_one() {
 
   local out_path="${OUTPUT_DIR}/${out_name}"
   local tmp_name=".${out_name}.tmp.$$"
+  local tmp_path="${OUTPUT_DIR}/${tmp_name}"
+  _CURRENT_TMP_PATH="$tmp_path"
 
   echo "[build-pi-linux] compiling pi ($rust_target, $PROFILE) using $RUST_IMAGE ..."
-  docker run --rm \
+  docker run --rm --init \
     --platform "$platform" \
     -v "${ROOT}:/src:ro" \
     -v "${OUTPUT_DIR}:/out" \
@@ -134,9 +144,16 @@ build_one() {
       chmod 755 /out/${tmp_name}
     "
 
-  mv -f "${OUTPUT_DIR}/${tmp_name}" "$out_path"
+  mv -f "$tmp_path" "$out_path"
+  _CURRENT_TMP_PATH=""
   if command -v file >/dev/null 2>&1; then
-    echo "[build-pi-linux] built: $(file "$out_path")"
+    local file_desc
+    file_desc=$(file "$out_path")
+    echo "[build-pi-linux] built: $file_desc"
+    if ! printf '%s\n' "$file_desc" | grep -q 'ELF'; then
+      echo "error: expected ELF binary at $out_path, got: $file_desc" >&2
+      exit 1
+    fi
   else
     echo "[build-pi-linux] built: $out_path"
   fi

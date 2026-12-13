@@ -66,6 +66,7 @@ _HTTP_METHODS = (
     b"OPTIONS ",
 )
 _MAX_HTTP_HEADER_BYTES = 65536
+_HEADER_READ_TIMEOUT_SEC = 15.0
 
 
 def _could_be_http_method(prefix: bytes) -> bool:
@@ -73,6 +74,11 @@ def _could_be_http_method(prefix: bytes) -> bool:
         if method.startswith(prefix) or prefix.startswith(method):
             return True
     return False
+
+
+def _format_host_port(host: str, port: int) -> str:
+    formatted = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{formatted}:{port}"
 
 
 def _rewrite_http_head(header_bytes: bytes, target_host: str, target_port: int) -> bytes:
@@ -83,7 +89,7 @@ def _rewrite_http_head(header_bytes: bytes, target_host: str, target_port: int) 
     parts = req_line.split(b" ")
     if len(parts) != 3 or not parts[2].startswith(b"HTTP/1."):
         return header_bytes
-    host_val = f"{target_host}:{target_port}".encode("ascii")
+    host_val = _format_host_port(target_host, target_port).encode("ascii")
     out_lines = [req_line]
     saw_host = False
     saw_connection = False
@@ -108,6 +114,12 @@ def _could_be_http_response(prefix: bytes) -> bool:
     return b"HTTP/1.".startswith(prefix) or prefix.startswith(b"HTTP/1.")
 
 
+def _is_interim_http_response(header_bytes: bytes) -> bool:
+    first_line = header_bytes.split(b"\r\n", 1)[0]
+    parts = first_line.split(b" ")
+    return len(parts) >= 2 and parts[0].startswith(b"HTTP/1.") and parts[1].startswith(b"1")
+
+
 def _rewrite_http_response_head(header_bytes: bytes) -> bytes:
     lines = header_bytes.split(b"\r\n")
     if not lines or not lines[0].startswith(b"HTTP/1."):
@@ -128,20 +140,27 @@ def _rewrite_http_response_head(header_bytes: bytes) -> bytes:
 def _pump_upstream_to_client(upstream: socket.socket, client: socket.socket) -> None:
     try:
         buf = b""
-        while b"\r\n\r\n" not in buf and len(buf) < _MAX_HTTP_HEADER_BYTES:
-            chunk = upstream.recv(65536)
-            if not chunk:
+        while True:
+            while b"\r\n\r\n" not in buf and len(buf) < _MAX_HTTP_HEADER_BYTES:
+                chunk = upstream.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if not _could_be_http_response(buf):
+                    break
+            if not buf:
                 break
-            buf += chunk
-            if not _could_be_http_response(buf):
-                break
-        if buf:
             if b"\r\n\r\n" in buf and buf.startswith(b"HTTP/1."):
                 head, rest = buf.split(b"\r\n\r\n", 1)
+                if _is_interim_http_response(head):
+                    client.sendall(head + b"\r\n\r\n")
+                    buf = rest
+                    continue
                 rewritten = _rewrite_http_response_head(head) + b"\r\n\r\n" + rest
                 client.sendall(rewritten)
-            else:
-                client.sendall(buf)
+                break
+            client.sendall(buf)
+            break
         while True:
             chunk = upstream.recv(65536)
             if not chunk:
@@ -163,6 +182,7 @@ def _pump_client_to_upstream(
     target_port: int,
 ) -> None:
     try:
+        client.settimeout(_HEADER_READ_TIMEOUT_SEC)
         buf = b""
         while b"\r\n\r\n" not in buf and len(buf) < _MAX_HTTP_HEADER_BYTES:
             chunk = client.recv(65536)
@@ -171,8 +191,25 @@ def _pump_client_to_upstream(
             buf += chunk
             if not _could_be_http_method(buf):
                 break
+        client.settimeout(None)
         if buf:
-            if b"\r\n\r\n" in buf and any(buf.startswith(m) for m in _HTTP_METHODS):
+            looks_http = any(buf.startswith(m) for m in _HTTP_METHODS)
+            if looks_http and b"\r\n\r\n" not in buf:
+                # Reject oversized/incomplete HTTP headers instead of forwarding
+                # an unrewritten Host header to the loopback gateway.
+                try:
+                    client.sendall(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                try:
+                    client.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                return
+            if looks_http:
                 head, rest = buf.split(b"\r\n\r\n", 1)
                 rewritten = (
                     _rewrite_http_head(head, target_host, target_port)
@@ -209,7 +246,30 @@ class _LoopbackRelayServer(socketserver.ThreadingTCPServer):
     ) -> None:
         self.target_host = target_host
         self.target_port = target_port
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
         super().__init__(server_address, _LoopbackRelayHandler)
+
+    def track_socket(self, sock: socket.socket) -> None:
+        with self._active_lock:
+            self._active_sockets.add(sock)
+
+    def untrack_socket(self, sock: socket.socket) -> None:
+        with self._active_lock:
+            self._active_sockets.discard(sock)
+
+    def close_active_sockets(self) -> None:
+        with self._active_lock:
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 class _LoopbackRelayHandler(socketserver.BaseRequestHandler):
@@ -225,6 +285,8 @@ class _LoopbackRelayHandler(socketserver.BaseRequestHandler):
             )
         except OSError:
             return
+        server.track_socket(self.request)
+        server.track_socket(upstream)
         try:
             upstream.settimeout(None)
             self.request.settimeout(None)
@@ -240,8 +302,10 @@ class _LoopbackRelayHandler(socketserver.BaseRequestHandler):
                 server.target_host,
                 server.target_port,
             )
-            t.join(timeout=5.0)
+            t.join()
         finally:
+            server.untrack_socket(self.request)
+            server.untrack_socket(upstream)
             try:
                 upstream.close()
             except OSError:
@@ -282,6 +346,7 @@ class LoopbackTcpRelay:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._server is not None:
+            self._server.close_active_sockets()
             self._server.shutdown()
             self._server.server_close()
             self._server = None
@@ -351,6 +416,10 @@ def _resolve_provider_and_model(
             "could not resolve model; pass --provider/--model, set PI_PROVIDER/PI_MODEL, "
             f"or configure defaultProvider/defaultModel in {agent_dir / 'settings.json'}"
         )
+    if provider and model.startswith(f"{provider}/"):
+        stripped = model[len(provider) + 1 :].strip()
+        if stripped:
+            model = stripped
     return provider, model
 
 
@@ -419,7 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", default=None, help="Pi model id (or provider/model).")
     parser.add_argument(
         "--thinking",
-        choices=("off", "minimal", "low", "medium", "high", "xhigh"),
+        choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"),
         default=None,
         help="Optional pi --thinking level.",
     )
@@ -516,10 +585,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     jobs_dir = Path(args.jobs_dir).expanduser().resolve()
 
     features_csv = ",".join(part.strip() for part in args.feature if part.strip()) or None
-    if features_csv:
-        parse_feature_overrides(features_csv)
-
     try:
+        if features_csv:
+            parse_feature_overrides(features_csv)
         provider, model_id = _resolve_provider_and_model(
             args.provider, args.model, agent_dir
         )
@@ -596,7 +664,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             agent_kwargs.append(f"host_gateway={args.host_gateway}")
         if port_map_entries:
             agent_kwargs.append(f"loopback_port_map={','.join(port_map_entries)}")
-        if args.tools:
+        if args.tools is not None:
             agent_kwargs.append(f"tools={args.tools}")
         if features_csv:
             agent_kwargs.append(f"features={features_csv}")
