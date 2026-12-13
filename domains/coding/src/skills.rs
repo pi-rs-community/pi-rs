@@ -378,16 +378,30 @@ mod tests {
         let (trust, _) =
             ProjectTrustService::new(&agent, None, false, pi_settings::DefaultProjectTrust::Ask)
                 .unwrap();
+        // Missing `memory.json` defaults to `wiki`, so Hermes managed skills stay unloaded.
+        let (default_library, _) = desktop_skill_library(&agent, None, &trust).unwrap();
+        assert!(
+            !default_library
+                .list()
+                .iter()
+                .any(|row| row.name == "managed")
+        );
+        assert!(!agent.join("memory/hermes/sessions.db").exists());
+
         for (raw, expected) in [
-            ("{}", true),
+            ("{}", false),
+            (r#"{"provider":"wiki"}"#, false),
+            (r#"{"provider":"hermes"}"#, true),
             (r#"{"enabled":false}"#, false),
+            (r#"{"enabled":false,"provider":"hermes"}"#, false),
             (r#"{"provider":"local"}"#, false),
         ] {
             std::fs::write(agent.join("memory.json"), raw).unwrap();
             let (library, _) = desktop_skill_library(&agent, None, &trust).unwrap();
             assert_eq!(
                 library.list().iter().any(|row| row.name == "managed"),
-                expected
+                expected,
+                "raw={raw}"
             );
             assert!(!agent.join("memory/hermes/sessions.db").exists());
         }

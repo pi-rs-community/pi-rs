@@ -2269,6 +2269,41 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
             .iter()
             .any(|name| name == "memory")
     );
+    assert!(
+        current
+            .snapshot()
+            .agent
+            .active_tools
+            .iter()
+            .any(|name| name == "wiki_note_save")
+    );
+
+    // Also verify overriding Hermes's built-in `memory` tool when `provider: "hermes"` is explicit.
+    std::fs::write(
+        agent_dir.join("memory.json"),
+        r#"{ "version": 1, "provider": "hermes" }"#,
+    )
+    .unwrap();
+    session
+        .reload()
+        .await
+        .expect("reload into explicit hermes provider with JS memory override must succeed");
+    let reloaded = session.current();
+    let reloaded_spec = reloaded
+        .catalog()
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "memory")
+        .expect("overridden memory tool must remain registered");
+    assert_eq!(reloaded_spec.description, "Sikemux overridden memory tool");
+    assert!(
+        reloaded
+            .snapshot()
+            .agent
+            .active_tools
+            .iter()
+            .any(|name| name == "memory")
+    );
 
     manager.shutdown().await.unwrap();
 }
