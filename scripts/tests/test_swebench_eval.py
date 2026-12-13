@@ -191,8 +191,12 @@ class SweBenchEvalTests(unittest.TestCase):
             (ws / "app.py").write_text("def value():\n    return 'committed-fix'\n", encoding="utf-8")
             subprocess.run(["git", "commit", "-q", "-am", "agent local commit"], cwd=ws, check=True)
 
-            # Agent also adds a new source file plus junk artifacts.
+            # Agent also adds a new source file plus junk artifacts (including nested venv/.tox/.eggs).
             (ws / "helper.py").write_text("HELPER = True\n", encoding="utf-8")
+            (ws / "sub" / "venv").mkdir(parents=True)
+            (ws / "sub" / "venv" / "committed_junk.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "sub/venv/committed_junk.py"], cwd=ws, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "accidental nested venv commit"], cwd=ws, check=True)
             (ws / ".pi").mkdir()
             (ws / ".pi" / "settings.json").write_text("{}\n", encoding="utf-8")
             (ws / ".eval").mkdir()
@@ -206,7 +210,7 @@ class SweBenchEvalTests(unittest.TestCase):
             self.assertIn("app.py", result.model_patch)
             self.assertIn("committed-fix", result.model_patch)
             self.assertIn("helper.py", result.model_patch)
-            for forbidden in (".pi/", ".eval/", "__pycache__", ".pyc", ".DS_Store"):
+            for forbidden in (".pi/", ".eval/", "__pycache__", ".pyc", ".DS_Store", "sub/venv/"):
                 self.assertNotIn(forbidden, result.model_patch)
 
     def test_extract_and_verify_patch_rejects_binary_diff_safely(self) -> None:
@@ -398,6 +402,104 @@ class SweBenchEvalTests(unittest.TestCase):
 
         prompt_with_hints = mod.build_prompt(rows[0], include_hints=True)
         self.assertIn("H1", prompt_with_hints)
+
+    def test_resume_requires_explicit_artifact_dir(self) -> None:
+        load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset_path = root / "dataset.jsonl"
+            dataset_path.write_text(
+                json.dumps(
+                    {
+                        "instance_id": "demo__repo-1",
+                        "repo": "demo/repo",
+                        "base_commit": "0" * 40,
+                        "problem_statement": "Fix bug",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--dataset-file",
+                    str(dataset_path),
+                    "--provider",
+                    "openai",
+                    "--model",
+                    "gpt-5",
+                    "--resume",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("--artifact-dir", proc.stderr)
+
+    def test_git_fetch_error_continues_batch_and_writes_summary(self) -> None:
+        load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origins = root / "origins"
+            cache_dir = root / "cache"
+            artifact_dir = root / "artifacts"
+            _, c1, _ = create_fixture_repo(origins)
+
+            dataset_path = root / "dataset.jsonl"
+            rows = [
+                {
+                    "instance_id": "missing__repo-1",
+                    "repo": "missing/repo",
+                    "base_commit": "deadbeef" * 5,
+                    "problem_statement": "Missing repo",
+                },
+                {
+                    "instance_id": "demo__repo-inst-1",
+                    "repo": "demo/repo",
+                    "base_commit": c1,
+                    "problem_statement": "Valid repo",
+                },
+            ]
+            dataset_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            state_file = root / "stub-state.json"
+            stub_bin = root / "stub-pi-eval"
+            write_stub_pi_eval(stub_bin, state_file)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--dataset-file",
+                    str(dataset_path),
+                    "--repo-base-url",
+                    str(origins),
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--artifact-dir",
+                    str(artifact_dir),
+                    "--pi-eval-bin",
+                    str(stub_bin),
+                    "--provider",
+                    "openai",
+                    "--model",
+                    "gpt-5",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            summary = json.loads((artifact_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["errored"], 1)
+            self.assertEqual(summary["completed"], 1)
+            preds = [
+                json.loads(line)
+                for line in (artifact_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([p["instance_id"] for p in preds], ["demo__repo-inst-1"])
 
 
 if __name__ == "__main__":

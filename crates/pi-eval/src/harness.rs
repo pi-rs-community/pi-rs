@@ -243,6 +243,9 @@ impl EvalRunner {
                         .await
                     }
                     EvalStep::InvokeCommand { name, arguments } => {
+                        if let Some(plugin) = &max_turns_plugin {
+                            plugin.reset_turns();
+                        }
                         let current = session.current();
                         let name = name.clone();
                         let arguments = arguments.clone();

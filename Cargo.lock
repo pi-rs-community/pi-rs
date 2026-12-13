@@ -3465,6 +3465,7 @@ dependencies = [
  "pi-eval",
  "pi-js-plugin",
  "pi-plugin",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
