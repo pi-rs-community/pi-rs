@@ -2108,3 +2108,110 @@ fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border(
     // Inline editor dialog must not draw a rounded box corner.
     assert!(!screen.contains("╭"));
 }
+
+#[tokio::test]
+async fn dream_slash_command_supports_completion_help_and_controller_dispatch() {
+    use super::super::dream::DreamSlashAction;
+    use pi_daemon::DreamRunRequest;
+
+    let suggestions = command_suggestions("/", &[]);
+    assert!(
+        suggestions.iter().any(|item| item.invocation == "/dream"),
+        "/dream must appear in root slash command suggestions"
+    );
+    let help = builtin_help_text(&[]);
+    assert!(
+        help.contains("`/dream "),
+        "/dream must appear in /help output"
+    );
+
+    let mut app = demo_app();
+    app.input.set_text("/dream dr");
+    assert!(completion_panel_visible(&app));
+    let sub_suggestions = suggestions_for_app(&app);
+    assert_eq!(sub_suggestions.len(), 1);
+    assert_eq!(sub_suggestions[0].invocation, "/dream dry-run");
+
+    // Verify controller `submit_editor` parses and queues `/dream` without starting agent turn.
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        std::iter::empty(),
+    ));
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    app.input.set_text("/dream force focus Rust async");
+    submit_editor(
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert_eq!(
+        app.pending_dream,
+        Some(DreamSlashAction::Run(DreamRunRequest {
+            force: true,
+            dry_run: false,
+            focus: Some("Rust async".to_owned()),
+        }))
+    );
+    assert!(app.input.text().is_empty());
+    assert!(
+        receiver.try_recv().is_err(),
+        "/dream must route through pending_dream, not submit_session_input"
+    );
+
+    // Invalid `/dream` argument must show usage and not queue `pending_dream`.
+    app.pending_dream = None;
+    app.input.set_text("/dream unknown-arg");
+    submit_editor(
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert!(app.pending_dream.is_none());
+    assert!(app.status.contains("Invalid /dream arguments") || app.status.contains("usage:"));
+}

@@ -527,8 +527,8 @@ domains/coding/plugins/features/pi-plugin-workspace
                                 WorkspacePlugin (`pi.workspace`), Project/worktree mapping, and locked ProjectStore
 domains/coding/plugins/features/pi-plugin-{hashline-edit,codemode,memory-hermes,schedule,session-transfer}
                                 Coding feature plugins: hashline edit, sandboxed script runtime, local memory, cron schedules, and session transfer
-plugins/features/pi-plugin-memory-wiki
-                                Domain-neutral immutable read-only Wiki memory library (`WikiMemoryStore`, `wiki_note_save`, two-phase `cursors.json`, staging verification & diff)
+plugins/features/pi-plugin-memory
+                                Domain-neutral immutable read-only Wiki memory library (`WikiMemoryStore`, `wiki_note_save`, two-phase `cursors.json`, staging verification & diff) and three-phase zero-shell Dreaming engine (`run_wiki_dream`, `DreamSessionHost`, `.dream.lock`, file-backed Three-Gate Auto-Dream)
 domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
@@ -3854,7 +3854,7 @@ It no longer uses the Pi-Hermes extension's policy-only prompt, correction regex
 direct-completion/CLI review protocol.
 
 Global `MEMORY.md` and `USER.md` remain canonical under
-`<agent-dir>/pi-hermes-memory/`, accompanied by optional `STANDING.md` (when
+`<agent-dir>/memory/hermes/` (automatically migrating legacy `<agent-dir>/pi-hermes-memory/`), accompanied by optional `STANDING.md` (when
 `standingInstructionsEnabled: true`) and global `SOUL.md` persona context (resolved in order:
 `soulPath` → `<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md`, never scanned from project
 directories, and appended via `before_agent_start` ahead of memory blocks without overriding
@@ -3893,7 +3893,7 @@ search, raw anchor search), `skills/` (skill library, project scoping, read guar
 Per-file locks, conflict checks, atomic replacement, content scanning, and the derived SQLite FTS
 index remain in the store.
 
-Alongside `hermes` (retained as the default terminal provider), `plugins/features/pi-plugin-memory-wiki`
+Alongside `hermes` (retained as the default terminal provider), `plugins/features/pi-plugin-memory`
 provides a domain-neutral, read-only Wiki memory library (`provider: "wiki"` in `<agent-dir>/memory.json`)
 with zero dependencies on `pi-coding`, `pi-daemon`, `pi-daemon-kernel`, or `pi-plugin-memory-hermes`.
 Its single-truth store (`<agent-dir>/memory/wiki-store/`, `0700`/`0600`, symlink-free) holds immutable published
@@ -3903,9 +3903,14 @@ pointer (`current-revision.json`), an online staging inbox (`inbox-notes/<ts>-<i
 (`staging/<run_id>/{candidates/, workspace/, diff.md, report.json}`) serialized under `.publish.lock`
 (`fs2`). Online sessions mount published Wiki revisions strictly read-only (`before_agent_start` injects
 bounded `index.md` + pending `inbox-notes/`, while `tool_call` blocks direct mutations to `revisions/**`,
-`current-revision.json`, `cursors.json`, `staging/**`, and `.publish.lock`). Both `pi daemon dream ...`
-(online IPC) and `pi memory ...` (online IPC with automatic offline fallback via `run_offline_wiki_dream`)
-operate against this same store.
+`current-revision.json`, `cursors.json`, `staging/**`, and `.publish.lock`), and also owns the
+domain-neutral three-phase zero-shell Dreaming Map-Reduce engine (`run_wiki_dream` over
+`DreamSessionHost`, `AnalyzerSandboxPlugin` / `OrganizerSandboxPlugin`, unified cross-process
+`.dream.lock`, and file-backed Three-Gate local Auto-Dream scheduler). `domains/coding` supplies a
+thin `CodingDreamSessionHost` (`run_coding_wiki_dream`), `domains/daemon` adds SQLite
+`DreamingScheduler` persistence and Feishu `/panel` Digest/Review cards, and `apps/pi-cli` drives
+`pi daemon dream`, `pi memory`, interactive TUI `/dream`, and idle Coding Auto-Dream against this
+same store.
 
 Tier 2 session search uses SQLite schema v5 (`sessions` with `source`, `parent_session_id`, and
 `title`; `messages` with monotonic `seq`, `role IN ('user','assistant','system','tool')`,
@@ -4069,7 +4074,7 @@ parent system prompt and tool definitions.
 
 Skills are active procedural memory: review may create class-level skills and improve existing
 ones using verified procedures, corrections, and pitfalls. Global creations live below
-`<agent-dir>/pi-hermes-memory/skills`; project creations (including background review) live below the active Git
+`<agent-dir>/memory/hermes/skills`; project creations (including background review) live below the active Git
 checkout's `.hermes/skills` and require the same project-trust decision used for discovery.
 Trusted `.agents/skills` remains the cross-tool repository root. New skill-tool creations receive
 versioned `curator.json` provenance. Foreground creations are user-managed; background review

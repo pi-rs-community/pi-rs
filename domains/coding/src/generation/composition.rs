@@ -30,11 +30,11 @@ use pi_plugin_grep::ConfiguredGrepPlugin;
 use pi_plugin_hashline_edit::HashlineEditPlugin;
 use pi_plugin_ls::LsPlugin;
 use pi_plugin_manager::loader::NativePlugins;
-use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
-use pi_plugin_memory_wiki::{
+use pi_plugin_memory::{
     HERMES_MEMORY_PROVIDER_ID, WIKI_MEMORY_PROVIDER_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
     WikiMemoryStore, load_memory_profile_for_terminal,
 };
+use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_models::ModelsPlugin;
 use pi_plugin_powershell::PowerShellPlugin;
 use pi_plugin_read::ConfiguredReadPlugin;

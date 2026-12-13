@@ -953,7 +953,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
             let mut effective_mode_warn = mode_warn || signals_mode_warn;
 
             if loaded.dreaming_fallback.is_some()
-                && !pi_plugin_memory_wiki::memory_json_has_explicit_wiki_dreaming(agent_dir)
+                && !pi_plugin_memory::memory_json_has_explicit_wiki_dreaming(agent_dir)
                     .unwrap_or(false)
             {
                 effective_mode_warn = true;

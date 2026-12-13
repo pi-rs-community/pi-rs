@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Typed errors emitted by `pi-plugin-memory-wiki`.
+/// Typed errors emitted by `pi-plugin-memory`.
 #[derive(Debug, Error)]
 pub enum WikiMemoryError {
     #[error("invalid memory wiki configuration: {0}")]

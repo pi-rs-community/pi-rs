@@ -12,7 +12,7 @@ use pi_plugin::{
     CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
     ToolUpdateSink,
 };
-use pi_plugin_memory_wiki::{WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryStore, WikiNoteSaveTool};
+use pi_plugin_memory::{WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryStore, WikiNoteSaveTool};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_workspace::WorkspacePathGuard;
 use pi_workspace::{WorkspaceSpec, attach_coding_environment};

@@ -1,21 +1,28 @@
+//! Shared online-IPC / local-plugin Wiki memory & Dreaming dispatcher plus `pi memory` CLI.
+
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 
+use pi_coding::{Config as CodingConfig, run_coding_wiki_dream};
 use pi_daemon::{
     DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonError,
-    DaemonIpcClient, DaemonWikiRevisionSummary, DreamOutcomeStatus, DreamRunRequest, DreamingState,
-    apply_staging_run_in_store, build_wiki_status_snapshot, discard_staging_run_in_store,
-    rollback_wiki_in_store, run_offline_wiki_dream,
+    DaemonIpcClient, DaemonWikiRevisionSummary, DreamOutcomeStatus, DreamingState,
 };
-use pi_plugin_memory_wiki::{
-    WikiMemoryStore, load_memory_profile_for_terminal, load_wiki_config_for_daemon,
+use pi_plugin_memory::{
+    DreamRunRequest, WikiDreamOutcomeStatus, WikiDreamRunOutput, WikiMemoryStore,
+    apply_staging_run, discard_staging_run, find_pending_review_report, inspect_wiki_store_status,
+    load_local_dream_state, load_memory_profile_for_terminal, load_wiki_config_for_daemon,
+    record_local_dream_outcome, rollback_wiki_revision, try_acquire_dream_run_lock,
 };
 use serde_json::json;
 
 use crate::cli::{Cli, MemoryCommand, resolve_app_config};
 
 use super::daemon::{format_ipc_error, resolve_agent_dir_only};
+
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) async fn run_memory(cli: &Cli, command: &MemoryCommand) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
@@ -39,6 +46,196 @@ pub(crate) async fn run_memory(cli: &Cli, command: &MemoryCommand) -> Result<i32
     }
 }
 
+pub(crate) async fn is_daemon_online(agent_dir: &Path) -> bool {
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if !client.socket_path().exists() {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(DAEMON_PROBE_TIMEOUT, client.status()).await,
+        Ok(Ok(_))
+    )
+}
+
+pub(crate) async fn query_memory_status(
+    agent_dir: &Path,
+    now_ms: i64,
+) -> Result<(bool, DaemonDreamStatusReport), String> {
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists() {
+        match client.dream_status().await {
+            Ok(report) => Ok((true, report)),
+            Err(err) if is_daemon_offline_error(&err) => {
+                Ok((false, compute_offline_status(agent_dir, now_ms)?))
+            }
+            Err(err) => Err(format_ipc_error(agent_dir, err)),
+        }
+    } else {
+        Ok((false, compute_offline_status(agent_dir, now_ms)?))
+    }
+}
+
+pub(crate) async fn query_memory_history(
+    agent_dir: &Path,
+    now_ms: i64,
+) -> Result<(Option<u64>, Vec<DaemonWikiRevisionSummary>), String> {
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists() {
+        match client.dream_history().await {
+            Ok(revs) => {
+                let current = client
+                    .dream_status()
+                    .await
+                    .ok()
+                    .and_then(|s| s.current_revision);
+                Ok((current, revs))
+            }
+            Err(err) if is_daemon_offline_error(&err) => load_offline_history(agent_dir, now_ms),
+            Err(err) => Err(format_ipc_error(agent_dir, err)),
+        }
+    } else {
+        load_offline_history(agent_dir, now_ms)
+    }
+}
+
+pub(crate) async fn apply_memory_dream(
+    agent_dir: &Path,
+    explicit_run_id: Option<&str>,
+    now_ms: i64,
+) -> Result<DaemonDreamActionReport, String> {
+    let run_id = resolve_pending_review_run_id(agent_dir, explicit_run_id, now_ms).await?;
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists() {
+        match client.dream_apply(&run_id).await {
+            Ok(rep) => return Ok(rep),
+            Err(err) if is_daemon_offline_error(&err) => {}
+            Err(err) => return Err(format_ipc_error(agent_dir, err)),
+        }
+    }
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    let action = apply_staging_run(&store, &run_id, now_ms).map_err(|e| e.to_string())?;
+    record_local_dream_outcome(store.store_dir(), WikiDreamOutcomeStatus::Completed, now_ms);
+    Ok(DaemonDreamActionReport {
+        action: action.action,
+        run_id: action.run_id,
+        revision: action.revision,
+        message: action.message,
+    })
+}
+
+pub(crate) async fn discard_memory_dream(
+    agent_dir: &Path,
+    explicit_run_id: Option<&str>,
+    now_ms: i64,
+) -> Result<DaemonDreamActionReport, String> {
+    let run_id = resolve_pending_review_run_id(agent_dir, explicit_run_id, now_ms).await?;
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists() {
+        match client.dream_discard(&run_id).await {
+            Ok(rep) => return Ok(rep),
+            Err(err) if is_daemon_offline_error(&err) => {}
+            Err(err) => return Err(format_ipc_error(agent_dir, err)),
+        }
+    }
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    let action = discard_staging_run(&store, &run_id, now_ms).map_err(|e| e.to_string())?;
+    Ok(DaemonDreamActionReport {
+        action: action.action,
+        run_id: action.run_id,
+        revision: action.revision,
+        message: action.message,
+    })
+}
+
+pub(crate) async fn rollback_memory_wiki(
+    agent_dir: &Path,
+    target_revision: Option<u64>,
+    now_ms: i64,
+) -> Result<DaemonDreamActionReport, String> {
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists() {
+        match client.dream_rollback(target_revision).await {
+            Ok(rep) => return Ok(rep),
+            Err(err) if is_daemon_offline_error(&err) => {}
+            Err(err) => return Err(format_ipc_error(agent_dir, err)),
+        }
+    }
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    let action =
+        rollback_wiki_revision(&store, target_revision, now_ms).map_err(|e| e.to_string())?;
+    Ok(DaemonDreamActionReport {
+        action: action.action,
+        run_id: action.run_id,
+        revision: action.revision,
+        message: action.message,
+    })
+}
+
+pub(crate) async fn trigger_memory_dream(
+    config: CodingConfig,
+    req: DreamRunRequest,
+    now_ms: i64,
+) -> Result<DaemonDreamReport, String> {
+    let agent_dir = config.agent_dir.clone();
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    if client.socket_path().exists() {
+        match client
+            .trigger_dream_with_options(req.force, req.focus.clone(), req.dry_run)
+            .await
+        {
+            Ok(rep) => return Ok(rep),
+            Err(err) if is_daemon_offline_error(&err) => {}
+            Err(err) => return Err(format_ipc_error(&agent_dir, err)),
+        }
+    }
+
+    let store = open_local_wiki_store(&agent_dir, now_ms)?;
+    let store_dir = store.store_dir().to_path_buf();
+    let Some(_lock) = try_acquire_dream_run_lock(&store_dir).map_err(|e| e.to_string())? else {
+        return Err(
+            "another Dreaming run is already in progress for this Wiki store; try again shortly"
+                .to_owned(),
+        );
+    };
+    let is_dry_run = req.dry_run;
+    let out = run_coding_wiki_dream(config, req, BTreeSet::new(), now_ms)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !is_dry_run {
+        record_local_dream_outcome(&store_dir, out.status, unix_now_ms());
+    }
+    let local_state = build_offline_dreaming_state(&store_dir);
+    Ok(wiki_output_to_report(out, local_state))
+}
+
+pub(crate) fn wiki_output_to_report(
+    out: WikiDreamRunOutput,
+    state: DreamingState,
+) -> DaemonDreamReport {
+    let status = match out.status {
+        WikiDreamOutcomeStatus::Completed => DreamOutcomeStatus::Completed,
+        WikiDreamOutcomeStatus::PendingReview => DreamOutcomeStatus::PendingReview,
+        WikiDreamOutcomeStatus::DryRun => DreamOutcomeStatus::DryRun,
+        WikiDreamOutcomeStatus::SkippedNoActivity => DreamOutcomeStatus::SkippedNoActivity,
+        WikiDreamOutcomeStatus::SkippedBudget => DreamOutcomeStatus::SkippedBudget,
+        WikiDreamOutcomeStatus::Failed => DreamOutcomeStatus::Failed,
+    };
+    DaemonDreamReport {
+        status,
+        session_id: out.run_id.clone(),
+        reviewed_sessions: out.reviewed_sessions,
+        pruned_checkpoints: 0,
+        summary: out.summary,
+        state,
+        run_id: out.run_id,
+        published_revision: out.published_revision,
+        diff_preview: out.diff_preview,
+        added_pages: out.added_pages,
+        modified_pages: out.modified_pages,
+        removed_pages: out.removed_pages,
+    }
+}
+
 fn is_daemon_offline_error(err: &DaemonError) -> bool {
     match err {
         DaemonError::Io(io_err) => matches!(
@@ -57,24 +254,90 @@ fn open_local_wiki_store(agent_dir: &Path, now_ms: i64) -> Result<WikiMemoryStor
     Ok(store)
 }
 
+fn build_offline_dreaming_state(store_dir: &Path) -> DreamingState {
+    let mut state = DreamingState::default();
+    if let Ok(local) = load_local_dream_state(store_dir)
+        && !local.last_status.is_empty()
+    {
+        state.last_dream_at_ms = local.last_completed_at_ms;
+        state.last_status = local.last_status;
+    }
+    state
+}
+
+fn compute_offline_status(
+    agent_dir: &Path,
+    now_ms: i64,
+) -> Result<DaemonDreamStatusReport, String> {
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    let snap = inspect_wiki_store_status(agent_dir, &store, &BTreeSet::new())
+        .map_err(|e| e.to_string())?;
+    let dreaming = build_offline_dreaming_state(store.store_dir());
+    Ok(DaemonDreamStatusReport {
+        current_revision: snap.current_revision,
+        page_count: snap.page_count,
+        pending_inbox_notes: snap.pending_inbox_notes,
+        pending_review_run_id: snap.pending_review_run_id,
+        pending_review_summary: snap.pending_review_summary,
+        unanalyzed_sessions: snap.unanalyzed_sessions,
+        analyzed_pending_reduce_sessions: snap.analyzed_pending_reduce_sessions,
+        publish_mode: snap.publish_mode.as_str().to_owned(),
+        dreaming,
+    })
+}
+
+fn load_offline_history(
+    agent_dir: &Path,
+    now_ms: i64,
+) -> Result<(Option<u64>, Vec<DaemonWikiRevisionSummary>), String> {
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    let current = store
+        .current_revision()
+        .map_err(|e| e.to_string())?
+        .map(|p| p.revision);
+    let manifests = store.list_revisions().map_err(|e| e.to_string())?;
+    let revisions = manifests
+        .into_iter()
+        .map(|m| DaemonWikiRevisionSummary {
+            revision: m.revision,
+            parent_revision: m.parent_revision,
+            run_id: m.run_id,
+            page_count: m.page_count,
+            published_at_ms: m.published_at_ms,
+            sha256: m.sha256,
+        })
+        .collect();
+    Ok((current, revisions))
+}
+
+async fn resolve_pending_review_run_id(
+    agent_dir: &Path,
+    explicit: Option<&str>,
+    now_ms: i64,
+) -> Result<String, String> {
+    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(id.to_owned());
+    }
+    let client = DaemonIpcClient::for_agent_dir(agent_dir);
+    if client.socket_path().exists()
+        && let Ok(status) = client.dream_status().await
+    {
+        return status
+            .pending_review_run_id
+            .ok_or_else(|| "no pending_review Dreaming run found".to_owned());
+    }
+    let store = open_local_wiki_store(agent_dir, now_ms)?;
+    find_pending_review_report(store.store_dir())
+        .map_err(|e| e.to_string())?
+        .map(|rep| rep.run_id)
+        .ok_or_else(|| "no pending_review Dreaming run found".to_owned())
+}
+
 async fn run_memory_status(agent_dir: &Path, json_output: bool) -> Result<i32, String> {
     let terminal_profile =
         load_memory_profile_for_terminal(agent_dir).map_err(|e| e.to_string())?;
     let now_ms = unix_now_ms();
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-
-    let (daemon_online, status): (bool, DaemonDreamStatusReport) = if client.socket_path().exists()
-    {
-        match client.dream_status().await {
-            Ok(report) => (true, report),
-            Err(err) if is_daemon_offline_error(&err) => {
-                (false, compute_offline_status(agent_dir, now_ms)?)
-            }
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        (false, compute_offline_status(agent_dir, now_ms)?)
-    };
+    let (daemon_online, status) = query_memory_status(agent_dir, now_ms).await?;
 
     if json_output {
         let payload = json!({
@@ -114,54 +377,26 @@ async fn run_memory_status(agent_dir: &Path, json_output: bool) -> Result<i32, S
     Ok(0)
 }
 
-fn compute_offline_status(
-    agent_dir: &Path,
-    now_ms: i64,
-) -> Result<DaemonDreamStatusReport, String> {
-    let store = open_local_wiki_store(agent_dir, now_ms)?;
-    let snap = build_wiki_status_snapshot(
-        agent_dir,
-        &store,
-        &BTreeSet::new(),
-        DreamingState::default(),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(DaemonDreamStatusReport {
-        current_revision: snap.current_revision,
-        page_count: snap.page_count,
-        pending_inbox_notes: snap.pending_inbox_notes,
-        pending_review_run_id: snap.pending_review_run_id,
-        pending_review_summary: snap.pending_review_summary,
-        unanalyzed_sessions: snap.unanalyzed_sessions,
-        analyzed_pending_reduce_sessions: snap.analyzed_pending_reduce_sessions,
-        publish_mode: snap.publish_mode.as_str().to_owned(),
-        dreaming: snap.dreaming_state,
-    })
-}
-
 async fn run_memory_dream(
     cli: &Cli,
-    agent_dir: &Path,
+    _agent_dir: &Path,
     force: bool,
     focus: Option<&str>,
     dry_run: bool,
     json_output: bool,
 ) -> Result<i32, String> {
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-    let report = if client.socket_path().exists() {
-        match client
-            .trigger_dream_with_options(force, focus.map(str::to_owned), dry_run)
-            .await
-        {
-            Ok(rep) => rep,
-            Err(err) if is_daemon_offline_error(&err) => {
-                run_offline_dream_cli(cli, force, focus, dry_run).await?
-            }
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        run_offline_dream_cli(cli, force, focus, dry_run).await?
-    };
+    let config = resolve_app_config(cli)?;
+    let now_ms = unix_now_ms();
+    let report = trigger_memory_dream(
+        config,
+        DreamRunRequest {
+            force,
+            focus: focus.map(str::to_owned),
+            dry_run,
+        },
+        now_ms,
+    )
+    .await?;
 
     print_dream_report(&report, json_output, "pi memory")?;
     Ok(if report.status == DreamOutcomeStatus::Failed {
@@ -171,61 +406,12 @@ async fn run_memory_dream(
     })
 }
 
-async fn run_offline_dream_cli(
-    cli: &Cli,
-    force: bool,
-    focus: Option<&str>,
-    dry_run: bool,
-) -> Result<DaemonDreamReport, String> {
-    let config = resolve_app_config(cli)?;
-    let now_ms = unix_now_ms();
-    run_offline_wiki_dream(
-        config,
-        DreamRunRequest {
-            force,
-            focus: focus.map(str::to_owned),
-            dry_run,
-        },
-        now_ms,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
 async fn run_memory_apply(
     agent_dir: &Path,
     run_id: &str,
     json_output: bool,
 ) -> Result<i32, String> {
-    let now_ms = unix_now_ms();
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-    let res = if client.socket_path().exists() {
-        match client.dream_apply(run_id).await {
-            Ok(rep) => rep,
-            Err(err) if is_daemon_offline_error(&err) => {
-                let store = open_local_wiki_store(agent_dir, now_ms)?;
-                let action = apply_staging_run_in_store(&store, run_id, now_ms)
-                    .map_err(|e| e.to_string())?;
-                DaemonDreamActionReport {
-                    action: action.action,
-                    run_id: action.run_id,
-                    revision: action.revision,
-                    message: action.message,
-                }
-            }
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        let store = open_local_wiki_store(agent_dir, now_ms)?;
-        let action =
-            apply_staging_run_in_store(&store, run_id, now_ms).map_err(|e| e.to_string())?;
-        DaemonDreamActionReport {
-            action: action.action,
-            run_id: action.run_id,
-            revision: action.revision,
-            message: action.message,
-        }
-    };
+    let res = apply_memory_dream(agent_dir, Some(run_id), unix_now_ms()).await?;
     print_dream_action(&res, json_output)?;
     Ok(0)
 }
@@ -235,72 +421,15 @@ async fn run_memory_discard(
     run_id: &str,
     json_output: bool,
 ) -> Result<i32, String> {
-    let now_ms = unix_now_ms();
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-    let res = if client.socket_path().exists() {
-        match client.dream_discard(run_id).await {
-            Ok(rep) => rep,
-            Err(err) if is_daemon_offline_error(&err) => {
-                let store = open_local_wiki_store(agent_dir, now_ms)?;
-                let action = discard_staging_run_in_store(&store, run_id, now_ms)
-                    .map_err(|e| e.to_string())?;
-                DaemonDreamActionReport {
-                    action: action.action,
-                    run_id: action.run_id,
-                    revision: action.revision,
-                    message: action.message,
-                }
-            }
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        let store = open_local_wiki_store(agent_dir, now_ms)?;
-        let action =
-            discard_staging_run_in_store(&store, run_id, now_ms).map_err(|e| e.to_string())?;
-        DaemonDreamActionReport {
-            action: action.action,
-            run_id: action.run_id,
-            revision: action.revision,
-            message: action.message,
-        }
-    };
+    let res = discard_memory_dream(agent_dir, Some(run_id), unix_now_ms()).await?;
     print_dream_action(&res, json_output)?;
     Ok(0)
 }
 
 async fn run_memory_history(agent_dir: &Path, json_output: bool) -> Result<i32, String> {
-    let now_ms = unix_now_ms();
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-    let revisions = if client.socket_path().exists() {
-        match client.dream_history().await {
-            Ok(revs) => revs,
-            Err(err) if is_daemon_offline_error(&err) => load_offline_history(agent_dir, now_ms)?,
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        load_offline_history(agent_dir, now_ms)?
-    };
+    let (_, revisions) = query_memory_history(agent_dir, unix_now_ms()).await?;
     print_dream_history(&revisions, json_output)?;
     Ok(0)
-}
-
-fn load_offline_history(
-    agent_dir: &Path,
-    now_ms: i64,
-) -> Result<Vec<DaemonWikiRevisionSummary>, String> {
-    let store = open_local_wiki_store(agent_dir, now_ms)?;
-    let manifests = store.list_revisions().map_err(|e| e.to_string())?;
-    Ok(manifests
-        .into_iter()
-        .map(|m| DaemonWikiRevisionSummary {
-            revision: m.revision,
-            parent_revision: m.parent_revision,
-            run_id: m.run_id,
-            page_count: m.page_count,
-            published_at_ms: m.published_at_ms,
-            sha256: m.sha256,
-        })
-        .collect())
 }
 
 async fn run_memory_rollback(
@@ -308,35 +437,7 @@ async fn run_memory_rollback(
     target_revision: Option<u64>,
     json_output: bool,
 ) -> Result<i32, String> {
-    let now_ms = unix_now_ms();
-    let client = DaemonIpcClient::for_agent_dir(agent_dir);
-    let res = if client.socket_path().exists() {
-        match client.dream_rollback(target_revision).await {
-            Ok(rep) => rep,
-            Err(err) if is_daemon_offline_error(&err) => {
-                let store = open_local_wiki_store(agent_dir, now_ms)?;
-                let action = rollback_wiki_in_store(&store, target_revision, now_ms)
-                    .map_err(|e| e.to_string())?;
-                DaemonDreamActionReport {
-                    action: action.action,
-                    run_id: action.run_id,
-                    revision: action.revision,
-                    message: action.message,
-                }
-            }
-            Err(err) => return Err(format_ipc_error(agent_dir, err)),
-        }
-    } else {
-        let store = open_local_wiki_store(agent_dir, now_ms)?;
-        let action =
-            rollback_wiki_in_store(&store, target_revision, now_ms).map_err(|e| e.to_string())?;
-        DaemonDreamActionReport {
-            action: action.action,
-            run_id: action.run_id,
-            revision: action.revision,
-            message: action.message,
-        }
-    };
+    let res = rollback_memory_wiki(agent_dir, target_revision, unix_now_ms()).await?;
     print_dream_action(&res, json_output)?;
     Ok(0)
 }
@@ -457,7 +558,7 @@ pub(super) fn print_dream_history(
     Ok(())
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()

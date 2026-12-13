@@ -3,21 +3,20 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use pi::session::{PiSession, SessionGenerationOverlay};
-use pi_coding::{Config, expand_tilde_path, load_offline_model_catalog};
-use pi_core::ModelCost;
-use pi_daemon_kernel::DaemonError;
-use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     PluginId, SessionExecutionOrigin, ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };
-use pi_plugin_memory_wiki::InboxSnapshot;
+use pi_session::SessionGenerationOverlay;
 use serde_json::Value;
 
-pub(super) const ANALYZER_ALLOWED_TOOLS: &[&str] = &["read", "ls", "find", "grep", "write"];
+use crate::WikiMemoryError;
+use crate::fs_guard::{expand_tilde, user_home_dir};
+use crate::inbox_notes::InboxSnapshot;
 
-pub(super) fn organizer_allowed_tools(has_hashline: bool) -> Vec<String> {
+pub const ANALYZER_ALLOWED_TOOLS: &[&str] = &["read", "ls", "find", "grep", "write"];
+
+pub fn organizer_allowed_tools(has_hashline: bool) -> Vec<String> {
     let mut tools = vec![
         "read".to_owned(),
         "ls".to_owned(),
@@ -74,7 +73,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// existing ancestor via `canonicalize` so symlinks outside or inside the sandbox cannot escape.
 fn resolve_physical_target(base_cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     let cleaned = clean_raw_path(raw).ok_or_else(|| "empty path argument".to_owned())?;
-    let expanded = expand_tilde_path(&cleaned);
+    let home = user_home_dir();
+    let expanded = expand_tilde(Path::new(&cleaned), home.as_deref());
     let candidate = if expanded.is_absolute() {
         expanded
     } else {
@@ -155,7 +155,7 @@ struct AnalyzerSandboxPlugin {
 #[pi_plugin::plugin]
 impl Plugin for AnalyzerSandboxPlugin {
     fn id(&self) -> PluginId {
-        PluginId::new("pi.daemon.dreaming.analyzer-sandbox")
+        PluginId::new("pi.memory-wiki.dreaming.analyzer-sandbox")
     }
 
     async fn before_agent_start(
@@ -307,7 +307,7 @@ impl OrganizerSandboxPlugin {
 #[pi_plugin::plugin]
 impl Plugin for OrganizerSandboxPlugin {
     fn id(&self) -> PluginId {
-        PluginId::new("pi.daemon.dreaming.organizer-sandbox")
+        PluginId::new("pi.memory-wiki.dreaming.organizer-sandbox")
     }
 
     async fn before_agent_start(
@@ -428,11 +428,11 @@ fn block_tool(reason: impl Into<String>) -> ToolCallPatch {
 }
 
 /// Builds a zero-shell ephemeral [`SessionGenerationOverlay`] for a Phase 1 Analyzer worker.
-pub(super) fn build_analyzer_overlay(
+pub fn build_analyzer_overlay(
     workspace_dir: &Path,
     candidates_dir: &Path,
     candidate_filename: &str,
-) -> Result<(SessionGenerationOverlay, PathBuf), DaemonError> {
+) -> Result<(SessionGenerationOverlay, PathBuf), WikiMemoryError> {
     let canonical_workspace_dir = fs::canonicalize(workspace_dir)?;
     let canonical_candidates_dir = fs::canonicalize(candidates_dir)?;
     let allowed_candidate_path = canonical_candidates_dir.join(candidate_filename);
@@ -461,13 +461,13 @@ pub(super) fn build_analyzer_overlay(
 }
 
 /// Builds a zero-shell ephemeral [`SessionGenerationOverlay`] for a Phase 2/3 Organizer worker.
-pub(super) fn build_organizer_overlay(
+pub fn build_organizer_overlay(
     workspace_dir: &Path,
     candidates_dir: &Path,
     inbox_dir: &Path,
     inbox_snapshot: &InboxSnapshot,
     has_hashline: bool,
-) -> Result<SessionGenerationOverlay, DaemonError> {
+) -> Result<SessionGenerationOverlay, WikiMemoryError> {
     let canonical_workspace_dir = fs::canonicalize(workspace_dir)?;
     let canonical_candidates_dir = fs::canonicalize(candidates_dir)?;
     let canonical_inbox_dir = if inbox_dir.is_dir() {
@@ -498,89 +498,6 @@ pub(super) fn build_organizer_overlay(
         });
 
     Ok(overlay)
-}
-
-/// Resolves an optional `analyzerModel` / `organizerModel` override (`provider/id` or `id`)
-/// against the offline model catalog and applies it via `set_model_with_hooks`, logging a
-/// warning and falling back to the session's default model if absent or unavailable.
-pub(super) async fn apply_optional_dream_model(
-    session: &PiSession,
-    config: &Config,
-    configured_model: Option<&str>,
-    role_label: &str,
-    log_sink: Option<&Arc<dyn ChannelLogSink>>,
-) {
-    let Some(raw) = configured_model.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let catalog = load_offline_model_catalog(config);
-    let matched = if let Some((prov, id)) = raw.split_once('/') {
-        catalog
-            .entries
-            .iter()
-            .find(|e| e.provider == prov && e.id == id)
-    } else {
-        catalog.entries.iter().find(|e| e.id == raw)
-    };
-
-    let Some(entry) = matched else {
-        if let Some(sink) = log_sink {
-            sink.log(
-                ChannelLogLevel::Warn,
-                "daemon.dream",
-                &format!(
-                    "configured {role_label} model `{raw}` not found in offline catalog; falling back to default model"
-                ),
-            );
-        }
-        return;
-    };
-
-    if let Err(err) = session
-        .current()
-        .set_model_with_hooks(entry.provider.clone().into(), entry.id.clone().into())
-        .await
-        && let Some(sink) = log_sink
-    {
-        sink.log(
-            ChannelLogLevel::Warn,
-            "daemon.dream",
-            &format!(
-                "failed switching {role_label} session to `{}/{}`: {err}; using default model",
-                entry.provider, entry.id
-            ),
-        );
-    }
-}
-
-/// Best-effort lookup of `(provider, model_id, Option<ModelCost>)` from `<agent_dir>/models.json`
-/// for Phase 0 zero-HTTP budget pre-flight checking.
-pub(super) fn lookup_preflight_model_cost(
-    agent_dir: &Path,
-    provider_id: &str,
-    model_id: &str,
-) -> Option<ModelCost> {
-    let raw = fs::read_to_string(agent_dir.join("models.json")).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
-    let models = doc
-        .get("providers")?
-        .get(provider_id)?
-        .get("models")?
-        .as_array()?;
-    let model = models
-        .iter()
-        .find(|m| m.get("id").and_then(Value::as_str) == Some(model_id))?;
-    let cost = model.get("cost")?;
-    Some(ModelCost {
-        input: cost.get("input").and_then(Value::as_f64).unwrap_or(0.0),
-        output: cost.get("output").and_then(Value::as_f64).unwrap_or(0.0),
-        cache_read: cost.get("cacheRead").and_then(Value::as_f64).unwrap_or(0.0),
-        cache_write: cost
-            .get("cacheWrite")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        ..ModelCost::default()
-    })
 }
 
 #[cfg(test)]
@@ -614,18 +531,10 @@ mod tests {
 
         let inside_uri = format!("file://{}/pages/note.md", ws.display());
         let resolved_inside = resolve_physical_target(&ws, &inside_uri).unwrap();
-        assert!(
-            resolved_inside.starts_with(&ws),
-            "file:// inside workspace must resolve inside ws, got {}",
-            resolved_inside.display()
-        );
+        assert!(resolved_inside.starts_with(&ws));
 
         let outside_uri = format!("@file://{}/secret.md", outside.display());
         let resolved_outside = resolve_physical_target(&ws, &outside_uri).unwrap();
-        assert!(
-            !resolved_outside.starts_with(&ws),
-            "@file:// outside workspace must resolve outside ws, got {}",
-            resolved_outside.display()
-        );
+        assert!(!resolved_outside.starts_with(&ws));
     }
 }

@@ -86,7 +86,7 @@ mod tests {
     fn soul_precedence_bom_sanitization_and_no_project_scan() {
         let dir = tempfile::tempdir().expect("tempdir");
         let agent_dir = dir.path().join("agent");
-        let global_dir = agent_dir.join("pi-hermes-memory");
+        let global_dir = agent_dir.join("memory").join("hermes");
         let project_dir = dir.path().join("project");
         fs::create_dir_all(&global_dir).unwrap();
         fs::create_dir_all(&project_dir).unwrap();

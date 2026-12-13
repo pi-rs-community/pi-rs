@@ -1,6 +1,5 @@
 mod control_panel;
 mod dreaming_runner;
-mod dreaming_sandbox;
 mod host_impl;
 mod persona;
 mod risk_classifier;
@@ -45,7 +44,7 @@ use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
 };
 use pi_plugin_bash::BashToolOptions;
-use pi_plugin_memory_wiki::{WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon};
+use pi_plugin_memory::{WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
     resolve_preset_spec,
@@ -58,7 +57,7 @@ use serde::{Deserialize, Serialize};
 pub use dreaming_runner::{
     DreamRunRequest, WikiDreamActionResult, WikiDreamStatusSnapshot, apply_staging_run_in_store,
     build_wiki_status_snapshot, discard_staging_run_in_store, rollback_wiki_in_store,
-    run_offline_wiki_dream,
+    run_offline_wiki_dream, run_offline_wiki_dream_with_active_sessions,
 };
 pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};

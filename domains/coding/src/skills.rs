@@ -275,9 +275,9 @@ mod tests {
             "---\nname: release\ndescription: Release repository\n---\nBody",
         )
         .unwrap();
-        std::fs::create_dir_all(agent_dir.join("pi-hermes-memory/skills/global-proc")).unwrap();
+        std::fs::create_dir_all(agent_dir.join("memory/hermes/skills/global-proc")).unwrap();
         std::fs::write(
-            agent_dir.join("pi-hermes-memory/skills/global-proc/SKILL.md"),
+            agent_dir.join("memory/hermes/skills/global-proc/SKILL.md"),
             "---\nname: global-proc\ndescription: Global procedure\n---\nBody",
         )
         .unwrap();
@@ -356,19 +356,19 @@ mod tests {
                 .iter()
                 .any(|row| row.path.starts_with(&project))
         );
-        assert!(!agent.join("pi-hermes-memory").exists());
+        assert!(!agent.join("memory/hermes").exists());
         trust.remember(&project, true).unwrap();
         let (library, trusted) = desktop_skill_library(&agent, Some(&project), &trust).unwrap();
         assert!(trusted);
         assert!(library.list().iter().any(|row| row.name == "check"));
-        assert!(!agent.join("pi-hermes-memory").exists());
+        assert!(!agent.join("memory/hermes").exists());
     }
 
     #[test]
     fn disk_view_preserves_memory_profile_selection_without_opening_stores() {
         let dir = tempfile::tempdir().unwrap();
         let agent = dir.path().join("agent");
-        let skill = agent.join("pi-hermes-memory/skills/managed/SKILL.md");
+        let skill = agent.join("memory/hermes/skills/managed/SKILL.md");
         std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
         std::fs::write(
             &skill,
@@ -389,11 +389,11 @@ mod tests {
                 library.list().iter().any(|row| row.name == "managed"),
                 expected
             );
-            assert!(!agent.join("pi-hermes-memory/sessions.db").exists());
+            assert!(!agent.join("memory/hermes/sessions.db").exists());
         }
         std::fs::write(agent.join("memory.json"), "not json").unwrap();
         assert!(desktop_skill_library(&agent, None, &trust).is_err());
-        assert!(!agent.join("pi-hermes-memory/sessions.db").exists());
+        assert!(!agent.join("memory/hermes/sessions.db").exists());
         assert!(skill.exists());
     }
 }

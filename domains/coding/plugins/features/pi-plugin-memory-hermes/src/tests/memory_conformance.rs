@@ -14,7 +14,7 @@ fn test_store(root: &Path) -> Arc<HermesMemoryPlugin> {
 }
 
 fn memory_file(root: &Path, name: &str) -> PathBuf {
-    root.join("agent").join("pi-hermes-memory").join(name)
+    root.join("agent").join("memory").join("hermes").join(name)
 }
 
 fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_plugin::Tool> {
@@ -173,7 +173,7 @@ fn strict_memory_scanner_matches_hermes_attack_classes_without_common_false_posi
 #[tokio::test]
 async fn poisoned_entry_blocked_in_snapshot_kept_in_live_state() {
     let root = tempfile::tempdir().unwrap();
-    let directory = root.path().join("agent/pi-hermes-memory");
+    let directory = root.path().join("agent/memory/hermes");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("MEMORY.md");
     let original =
@@ -580,7 +580,7 @@ async fn replacement_overflow_returns_entries_usage_and_retry_guidance() {
 #[tokio::test]
 async fn standing_instructions_are_injected_and_sanitized_in_system_prompt() {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("agent/pi-hermes-memory");
+    let dir = root.path().join("agent/memory/hermes");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("STANDING.md"),
@@ -963,7 +963,7 @@ async fn external_memory_provider_integrates_across_session_lifecycle_and_dynami
 async fn soul_persona_is_frozen_per_session_injected_before_memory_and_preserves_base_prompt() {
     let root = tempfile::tempdir().unwrap();
     let agent_dir = root.path().join("agent");
-    let global_dir = agent_dir.join("pi-hermes-memory");
+    let global_dir = agent_dir.join("memory").join("hermes");
     std::fs::create_dir_all(&global_dir).unwrap();
     std::fs::write(
         agent_dir.join("SOUL.md"),

@@ -15,7 +15,7 @@ use crate::config::{WIKI_MEMORY_PROVIDER_ID, load_memory_profile_for_terminal};
 use crate::inbox_notes::save_inbox_note;
 use crate::store::WikiMemoryStore;
 
-pub const WIKI_MEMORY_PLUGIN_ID: &str = "pi-plugin-memory-wiki";
+pub const WIKI_MEMORY_PLUGIN_ID: &str = "pi-plugin-memory";
 pub const WIKI_NOTE_SAVE_TOOL_NAME: &str = "wiki_note_save";
 
 const WORKSPACE_METADATA_KEY: &str = "pi-rs.workspace";

@@ -1,5 +1,5 @@
 [package]
-name = "pi-plugin-memory-wiki"
+name = "pi-plugin-memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ chrono = "0.4.45"
 fs2 = "0.4.3"
 pi-core.workspace = true
 pi-plugin.workspace = true
+pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-utils.workspace = true
 serde.workspace = true
@@ -19,6 +20,7 @@ serde_json.workspace = true
 sha2 = "0.10.9"
 tempfile = "3.21.0"
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]

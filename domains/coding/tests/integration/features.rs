@@ -325,7 +325,7 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
             .await
             .contains(SKILL_NAME)
     );
-    assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+    assert!(!pi.agent_dir().join("memory/hermes").exists());
     assert!(session.current().history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }
@@ -402,7 +402,7 @@ async fn disabled_memory_skips_invalid_configuration_on_create_and_reload() {
         assert_feature_registrations(&session.current(), &config.features);
         session.reload().await.unwrap();
         assert_feature_registrations(&session.current(), &config.features);
-        assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+        assert!(!pi.agent_dir().join("memory/hermes").exists());
         pi.sessions().shutdown().await.unwrap();
 
         let enabled = Pi::builder(enabled_config).build().unwrap();
@@ -437,7 +437,7 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     let enabled_features = config.features;
     let profile_path = config.agent_dir.join("memory.json");
     let profile = fs::read(&profile_path).unwrap();
-    let memory_dir = config.agent_dir.join("pi-hermes-memory");
+    let memory_dir = config.agent_dir.join("memory/hermes");
     write_skill(&memory_dir, "memory-managed-skill");
     let memory_path = memory_dir.join("MEMORY.md");
     fs::write(&memory_path, "Prefers concise responses.").unwrap();
@@ -535,7 +535,7 @@ async fn reload_preserves_feature_selection_while_refreshing_enabled_resources()
             skills
         );
         assert!(reloaded.history().is_materialized());
-        assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+        assert!(!pi.agent_dir().join("memory/hermes").exists());
         pi.sessions().shutdown().await.unwrap();
     }
 }
@@ -581,7 +581,7 @@ async fn settings_features_apply_project_trust_and_the_host_ceiling() {
         );
         session.reload().await.unwrap();
         assert_feature_registrations(&session.current(), &expected);
-        assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+        assert!(!pi.agent_dir().join("memory/hermes").exists());
         pi.sessions().shutdown().await.unwrap();
     }
 }
@@ -610,7 +610,7 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         .await
         .unwrap();
     assert_feature_registrations(&session.current(), &Features::none());
-    assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+    assert!(!pi.agent_dir().join("memory/hermes").exists());
     fs::write(&memory_path, &memory_config).unwrap();
 
     for enabled in [true, false, true] {
@@ -687,7 +687,7 @@ async fn failed_feature_activation_preserves_the_previous_generation() {
     assert!(Arc::ptr_eq(&original, &session.current()));
     assert!(!original.is_closed());
     assert_feature_registrations(&session.current(), &original_features);
-    assert!(!pi.agent_dir().join("pi-hermes-memory").exists());
+    assert!(!pi.agent_dir().join("memory/hermes").exists());
 
     fs::write(&memory_path, memory_config).unwrap();
     session.reload().await.unwrap();
@@ -936,9 +936,9 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     let extra_root = fs::canonicalize(&extra_root).unwrap();
     fs::write(config.cwd.join("AGENTS.md"), "PROJECT_CONTEXT_SENTINEL").unwrap();
     fs::write(config.cwd.join("HERMES.md"), "IGNORED_HERMES_CONTEXT").unwrap();
-    fs::create_dir_all(config.agent_dir.join("pi-hermes-memory")).unwrap();
+    fs::create_dir_all(config.agent_dir.join("memory/hermes")).unwrap();
     fs::write(
-        config.agent_dir.join("pi-hermes-memory/MEMORY.md"),
+        config.agent_dir.join("memory/hermes/MEMORY.md"),
         "DURABLE_HERMES_FACT",
     )
     .unwrap();

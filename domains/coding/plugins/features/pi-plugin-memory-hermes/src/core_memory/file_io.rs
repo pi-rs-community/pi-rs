@@ -561,19 +561,64 @@ fn safe_project_name(root: &Path, name: &str) -> bool {
         && project.file_name().and_then(|value| value.to_str()) == Some(name)
 }
 
+const SHARED_MEMORY_PARENT_EXCLUSIONS: &[&str] =
+    &["hermes", "wiki-store", "local-dream-state.json"];
+
+fn is_non_symlink_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir())
+}
+
 pub(crate) fn migrate_extension_root(
     agent_dir: &Path,
     target: &Path,
 ) -> Result<(), std::io::Error> {
-    let legacy = agent_dir.join("memory");
-    if !legacy.is_dir() || legacy == target {
-        return Ok(());
+    // 1. Migrate prior default `<agent_dir>/pi-hermes-memory` -> `<agent_dir>/memory/hermes`.
+    let legacy_hermes = agent_dir.join(crate::config::LEGACY_HERMES_MEMORY_DIR);
+    if legacy_hermes != target && is_non_symlink_directory(&legacy_hermes) {
+        if !target.exists() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::rename(&legacy_hermes, target).is_err() {
+                fs::create_dir_all(target)?;
+                migrate_legacy_database(&legacy_hermes, target)?;
+                move_directory_contents(&legacy_hermes, target, true, &[])?;
+                if fs::read_dir(&legacy_hermes)?.next().is_none() {
+                    let _ = fs::remove_dir(&legacy_hermes);
+                }
+            }
+        } else {
+            fs::create_dir_all(target)?;
+            migrate_legacy_database(&legacy_hermes, target)?;
+            move_directory_contents(&legacy_hermes, target, true, &[])?;
+            if fs::read_dir(&legacy_hermes)?.next().is_none() {
+                let _ = fs::remove_dir(&legacy_hermes);
+            }
+        }
     }
-    fs::create_dir_all(target)?;
-    migrate_legacy_database(&legacy, target)?;
-    move_directory_contents(&legacy, target, true)?;
-    if fs::read_dir(&legacy)?.next().is_none() {
-        let _ = fs::remove_dir(&legacy);
+
+    // 2. Migrate ancient flat `<agent_dir>/memory/*` entries into `<agent_dir>/memory/hermes`,
+    //    skipping `hermes` itself and sibling shared memory stores (`wiki-store`, etc.).
+    let legacy_flat = agent_dir.join("memory");
+    if legacy_flat != target && is_non_symlink_directory(&legacy_flat) {
+        let has_flat_entries = fs::read_dir(&legacy_flat)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .any(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                entry.path() != target
+                    && !SHARED_MEMORY_PARENT_EXCLUSIONS.contains(&name_str.as_ref())
+            });
+        if has_flat_entries {
+            fs::create_dir_all(target)?;
+            migrate_legacy_database(&legacy_flat, target)?;
+            move_directory_contents(&legacy_flat, target, true, SHARED_MEMORY_PARENT_EXCLUSIONS)?;
+            if fs::read_dir(&legacy_flat)?.next().is_none() {
+                let _ = fs::remove_dir(&legacy_flat);
+            }
+        }
     }
     Ok(())
 }
@@ -624,12 +669,16 @@ fn move_directory_contents(
     source: &Path,
     destination: &Path,
     skip_database: bool,
+    excluded_names: &[&str],
 ) -> Result<(), std::io::Error> {
     fs::create_dir_all(destination)?;
     let entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
     for entry in entries {
         let name = entry.file_name();
         let name_text = name.to_string_lossy();
+        if entry.path() == destination || excluded_names.contains(&name_text.as_ref()) {
+            continue;
+        }
         if skip_database
             && matches!(
                 name_text.as_ref(),
@@ -642,7 +691,7 @@ fn move_directory_contents(
         let target_path = destination.join(&name);
         if target_path.exists() {
             if entry.file_type()?.is_dir() && target_path.is_dir() {
-                move_directory_contents(&source_path, &target_path, false)?;
+                move_directory_contents(&source_path, &target_path, false, &[])?;
                 if fs::read_dir(&source_path)?.next().is_none() {
                     let _ = fs::remove_dir(&source_path);
                 }
@@ -656,7 +705,7 @@ fn move_directory_contents(
                 fs::remove_file(&source_path)?;
             }
             Err(rename_error) if entry.file_type()?.is_dir() => {
-                move_directory_contents(&source_path, &target_path, false)
+                move_directory_contents(&source_path, &target_path, false, &[])
                     .map_err(|_| rename_error)?;
                 if fs::read_dir(&source_path)?.next().is_none() {
                     fs::remove_dir(&source_path)?;
@@ -711,5 +760,85 @@ mod tests {
                 .any(|name| name.starts_with(&format!(".{MEMORY_FILE}.retired-")))
         );
         assert_eq!(fs::read_to_string(unrelated).unwrap(), "leave me alone");
+    }
+
+    #[test]
+    fn migrate_extension_root_consolidates_legacy_pi_hermes_memory_and_preserves_wiki_store() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let legacy_hermes = agent.join("pi-hermes-memory");
+        let wiki_store = agent.join("memory").join("wiki-store");
+        let target = agent.join("memory").join("hermes");
+
+        fs::create_dir_all(legacy_hermes.join("skills/demo")).unwrap();
+        fs::create_dir_all(&wiki_store).unwrap();
+        fs::write(legacy_hermes.join("MEMORY.md"), "legacy hermes memory").unwrap();
+        fs::write(legacy_hermes.join("USER.md"), "legacy hermes user").unwrap();
+        fs::write(legacy_hermes.join("skills/demo/SKILL.md"), "skill body").unwrap();
+        fs::write(
+            wiki_store.join("current-revision.json"),
+            r#"{"revision":1}"#,
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(legacy_hermes.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT); INSERT INTO meta VALUES ('v', '1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        migrate_extension_root(&agent, &target).unwrap();
+
+        assert!(
+            !legacy_hermes.exists(),
+            "legacy pi-hermes-memory should be moved"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("MEMORY.md")).unwrap(),
+            "legacy hermes memory"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("USER.md")).unwrap(),
+            "legacy hermes user"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("skills/demo/SKILL.md")).unwrap(),
+            "skill body"
+        );
+        assert!(target.join("sessions.db").is_file());
+        assert_eq!(
+            fs::read_to_string(wiki_store.join("current-revision.json")).unwrap(),
+            r#"{"revision":1}"#
+        );
+    }
+
+    #[test]
+    fn migrate_extension_root_handles_flat_memory_root_without_touching_wiki_store() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let flat_memory = agent.join("memory");
+        let wiki_store = flat_memory.join("wiki-store");
+        let target = flat_memory.join("hermes");
+
+        fs::create_dir_all(&wiki_store).unwrap();
+        fs::write(flat_memory.join("MEMORY.md"), "ancient flat memory").unwrap();
+        fs::write(
+            wiki_store.join("current-revision.json"),
+            r#"{"revision":2}"#,
+        )
+        .unwrap();
+
+        migrate_extension_root(&agent, &target).unwrap();
+
+        assert!(!flat_memory.join("MEMORY.md").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("MEMORY.md")).unwrap(),
+            "ancient flat memory"
+        );
+        assert_eq!(
+            fs::read_to_string(wiki_store.join("current-revision.json")).unwrap(),
+            r#"{"revision":2}"#
+        );
     }
 }

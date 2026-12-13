@@ -93,6 +93,7 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-plugin-mcp-session",
       "pi-media",
       "pi-napi",
+      "pi-plugin-memory",
       "pi-plugin-memory-hermes",
       "pi-plugin-tool-images",
       "pi-plugin-tool-search",

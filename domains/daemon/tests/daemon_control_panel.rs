@@ -2255,7 +2255,7 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
         OutboundDelivery, OutboundReceipt,
     };
-    use pi_plugin_memory_wiki::{
+    use pi_plugin_memory::{
         CursorTable, StagingReport, StagingRunStatus, acquire_publish_lock, save_staging_report,
     };
     use tokio::sync::Notify;

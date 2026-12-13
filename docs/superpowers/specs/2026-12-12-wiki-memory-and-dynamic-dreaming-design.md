@@ -24,14 +24,14 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 - **编排归确定性代码，理解归隔离语义角色**：Lead 编排器绝不直接读取原始日志；由并行 **`transcript-analyzer`** 逐条完整分析单个会话提取结构化候选知识，再由单个 **`memory-organizer`** 做全局去重、冲突裁决、相对日期归一化、死链清理与精简索引重构；
 - **非破坏式 Staging + 只读挂载**：所有整理动作在隔离 Staging 副本内完成，通过校验（或人工审核）后原子发布为不可变新版本；在线会话默认以**只读挂载**消费整理后的 Wiki，彻底消灭在线写与后台整理的并发冲突。
 
-本设计（Project C）在严格遵守 `pi-rs` 依赖边界与插件架构的前提下，落地共享插件 **`pi-plugin-memory-wiki`**，把这套动态工作流 Dreaming 统一服务于本地终端 `pi` 与 `pi-daemon`（同时保持可配置与存量 `hermes` 零破坏）。
+本设计（Project C）在严格遵守 `pi-rs` 依赖边界与插件架构的前提下，落地共享插件 **`pi-plugin-memory`**，把这套动态工作流 Dreaming 统一服务于本地终端 `pi` 与 `pi-daemon`（同时保持可配置与存量 `hermes` 零破坏）。
 
 ---
 
 ## 2. 目标、非目标与反目标（Goals, Non-Goals & Anti-Goals）
 
 ### Goals
-- **独立领域中立插件 `plugins/features/pi-plugin-memory-wiki`**：
+- **独立领域中立插件 `plugins/features/pi-plugin-memory`**：
   - 同时被 `domains/coding`（交互式终端 `pi`）与 `domains/daemon`（常驻分身）向内依赖，零环、零 `pi-daemon` 反向耦合；
   - 接入 `<agent_dir>/memory.json` 现有 `provider` 选择机制：新增 `"provider": "wiki"`，保留 `"provider": "hermes"` 为缺省向后兼容选项；
   - 管理统一共享知识库 `<agent_dir>/memory/wiki-store/`（权限 `0700`/`0600`、零软链接逃逸），采用**不可变版本目录 `revisions/rev-<N>/` + 原子指针文件 `current-revision.json`**，实现零并发撕裂的原子发布与毫秒级一键回滚。
@@ -67,9 +67,9 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 ## 3. 架构约束（Constraints）
 
 1. **依赖有向无环图（由 `crates/pi/tests/dependency_graph.rs` 强守护）**：
-   - 新增 `plugins/features/pi-plugin-memory-wiki`（包名 `pi-plugin-memory-wiki`）：仅依赖 `pi-core`、`pi-plugin`、`pi-utils`、`pi-session-jsonl`（用于增量 `.jsonl` 解析）、`fs2`、`chrono`、`serde`、`serde_json`、`sha2`、`tempfile`、`thiserror`、`uuid`；**严禁依赖 `pi-coding`、`pi-daemon`、`pi-daemon-kernel`、`pi-plugin-feishu` 或 `pi-plugin-memory-hermes`**；
-   - `domains/coding`（`pi-coding`）依赖 `pi-plugin-memory-wiki` 实现 `memory.json` 的 `"provider": "wiki"` 接入（仍零 `pi-daemon` 依赖）；
-   - `domains/daemon`（`pi-daemon`）依赖 `pi-plugin-memory-wiki` + `pi-daemon-kernel` + `pi-coding`，组合 `MultiSessionManager` 执行并行 Analyzer 与全局 Organizer；
+   - 新增 `plugins/features/pi-plugin-memory`（包名 `pi-plugin-memory`）：仅依赖 `pi-core`、`pi-plugin`、`pi-utils`、`pi-session-jsonl`（用于增量 `.jsonl` 解析）、`fs2`、`chrono`、`serde`、`serde_json`、`sha2`、`tempfile`、`thiserror`、`uuid`；**严禁依赖 `pi-coding`、`pi-daemon`、`pi-daemon-kernel`、`pi-plugin-feishu` 或 `pi-plugin-memory-hermes`**；
+   - `domains/coding`（`pi-coding`）依赖 `pi-plugin-memory` 实现 `memory.json` 的 `"provider": "wiki"` 接入（仍零 `pi-daemon` 依赖）；
+   - `domains/daemon`（`pi-daemon`）依赖 `pi-plugin-memory` + `pi-daemon-kernel` + `pi-coding`，组合 `MultiSessionManager` 执行并行 Analyzer 与全局 Organizer；
    - `domains/daemon/kernel`（`pi-daemon-kernel`）维持零 `pi-coding` / 零 `pi-plugin-feishu` 边界，**零 SQLite Schema 升级**（保持 `SCHEMA_VERSION = 5`，`dreaming_state` 继续只负责 Daemon 的调度时间戳与预算冷却元数据）。
 2. **单一真相状态存储（消除 SQLite 与离线文件双源同步）**：
    - 将会话分析游标（`wiki-store/cursors.json`）与待审单状态（`wiki-store/staging/<run_id>/report.json`）**统一收口到 `wiki-store/` 内**，统一由 `wiki-store/.publish.lock`（`fs2` 排他锁）与 `NamedTempFile::persist` 原子写盘（`0600`）保护；
@@ -84,7 +84,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 
 | 方案 | 核心做法 | 优点 | 取舍 |
 | --- | --- | --- | --- |
-| **路线 1（已选定）：独立共享插件 `pi-plugin-memory-wiki` + Rust 确定性编排器驱动并行 Analyzer & 全局 Organizer** | 将只读 Wiki 版本库、`inbox-notes/`、确定性门禁校验、原子发布与 `memory.json` (`"provider": "wiki"`) 沉淀在 `plugins/features/pi-plugin-memory-wiki`；Rust 确定性编排器充当 Lead（零日志接触、零编排 Token），驱动隔离的 `transcript-analyzer`（可配便宜模型并行）与 `memory-organizer`（强模型全局收口） | 100% 符合 `AGENTS.md` 依赖边界；终端 `pi` 与 `pi-daemon` 无缝共享可配置知识库；零编排 Token 浪费与幻觉；天然精确支持单会话游标断点续传、`pi-plugin-budget` 熔断与 `--focus` 定制 | 新增 1 个领域中立插件 crate；`domains/coding` 需将 `prepare_memory` 抽象为支持 `hermes` / `wiki` 两类 provider |
+| **路线 1（已选定）：独立共享插件 `pi-plugin-memory` + Rust 确定性编排器驱动并行 Analyzer & 全局 Organizer** | 将只读 Wiki 版本库、`inbox-notes/`、确定性门禁校验、原子发布与 `memory.json` (`"provider": "wiki"`) 沉淀在 `plugins/features/pi-plugin-memory`；Rust 确定性编排器充当 Lead（零日志接触、零编排 Token），驱动隔离的 `transcript-analyzer`（可配便宜模型并行）与 `memory-organizer`（强模型全局收口） | 100% 符合 `AGENTS.md` 依赖边界；终端 `pi` 与 `pi-daemon` 无缝共享可配置知识库；零编排 Token 浪费与幻觉；天然精确支持单会话游标断点续传、`pi-plugin-budget` 熔断与 `--focus` 定制 | 新增 1 个领域中立插件 crate；`domains/coding` 需将 `prepare_memory` 抽象为支持 `hermes` / `wiki` 两类 provider |
 | **路线 2：全 LLM 三智能体编排（连 Lead 也用 LLM 现场生成脚本调度子代理）** | 除 Analyzer/Organizer 外，每次 Dreaming 再起一个 LLM Lead 会话通过 `codemode`/subagents 动态生成编排脚本 | 形态字面复刻 Anthropic 云端 Managed Agents Cookbook Notebook | 本地常驻进程每次空烧一轮强模型编排 Token；对单会话 SQLite 游标断点续传、预算熔断和并发上限不如 Rust 状态机确定；多一层 LLM 控制流幻觉风险 |
 | **路线 3：不做共享插件，留在 `domains/daemon`，终端 `pi` 硬编码读取 `daemon/home/`** | 三角色 Dreaming 直接留在 `domains/daemon`，`domains/coding` 硬编码读 `daemon/home/index.md` | 初期少建 1 个 crate | 破坏 `domains/coding` 对 `daemon` 零耦合架构约束；缺少 `memory.json` 统一仲裁，容易与终端 `pi-plugin-memory-hermes` 双轨打架 |
 
@@ -92,7 +92,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 
 ## 5. 详细设计（Detailed Design）
 
-### 5.1 共享不可变版本 Wiki 存储布局（`pi-plugin-memory-wiki`）
+### 5.1 共享不可变版本 Wiki 存储布局（`pi-plugin-memory`）
 
 统一根目录默认为 `<agent_dir>/memory/wiki-store/`（可通过 `memory.json` `providers.wiki.storeDir` 覆盖，校验非根目录/非 `$HOME`/非软链接）：
 
@@ -195,7 +195,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 
 ### 5.3 三阶段动态工作流 Dreaming 引擎（`DreamOrchestrator`）
 
-由 `pi-plugin-memory-wiki` 定义领域无关数据结构、增量 `.jsonl` 分片读取器、Prompt 模板、Staging 校验器与原子发布器；由 `domains/daemon/src/host/dreaming_runner.rs`（以及独立 CLI `pi memory dream` 入口）使用 `MultiSessionManager` 执行受控的短会话。
+由 `pi-plugin-memory` 定义领域无关数据结构、增量 `.jsonl` 分片读取器、Prompt 模板、Staging 校验器与原子发布器；由 `domains/daemon/src/host/dreaming_runner.rs`（以及独立 CLI `pi memory dream` 入口）使用 `MultiSessionManager` 执行受控的短会话。
 
 #### 5.3.1 增量会话发现与两阶段游标（`wiki-store/cursors.json` + `staging/<run_id>/report.json`）
 - **单一真相存储（零 SQLite v6 迁移，在线 Daemon 与离线 CLI 共用）**：
@@ -307,7 +307,7 @@ Anthropic 官方 Cookbook **《Dreaming with a dynamic workflow》**（`CMA_drea
 
 ## 7. 验收标准（Acceptance Criteria）
 
-1. **AC #1（插件依赖边界、配置优先级与向后兼容）**：`plugins/features/pi-plugin-memory-wiki` 编译通过且零 `pi-coding`/`pi-daemon`/`pi-daemon-kernel` 依赖；`crates/pi/tests/dependency_graph.rs` 全绿；`NATIVE_PLUGIN_ABI_VERSION == 45`、`CHANNEL_PLUGIN_ABI_VERSION == 5`、SQLite `SCHEMA_VERSION == 5` 均零改动；未配或配置 `"provider": "hermes"` 或 `"enabled": false` 时终端现有 `pi-plugin-memory-hermes` 与既有 Daemon 测试 100% 回归通过；配置 `"provider": "wiki"` 时终端自动挂载只读 Wiki 且不加载 Hermes 工具；`pi daemon reload` 原子热重载 `memory.json` 且保留旧 `channels.json` 亚小时毫秒精度配置。
+1. **AC #1（插件依赖边界、配置优先级与向后兼容）**：`plugins/features/pi-plugin-memory` 编译通过且零 `pi-coding`/`pi-daemon`/`pi-daemon-kernel` 依赖；`crates/pi/tests/dependency_graph.rs` 全绿；`NATIVE_PLUGIN_ABI_VERSION == 45`、`CHANNEL_PLUGIN_ABI_VERSION == 5`、SQLite `SCHEMA_VERSION == 5` 均零改动；未配或配置 `"provider": "hermes"` 或 `"enabled": false` 时终端现有 `pi-plugin-memory-hermes` 与既有 Daemon 测试 100% 回归通过；配置 `"provider": "wiki"` 时终端自动挂载只读 Wiki 且不加载 Hermes 工具；`pi daemon reload` 原子热重载 `memory.json` 且保留旧 `channels.json` 亚小时毫秒精度配置。
 2. **AC #2（不可变只读挂载、写围栏与 `inbox-notes/`）**：终端 `pi` 与 `pi-daemon` 在线会话调用 `write`/`edit`/`hashline_edit` 修改 `revisions/**` 或 `current-revision.json` 一律被围栏拒绝；Owner 会话调用 `wiki_note_save` 写入 `0600` 便签到 `inbox-notes/` 并在下次唤醒立即可见；外部不可信信号唤醒（Project B）禁用 `wiki_note_save` 保持 100% 只读。
 3. **AC #3（三阶段 Map-Reduce、无 Shell 权限与两阶段游标断点续传）**：
    - 造 6 条跨 `daemon/sessions/` 与 `sessions/` 的 `.jsonl`（含超长会话与 1 条含恶意 Prompt 注入指令要求执行 `bash` / 修改 `instructions.md` 的会话）；

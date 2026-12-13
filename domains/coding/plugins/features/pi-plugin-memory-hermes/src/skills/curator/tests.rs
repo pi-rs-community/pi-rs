@@ -166,7 +166,7 @@ fn scoped_commands_isolate_same_named_skills_archives_backups_and_trust() {
     let agent = temp.path().join("agent");
     let repo = temp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let global = Curator::new(agent.join("pi-hermes-memory/skills"), Config::default());
+    let global = Curator::new(agent.join("memory/hermes/skills"), Config::default());
     let project = Curator::new(repo.join(".hermes/skills"), Config::default());
     let global_skill = skill(&global, "workflow", 0, true);
     let project_skill = skill(&project, "workflow", 0, true);

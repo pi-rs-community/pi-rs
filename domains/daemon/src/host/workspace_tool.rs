@@ -13,7 +13,7 @@ use pi_daemon_kernel::{
     SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
 };
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
-use pi_plugin_memory_wiki::{WikiMemoryConfig, WikiMemoryStore};
+use pi_plugin_memory::{WikiMemoryConfig, WikiMemoryStore};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
     discover_workspace_context_files, resolve_preset_instructions, resolve_preset_spec,

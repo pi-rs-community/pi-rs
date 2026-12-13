@@ -1,11 +1,13 @@
 //! Interactive Ratatui frontend owning terminal presentation, input routing, and event loop orchestration.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use pi_coding::ProjectTrustService;
+use pi_coding::{Config as CodingConfig, ProjectTrustService};
 use pi_session::{PiSession, SessionInput, SessionResetReason, SessionUpdate};
 use ratatui::layout::Rect;
 
@@ -18,6 +20,7 @@ pub(crate) mod clipboard;
 mod components;
 mod controller;
 pub(crate) mod diff;
+mod dream;
 pub(crate) mod extensions;
 pub(crate) mod footer;
 mod input;
@@ -110,6 +113,7 @@ pub(crate) async fn run(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
+    dream_config: CodingConfig,
 ) -> Result<(), String> {
     let palette = UiPalette::detect();
     let mut terminal = TerminalSession::new(fullscreen).map_err(|error| error.to_string())?;
@@ -121,6 +125,7 @@ pub(crate) async fn run(
         project_trust,
         interactive_requests,
         agent_dir,
+        dream_config,
     )
     .await;
     match result {
@@ -209,6 +214,7 @@ fn is_cwd_trusted(project_trust: &ProjectTrustService, cwd: &Path) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     terminal: &mut TerminalSession,
     session_handle: PiSession,
@@ -217,6 +223,7 @@ async fn run_loop(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
+    dream_config: CodingConfig,
 ) -> Result<Option<String>, String> {
     let mut detected_palette = palette;
     let mut live_palette_slots: [Option<RgbColor>; 16] = detected_palette
@@ -293,6 +300,15 @@ async fn run_loop(
     let mut clipboard = SystemClipboard::default();
     let (login_sender, mut login_receiver) =
         tokio::sync::mpsc::unbounded_channel::<login_dialog::LoginUiEvent>();
+    let (dream_sender, mut dream_receiver) =
+        tokio::sync::mpsc::unbounded_channel::<dream::DreamCompleted>();
+    let dream_in_flight = Arc::new(AtomicBool::new(false));
+    let mut last_user_activity = Instant::now();
+    let mut auto_dream_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + dream::CODING_AUTO_DREAM_POLL_INTERVAL,
+        dream::CODING_AUTO_DREAM_POLL_INTERVAL,
+    );
+    auto_dream_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut animation_tick = tokio::time::interval(ACTIVITY_ANIMATION_INTERVAL);
     animation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_watch_tick = tokio::time::interval(Duration::from_millis(250));
@@ -353,11 +369,15 @@ async fn run_loop(
                     if app.quit {
                         break;
                     }
+                    if outcome.redraw || outcome.sync_snapshot {
+                        last_user_activity = Instant::now();
+                    }
                     force_clear_screen |= outcome.force_clear;
                     let needs_post_sync = outcome.sync_snapshot
                         || app.fullscreen != terminal.fullscreen
                         || app.pending_host_op.is_some()
                         || app.pending_auth.is_some()
+                        || app.pending_dream.is_some()
                         || !app.pending_edit_preview_jobs.is_empty();
                     if needs_post_sync {
                         sync_post_event_state(
@@ -370,6 +390,9 @@ async fn run_loop(
                             surface_requests.external_editor.as_deref(),
                             &surface_requests.snapshot,
                             &agent_dir,
+                            &dream_config,
+                            &dream_sender,
+                            &dream_in_flight,
                             &login_sender,
                             &mut generation_status_override,
                             &preview_sender,
@@ -432,6 +455,9 @@ async fn run_loop(
                 sync_snapshot = outcome.sync_snapshot;
                 transcript_dirty = outcome.transcript_dirty;
                 mark_redraw = outcome.redraw;
+                if mark_redraw || sync_snapshot {
+                    last_user_activity = Instant::now();
+                }
                 force_clear_screen |= outcome.force_clear;
                 if !mark_redraw
                     && !sync_snapshot
@@ -439,6 +465,7 @@ async fn run_loop(
                     && app.fullscreen == terminal.fullscreen
                     && app.pending_host_op.is_none()
                     && app.pending_auth.is_none()
+                    && app.pending_dream.is_none()
                     && app.pending_edit_preview_jobs.is_empty()
                 {
                     if app.extension_surface.take_mouse_selection_reset() {
@@ -450,6 +477,7 @@ async fn run_loop(
             }
             session_update = observation.recv() => match session_update {
                 Some(SessionUpdate::Event { event, .. }) => {
+                    last_user_activity = Instant::now();
                     app.update(AppMessage::SessionEvent {
                         event: Box::new(event),
                         snapshot: Box::new(session.snapshot()),
@@ -809,6 +837,7 @@ async fn run_loop(
                     && app.fullscreen == terminal.fullscreen
                     && app.pending_host_op.is_none()
                     && app.pending_auth.is_none()
+                    && app.pending_dream.is_none()
                     && app.pending_edit_preview_jobs.is_empty()
                 {
                     if app.extension_surface.take_mouse_selection_reset() {
@@ -871,6 +900,65 @@ async fn run_loop(
                 app.update(AppMessage::AnimationTick);
                 sync_snapshot = false;
             }
+            Some(done) = dream_receiver.recv() => {
+                app.dream_in_flight = false;
+                if let Some(notice) = done.notice {
+                    app.transcript.push(transcript::TranscriptItem::Notice(notice));
+                }
+                if done.manual
+                    && !app.awaiting_assistant
+                    && !app.is_running
+                    && let Some(status) = done.status
+                {
+                    app.status = status;
+                }
+            }
+            _ = auto_dream_tick.tick(), if !app.awaiting_assistant && !app.is_running && !app.quit && !dream_in_flight.load(Ordering::Acquire) => {
+                if dream_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let idle_elapsed = last_user_activity.elapsed();
+                    let active_session_ids: BTreeSet<String> = session
+                        .history()
+                        .summary()
+                        .ok()
+                        .map(|s| s.id)
+                        .into_iter()
+                        .collect();
+                    let cfg = effective_dream_config(&dream_config, &session);
+                    let dir = agent_dir.clone();
+                    let tx = dream_sender.clone();
+                    let flag = Arc::clone(&dream_in_flight);
+                    tokio::spawn(async move {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        match dream::evaluate_coding_auto_dream_readiness(
+                            &dir,
+                            &active_session_ids,
+                            idle_elapsed,
+                            now_ms,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(Some(lease)) => {
+                                let done = dream::run_background_coding_auto_dream(
+                                    cfg,
+                                    active_session_ids,
+                                    lease,
+                                    flag,
+                                )
+                                .await;
+                                let _ = tx.send(done);
+                            }
+                            Ok(None) | Err(_) => {
+                                flag.store(false, Ordering::Release);
+                            }
+                        }
+                    });
+                }
+                continue;
+            }
             _ = theme_watch_tick.tick(), if app.theme_file_stamp.is_some() => {
                 if !app.poll_theme_file_reload() {
                     continue;
@@ -888,6 +976,9 @@ async fn run_loop(
             surface_requests.external_editor.as_deref(),
             &surface_requests.snapshot,
             &agent_dir,
+            &dream_config,
+            &dream_sender,
+            &dream_in_flight,
             &login_sender,
             &mut generation_status_override,
             &preview_sender,
@@ -1096,6 +1187,7 @@ fn process_terminal_input_batch(
                 || ctx.app.fullscreen != ctx.terminal.fullscreen
                 || ctx.app.pending_host_op.is_some()
                 || ctx.app.pending_auth.is_some()
+                || ctx.app.pending_dream.is_some()
                 || !ctx.app.extension_surface.can_accept_input()
             {
                 break;
@@ -1118,6 +1210,7 @@ fn process_terminal_input_batch(
             || ctx.app.fullscreen != ctx.terminal.fullscreen
             || ctx.app.pending_host_op.is_some()
             || ctx.app.pending_auth.is_some()
+            || ctx.app.pending_dream.is_some()
             || !ctx.app.extension_surface.can_accept_input()
         {
             break;
@@ -1410,6 +1503,21 @@ fn process_terminal_input_batch(
     Ok(outcome)
 }
 
+fn effective_dream_config(
+    base_config: &CodingConfig,
+    session: &pi_session::AgentSession,
+) -> CodingConfig {
+    let mut cfg = base_config.clone();
+    let agent = session.snapshot().agent;
+    if !agent.provider_id.as_str().is_empty() {
+        cfg.provider = agent.provider_id.to_string();
+    }
+    if !agent.model_id.as_str().is_empty() {
+        cfg.model = Some(agent.model_id.to_string());
+    }
+    cfg
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_post_event_state(
     app: &mut App,
@@ -1421,6 +1529,9 @@ async fn sync_post_event_state(
     external_editor: Option<&str>,
     surface_snapshot: &std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     agent_dir: &Path,
+    dream_config: &CodingConfig,
+    dream_sender: &tokio::sync::mpsc::UnboundedSender<dream::DreamCompleted>,
+    dream_in_flight: &Arc<AtomicBool>,
     login_sender: &tokio::sync::mpsc::UnboundedSender<login_dialog::LoginUiEvent>,
     generation_status_override: &mut Option<String>,
     preview_sender: &tokio::sync::mpsc::UnboundedSender<EditPreviewDone>,
@@ -1501,6 +1612,26 @@ async fn sync_post_event_state(
                 app.push_bottom_view(bottom_pane::BottomPaneView::LoginDialog);
                 app.status = "Authenticating…".to_string();
             }
+        }
+    }
+    if let Some(action) = app.pending_dream.take() {
+        if dream_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            app.status = "Dreaming is already running in the background.".to_string();
+        } else {
+            app.dream_in_flight = true;
+            if !app.awaiting_assistant && !app.is_running {
+                app.status = action.in_progress_status().to_string();
+            }
+            let cfg = effective_dream_config(dream_config, session);
+            let tx = dream_sender.clone();
+            let flag = Arc::clone(dream_in_flight);
+            tokio::spawn(async move {
+                let done = dream::execute_dream_slash_action(cfg, action, flag).await;
+                let _ = tx.send(done);
+            });
         }
     }
     if sync_snapshot {
@@ -1596,6 +1727,7 @@ fn tui_run_future_is_send() {
         project_trust: ProjectTrustService,
         interactive_requests: InteractiveRequestReceivers,
         agent_dir: PathBuf,
+        dream_config: CodingConfig,
     ) {
         assert_send(run(
             session_handle,
@@ -1604,6 +1736,7 @@ fn tui_run_future_is_send() {
             project_trust,
             interactive_requests,
             agent_dir,
+            dream_config,
         ));
     }
 }

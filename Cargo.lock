@@ -3239,7 +3239,7 @@ dependencies = [
  "pi-plugin-hashline-edit",
  "pi-plugin-manager",
  "pi-plugin-mcp",
- "pi-plugin-memory-wiki",
+ "pi-plugin-memory",
  "pi-plugin-models",
  "pi-plugin-openai",
  "pi-plugin-openrouter",
@@ -3306,8 +3306,8 @@ dependencies = [
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-mcp-session",
+ "pi-plugin-memory",
  "pi-plugin-memory-hermes",
- "pi-plugin-memory-wiki",
  "pi-plugin-models",
  "pi-plugin-openai",
  "pi-plugin-powershell",
@@ -3384,7 +3384,7 @@ dependencies = [
  "pi-plugin-hashline-edit",
  "pi-plugin-ls",
  "pi-plugin-mcp",
- "pi-plugin-memory-wiki",
+ "pi-plugin-memory",
  "pi-plugin-powershell",
  "pi-plugin-read",
  "pi-plugin-schedule",
@@ -3933,6 +3933,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin-memory"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fs2",
+ "pi-core",
+ "pi-plugin",
+ "pi-session",
+ "pi-session-jsonl",
+ "pi-utils",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pi-plugin-memory-hermes"
 version = "2.0.0"
 dependencies = [
@@ -3967,27 +3989,6 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "walkdir",
-]
-
-[[package]]
-name = "pi-plugin-memory-wiki"
-version = "2.0.0"
-dependencies = [
- "async-trait",
- "chrono",
- "fs2",
- "pi-core",
- "pi-plugin",
- "pi-session-jsonl",
- "pi-utils",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
- "uuid",
 ]
 
 [[package]]

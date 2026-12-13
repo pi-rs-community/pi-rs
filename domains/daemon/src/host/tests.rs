@@ -549,13 +549,13 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
-    let hermes_dir = agent_dir.join("pi-hermes-memory");
+    let hermes_dir = agent_dir.join("memory").join("hermes");
     let daemon_sub = agent_dir.join("daemon");
     fs::create_dir_all(&hermes_dir).unwrap();
     fs::create_dir_all(&daemon_sub).unwrap();
 
     // 1. Unit-level checks on `persona::load_frozen_daemon_prefix`:
-    //    - Fallback <agent_dir>/pi-hermes-memory/SOUL.md when <agent_dir>/SOUL.md absent
+    //    - Fallback <agent_dir>/memory/hermes/SOUL.md when <agent_dir>/SOUL.md absent
     //    - Precedence of <agent_dir>/SOUL.md over fallback
     //    - Symlink SOUL.md / USER.md ignored
     //    - Invisible / bidi Unicode & prompt injection replaced with `[BLOCKED: ...]`
@@ -576,7 +576,7 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
     assert!(!fallback_joined.contains('\u{200b}'));
     assert!(!fallback_joined.contains('\u{202e}'));
 
-    // Top-level <agent_dir>/SOUL.md takes precedence over pi-hermes-memory/SOUL.md
+    // Top-level <agent_dir>/SOUL.md takes precedence over memory/hermes/SOUL.md
     fs::write(agent_dir.join("SOUL.md"), "Primary daemon soul.").unwrap();
     let primary_blocks = super::persona::load_frozen_daemon_prefix(&agent_dir, &home);
     let primary_joined = primary_blocks.join("\n\n");
@@ -864,7 +864,7 @@ fn persona_blocks_threat_or_invisible_payloads_even_when_prefixed_with_blocked_m
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
-    let hermes_dir = agent_dir.join("pi-hermes-memory");
+    let hermes_dir = agent_dir.join("memory").join("hermes");
     fs::create_dir_all(&hermes_dir).unwrap();
 
     let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
@@ -1795,9 +1795,8 @@ fn test_daemon_tool_fence_allows_readonly_wiki_in_readonly_workspace_and_denies_
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::create_dir_all(&repo_dir).unwrap();
     let home = DaemonHomeMemory::open_and_initialize_dir(&agent_dir.join("daemon")).unwrap();
-    let wiki_cfg =
-        pi_plugin_memory_wiki::WikiMemoryConfig::default_for_agent_dir(&agent_dir).unwrap();
-    let wiki_store = pi_plugin_memory_wiki::WikiMemoryStore::open(wiki_cfg).unwrap();
+    let wiki_cfg = pi_plugin_memory::WikiMemoryConfig::default_for_agent_dir(&agent_dir).unwrap();
+    let wiki_store = pi_plugin_memory::WikiMemoryStore::open(wiki_cfg).unwrap();
 
     let (base, ws, snap) = wiki_store.prepare_staging_workspace("r1").unwrap();
     std::fs::write(ws.join("index.md"), "# Wiki\n- [A](pages/a.md)\n").unwrap();
@@ -1806,7 +1805,7 @@ fn test_daemon_tool_fence_allows_readonly_wiki_in_readonly_workspace_and_denies_
         .publish_staging_workspace("r1", base, &snap, 1_000)
         .unwrap();
     let inbox_note =
-        pi_plugin_memory_wiki::save_inbox_note(&wiki_store, "t", "c", &[], None, 1_100).unwrap();
+        pi_plugin_memory::save_inbox_note(&wiki_store, "t", "c", &[], None, 1_100).unwrap();
 
     let ro_ws = super::workspace_tool::DaemonWorkspaceState {
         workspace_name: Some("repo".to_owned()),
@@ -1903,7 +1902,7 @@ fn test_daemon_tool_fence_allows_readonly_wiki_in_readonly_workspace_and_denies_
             &wiki_store,
             true,
             true,
-            pi_plugin_memory_wiki::WIKI_NOTE_SAVE_TOOL_NAME,
+            pi_plugin_memory::WIKI_NOTE_SAVE_TOOL_NAME,
             super::tool_fence::PathArgMode::None,
             "{}",
         )

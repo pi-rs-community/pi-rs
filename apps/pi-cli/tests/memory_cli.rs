@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use pi_plugin_memory_wiki::{
+use pi_plugin_memory::{
     CursorTable, StagingReport, StagingRunStatus, WikiMemoryConfig, WikiMemoryStore,
     acquire_publish_lock, atomic_write_private_file_0600, save_staging_report,
 };

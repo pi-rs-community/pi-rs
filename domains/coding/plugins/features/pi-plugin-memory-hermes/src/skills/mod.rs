@@ -19,7 +19,7 @@ pub(crate) use store::{
 /// Scoped Pi-native skill roots owned by the Hermes plugin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedSkillRoots {
-    /// Global Hermes skill library (e.g. `<agent-dir>/pi-hermes-memory/skills`).
+    /// Global Hermes skill library (e.g. `<agent-dir>/memory/hermes/skills`).
     pub global: PathBuf,
     /// Trusted enclosing Git checkout skill library (`<git-root>/.hermes/skills`), if any.
     pub project: Option<PathBuf>,
@@ -62,7 +62,20 @@ impl SkillLibraryStore {
         project_trusted: bool,
     ) -> ManagedSkillRoots {
         let config = HermesMemoryConfig::load_profile(agent_dir);
-        let global = config.global_dir(agent_dir).join("skills");
+        let default_global = config.global_dir(agent_dir).join("skills");
+        let global = if config.should_migrate_extension_root(agent_dir) && !default_global.exists()
+        {
+            let legacy_global = agent_dir
+                .join(crate::config::LEGACY_HERMES_MEMORY_DIR)
+                .join("skills");
+            if legacy_global.exists() {
+                legacy_global
+            } else {
+                default_global
+            }
+        } else {
+            default_global
+        };
         let project = if project_trusted {
             detect_project(cwd)
                 .root
@@ -239,18 +252,18 @@ mod discovery_tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         let trusted = SkillLibraryStore::discover_managed_skill_roots(&agent, &subdir, true);
-        assert_eq!(trusted.global, agent.join("pi-hermes-memory/skills"));
+        assert_eq!(trusted.global, agent.join("memory/hermes/skills"));
         assert_eq!(trusted.project, Some(repo.join(".hermes/skills")));
         assert_eq!(
             SkillLibraryStore::managed_skill_roots(&agent, &subdir, true),
             vec![
-                agent.join("pi-hermes-memory/skills"),
+                agent.join("memory/hermes/skills"),
                 repo.join(".hermes/skills"),
             ]
         );
 
         let untrusted = SkillLibraryStore::discover_managed_skill_roots(&agent, &subdir, false);
-        assert_eq!(untrusted.global, agent.join("pi-hermes-memory/skills"));
+        assert_eq!(untrusted.global, agent.join("memory/hermes/skills"));
         assert_eq!(untrusted.project, None);
 
         let non_git = SkillLibraryStore::discover_managed_skill_roots(&agent, &outside, true);

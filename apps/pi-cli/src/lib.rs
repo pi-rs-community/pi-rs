@@ -291,6 +291,7 @@ async fn run(
     };
 
     let (tui_overlay_launcher, tui_overlays) = tui::ratatui_host::tui_overlay_channel();
+    let dream_config = config.clone();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
         .with_plugin_ui_bridge(plugin_ui);
@@ -401,6 +402,7 @@ async fn run(
                 rpc_connection,
             },
             agent_dir,
+            dream_config,
             CliShutdown {
                 binding: Some(plugin_context_binding),
                 rpc_signals,

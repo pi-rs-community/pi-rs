@@ -724,6 +724,8 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) pending_auth: Option<AuthRequest>,
     pub(in crate::tui) login_dialog: Option<super::login_dialog::LoginDialogState>,
     pub(in crate::tui) pending_host_op: Option<pi_plugin::UiHostOperation>,
+    pub(in crate::tui) pending_dream: Option<super::dream::DreamSlashAction>,
+    pub(in crate::tui) dream_in_flight: bool,
     pub(in crate::tui) epoch: u64,
     pub(in crate::tui) quit: bool,
 }
@@ -960,6 +962,8 @@ impl App {
             pending_auth: None,
             login_dialog: None,
             pending_host_op: None,
+            pending_dream: None,
+            dream_in_flight: false,
             epoch: 1,
             quit: false,
         };

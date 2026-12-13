@@ -136,6 +136,12 @@ pub(in crate::tui) const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         help_description: "compact the context",
     },
     BuiltinSlashCommand {
+        invocation: "/dream",
+        argument_hint: Some("[status|dry-run|force|focus <topic>|apply|discard|history|rollback]"),
+        completion_description: "consolidate Wiki memory (Dreaming)",
+        help_description: "inspect or run Wiki memory consolidation (Dreaming)",
+    },
+    BuiltinSlashCommand {
         invocation: "/fork",
         argument_hint: None,
         completion_description: "fork from a previous user message",
@@ -820,6 +826,10 @@ pub(in crate::tui) fn cached_suggestions_for_app(app: &App) -> Arc<Vec<CommandSu
         && let Some(query) = resume_query(&input)
     {
         resume_suggestions(query, &app.session_choices)
+    } else if input.trim().starts_with("/dream ")
+        && let Some(query) = super::dream::dream_query(&input)
+    {
+        super::dream::dream_suggestions(query)
     } else {
         let arguments = argument_suggestions(app, &input);
         if !arguments.is_empty() {
@@ -892,6 +902,7 @@ pub(in crate::tui) fn completion_panel_visible(app: &App) -> bool {
         && (command_query(&input).is_some()
             || model_query(&input).is_some()
             || resume_query(&input).is_some()
+            || super::dream::dream_query(&input).is_some()
             || at_file_query(&input).is_some()
             || !argument_suggestions(app, &input).is_empty())
 }
