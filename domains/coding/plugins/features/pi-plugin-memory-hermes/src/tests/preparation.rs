@@ -62,9 +62,9 @@ fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_e
             .err()
             .unwrap();
         assert!(
-            error
-                .to_string()
-                .contains(&format!("unknown provider {provider}; registered providers: hermes, wiki")),
+            error.to_string().contains(&format!(
+                "unknown provider {provider}; registered providers: hermes, wiki"
+            )),
             "{error}"
         );
         assert!(!agent.join("memory/hermes").exists());
@@ -170,7 +170,8 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
         let invalid = tempfile::tempdir().unwrap();
         write_profile(
             invalid.path(),
-            &json!({"provider":"hermes","providers":{"hermes":{"sessionRoots":session_roots}}}).to_string(),
+            &json!({"provider":"hermes","providers":{"hermes":{"sessionRoots":session_roots}}})
+                .to_string(),
         );
         let error = HermesMemoryPlugin::prepare(&context(invalid.path()), Default::default())
             .err()
