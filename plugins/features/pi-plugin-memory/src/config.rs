@@ -168,7 +168,7 @@ impl Default for RawMemoryConfigDocument {
         Self {
             version: 1,
             enabled: true,
-            provider: HERMES_MEMORY_PROVIDER_ID.to_owned(),
+            provider: WIKI_MEMORY_PROVIDER_ID.to_owned(),
             providers: BTreeMap::new(),
             recall: RawRecallDocument::default(),
         }
@@ -498,7 +498,8 @@ mod tests {
 
         let term = load_memory_profile_for_terminal(dir.path()).unwrap();
         assert!(!term.terminal_enabled);
-        assert_eq!(term.provider, "hermes");
+        assert_eq!(term.provider, "wiki");
+        assert!(term.wiki.is_some());
 
         let fallback = LegacyDreamingFallback {
             enabled: Some(true),
@@ -509,6 +510,25 @@ mod tests {
         assert!(daemon_cfg.dreaming.enabled);
         assert_eq!(daemon_cfg.dreaming.interval_ms, 120_000);
         assert_eq!(daemon_cfg.dreaming.min_idle_ms, 5_000);
+    }
+
+    #[test]
+    fn test_missing_or_partial_memory_json_defaults_terminal_provider_to_wiki() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = load_memory_profile_for_terminal(dir.path()).unwrap();
+        assert!(missing.terminal_enabled);
+        assert_eq!(missing.provider, "wiki");
+        assert!(missing.wiki.is_some());
+
+        std::fs::write(
+            dir.path().join("memory.json"),
+            r#"{"version":1,"providers":{"hermes":{"memoryCharLimit":99}}}"#,
+        )
+        .unwrap();
+        let partial = load_memory_profile_for_terminal(dir.path()).unwrap();
+        assert!(partial.terminal_enabled);
+        assert_eq!(partial.provider, "wiki");
+        assert!(partial.wiki.is_some());
     }
 
     #[test]

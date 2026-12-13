@@ -194,7 +194,34 @@ mod tests {
         let idle = Duration::from_secs(600);
         let active = BTreeSet::new();
 
-        // Missing `memory.json` (default Hermes) -> None.
+        // Missing `memory.json` defaults to Wiki (`minSessions = 3`); with 0 sessions -> None.
+        assert!(
+            evaluate_local_auto_dream_readiness(&agent_dir, &active, idle, now_ms)
+                .unwrap()
+                .is_none()
+        );
+
+        for sid in ["s1", "s2", "s3"] {
+            let body = format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":4,"id":sid,"timestamp":"2025-06-21T00:00:00Z","cwd":&root}),
+                json!({"type":"message","id":"m1","timestamp":"2025-06-21T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"coding fact"}]}})
+            );
+            fs::write(agent_dir.join(format!("sessions/proj/{sid}.jsonl")), body).unwrap();
+        }
+        // With 3 sessions and missing `memory.json`, default Wiki passes all Three Gates -> Some!
+        let default_lease = evaluate_local_auto_dream_readiness(&agent_dir, &active, idle, now_ms)
+            .unwrap()
+            .expect("missing memory.json should default to wiki auto-dream readiness");
+        drop(default_lease);
+        fs::remove_file(agent_dir.join("sessions/proj/s3.jsonl")).unwrap();
+
+        // Explicit `provider: "hermes"` -> None.
+        fs::write(
+            agent_dir.join("memory.json"),
+            json!({ "version": 1, "enabled": true, "provider": "hermes" }).to_string(),
+        )
+        .unwrap();
         assert!(
             evaluate_local_auto_dream_readiness(&agent_dir, &active, idle, now_ms)
                 .unwrap()
@@ -222,15 +249,6 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-
-        for sid in ["s1", "s2"] {
-            let body = format!(
-                "{}\n{}\n",
-                json!({"type":"session","version":4,"id":sid,"timestamp":"2025-06-21T00:00:00Z","cwd":&root}),
-                json!({"type":"message","id":"m1","timestamp":"2025-06-21T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"coding fact"}]}})
-            );
-            fs::write(agent_dir.join(format!("sessions/proj/{sid}.jsonl")), body).unwrap();
-        }
 
         // Insufficient idle -> None.
         assert!(
