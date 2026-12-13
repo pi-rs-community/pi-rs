@@ -48,6 +48,10 @@ impl From<&str> for EvalVariant {
 pub enum EvalFixture {
     Empty,
     Directory(PathBuf),
+    /// Run directly inside an existing caller-owned workspace directory.
+    /// The runner validates the directory exists, never copies or strips `.git`,
+    /// and never deletes the directory during cleanup.
+    ExternalDirectory(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,9 +85,11 @@ pub struct EvalCase {
     pub id: String,
     pub description: String,
     pub fixture: EvalFixture,
+    pub capture_workspace_snapshot: bool,
     pub steps: Vec<EvalStep>,
     pub graders: Vec<Arc<dyn EvalGrader>>,
     pub limits: EvalLimits,
+    pub max_turns: Option<u32>,
     pub active_tools: Option<Vec<String>>,
     pub agent_plugins: Vec<EvalAgentPluginFactory>,
 }
@@ -94,9 +100,11 @@ impl EvalCase {
             id: id.into(),
             description: description.into(),
             fixture: EvalFixture::Empty,
+            capture_workspace_snapshot: true,
             steps: Vec::new(),
             graders: Vec::new(),
             limits: EvalLimits::default(),
+            max_turns: None,
             active_tools: None,
             agent_plugins: Vec::new(),
         }
@@ -104,6 +112,11 @@ impl EvalCase {
 
     pub fn fixture(mut self, fixture: EvalFixture) -> Self {
         self.fixture = fixture;
+        self
+    }
+
+    pub fn capture_workspace_snapshot(mut self, capture: bool) -> Self {
+        self.capture_workspace_snapshot = capture;
         self
     }
 
@@ -145,6 +158,11 @@ impl EvalCase {
         self
     }
 
+    pub fn max_turns(mut self, max_turns: u32) -> Self {
+        self.max_turns = Some(max_turns);
+        self
+    }
+
     pub(crate) fn validate(&self) -> Result<(), EvalError> {
         if self.id.trim().is_empty() {
             return Err(EvalError::InvalidCase("case id must not be empty".into()));
@@ -173,6 +191,12 @@ impl EvalCase {
         }) {
             return Err(EvalError::InvalidCase(format!(
                 "case {} never submits input",
+                self.id
+            )));
+        }
+        if self.max_turns == Some(0) {
+            return Err(EvalError::InvalidCase(format!(
+                "case {} max_turns must be greater than zero",
                 self.id
             )));
         }

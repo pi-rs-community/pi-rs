@@ -9,6 +9,7 @@ mod artifact;
 mod comparison;
 mod grader;
 mod harness;
+mod limits;
 mod model;
 mod snapshot;
 mod submission;
@@ -21,6 +22,7 @@ pub use comparison::{
 };
 pub use grader::{EvalGrader, ExactOutputGrader};
 pub use harness::{EvalPromptTransform, EvalRunContext, EvalRunner, PreparedEvalTarget};
+pub use limits::MaxTurnsPlugin;
 pub use model::{
     ArtifactReference, EvalAgentPluginFactory, EvalCase, EvalError, EvalExecutionOutcome,
     EvalFixture, EvalGrade, EvalLimits, EvalObservation, EvalRun, EvalStep, EvalTranscriptEvent,

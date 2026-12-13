@@ -579,3 +579,229 @@ async fn caller_cancellation_drains_blocked_tools_and_preserves_inflight_shutdow
         assert_manager_closed(&manager).await;
     }
 }
+
+#[tokio::test]
+async fn external_directory_runs_in_place_preserves_git_and_survives_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let external = root.path().join("external-repo");
+    std::fs::create_dir_all(external.join(".git")).unwrap();
+    std::fs::write(external.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(external.join("note.txt"), "initial\n").unwrap();
+
+    let runner = EvalRunner::new(ArtifactStore::new(root.path().join("artifacts")).unwrap())
+        .ignored_directories([".git"]);
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let case = EvalCase::new("external/in-place", "Run in a caller-owned directory")
+        .fixture(EvalFixture::ExternalDirectory(external.clone()))
+        .active_tools(["reserve_order"])
+        .plugin({
+            let shutdowns = Arc::clone(&shutdowns);
+            move || OrdersPlugin {
+                shutdowns: Arc::clone(&shutdowns),
+            }
+        })
+        .step(EvalStep::Prompt("Reserve ORD-7.".into()))
+        .grader(ExactOutputGrader::new("Reserved ORD-7."));
+
+    let expected_workspace = external.clone();
+    let run = runner
+        .run(&case, "external", 1, |context| async move {
+            assert_eq!(context.workspace, expected_workspace);
+            let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
+                .active_tools(context.active_tools.unwrap())
+                .provider_factory(|| {
+                    ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                            "call-1",
+                            "reserve_order",
+                            raw_json_value(&json!({"orderId": "ORD-7"})),
+                        )]),
+                        ScriptedTurn::Text("Reserved ORD-7.".into()),
+                    ])
+                })
+                .build();
+            Ok(PreparedEvalTarget::new(
+                harness.sessions().clone(),
+                "scripted",
+                "test",
+            ))
+        })
+        .await
+        .unwrap();
+
+    assert!(run.passed, "{run:#?}");
+    assert!(external.join(".git/HEAD").is_file());
+    assert!(external.join("receipt.json").is_file());
+    assert_eq!(run.observation.workspace_changes.len(), 1);
+    assert_eq!(run.observation.workspace_changes[0].path, "receipt.json");
+    assert_eq!(
+        run.observation.workspace_changes[0].kind,
+        WorkspaceChangeKind::Added
+    );
+}
+
+#[tokio::test]
+async fn external_directory_rejects_missing_path_and_regular_file() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("does-not-exist");
+    let regular_file = root.path().join("plain.txt");
+    std::fs::write(&regular_file, "keep me").unwrap();
+
+    let runner = EvalRunner::new(ArtifactStore::new(root.path().join("artifacts")).unwrap());
+    for candidate in [missing, regular_file.clone()] {
+        let case = EvalCase::new("external/invalid", "Reject invalid external workspace")
+            .fixture(EvalFixture::ExternalDirectory(candidate))
+            .step(EvalStep::Prompt("hello".into()));
+        let error = runner
+            .run(&case, "invalid", 1, |_context| async move {
+                panic!("target preparer must not run when external directory is invalid");
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EvalError::Fixture(_)),
+            "expected Fixture error, got: {error:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&regular_file).unwrap(), "keep me");
+}
+
+#[tokio::test]
+async fn disabling_workspace_snapshot_skips_workspace_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let external = root.path().join("external-no-snap");
+    std::fs::create_dir_all(&external).unwrap();
+
+    let runner = EvalRunner::new(ArtifactStore::new(root.path().join("artifacts")).unwrap());
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let case = EvalCase::new("external/no-snapshot", "Skip full-tree workspace snapshots")
+        .fixture(EvalFixture::ExternalDirectory(external.clone()))
+        .capture_workspace_snapshot(false)
+        .active_tools(["reserve_order"])
+        .plugin({
+            let shutdowns = Arc::clone(&shutdowns);
+            move || OrdersPlugin {
+                shutdowns: Arc::clone(&shutdowns),
+            }
+        })
+        .step(EvalStep::Prompt("Reserve ORD-9.".into()))
+        .grader(ExactOutputGrader::new("Reserved ORD-9."));
+
+    let run = runner
+        .run(&case, "no-snap", 1, |context| async move {
+            let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
+                .active_tools(context.active_tools.unwrap())
+                .provider_factory(|| {
+                    ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                            "call-1",
+                            "reserve_order",
+                            raw_json_value(&json!({"orderId": "ORD-9"})),
+                        )]),
+                        ScriptedTurn::Text("Reserved ORD-9.".into()),
+                    ])
+                })
+                .build();
+            Ok(PreparedEvalTarget::new(
+                harness.sessions().clone(),
+                "scripted",
+                "test",
+            ))
+        })
+        .await
+        .unwrap();
+
+    assert!(run.passed, "{run:#?}");
+    assert!(external.join("receipt.json").is_file());
+    assert!(run.observation.workspace_changes.is_empty());
+}
+
+#[tokio::test]
+async fn max_turns_stops_runaway_tool_loop_resets_per_step_and_rejects_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = EvalRunner::new(ArtifactStore::new(root.path().join("artifacts")).unwrap());
+
+    let zero_case = EvalCase::new("limits/zero", "Zero max_turns is invalid")
+        .step(EvalStep::Prompt("hello".into()))
+        .max_turns(0);
+    let error = runner
+        .run(&zero_case, "zero", 1, |_context| async move {
+            panic!("zero max_turns must fail validation before preparation");
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EvalError::InvalidCase(_)), "{error:?}");
+
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let providers = Arc::new(Mutex::new(Vec::<Arc<ScriptedProvider>>::new()));
+    let case = EvalCase::new("limits/max-turns", "Enforce max turns per prompt step")
+        .active_tools(["reserve_order"])
+        .max_turns(2)
+        .plugin({
+            let shutdowns = Arc::clone(&shutdowns);
+            move || OrdersPlugin {
+                shutdowns: Arc::clone(&shutdowns),
+            }
+        })
+        .step(EvalStep::Prompt("Step 1".into()))
+        .step(EvalStep::Prompt("Step 2".into()))
+        .grader(ExactOutputGrader::new("Done."));
+
+    let run = runner
+        .run(&case, "capped", 1, {
+            let providers = Arc::clone(&providers);
+            move |context| async move {
+                let harness =
+                    AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
+                        .active_tools(context.active_tools.unwrap())
+                        .provider_factory(move || {
+                            let plugin = ScriptedProviderPlugin::scripted([
+                                // Step 1, turn 1: allowed tool call
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "s1-t1",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-1"})),
+                                )]),
+                                // Step 1, turn 2: hits max_turns=2 -> blocked with terminate=true
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "s1-t2",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-2"})),
+                                )]),
+                                // Step 2, turn 1: counter reset -> allowed tool call
+                                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                    "s2-t1",
+                                    "reserve_order",
+                                    raw_json_value(&json!({"orderId": "ORD-3"})),
+                                )]),
+                                // Step 2, turn 2: final response completes within limit
+                                ScriptedTurn::Text("Done.".into()),
+                            ]);
+                            providers.lock().unwrap().push(plugin.provider());
+                            plugin
+                        })
+                        .build();
+                Ok(PreparedEvalTarget::new(
+                    harness.sessions().clone(),
+                    "scripted",
+                    "test",
+                ))
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(run.execution_outcome, EvalExecutionOutcome::Completed);
+    let captured_providers = providers.lock().unwrap();
+    assert_eq!(captured_providers.len(), 1);
+    assert_eq!(captured_providers[0].requests().len(), 4);
+    assert_eq!(run.observation.final_response, "Done.");
+    assert!(
+        run.observation
+            .errors
+            .iter()
+            .any(|error| error == "eval max turns limit (2) reached"),
+        "expected max turns diagnostic, got: {:?}",
+        run.observation.errors
+    );
+}
