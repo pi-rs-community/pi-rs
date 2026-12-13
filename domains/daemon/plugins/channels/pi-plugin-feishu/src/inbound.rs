@@ -18,6 +18,7 @@ use crate::attachments::{
 };
 use crate::auth::FeishuAuthClient;
 use crate::cards::{build_control_panel_card_json, build_locked_approval_card_json};
+use crate::members::{ChatMemberNameCache, INBOUND_MEMBER_LOOKUP_TIMEOUT};
 use crate::ws_client::WsDataDispatchOutcome;
 use crate::ws_proto::{MESSAGE_TYPE_CARD, MESSAGE_TYPE_EVENT};
 
@@ -71,6 +72,8 @@ struct RouterShared {
     options: FeishuOptions,
     auth: FeishuAuthClient,
     attachments: FeishuAttachmentStore,
+    members: ChatMemberNameCache,
+    member_lookup_timeout: Duration,
     fast_download_budget: Duration,
     bg_download_permits: Arc<Semaphore>,
     active_bot_threads: Arc<StdMutex<ActiveThreadSet>>,
@@ -86,16 +89,28 @@ pub(crate) struct FeishuInboundRouter {
 }
 
 impl FeishuInboundRouter {
+    #[cfg(test)]
     pub(crate) fn new(
         options: FeishuOptions,
         auth: FeishuAuthClient,
         attachments: FeishuAttachmentStore,
+    ) -> Self {
+        Self::with_member_cache(options, auth, attachments, ChatMemberNameCache::new())
+    }
+
+    pub(crate) fn with_member_cache(
+        options: FeishuOptions,
+        auth: FeishuAuthClient,
+        attachments: FeishuAttachmentStore,
+        members: ChatMemberNameCache,
     ) -> Self {
         Self {
             shared: RouterShared {
                 options,
                 auth,
                 attachments,
+                members,
+                member_lookup_timeout: INBOUND_MEMBER_LOOKUP_TIMEOUT,
                 fast_download_budget: FAST_DOWNLOAD_BUDGET,
                 bg_download_permits: Arc::new(Semaphore::new(MAX_BACKGROUND_DOWNLOAD_TASKS)),
                 active_bot_threads: Arc::new(StdMutex::new(ActiveThreadSet::default())),
@@ -103,6 +118,12 @@ impl FeishuInboundRouter {
                 debounce_gen_seq: Arc::new(AtomicU64::new(1)),
             },
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_member_lookup_timeout(mut self, timeout: Duration) -> Self {
+        self.shared.member_lookup_timeout = timeout;
+        self
     }
 
     /// Marks `thread` as a thread in which the bot has actively participated, permitting
@@ -203,8 +224,11 @@ impl FeishuInboundRouter {
                 .any(|group_id| !group_id.trim().is_empty() && group_id.trim() == chat_id);
 
         if is_watch_group {
+            self.shared
+                .members
+                .record_mentions(&chat_id, &message.mentions);
             let thread_root = root_id.clone().unwrap_or_else(|| message_id.clone());
-            let thread = ThreadKey::thread(channel_id, chat_id, thread_root);
+            let thread = ThreadKey::thread(channel_id, chat_id.clone(), thread_root);
 
             if identity.is_own_app_id(&self.shared.options.app_id)
                 || identity.observed_sender_ids().is_empty()
@@ -279,9 +303,24 @@ impl FeishuInboundRouter {
                 message_type: msg_type,
                 source_label: None,
             };
-            let Some(principal) = identity.principal() else {
+            let Some(mut principal) = identity.principal() else {
                 return WsDataDispatchOutcome::ok();
             };
+            if !identity.is_bot
+                && let Some(display_name) = self
+                    .shared
+                    .members
+                    .resolve_name(
+                        &self.shared.auth,
+                        &chat_id,
+                        &principal.external_user_id,
+                        Some(self.shared.member_lookup_timeout),
+                        None,
+                    )
+                    .await
+            {
+                principal = principal.with_display_name(display_name);
+            }
             let env = assemble_envelope(
                 thread,
                 principal,
@@ -4041,5 +4080,163 @@ mod tests {
             0,
             "payloads with all sender IDs empty must never be admitted as app:unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn watch_group_observed_signal_resolves_sender_display_name_and_respects_timeout() {
+        #[derive(Clone)]
+        struct MemberServerState {
+            member_hits: Arc<AtomicUsize>,
+            delay_ms: Arc<AtomicU64>,
+        }
+
+        let state = MemberServerState {
+            member_hits: Arc::new(AtomicUsize::new(0)),
+            delay_ms: Arc::new(AtomicU64::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "tenant_access_token": "t-inbound-member-tok",
+                            "expire": 7200
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "bot": { "open_id": BOT_OPEN_ID }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{chat_id}/members",
+                get(|State(st): State<MemberServerState>| async move {
+                    st.member_hits.fetch_add(1, Ordering::SeqCst);
+                    let delay = st.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "has_more": false,
+                                "items": [
+                                    { "member_id": "ou_alice", "name": "爱丽丝" }
+                                ]
+                            }
+                        })),
+                    )
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempTestDir::new("watch-group-member-names");
+        let options = FeishuOptions {
+            domain: format!("http://{addr}"),
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_watch_test".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["oc_watch_team".to_owned(), "oc_watch_slow".to_owned()],
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let members = crate::members::ChatMemberNameCache::new();
+        let router = FeishuInboundRouter::with_member_cache(options, auth, store, members)
+            .with_member_lookup_timeout(Duration::from_millis(80));
+        let inbox = Arc::new(ConfigurableInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        // 1. Prompt member lookup enriches `ObservedSignal.sender.display_name` and caches it.
+        let ev1 = make_raw_sender_message_event(
+            "ev_name_1",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_team",
+            "group",
+            "om_name_1",
+            None,
+            "text",
+            json!({ "text": "@Owner check meetings" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev1, &runtime)
+            .await;
+
+        let ev2 = make_raw_sender_message_event(
+            "ev_name_2",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_team",
+            "group",
+            "om_name_2",
+            None,
+            "text",
+            json!({ "text": "@Owner another question" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev2, &runtime)
+            .await;
+
+        let batch = inbox.take_all().await;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].sender.display_name.as_deref(), Some("爱丽丝"));
+        assert_eq!(batch[1].sender.display_name.as_deref(), Some("爱丽丝"));
+        assert_eq!(
+            state.member_hits.load(Ordering::SeqCst),
+            1,
+            "second message in same chat must hit ChatMemberNameCache without extra HTTP call"
+        );
+
+        // 2. Slow `/members` (> timeout) degrades gracefully without blocking WS ACK.
+        state.delay_ms.store(300, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let ev_slow = make_raw_sender_message_event(
+            "ev_name_slow",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_slow",
+            "group",
+            "om_name_slow",
+            None,
+            "text",
+            json!({ "text": "@Owner slow member api" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_slow, &runtime)
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "slow member lookup must respect bounded WS timeout (elapsed: {:?})",
+            started.elapsed()
+        );
+        let slow_batch = inbox.take_all().await;
+        assert_eq!(slow_batch.len(), 1);
+        assert_eq!(slow_batch[0].sender.external_user_id, "ou_alice");
+        assert_eq!(slow_batch[0].sender.display_name, None);
     }
 }

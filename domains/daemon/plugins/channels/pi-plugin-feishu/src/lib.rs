@@ -7,6 +7,7 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod cards;
 pub(crate) mod inbound;
+pub(crate) mod members;
 pub(crate) mod outbound;
 pub(crate) mod thread_context;
 pub(crate) mod ws_client;
@@ -29,6 +30,7 @@ use url::Url;
 use crate::attachments::FeishuAttachmentStore;
 use crate::auth::{FeishuApiError, FeishuAuthClient, redact_secrets_in_text};
 use crate::inbound::FeishuInboundRouter;
+use crate::members::ChatMemberNameCache;
 use crate::outbound::FeishuOutbound;
 use crate::ws_client::{fetch_ws_endpoint, run_feishu_ws_loop};
 
@@ -539,6 +541,7 @@ pub struct FeishuChannelPlugin {
     options: FeishuOptions,
     auth: FeishuAuthClient,
     attachments: FeishuAttachmentStore,
+    members: ChatMemberNameCache,
     inbound: FeishuInboundRouter,
     outbound: FeishuOutbound,
 }
@@ -562,7 +565,13 @@ impl FeishuChannelPlugin {
         let auth = FeishuAuthClient::from_options(&options)
             .map_err(|err| PrepareError::InvalidOptions(err.to_string()))?;
         let attachments = FeishuAttachmentStore::from_options(&options);
-        let inbound = FeishuInboundRouter::new(options.clone(), auth.clone(), attachments.clone());
+        let members = ChatMemberNameCache::new();
+        let inbound = FeishuInboundRouter::with_member_cache(
+            options.clone(),
+            auth.clone(),
+            attachments.clone(),
+            members.clone(),
+        );
         let outbound = FeishuOutbound::new(
             options.clone(),
             auth.clone(),
@@ -573,6 +582,7 @@ impl FeishuChannelPlugin {
             options,
             auth,
             attachments,
+            members,
             inbound,
             outbound,
         })
@@ -712,7 +722,14 @@ impl ChannelPlugin for FeishuChannelPlugin {
         limit: usize,
         signal: AbortSignal,
     ) -> std::result::Result<Vec<ThreadContextMessage>, ChannelDeliveryError> {
-        thread_context::fetch_thread_context(&self.auth, thread, limit, signal).await
+        thread_context::fetch_thread_context_with_members(
+            &self.auth,
+            &self.members,
+            thread,
+            limit,
+            signal,
+        )
+        .await
     }
 }
 

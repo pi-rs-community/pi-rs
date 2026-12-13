@@ -9,14 +9,30 @@ use crate::auth::FeishuAuthClient;
 use crate::inbound::{
     FeishuMention, FeishuUserIds, non_empty_trimmed, parse_message_content, parse_timestamp_ms,
 };
+use crate::members::ChatMemberNameCache;
 
 const FEISHU_MAX_PAGE_SIZE: usize = 50;
 const MAX_CONTEXT_PAGES: usize = 10;
 
 /// Fetches recent Feishu messages for `thread` via `GET /open-apis/im/v1/messages`,
 /// returning up to `limit` non-deleted messages ordered oldest-to-newest.
+#[cfg(test)]
 pub(crate) async fn fetch_thread_context(
     auth: &FeishuAuthClient,
+    thread: &ThreadKey,
+    limit: usize,
+    signal: AbortSignal,
+) -> Result<Vec<ThreadContextMessage>, ChannelDeliveryError> {
+    let members = ChatMemberNameCache::new();
+    fetch_thread_context_with_members(auth, &members, thread, limit, signal).await
+}
+
+/// Fetches recent Feishu messages for `thread`, enriching sender display names via `members`
+/// and falling back to preceding same-chat history when an `om_*` anchor is a standalone
+/// top-level message with zero replies.
+pub(crate) async fn fetch_thread_context_with_members(
+    auth: &FeishuAuthClient,
+    members: &ChatMemberNameCache,
     thread: &ThreadKey,
     limit: usize,
     signal: AbortSignal,
@@ -41,6 +57,7 @@ pub(crate) async fn fetch_thread_context(
         ));
     }
 
+    let chat_id_for_members = non_empty_trimmed(Some(thread.conversation_id.as_str()));
     let bot_open_id = auth.cached_bot_open_id().await;
     let page_size = if filter_root_id.is_some() {
         FEISHU_MAX_PAGE_SIZE
@@ -49,6 +66,8 @@ pub(crate) async fn fetch_thread_context(
     };
 
     let mut collected = Vec::with_capacity(limit.min(FEISHU_MAX_PAGE_SIZE));
+    let mut chat_history: Vec<ThreadContextMessage> = Vec::new();
+    let mut standalone_anchor_idx: Option<usize> = None;
     let mut page_token: Option<String> = None;
 
     for _ in 0..MAX_CONTEXT_PAGES {
@@ -106,13 +125,24 @@ pub(crate) async fn fetch_thread_context(
                 continue;
             };
 
-            if let Some(root_filter) = filter_root_id {
-                let matches_thread = message_id == root_filter
-                    || non_empty_trimmed(item.root_id.as_deref()) == Some(root_filter)
-                    || non_empty_trimmed(item.parent_id.as_deref()) == Some(root_filter);
-                if !matches_thread {
-                    continue;
-                }
+            if let Some(chat_id) = chat_id_for_members
+                && !item.mentions.is_empty()
+            {
+                let harvested: Vec<FeishuMention> = item
+                    .mentions
+                    .iter()
+                    .map(|m| FeishuMention {
+                        key: m.key.clone(),
+                        id: m.id.as_ref().and_then(extract_mention_open_id).map(|oid| {
+                            FeishuUserIds {
+                                open_id: Some(oid),
+                                ..FeishuUserIds::default()
+                            }
+                        }),
+                        name: m.name.clone(),
+                    })
+                    .collect();
+                members.record_mentions(chat_id, &harvested);
             }
 
             let Some(text) = extract_history_item_text(&item, bot_open_id.as_deref()) else {
@@ -131,23 +161,82 @@ pub(crate) async fn fetch_thread_context(
                 .unwrap_or("unknown");
 
             let timestamp_ms = parse_history_timestamp(item.create_time.as_ref());
-
-            collected.push(ThreadContextMessage {
-                external_message_id: message_id,
+            let built_msg = ThreadContextMessage {
+                external_message_id: message_id.clone(),
                 sender: ChannelPrincipal::new(sender_id),
                 text,
                 timestamp_ms,
-            });
+            };
+
+            if let Some(root_filter) = filter_root_id {
+                if container_id_type == "chat" {
+                    let history_idx = chat_history.len();
+                    chat_history.push(built_msg.clone());
+                    if message_id == root_filter
+                        && non_empty_trimmed(item.root_id.as_deref()).is_none()
+                        && non_empty_trimmed(item.parent_id.as_deref()).is_none()
+                    {
+                        standalone_anchor_idx = Some(history_idx);
+                    }
+                }
+                let matches_thread = message_id == root_filter
+                    || non_empty_trimmed(item.root_id.as_deref()) == Some(root_filter)
+                    || non_empty_trimmed(item.parent_id.as_deref()) == Some(root_filter);
+                if !matches_thread {
+                    continue;
+                }
+            }
+
+            collected.push(built_msg);
 
             if collected.len() >= limit {
                 break;
             }
         }
 
-        if collected.len() >= limit || !has_more || next_token.is_none() {
+        let standalone_fallback_satisfied = standalone_anchor_idx.is_some_and(|anchor_idx| {
+            collected.len() == 1
+                && filter_root_id.is_some_and(|root| collected[0].external_message_id == root)
+                && chat_history.len().saturating_sub(anchor_idx) >= limit
+        });
+
+        if collected.len() >= limit
+            || standalone_fallback_satisfied
+            || !has_more
+            || next_token.is_none()
+        {
             break;
         }
         page_token = next_token;
+    }
+
+    if let (Some(root_filter), Some(anchor_idx)) = (filter_root_id, standalone_anchor_idx)
+        && collected.len() == 1
+        && collected[0].external_message_id == root_filter
+    {
+        let end_idx = anchor_idx.saturating_add(limit).min(chat_history.len());
+        collected = chat_history[anchor_idx..end_idx].to_vec();
+    }
+
+    if let Some(chat_id) = chat_id_for_members
+        && !collected.is_empty()
+    {
+        let has_unresolved_open_id = collected.iter().any(|msg| {
+            msg.sender.external_user_id.starts_with("ou_")
+                && members
+                    .lookup_cached(chat_id, &msg.sender.external_user_id)
+                    .is_none()
+        });
+        if has_unresolved_open_id {
+            members
+                .warm_chat_members(auth, chat_id, Some(&signal))
+                .await;
+        }
+        for msg in &mut collected {
+            if let Some(name) = members.lookup_cached(chat_id, &msg.sender.external_user_id) {
+                msg.sender.display_name = Some(name);
+            }
+        }
     }
 
     // `ByCreateTimeDesc` yields newest first; reverse into chronological oldest-to-newest order.
@@ -825,6 +914,241 @@ mod tests {
             last_q.get("container_id").map(String::as_str),
             Some("omt_99")
         );
+    }
+
+    #[tokio::test]
+    async fn standalone_top_level_group_message_falls_back_to_preceding_chat_messages_and_stops_early()
+    {
+        #[derive(Clone, Default)]
+        struct StandaloneState {
+            message_hits: Arc<AtomicUsize>,
+            member_hits: Arc<AtomicUsize>,
+            member_status: Arc<std::sync::atomic::AtomicU16>,
+            member_api_code: Arc<std::sync::atomic::AtomicI64>,
+        }
+
+        let state = StandaloneState {
+            message_hits: Arc::new(AtomicUsize::new(0)),
+            member_hits: Arc::new(AtomicUsize::new(0)),
+            member_status: Arc::new(std::sync::atomic::AtomicU16::new(200)),
+            member_api_code: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "tenant_access_token": "t-standalone-tok",
+                            "expire": 7200
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                get(
+                    |State(st): State<StandaloneState>,
+                     Query(params): Query<HashMap<String, String>>| async move {
+                        st.message_hits.fetch_add(1, Ordering::SeqCst);
+                        let page_token = params.get("page_token").map(String::as_str);
+                        let payload = if page_token.is_none() {
+                            json!({
+                                "code": 0,
+                                "msg": "ok",
+                                "data": {
+                                    "has_more": true,
+                                    "page_token": "page-2",
+                                    "items": [
+                                        {
+                                            "message_id": "om_m6",
+                                            "msg_type": "text",
+                                            "create_time": "1730000006000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_alice", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"@Owner what is the status?\"}" }
+                                        },
+                                        {
+                                            "message_id": "om_m5",
+                                            "msg_type": "text",
+                                            "create_time": "1730000005000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_bob", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"We just deployed build 42\"}" }
+                                        },
+                                        {
+                                            "message_id": "om_m4",
+                                            "msg_type": "text",
+                                            "create_time": "1730000004000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_alice", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"Checking staging now\"}" }
+                                        },
+                                        {
+                                            "message_id": "om_m3",
+                                            "msg_type": "text",
+                                            "create_time": "1730000003000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_bob", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"Earlier context msg 3\"}" }
+                                        },
+                                        {
+                                            "message_id": "om_m2",
+                                            "msg_type": "text",
+                                            "create_time": "1730000002000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_alice", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"Earlier context msg 2\"}" }
+                                        }
+                                    ]
+                                }
+                            })
+                        } else {
+                            json!({
+                                "code": 0,
+                                "msg": "ok",
+                                "data": {
+                                    "has_more": false,
+                                    "items": [
+                                        {
+                                            "message_id": "om_m1",
+                                            "msg_type": "text",
+                                            "create_time": "1730000001000",
+                                            "deleted": false,
+                                            "sender": { "id": "ou_bob", "id_type": "open_id", "sender_type": "user" },
+                                            "body": { "content": "{\"text\":\"Ancient msg 1\"}" }
+                                        }
+                                    ]
+                                }
+                            })
+                        };
+                        (StatusCode::OK, Json(payload))
+                    },
+                ),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{chat_id}/members",
+                get(|State(st): State<StandaloneState>| async move {
+                    st.member_hits.fetch_add(1, Ordering::SeqCst);
+                    let status = StatusCode::from_u16(st.member_status.load(Ordering::SeqCst))
+                        .unwrap_or(StatusCode::OK);
+                    let code = st.member_api_code.load(Ordering::SeqCst);
+                    if status != StatusCode::OK || code != 0 {
+                        return (
+                            status,
+                            Json(json!({
+                                "code": code,
+                                "msg": "missing im:chat.members:read scope"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "msg": "ok",
+                            "data": {
+                                "has_more": false,
+                                "items": [
+                                    { "member_id": "ou_alice", "name": "爱丽丝" },
+                                    { "member_id": "ou_bob", "name": "鲍勃" }
+                                ]
+                            }
+                        })),
+                    )
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let options = FeishuOptions {
+            domain: format!("http://{addr}"),
+            app_id: "cli_ctx_test".to_owned(),
+            app_secret: Some("sec_ctx_test".to_owned()),
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let members = crate::members::ChatMemberNameCache::new();
+        let (_abort, signal) = AbortHandle::new();
+
+        // 1. Standalone top-level message `om_m6` with limit=4 falls back to `[m3, m4, m5, m6]`,
+        //    stops pagination after page 1 (`message_hits == 1`), and resolves display names.
+        let msgs = fetch_thread_context_with_members(
+            &auth,
+            &members,
+            &ThreadKey::thread("feishu", "oc_grp_1", "om_m6"),
+            4,
+            signal.clone(),
+        )
+        .await
+        .expect("standalone fallback fetch");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(
+            msgs.iter()
+                .map(|m| m.external_message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["om_m3", "om_m4", "om_m5", "om_m6"]
+        );
+        assert_eq!(msgs[0].sender.display_name.as_deref(), Some("鲍勃"));
+        assert_eq!(msgs[3].sender.display_name.as_deref(), Some("爱丽丝"));
+        assert_eq!(
+            state.message_hits.load(Ordering::SeqCst),
+            1,
+            "must stop pagination early once limit messages at/before standalone anchor are buffered"
+        );
+        assert_eq!(state.member_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Missing anchor `om_missing` returns empty without leaking unrelated chat history.
+        let missing = fetch_thread_context_with_members(
+            &auth,
+            &members,
+            &ThreadKey::thread("feishu", "oc_grp_1", "om_missing"),
+            4,
+            signal.clone(),
+        )
+        .await
+        .expect("missing anchor returns empty");
+        assert!(missing.is_empty());
+
+        // 3. Missing member-read scope (403 / 99991672) degrades gracefully and negative-caches.
+        state.member_status.store(403, Ordering::SeqCst);
+        state.member_api_code.store(99_991_672, Ordering::SeqCst);
+        let denied_members = crate::members::ChatMemberNameCache::new();
+        let before_member_hits = state.member_hits.load(Ordering::SeqCst);
+        let degraded = fetch_thread_context_with_members(
+            &auth,
+            &denied_members,
+            &ThreadKey::thread("feishu", "oc_grp_denied", "om_m6"),
+            2,
+            signal.clone(),
+        )
+        .await
+        .expect("missing member scope must not fail thread context");
+        assert_eq!(degraded.len(), 2);
+        assert_eq!(degraded[1].sender.display_name, None);
+        assert_eq!(state.member_hits.load(Ordering::SeqCst), before_member_hits + 1);
+
+        // Second call hits negative cache: 0 additional `/members` requests.
+        let degraded_again = fetch_thread_context_with_members(
+            &auth,
+            &denied_members,
+            &ThreadKey::thread("feishu", "oc_grp_denied", "om_m6"),
+            2,
+            signal,
+        )
+        .await
+        .expect("negative-cached scope fallback");
+        assert_eq!(degraded_again.len(), 2);
+        assert_eq!(state.member_hits.load(Ordering::SeqCst), before_member_hits + 1);
     }
 
     #[test]
