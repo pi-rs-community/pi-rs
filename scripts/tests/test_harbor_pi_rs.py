@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
 import copy
 import json
+import py_compile
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -379,6 +382,27 @@ class HarborPiRsCoreTests(unittest.TestCase):
             parsed = core.extract_usage_and_steps(Path(tmp))
             self.assertEqual(parsed.assistant_count, 0)
             self.assertIsNotNone(parsed.terminal_error)
+
+    def test_build_pi_linux_script_help_and_validation(self) -> None:
+        script = SCRIPTS_DIR / "build-pi-linux.sh"
+        self.assertTrue(script.is_file(), f"missing {script}")
+        proc = subprocess.run([str(script), "--help"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for flag in ("--arch", "--profile", "--output-dir", "--rust-image"):
+            self.assertIn(flag, proc.stdout)
+
+        bad = subprocess.run([str(script), "--arch", "mips"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_harbor_pi_rs_module_compiles_and_declares_agent_classes(self) -> None:
+        adapter_path = SCRIPTS_DIR / "harbor_pi_rs.py"
+        self.assertTrue(adapter_path.is_file(), f"missing {adapter_path}")
+        with tempfile.TemporaryDirectory() as tmp:
+            py_compile.compile(str(adapter_path), cfile=str(Path(tmp) / "adapter.pyc"), doraise=True)
+        tree = ast.parse(adapter_path.read_text(encoding="utf-8"))
+        classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+        self.assertIn("PiRsOptions", classes)
+        self.assertIn("PiRsAgent", classes)
 
 
 if __name__ == "__main__":
