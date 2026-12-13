@@ -12,7 +12,8 @@ use pi_plugin_manager::loader::NativePlugins;
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
-    GenerationComponents, RuntimeBuildInput, additional_active_tools, prepare_memory,
+    ActiveMemoryFlags, GenerationComponents, RuntimeBuildInput, additional_active_tools,
+    prepare_memory,
 };
 use crate::Config;
 use crate::host::FeaturesPlugin;
@@ -317,7 +318,16 @@ fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly
                 .map(str::to_string)
                 .to_vec())
         );
-        assert!(!additional_active_tools(&runtime, None, &[]).contains(&"tool_search".to_string()));
+        assert!(
+            !additional_active_tools(
+                &runtime,
+                config.effective_features(&settings.values),
+                ActiveMemoryFlags::default(),
+                None,
+                &[],
+            )
+            .contains(&"tool_search".to_string())
+        );
     }
 }
 
@@ -1187,7 +1197,17 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
         ]
     );
     assert!(
-        additional_active_tools(&default_memory_runtime, None, &[]).is_empty(),
+        additional_active_tools(
+            &default_memory_runtime,
+            config.effective_features(&empty_base_all_features.values),
+            ActiveMemoryFlags {
+                hermes: false,
+                wiki_note_save: true,
+            },
+            None,
+            &[],
+        )
+        .is_empty(),
         "first-party wiki feature tool must not be treated as a third-party addition on session resume"
     );
 
@@ -1220,7 +1240,17 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
         ]
     );
     assert!(
-        additional_active_tools(&memory_runtime, None, &[]).is_empty(),
+        additional_active_tools(
+            &memory_runtime,
+            config.effective_features(&empty_base_all_features.values),
+            ActiveMemoryFlags {
+                hermes: true,
+                wiki_note_save: false,
+            },
+            None,
+            &[],
+        )
+        .is_empty(),
         "first-party feature tools must not be treated as third-party additions on session resume"
     );
 }

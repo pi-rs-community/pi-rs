@@ -386,6 +386,7 @@ async fn run_loop(
                             &mut events,
                             &session,
                             &session_handle,
+                            &project_trust,
                             &mut clipboard,
                             surface_requests.external_editor.as_deref(),
                             &surface_requests.snapshot,
@@ -932,7 +933,12 @@ async fn run_loop(
                         .map(|s| s.id)
                         .into_iter()
                         .collect();
-                    let cfg = effective_dream_config(&dream_config, &session);
+                    let cfg = effective_dream_config(
+                        &dream_config,
+                        &session,
+                        app.active_workspace_preset.as_deref(),
+                        &project_trust,
+                    );
                     let dir = agent_dir.clone();
                     let tx = dream_sender.clone();
                     let flag = Arc::clone(&dream_in_flight);
@@ -979,6 +985,7 @@ async fn run_loop(
             &mut events,
             &session,
             &session_handle,
+            &project_trust,
             &mut clipboard,
             surface_requests.external_editor.as_deref(),
             &surface_requests.snapshot,
@@ -1513,8 +1520,18 @@ fn process_terminal_input_batch(
 fn effective_dream_config(
     base_config: &CodingConfig,
     session: &pi_session::AgentSession,
+    active_workspace_preset: Option<&str>,
+    project_trust: &ProjectTrustService,
 ) -> CodingConfig {
     let mut cfg = base_config.clone();
+    cfg.cwd = session_cwd(session);
+    cfg.workspace_preset = active_workspace_preset.map(str::to_owned);
+    if cfg.trust_override.is_none() {
+        cfg.trust_override = Some(matches!(
+            project_trust.evaluate_resource_access(&cfg.cwd),
+            Ok(pi_coding::ProjectTrustEvaluation::Known(true))
+        ));
+    }
     let agent = session.snapshot().agent;
     if !agent.provider_id.as_str().is_empty() {
         cfg.provider = agent.provider_id.to_string();
@@ -1532,6 +1549,7 @@ async fn sync_post_event_state(
     events: &mut EventStream,
     session: &Arc<pi_session::AgentSession>,
     session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
     clipboard: &mut SystemClipboard,
     external_editor: Option<&str>,
     surface_snapshot: &std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
@@ -1632,7 +1650,12 @@ async fn sync_post_event_state(
             if !app.awaiting_assistant && !app.is_running {
                 app.status = action.in_progress_status().to_string();
             }
-            let cfg = effective_dream_config(dream_config, session);
+            let cfg = effective_dream_config(
+                dream_config,
+                session,
+                app.active_workspace_preset.as_deref(),
+                project_trust,
+            );
             let tx = dream_sender.clone();
             let flag = Arc::clone(dream_in_flight);
             tokio::spawn(async move {

@@ -2215,3 +2215,147 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
     assert!(app.pending_dream.is_none());
     assert!(app.status.contains("Invalid /dream arguments") || app.status.contains("usage:"));
 }
+
+#[tokio::test]
+async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session_only_trust() {
+    use super::super::dream::{DreamSlashAction, execute_dream_slash_action};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let startup_cwd = root.join("startup");
+    let switched_cwd = root.join("switched-project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&startup_cwd).unwrap();
+    std::fs::create_dir_all(switched_cwd.join(".pi")).unwrap();
+    std::fs::write(
+        switched_cwd.join(".pi/settings.json"),
+        r#"{ "features": { "memory": true } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::json!([
+            {
+                "name": "switched",
+                "primaryRoot": switched_cwd,
+                "settings": {
+                    "features": { "memory": true }
+                }
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    // Session-only trust (`remember` records trust in memory only without writing `trust.json`).
+    let (service, _) = ProjectTrustService::new(
+        &agent_dir,
+        None,
+        true,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    service.remember(&switched_cwd, true).unwrap();
+    assert!(
+        !agent_dir.join("trust.json").exists(),
+        "session-only trust must remain in memory without writing trust.json"
+    );
+
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        std::iter::empty(),
+    ));
+    let switched_for_env = switched_cwd.clone();
+    let agent_for_env = agent_dir.clone();
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        let switched_for_env = switched_for_env.clone();
+        let agent_for_env = agent_for_env.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .env(pi_coding::coding_environment(
+                    pi_coding::WorkspaceSpec::from_cwd(&switched_for_env).snapshot(),
+                    Some(pi_coding::CodingHostContext::new(&agent_for_env, true)),
+                ))
+                .provider_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(root.join("session.jsonl")),
+                &switched_cwd,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = handle.current();
+
+    // Case A: Base `dream_config` still points at `startup_cwd` (`trust_override: None`,
+    // `workspace_preset: None`). Live session `cwd` (`switched_cwd`) + session-only trust
+    // must activate `.pi/settings.json` (`features.memory: true`).
+    let base_cfg = CodingConfig::new(startup_cwd.clone(), agent_dir.clone());
+    let project_cfg = effective_dream_config(&base_cfg, &session, None, &service);
+    assert_eq!(project_cfg.cwd, switched_cwd);
+    assert_eq!(project_cfg.workspace_preset, None);
+    assert_eq!(project_cfg.trust_override, Some(true));
+
+    let project_done = execute_dream_slash_action(
+        project_cfg,
+        DreamSlashAction::Status,
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
+    let project_notice = project_done.notice.as_deref().unwrap_or("");
+    assert!(
+        project_notice.contains("Terminal provider: `wiki` (enabled)"),
+        "expected live session-only trust + switched cwd to report wiki enabled, got:\n{project_notice}"
+    );
+    assert!(
+        project_notice.contains("coding auto-dream enabled"),
+        "expected coding auto-dream enabled, got:\n{project_notice}"
+    );
+
+    // Case B: Active workspace preset (`Some("switched")`) activates `workspaces.json` inline
+    // `settings.features.memory = true` even when project trust is false.
+    let (untrusted_service, _) = ProjectTrustService::new(
+        &agent_dir,
+        None,
+        false,
+        pi_settings::DefaultProjectTrust::Never,
+    )
+    .unwrap();
+    let preset_cfg =
+        effective_dream_config(&base_cfg, &session, Some("switched"), &untrusted_service);
+    assert_eq!(preset_cfg.cwd, switched_cwd);
+    assert_eq!(preset_cfg.workspace_preset.as_deref(), Some("switched"));
+    assert_eq!(preset_cfg.trust_override, Some(false));
+
+    let done = execute_dream_slash_action(
+        preset_cfg,
+        DreamSlashAction::Status,
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
+    let notice = done.notice.as_deref().unwrap_or("");
+    assert!(
+        notice.contains("Terminal provider: `wiki` (enabled)"),
+        "expected active workspace preset to report wiki enabled, got:\n{notice}"
+    );
+    assert!(
+        notice.contains("coding auto-dream enabled"),
+        "expected coding auto-dream enabled, got:\n{notice}"
+    );
+}
