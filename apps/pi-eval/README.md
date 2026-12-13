@@ -145,9 +145,11 @@ binary directly inside each task container through Harbor's
 #### Prerequisites (macOS Apple Silicon)
 
 ```bash
-brew install colima docker uv
+brew install colima docker docker-compose uv
+mkdir -p ~/.docker/cli-plugins
+ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" ~/.docker/cli-plugins/docker-compose
 colima start --vm-type=vz --vz-rosetta --cpu 4 --memory 6 --disk 40
-docker info
+docker info && docker compose version
 ```
 
 #### Running tasks
@@ -168,12 +170,16 @@ Notes:
 
 - `scripts/build-pi-linux.sh` compiles static Linux `pi` binaries into
   `.eval/bin/pi-linux-{aarch64,x86_64}` using persistent Cargo Docker volumes.
-  `scripts/tbench-eval.py` builds the host architecture on demand, and
-  `PiRsAgent` lazily builds the other architecture under a file lock if a task
-  image uses `linux/amd64` on Apple Silicon (disable with `--no-auto-build`).
+  By default (`--arch auto`), `scripts/tbench-eval.py` pre-builds both `arm64`
+  and `amd64` on Apple Silicon for `terminal-bench*` datasets (most task images
+  are `linux/amd64`), and `PiRsAgent` also supports cancel-safe lazy auto-build
+  under a file lock (disable with `--no-auto-build`).
 - When `~/.pi/agent/models.json` points to a host loopback gateway (such as
   `http://127.0.0.1:8790/v1`), `scripts/tbench-eval.py` opens an ephemeral
-  private-peer-only TCP relay for the run and rewrites container URLs to the
-  VM gateway (`host.lima.internal` / `host.docker.internal`).
+  private-peer-only TCP relay for the run, rewrites container URLs to the VM
+  gateway (`host.lima.internal` / `host.docker.internal`), and rewrites HTTP
+  `Host:` headers back to `127.0.0.1:<port>` for local gateways with Host
+  checks. Minimal containers lacking `/etc/ssl/certs` automatically receive a
+  `certifi` CA bundle via `SSL_CERT_FILE` on the `pi` invocation.
 - Each trial writes Harbor's official `reward.txt` / `result.json` plus Pi v4
   session logs and ATIF-v1.7 `trajectory.json` under `<jobs-dir>/<job-name>/`.
