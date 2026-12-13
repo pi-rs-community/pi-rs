@@ -16,6 +16,8 @@ pub(crate) const USER_FILE: &str = "USER.md";
 pub(crate) const FAILURE_FILE: &str = "failures.md";
 pub(crate) const STANDING_FILE: &str = "STANDING.md";
 pub(crate) const SOUL_FILE: &str = "SOUL.md";
+pub(crate) const DEFAULT_HERMES_MEMORY_SUBDIR: &str = "hermes";
+pub(crate) const LEGACY_HERMES_MEMORY_DIR: &str = "pi-hermes-memory";
 pub(crate) const DEFAULT_PROJECTS_MEMORY_DIR: &str = "projects-memory";
 pub(crate) const DEFAULT_MEMORY_CHAR_LIMIT: usize = 2_200;
 pub(crate) const DEFAULT_USER_CHAR_LIMIT: usize = 1_375;
@@ -321,21 +323,34 @@ impl HermesMemoryConfig {
         config
     }
 
+    pub(crate) fn default_global_dir(agent_dir: &Path) -> PathBuf {
+        agent_dir.join("memory").join(DEFAULT_HERMES_MEMORY_SUBDIR)
+    }
+
     pub(crate) fn global_dir(&self, agent_dir: &Path) -> PathBuf {
-        let legacy = agent_dir.join("memory");
+        let default_dir = Self::default_global_dir(agent_dir);
+        let legacy_flat = agent_dir.join("memory");
+        let legacy_hermes = agent_dir.join(LEGACY_HERMES_MEMORY_DIR);
         match self.memory_dir.as_ref() {
-            None => agent_dir.join("pi-hermes-memory"),
-            Some(configured) if absolutize(agent_dir, configured) == legacy => {
-                agent_dir.join("pi-hermes-memory")
+            None => default_dir,
+            Some(configured) => {
+                let resolved = absolutize(agent_dir, configured);
+                if resolved == legacy_flat || resolved == legacy_hermes {
+                    default_dir
+                } else {
+                    resolved
+                }
             }
-            Some(configured) => absolutize(agent_dir, configured),
         }
     }
 
     pub(crate) fn should_migrate_extension_root(&self, agent_dir: &Path) -> bool {
-        self.memory_dir
-            .as_ref()
-            .is_none_or(|configured| absolutize(agent_dir, configured) == agent_dir.join("memory"))
+        self.memory_dir.as_ref().is_none_or(|configured| {
+            let resolved = absolutize(agent_dir, configured);
+            resolved == agent_dir.join("memory")
+                || resolved == agent_dir.join(LEGACY_HERMES_MEMORY_DIR)
+                || resolved == Self::default_global_dir(agent_dir)
+        })
     }
 
     pub(crate) fn projects_root(&self, agent_dir: &Path) -> PathBuf {
@@ -627,5 +642,37 @@ mod tests {
         assert!(config.consolidation_timeout_warning().is_none());
         config.consolidation_timeout_ms = 300_000;
         assert!(config.consolidation_timeout_warning().is_none());
+    }
+
+    #[test]
+    fn global_dir_defaults_and_redirects_legacy_roots_to_memory_hermes() {
+        let agent = Path::new("/tmp/agent");
+        let expected = agent.join("memory").join("hermes");
+
+        assert_eq!(HermesMemoryConfig::default().global_dir(agent), expected);
+        assert!(HermesMemoryConfig::default().should_migrate_extension_root(agent));
+
+        for legacy in ["memory", "pi-hermes-memory", "memory/hermes"] {
+            let cfg = HermesMemoryConfig::from_object(
+                serde_json::json!({ "memoryDir": legacy })
+                    .as_object()
+                    .unwrap(),
+                agent,
+            );
+            assert_eq!(cfg.global_dir(agent), expected, "legacy={legacy}");
+            assert!(
+                cfg.should_migrate_extension_root(agent),
+                "legacy={legacy} should migrate"
+            );
+        }
+
+        let custom = HermesMemoryConfig::from_object(
+            serde_json::json!({ "memoryDir": "custom-hermes" })
+                .as_object()
+                .unwrap(),
+            agent,
+        );
+        assert_eq!(custom.global_dir(agent), agent.join("custom-hermes"));
+        assert!(!custom.should_migrate_extension_root(agent));
     }
 }

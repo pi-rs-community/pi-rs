@@ -448,7 +448,7 @@ impl Plugin for DaemonSessionPlugin {
             "read" => PathArgMode::ReadRequired,
             "write" | "edit" | "hashline_edit" => PathArgMode::MutatingRequired,
             "grep" | "find" | "ls" => PathArgMode::OptionalDefaultCwd,
-            pi_plugin_memory_wiki::WIKI_NOTE_SAVE_TOOL_NAME => PathArgMode::None,
+            pi_plugin_memory::WIKI_NOTE_SAVE_TOOL_NAME => PathArgMode::None,
             _ => return Ok(ToolCallPatch::default()),
         };
         let wiki_store = self.state.current_wiki_store();

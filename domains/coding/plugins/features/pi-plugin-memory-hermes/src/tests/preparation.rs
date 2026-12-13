@@ -32,7 +32,7 @@ fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_e
                 .unwrap()
                 .is_none()
         );
-        assert!(!agent.join("pi-hermes-memory").exists());
+        assert!(!agent.join("memory/hermes").exists());
     }
 
     for provider in ["local", "remote"] {
@@ -47,7 +47,7 @@ fn profile_selection_is_read_only_and_disabled_preparation_has_no_storage_side_e
                 .to_string()
                 .contains(&format!("unknown provider {provider}"))
         );
-        assert!(!agent.join("pi-hermes-memory").exists());
+        assert!(!agent.join("memory/hermes").exists());
     }
 }
 
@@ -155,7 +155,7 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
             .err()
             .unwrap();
         assert!(error.to_string().contains("sessionRoots"), "{error}");
-        assert!(!invalid.path().join("agent/pi-hermes-memory").exists());
+        assert!(!invalid.path().join("agent/memory/hermes").exists());
     }
 }
 
@@ -185,7 +185,7 @@ fn invalid_profile_retains_path_diagnostics_and_never_initializes_storage() {
             "{error}"
         );
         assert!(HermesMemoryPlugin::configured_enabled(&agent).is_err());
-        assert!(!agent.join("pi-hermes-memory").exists());
+        assert!(!agent.join("memory/hermes").exists());
     }
 }
 

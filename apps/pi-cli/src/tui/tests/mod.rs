@@ -234,6 +234,8 @@ fn demo_app() -> App {
         pending_auth: None,
         login_dialog: None,
         pending_host_op: None,
+        pending_dream: None,
+        dream_in_flight: false,
         epoch: 1,
         quit: false,
     }

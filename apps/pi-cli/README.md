@@ -377,6 +377,7 @@ Common commands:
 | `/import <file.jsonl>`        | Import and resume a Pi v1/v2/v3 or pi-rs v4 session                   |
 | `/share`                      | Share an HTML snapshot through a secret GitHub Gist                    |
 | `/compact [instructions]`     | Compact the current context, optionally with guidance                 |
+| `/dream [status\|dry-run\|force\|focus <topic>\|apply\|discard\|history\|rollback]` | Inspect or run Wiki memory consolidation (Dreaming); uses daemon IPC when online or runs locally offline, with optional idle Auto-Dream in coding sessions when `provider: "wiki"` and `dreaming.enabled: true` |
 | `/fork`                       | Branch before a selected previous user message                        |
 | `/clone`                      | Clone the session at its current position                             |
 | `/tree`                       | Navigate the current session tree                                     |
@@ -667,7 +668,7 @@ For copy-paste real-model verification, follow the
 
 The default provider follows the memory/self-improvement flow of
 [Hermes Agent](https://github.com/NousResearch/hermes-agent/tree/e629c900a87622ddcc31f67a4b4a756b239fbaf0).
-It freezes `MEMORY.md` and `USER.md` from `<agent-dir>/pi-hermes-memory/` into the session prompt.
+It freezes `MEMORY.md` and `USER.md` from `<agent-dir>/memory/hermes/` into the session prompt.
 The `memory` tool supports add/replace/remove or atomic batches, targeting `memory` (2,200
 characters by default) or `user` (1,375). Successful writes affect subsequent session snapshots.
 If memory is full, the current Agent receives existing entries and can consolidate them and retry.
@@ -700,7 +701,7 @@ Only the new versioned provenance is recognized: old skills are not migrated or 
 Background modifications require managed ownership, no external edits to any package file,
 no pin, and a read of the exact file in this review. Deletion
 requires verified consolidation into another skill and archives the original. Skills are stored
-under `<agent-dir>/pi-hermes-memory/skills/<slug>/SKILL.md`. Explicit project-scope creations use
+under `<agent-dir>/memory/hermes/skills/<slug>/SKILL.md`. Explicit project-scope creations use
 the active Git checkout's `.hermes/skills/<slug>/SKILL.md`; `.agents/skills` is also discovered as
 a cross-tool repository skill root. Repository skill loading and mutation require Pi project
 trust. Reload before using a newly created `/skill:<name>` command.

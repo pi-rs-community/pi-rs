@@ -1856,6 +1856,21 @@ pub(super) fn run_tui_command(
         }
         return;
     }
+    if let Some(dream_arg) = command_argument(trimmed, "/dream") {
+        match super::dream::parse_dream_slash_command(dream_arg) {
+            Ok(action) => app.pending_dream = Some(action),
+            Err(error) => {
+                if error.contains('\n') {
+                    app.transcript
+                        .push(super::transcript::TranscriptItem::Notice(error));
+                    app.status = "Invalid /dream arguments".to_string();
+                } else {
+                    app.status = error;
+                }
+            }
+        }
+        return;
+    }
     spawn_effect(
         app,
         Arc::clone(session),
@@ -1961,6 +1976,23 @@ pub(super) fn submit_editor(
                 app.status = "Choose project trust".to_string();
             }
             Err(error) => app.status = format!("Project trust error: {error}"),
+        }
+        app.input.clear();
+        app.command_palette.get_mut().reset();
+        return;
+    }
+    if let Some(dream_arg) = command_argument(&input, "/dream") {
+        match super::dream::parse_dream_slash_command(dream_arg) {
+            Ok(action) => app.pending_dream = Some(action),
+            Err(error) => {
+                if error.contains('\n') {
+                    app.transcript
+                        .push(super::transcript::TranscriptItem::Notice(error));
+                    app.status = "Invalid /dream arguments".to_string();
+                } else {
+                    app.status = error;
+                }
+            }
         }
         app.input.clear();
         app.command_palette.get_mut().reset();

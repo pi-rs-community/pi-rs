@@ -27,9 +27,7 @@ use pi_plugin::channel::{
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_plugin_memory_wiki::{
-    LegacyDreamingFallback, WikiMemoryConfig, load_wiki_config_for_daemon,
-};
+use pi_plugin_memory::{LegacyDreamingFallback, WikiMemoryConfig, load_wiki_config_for_daemon};
 use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
@@ -1792,7 +1790,7 @@ fn format_dreaming_timestamp(ts_ms: i64) -> String {
 
 fn count_daemon_notes(agent_dir: &Path) -> usize {
     if let Ok(cfg) = load_wiki_config_for_daemon(agent_dir, None)
-        && let Ok(store) = pi_plugin_memory_wiki::WikiMemoryStore::open(cfg)
+        && let Ok(store) = pi_plugin_memory::WikiMemoryStore::open(cfg)
         && let Ok(Some(_)) = store.current_revision()
         && let Ok(pages) = store.current_page_count()
     {

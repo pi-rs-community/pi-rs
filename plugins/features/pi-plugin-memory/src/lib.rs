@@ -5,6 +5,8 @@
 
 pub mod config;
 pub mod cursors;
+pub mod dream_ops;
+pub mod dreaming;
 pub mod error;
 pub mod fs_guard;
 pub mod inbox_notes;
@@ -25,6 +27,18 @@ pub use cursors::{
     find_pending_review_report, format_utc_date_iso, generate_dream_run_id, load_staging_report,
     mark_pending_review_superseded, save_staging_report,
 };
+pub use dream_ops::{
+    DreamRunLockGuard, DreamRunRequest, WikiDreamActionResult, WikiDreamOutcomeStatus,
+    WikiDreamRunOutput, WikiDreamStoreStatus, acquire_dream_run_lock, apply_staging_run,
+    discard_staging_run, format_verification_issues, inspect_wiki_store_status,
+    rollback_wiki_revision, try_acquire_dream_run_lock,
+};
+pub use dreaming::{
+    ANALYZER_ALLOWED_TOOLS, DreamSessionHost, LocalAutoDreamLease, LocalDreamState,
+    build_analyzer_overlay, build_organizer_overlay, evaluate_local_auto_dream_readiness,
+    load_local_dream_state, organizer_allowed_tools, record_local_dream_outcome,
+    run_leased_local_auto_dream, run_wiki_dream,
+};
 pub use error::WikiMemoryError;
 pub use fs_guard::{
     PublishLockGuard, acquire_publish_lock, atomic_write_private_file_0600,
@@ -43,7 +57,8 @@ pub use transcripts::{
     DiscoveredSessionWork, TranscriptChunk, discover_incremental_sessions,
     wrap_untrusted_transcript,
 };
+pub use verify::VerificationIssueKind;
 pub use verify::{
-    StagingDiffSummary, VerificationIssue, VerificationIssueKind, VerificationReport,
-    compute_staging_diff, verify_staging_workspace,
+    StagingDiffSummary, VerificationIssue, VerificationReport, compute_staging_diff,
+    verify_staging_workspace,
 };

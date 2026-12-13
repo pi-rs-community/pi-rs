@@ -403,11 +403,11 @@ fn product_runtime_registers_the_agent_collaboration_tools() {
 #[tokio::test]
 async fn product_runtime_registers_hermes_memory_tools_commands_and_skills() {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(directory.path().join("pi-hermes-memory/skills/deploy-demo")).unwrap();
+    std::fs::create_dir_all(directory.path().join("memory/hermes/skills/deploy-demo")).unwrap();
     std::fs::write(
         directory
             .path()
-            .join("pi-hermes-memory/skills/deploy-demo/SKILL.md"),
+            .join("memory/hermes/skills/deploy-demo/SKILL.md"),
         "---\nname: deploy-demo\ndescription: Deploy the demo safely\n---\n\n## Procedure\n1. Run tests\n",
     )
     .unwrap();
@@ -1379,7 +1379,8 @@ async fn test_coding_provider_wiki_mounts_wiki_plugin_and_excludes_hermes_tools_
     // Place a skill inside Hermes managed global skill dir to confirm Wiki mode does NOT load it
     let hermes_skill_dir = config
         .agent_dir
-        .join("pi-hermes-memory")
+        .join("memory")
+        .join("hermes")
         .join("skills")
         .join("hermes-only-skill");
     std::fs::create_dir_all(&hermes_skill_dir).unwrap();

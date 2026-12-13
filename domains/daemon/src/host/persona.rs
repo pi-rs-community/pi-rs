@@ -355,32 +355,53 @@ fn is_invisible_or_bidi(ch: char) -> bool {
 
 /// Loads, validates (non-symlink regular files), sanitizes against invisible/bidi Unicode and
 /// prompt-injection/secret payloads, and returns frozen prompt prefix blocks for:
-/// 1. `<agent_dir>/SOUL.md` (fallback: `<agent_dir>/pi-hermes-memory/SOUL.md`)
-/// 2. `<agent_dir>/pi-hermes-memory/USER.md`
+/// 1. `<agent_dir>/SOUL.md` (fallback: `<agent_dir>/memory/hermes/SOUL.md`, then legacy `<agent_dir>/pi-hermes-memory/SOUL.md`)
+/// 2. `<agent_dir>/memory/hermes/USER.md` (fallback: legacy `<agent_dir>/pi-hermes-memory/USER.md`)
 /// 3. `<agent_dir>/daemon/home/instructions.md`
 pub(super) fn load_frozen_daemon_prefix(
     agent_dir: &Path,
     home_memory: &DaemonHomeMemory,
 ) -> Vec<String> {
     let mut blocks = Vec::new();
-    let hermes_dir = agent_dir.join("pi-hermes-memory");
-    let hermes_dir_safe = is_non_symlink_dir(&hermes_dir);
+    let memory_parent = agent_dir.join("memory");
+    let hermes_dir = memory_parent.join("hermes");
+    let hermes_dir_safe = is_non_symlink_dir(&memory_parent) && is_non_symlink_dir(&hermes_dir);
+    let legacy_hermes_dir = agent_dir.join("pi-hermes-memory");
+    let legacy_hermes_dir_safe = is_non_symlink_dir(&legacy_hermes_dir);
 
-    let soul_text = read_verified_regular_text(&agent_dir.join("SOUL.md")).or_else(|| {
-        if hermes_dir_safe {
-            read_verified_regular_text(&hermes_dir.join("SOUL.md"))
-        } else {
-            None
-        }
-    });
+    let soul_text = read_verified_regular_text(&agent_dir.join("SOUL.md"))
+        .or_else(|| {
+            if hermes_dir_safe {
+                read_verified_regular_text(&hermes_dir.join("SOUL.md"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if legacy_hermes_dir_safe {
+                read_verified_regular_text(&legacy_hermes_dir.join("SOUL.md"))
+            } else {
+                None
+            }
+        });
     if let Some(raw_soul) = soul_text {
         let sanitized = sanitize_prompt_text("SOUL.md", &raw_soul);
         blocks.push(format!("<soul>\n{sanitized}\n</soul>"));
     }
 
-    if hermes_dir_safe
-        && let Some(raw_user) = read_verified_regular_text(&hermes_dir.join("USER.md"))
-    {
+    let user_text = if hermes_dir_safe {
+        read_verified_regular_text(&hermes_dir.join("USER.md"))
+    } else {
+        None
+    }
+    .or_else(|| {
+        if legacy_hermes_dir_safe {
+            read_verified_regular_text(&legacy_hermes_dir.join("USER.md"))
+        } else {
+            None
+        }
+    });
+    if let Some(raw_user) = user_text {
         let sanitized = sanitize_user_markdown(&raw_user);
         blocks.push(format!("<user_profile>\n{sanitized}\n</user_profile>"));
     }

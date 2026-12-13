@@ -33,6 +33,11 @@ const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "hotkeys", description: "show keyboard shortcuts" },
   { name: "scoped-models", description: "enable/disable models for Ctrl+P cycling" },
   { name: "compact", argumentHint: "[instructions]", description: "compact context" },
+  {
+    name: "dream",
+    argumentHint: "[status|dry-run|force|focus <topic>|apply|discard|history|rollback]",
+    description: "consolidate Wiki memory (Dreaming)",
+  },
   { name: "fork", description: "fork from a previous user message" },
   { name: "clone", description: "clone the session at its current position" },
   { name: "tree", description: "navigate the current session tree" },

@@ -1175,7 +1175,7 @@ mod tests {
 
     fn roots<'a>(directory: &'a tempfile::TempDir) -> SkillRoots<'a> {
         let agent = directory.path().join("agent");
-        let global = Box::leak(Box::new(agent.join("pi-hermes-memory/skills")));
+        let global = Box::leak(Box::new(agent.join("memory/hermes/skills")));
         let project = Box::leak(Box::new(agent.join("projects-memory/demo/skills")));
         let pi = Box::leak(Box::new(agent.join("skills")));
         SkillRoots {

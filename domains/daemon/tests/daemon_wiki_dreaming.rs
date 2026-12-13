@@ -10,7 +10,7 @@ use pi_daemon::{
     PrivateDaemonDir,
 };
 use pi_plugin::channel::ThreadKey;
-use pi_plugin_memory_wiki::{
+use pi_plugin_memory::{
     CursorTable, SessionCursorStatus, StagingRunStatus, find_pending_review_report, save_inbox_note,
 };
 use serde_json::{Value, json};
@@ -1351,7 +1351,7 @@ async fn test_dry_run_and_focus_do_not_publish_and_pass_focus_to_organizer() {
     let staging_dir = runner.wiki_store().staging_root().join(run_id);
     assert!(staging_dir.join("diff.md").is_file());
     let staging_rep =
-        pi_plugin_memory_wiki::load_staging_report(runner.wiki_store().store_dir(), run_id)
+        pi_plugin_memory::load_staging_report(runner.wiki_store().store_dir(), run_id)
             .unwrap()
             .expect("report.json must exist");
     assert_eq!(staging_rep.status, StagingRunStatus::DryRun);
@@ -1540,10 +1540,9 @@ async fn test_review_mode_e2e_apply_and_discard_and_force_focus_reanalysis() {
     let run2_id = rep2.run_id.clone().expect("run2 id");
     assert_ne!(run1_id, run2_id);
 
-    let old_rep =
-        pi_plugin_memory_wiki::load_staging_report(runner.wiki_store().store_dir(), &run1_id)
-            .unwrap()
-            .unwrap();
+    let old_rep = pi_plugin_memory::load_staging_report(runner.wiki_store().store_dir(), &run1_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(old_rep.status, StagingRunStatus::Superseded);
 
     let reanalyzed = analyzer_prompts.lock().unwrap().clone();
@@ -1716,19 +1715,18 @@ async fn test_delta_append_on_analyzed_pending_reduce_session_preserves_prior_fi
         .wiki_store()
         .staging_root()
         .join("prior-run-1/candidates/s-grow-sig.md");
-    pi_plugin_memory_wiki::atomic_write_private_file_0600(
+    pi_plugin_memory::atomic_write_private_file_0600(
         &prior_cand_nosig,
         b"- 2025-06-20: Prior finding: use Postgres 16\n",
     )
     .unwrap();
-    pi_plugin_memory_wiki::atomic_write_private_file_0600(
+    pi_plugin_memory::atomic_write_private_file_0600(
         &prior_cand_sig,
         b"- 2025-06-20: Prior finding: use pgBouncer\n",
     )
     .unwrap();
     {
-        let lock =
-            pi_plugin_memory_wiki::acquire_publish_lock(runner.wiki_store().store_dir()).unwrap();
+        let lock = pi_plugin_memory::acquire_publish_lock(runner.wiki_store().store_dir()).unwrap();
         let mut cursors = CursorTable::load(runner.wiki_store().store_dir()).unwrap();
         cursors.record_phase1_analyzed(
             "s-grow-nosig",

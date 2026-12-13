@@ -808,16 +808,18 @@ impl CoreMemoryStore {
         scan_project_root(&self.projects_root, &HashSet::new(), &mut projects)?;
 
         let mut excluded = HashSet::from([
+            "memory".to_string(),
+            crate::config::LEGACY_HERMES_MEMORY_DIR.to_string(),
             "skills".to_string(),
             self.projects_root
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| self.config.projects_memory_dir.clone()),
         ]);
-        if self.global_dir.parent() == Some(self.agent_dir.as_path())
-            && let Some(name) = self.global_dir.file_name()
+        if let Ok(rel) = self.global_dir.strip_prefix(&self.agent_dir)
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
         {
-            excluded.insert(name.to_string_lossy().to_string());
+            excluded.insert(first.to_string_lossy().to_string());
         }
         scan_project_root(&self.agent_dir, &excluded, &mut projects)?;
 

@@ -112,6 +112,7 @@ impl CliMode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_mode_with_shutdown(
     mode: CliMode,
     session: PiSession,
@@ -119,6 +120,7 @@ pub(crate) async fn run_mode_with_shutdown(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
+    dream_config: pi_coding::Config,
     shutdown: CliShutdown<'_>,
 ) -> Result<(), String> {
     let CliShutdown {
@@ -141,6 +143,7 @@ pub(crate) async fn run_mode_with_shutdown(
                 project_trust,
                 interactive_requests,
                 agent_dir,
+                dream_config,
             ) => result,
             () = shutdown.wait_for_shutdown() => {
                 abort_session.abort();
@@ -155,6 +158,7 @@ pub(crate) async fn run_mode_with_shutdown(
             project_trust,
             interactive_requests,
             agent_dir,
+            dream_config,
         )
         .await
     }
@@ -167,6 +171,7 @@ async fn run_mode(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
+    dream_config: pi_coding::Config,
 ) -> Result<(), String> {
     match mode {
         CliMode::Json { input } => json::run_json(session, input).await,
@@ -186,6 +191,7 @@ async fn run_mode(
                 project_trust,
                 interactive_requests,
                 agent_dir,
+                dream_config,
             )
             .await
         }

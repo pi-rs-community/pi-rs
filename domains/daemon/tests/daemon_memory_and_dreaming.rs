@@ -315,7 +315,7 @@ async fn lean_wakeup_injects_frozen_instructions_bounded_index_and_allows_writin
         r#"{"version":1,"enabled":true}"#,
     )
     .unwrap();
-    let hermes_dir = agent_dir.join("pi-hermes-memory");
+    let hermes_dir = agent_dir.join("memory").join("hermes");
     fs::create_dir_all(&hermes_dir).unwrap();
     fs::write(agent_dir.join("SOUL.md"), "Concise SRE assistant.").unwrap();
     fs::write(hermes_dir.join("USER.md"), "Prefers root-cause notes.").unwrap();
