@@ -9,6 +9,9 @@ use super::policy::{
     SignalDispatch, SignalExecutionPolicy, SignalOutputTarget, SignalPlaybook, SignalReplyPolicy,
     SignalWorkspaceAccess,
 };
+use crate::permissions::shell_classifier::{
+    has_command_substitution, has_unquoted_shell_compound_ops, strip_safe_dev_null_redirections,
+};
 use crate::storage::fs_guard::read_private_file_bounded;
 use crate::{DaemonError, OwnerPermissionMode, PermissionRule};
 
@@ -129,6 +132,8 @@ pub struct SignalCeiling {
     pub extra_deny: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ask: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_read_only: Vec<String>,
     pub reply_policy: SignalReplyPolicy,
     pub output_target: SignalOutputTarget,
 }
@@ -141,6 +146,7 @@ impl Default for SignalCeiling {
             workspace: None,
             extra_deny: Vec::new(),
             extra_ask: Vec::new(),
+            allow_read_only: Vec::new(),
             reply_policy: SignalReplyPolicy::SilentUnlessActionable,
             output_target: SignalOutputTarget::OwnerDm,
         }
@@ -149,7 +155,9 @@ impl Default for SignalCeiling {
 
 /// Optional overlay for [`SignalCeiling`] in presets and unmerged JSON rules.
 ///
-/// Intentionally omits any `extraAllow` field; rules may only tighten ceilings.
+/// Supports tightening overlays (`extraDeny`/`extraAsk`) and strictly validated read-only tool
+/// allowlists (`allowReadOnly`, evaluated after constitutional guards, deny/ask, and high-risk
+/// guardrails).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignalCeilingOverlay {
@@ -163,6 +171,8 @@ pub struct SignalCeilingOverlay {
     pub extra_deny: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_ask: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_read_only: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_policy: Option<SignalReplyPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -399,6 +409,7 @@ impl SignalRule {
             allowed_workspace: self.ceiling.workspace.clone(),
             extra_deny: self.ceiling.extra_deny.clone(),
             extra_ask: self.ceiling.extra_ask.clone(),
+            allow_read_only: self.ceiling.allow_read_only.clone(),
             reply_policy: self.ceiling.reply_policy,
             output_target: self.ceiling.output_target,
             playbook: self.playbook.clone(),
@@ -699,6 +710,10 @@ fn validate_preset(name: &str, mut preset: SignalPreset) -> Result<SignalPreset,
             validate_permission_rules(&ceiling.extra_deny, &format!("preset `{name}` extraDeny"))?;
         ceiling.extra_ask =
             validate_permission_rules(&ceiling.extra_ask, &format!("preset `{name}` extraAsk"))?;
+        ceiling.allow_read_only = validate_signal_allow_readonly_rules(
+            &ceiling.allow_read_only,
+            &format!("preset `{name}` allowReadOnly"),
+        )?;
     }
     if let Some(ref limits) = preset.limits
         && let Some(cd) = limits.cooldown_seconds
@@ -808,6 +823,20 @@ fn build_validated_rule(
         &validate_permission_rules(rule_ask, &format!("rule `{id}` extraAsk"))?,
     );
 
+    let preset_allow_ro = preset_ceiling
+        .map(|c| c.allow_read_only.as_slice())
+        .unwrap_or(&[]);
+    let rule_allow_ro = rule_ceiling
+        .map(|c| c.allow_read_only.as_slice())
+        .unwrap_or(&[]);
+    let allow_read_only = union_permission_rules(
+        preset_allow_ro,
+        &validate_signal_allow_readonly_rules(
+            rule_allow_ro,
+            &format!("rule `{id}` allowReadOnly"),
+        )?,
+    );
+
     // Limits merge
     let preset_limits = preset.and_then(|p| p.limits.as_ref());
     let rule_limits = raw.limits.as_ref();
@@ -915,6 +944,7 @@ fn build_validated_rule(
             workspace,
             extra_deny,
             extra_ask,
+            allow_read_only,
             reply_policy,
             output_target,
         },
@@ -1019,6 +1049,123 @@ fn union_permission_rules(preset_rules: &[String], rule_rules: &[String]) -> Vec
         }
     }
     out
+}
+
+fn validate_signal_allow_readonly_rules(
+    rules: &[String],
+    field: &str,
+) -> Result<Vec<String>, DaemonError> {
+    const FORBIDDEN_TOOLS_NORMALIZED: &[&str] = &[
+        "write",
+        "edit",
+        "hashlineedit",
+        "applypatch",
+        "codemode",
+        "schedule",
+        "outboxsend",
+        "wikinotesave",
+        "workspaceenter",
+        "spawnagent",
+        "sendmessage",
+        "followuptask",
+    ];
+    const FORBIDDEN_SHELL_EXECUTORS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "cmd.exe",
+        "env",
+        "exec",
+        "eval",
+        "xargs",
+    ];
+
+    let mut out = Vec::with_capacity(rules.len());
+    for raw in rules {
+        let trimmed = require_non_empty_owned(raw, field)?;
+        let Some(parsed) = PermissionRule::parse(&trimmed) else {
+            return Err(DaemonError::InvalidInput(format!(
+                "invalid permission rule `{trimmed}` in {field}"
+            )));
+        };
+
+        let tool_lower = parsed.tool_pattern.to_ascii_lowercase();
+        let tool_normalized = tool_lower.replace(['_', '-'], "");
+        if FORBIDDEN_TOOLS_NORMALIZED.contains(&tool_normalized.as_str()) {
+            return Err(DaemonError::InvalidInput(format!(
+                "tool `{}` is forbidden in {field} (`{trimmed}`); allowReadOnly only permits read-only tools",
+                parsed.tool_pattern
+            )));
+        }
+
+        if parsed.tool_pattern.contains('*') || parsed.tool_pattern.contains('?') {
+            let valid_mcp_prefix = parsed
+                .tool_pattern
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .is_some_and(|(server, _tool)| {
+                    !server.is_empty() && !server.contains('*') && !server.contains('?')
+                });
+            if !valid_mcp_prefix {
+                return Err(DaemonError::InvalidInput(format!(
+                    "overly broad wildcard tool `{}` is forbidden in {field} (`{trimmed}`); specify a concrete tool or `mcp__<server>__*`",
+                    parsed.tool_pattern
+                )));
+            }
+        }
+
+        if matches!(tool_lower.as_str(), "bash" | "powershell") {
+            let Some(spec) = parsed.specifier.as_deref().map(str::trim) else {
+                return Err(DaemonError::InvalidInput(format!(
+                    "`{trimmed}` in {field} must specify a concrete read-only command prefix (bare `{}` or `(*)` is forbidden)",
+                    parsed.tool_pattern
+                )));
+            };
+            if spec.is_empty() || spec.starts_with('*') || spec.starts_with('?') {
+                return Err(DaemonError::InvalidInput(format!(
+                    "`{trimmed}` in {field} must begin with a concrete command name (leading wildcards are forbidden)"
+                )));
+            }
+            if has_unquoted_shell_compound_ops(spec)
+                || has_command_substitution(spec)
+                || strip_safe_dev_null_redirections(spec).is_none()
+            {
+                return Err(DaemonError::InvalidInput(format!(
+                    "`{trimmed}` in {field} must not contain shell compound operators, command substitutions, or redirections"
+                )));
+            }
+            let raw_first = spec.split_whitespace().next().unwrap_or_default();
+            let first_clean = raw_first.strip_suffix(":*").unwrap_or(raw_first);
+            let exe_name = first_clean
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if exe_name.is_empty()
+                || exe_name.contains('*')
+                || exe_name.contains('?')
+                || exe_name.contains('=')
+                || FORBIDDEN_SHELL_EXECUTORS.contains(&exe_name.as_str())
+            {
+                return Err(DaemonError::InvalidInput(format!(
+                    "`{trimmed}` in {field} uses a forbidden or non-concrete executable `{raw_first}`"
+                )));
+            }
+        }
+
+        if !out.iter().any(|existing| existing == &trimmed) {
+            out.push(trimmed);
+        }
+    }
+    Ok(out)
 }
 
 fn normalize_playbook(

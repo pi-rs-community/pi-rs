@@ -93,6 +93,8 @@ pub struct SignalExecutionPolicy {
     pub extra_deny: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ask: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_read_only: Vec<String>,
     pub reply_policy: SignalReplyPolicy,
     pub output_target: SignalOutputTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1305,3 +1305,132 @@ fn daily_cap_reminder_propagates_fatal_storage_and_stamps_only_after_enqueue_suc
     assert!(!cap_repeat.cap_reminder_enqueued);
     assert_eq!(outbox.list_records().unwrap().len(), 1);
 }
+
+#[test]
+fn allow_read_only_merges_preset_and_rule_union_and_propagates_to_execution_policy() {
+    let raw = json!({
+        "schema": 1,
+        "presets": {
+            "assist": {
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "readOnly",
+                    "allowReadOnly": ["Bash(lark-cli calendar +agenda *)"]
+                }
+            }
+        },
+        "rules": [
+            {
+                "id": "mention-me",
+                "preset": "assist",
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_group_1",
+                    "label": "Test Group"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "keywordsAny": ["@Alice"]
+                },
+                "ceiling": {
+                    "allowReadOnly": [
+                        "Bash(lark-cli calendar +agenda *)",
+                        "Bash(lark-cli task +get-my-tasks *)",
+                        "mcp__argos__*"
+                    ]
+                }
+            }
+        ]
+    });
+
+    let cfg = SignalConfig::from_json_str(&raw.to_string()).expect("valid allowReadOnly config");
+    let rule = cfg.rule("mention-me").expect("rule present");
+    let expected = vec![
+        "Bash(lark-cli calendar +agenda *)".to_owned(),
+        "Bash(lark-cli task +get-my-tasks *)".to_owned(),
+        "mcp__argos__*".to_owned(),
+    ];
+    assert_eq!(rule.ceiling.allow_read_only, expected);
+
+    let policy = rule.build_execution_policy(
+        ThreadKey::thread("feishu", "oc_group_1", "om_1"),
+        None,
+        "signal:mention-me".to_owned(),
+        Some("b1".to_owned()),
+    );
+    assert_eq!(policy.allow_read_only, expected);
+}
+
+#[test]
+fn allow_read_only_rejects_mutating_tools_broad_wildcards_compound_ops_and_shell_interpreters() {
+    let forbidden_rules = [
+        "*",
+        "mcp__*",
+        "Write",
+        "Edit(src/**)",
+        "HashlineEdit",
+        "ApplyPatch",
+        "Codemode",
+        "Schedule(list)",
+        "OutboxSend",
+        "WikiNoteSave",
+        "WorkspaceEnter",
+        "SpawnAgent",
+        "Bash",
+        "Bash(*)",
+        "Bash(**)",
+        "Bash(*foo*)",
+        "Bash(sh *)",
+        "Bash(bash *)",
+        "Bash(zsh *)",
+        "Bash(env *)",
+        "Bash(xargs *)",
+        "Bash(lark-cli calendar +agenda * && id)",
+        "Bash(lark-cli calendar +agenda $(whoami))",
+        "Bash(lark-cli calendar +agenda > /tmp/x)",
+    ];
+
+    for bad in forbidden_rules {
+        let raw = json!({
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "bad-allow",
+                    "source": { "channel": "feishu", "conversationId": "oc_1" },
+                    "match": { "keywordsAny": ["P0"] },
+                    "ceiling": {
+                        "permissionMode": "plan",
+                        "allowReadOnly": [bad]
+                    }
+                }
+            ]
+        });
+        let err = SignalConfig::from_json_str(&raw.to_string()).unwrap_err();
+        assert!(
+            matches!(err, DaemonError::InvalidInput(_)),
+            "expected InvalidInput rejecting allowReadOnly rule `{bad}`, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_signal_execution_policy_json_without_allow_read_only_deserializes_empty() {
+    let legacy = json!({
+        "ruleId": "legacy-rule",
+        "sourceThread": {
+            "channelId": "feishu",
+            "conversationId": "oc_ops",
+            "threadId": "om_1"
+        },
+        "dispatch": "wake",
+        "forwardLevel": "digest",
+        "permissionMode": "plan",
+        "workspaceAccess": "readOnly",
+        "replyPolicy": "silentUnlessActionable",
+        "outputTarget": "ownerDm"
+    });
+    let policy: SignalExecutionPolicy =
+        serde_json::from_value(legacy).expect("legacy SignalExecutionPolicy must deserialize");
+    assert!(policy.allow_read_only.is_empty());
+}

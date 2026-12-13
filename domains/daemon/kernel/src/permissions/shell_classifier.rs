@@ -253,7 +253,7 @@ fn matches_word_boundary_prefix(text: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
-fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
+pub(crate) fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -296,7 +296,7 @@ fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
     in_single || in_double
 }
 
-pub(super) fn has_command_substitution(cmd: &str) -> bool {
+pub(crate) fn has_command_substitution(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -874,7 +874,7 @@ fn is_safe_readonly_git_invocation(args: &[String]) -> bool {
 /// Strips only harmless standalone `/dev/null` output redirections (`>/dev/null`, `1>/dev/null`,
 /// `2>/dev/null`, `&>/dev/null`, `>>/dev/null`, and `2>&1`) outside quotes, failing closed on any
 /// other redirection or shell operator.
-fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
+pub(crate) fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len());
     let mut in_single = false;
