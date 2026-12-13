@@ -613,6 +613,8 @@ struct MockFeishuState {
     im_patched_messages: Mutex<Vec<ImPatchedMessage>>,
     im_history_items: Mutex<Vec<Value>>,
     im_history_queries: Mutex<Vec<HashMap<String, String>>>,
+    chat_members: Mutex<HashMap<String, Vec<(String, String)>>>,
+    chat_member_queries: AtomicUsize,
     resources: Mutex<HashMap<String, MockResource>>,
     uploaded_images: Mutex<Vec<UploadedResource>>,
     uploaded_files: Mutex<Vec<UploadedResource>>,
@@ -704,6 +706,8 @@ impl MockFeishuServer {
             im_patched_messages: Mutex::new(Vec::new()),
             im_history_items: Mutex::new(Vec::new()),
             im_history_queries: Mutex::new(Vec::new()),
+            chat_members: Mutex::new(HashMap::new()),
+            chat_member_queries: AtomicUsize::new(0),
             resources: Mutex::new(HashMap::new()),
             uploaded_images: Mutex::new(Vec::new()),
             uploaded_files: Mutex::new(Vec::new()),
@@ -746,6 +750,10 @@ impl MockFeishuServer {
             .route(
                 "/open-apis/im/v1/messages/{message_id}/resources/{file_key}",
                 get(handle_im_download_resource),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{chat_id}/members",
+                get(handle_im_list_chat_members),
             )
             .route("/open-apis/im/v1/images", post(handle_im_upload_image))
             .route("/open-apis/im/v1/files", post(handle_im_upload_file))
@@ -1290,6 +1298,36 @@ async fn handle_im_send_message(
         "code": 0,
         "msg": "ok",
         "data": { "message_id": msg_id }
+    }))
+    .into_response()
+}
+
+async fn handle_im_list_chat_members(
+    State(state): State<Arc<MockFeishuState>>,
+    AxumPath(chat_id): AxumPath<String>,
+) -> Response {
+    if let Some(resp) = check_token_expiry(&state) {
+        return resp;
+    }
+    state.chat_member_queries.fetch_add(1, Ordering::SeqCst);
+    let items: Vec<Value> = state
+        .chat_members
+        .lock()
+        .unwrap()
+        .get(&chat_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(member_id, name)| json!({ "member_id": member_id, "name": name }))
+        .collect();
+    state.rest_notify.notify_waiters();
+    Json(json!({
+        "code": 0,
+        "msg": "ok",
+        "data": {
+            "has_more": false,
+            "items": items
+        }
     }))
     .into_response()
 }
@@ -5029,6 +5067,218 @@ async fn feishu_mock_e2e_proactive_signal_forward_wake_and_dm_quote_reply_takeov
     assert_eq!(
         fs::read_to_string(wt_path.join("src/dm_followup.txt")).unwrap(),
         "confirmed by owner\n"
+    );
+
+    engine.stop_and_join().await.expect("clean daemon stop");
+}
+
+#[tokio::test]
+async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_context_e2e() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo-a");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mock_agenda = bin_dir.join("mock-agenda");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&mock_agenda, "#!/bin/sh\nprintf 'MEETING_10AM_SYNC\\n'\n").unwrap();
+        fs::set_permissions(&mock_agenda, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mock_agenda_str = mock_agenda.to_string_lossy().to_string();
+
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [{
+            "id": "mention-assist-e2e",
+            "enabled": true,
+            "source": {
+                "channel": "feishu",
+                "conversationId": "oc_team_e2e",
+                "label": "Team Chat"
+            },
+            "match": {
+                "senderKind": "humanOnly",
+                "keywordsAny": ["@Owner"]
+            },
+            "coalesce": { "windowSeconds": 1 },
+            "dispatch": "wake",
+            "ceiling": {
+                "permissionMode": "plan",
+                "workspaceAccess": "readOnly",
+                "workspace": "checkout",
+                "allowReadOnly": [format!("Bash({mock_agenda_str} *)")],
+                "replyPolicy": "alwaysReport",
+                "outputTarget": "ownerDm"
+            }
+        }]
+    });
+    write_private_signals_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+    let openai = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![
+            ("tc-ctx", "channel_thread_context", json!({ "limit": 5 })),
+            (
+                "tc-agenda",
+                "bash",
+                json!({ "command": format!("{mock_agenda_str} --tomorrow") }),
+            ),
+        ]),
+        ScriptedTurn::Reply("Draft reply ready for Alice based on group context and 10am sync."),
+    ])
+    .await;
+    write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
+
+    let feishu = MockFeishuServer::start("cli_feishu_ctx_e2e", "sec_feishu_ctx_e2e").await;
+    feishu.state.chat_members.lock().unwrap().insert(
+        "oc_team_e2e".to_owned(),
+        vec![
+            ("ou_alice".to_owned(), "爱丽丝".to_owned()),
+            ("ou_bob".to_owned(), "鲍勃".to_owned()),
+        ],
+    );
+    *feishu.state.im_history_items.lock().unwrap() = vec![
+        json!({
+            "message_id": "om_mention_top",
+            "msg_type": "text",
+            "create_time": "1730000003000",
+            "deleted": false,
+            "sender": { "id": "ou_alice", "id_type": "open_id", "sender_type": "user" },
+            "body": { "content": "{\"text\":\"@Owner tomorrow meetings?\"}" }
+        }),
+        json!({
+            "message_id": "om_prev_2",
+            "msg_type": "text",
+            "create_time": "1730000002000",
+            "deleted": false,
+            "sender": { "id": "ou_bob", "id_type": "open_id", "sender_type": "user" },
+            "body": { "content": "{\"text\":\"Let us check Q4 launch sync\"}" }
+        }),
+        json!({
+            "message_id": "om_prev_1",
+            "msg_type": "text",
+            "create_time": "1730000001000",
+            "deleted": false,
+            "sender": { "id": "ou_alice", "id_type": "open_id", "sender_type": "user" },
+            "body": { "content": "{\"text\":\"We need tomorrow schedule\"}" }
+        }),
+    ];
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+    pairing
+        .bind_owner(
+            FEISHU_CHANNEL_ID,
+            "ou_owner_e2e",
+            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let sig_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let watch_groups = sig_cfg.watch_conversations_for_channel(FEISHU_CHANNEL_ID);
+    let signal_router = Arc::new(
+        SignalRouter::new(sig_cfg, inbox.clone(), outbox.clone())
+            .with_coalesce_window_override_ms(80),
+    );
+    let mut feishu_opts = build_feishu_options(&feishu, &agent_dir, FeishuCardMode::Patch, 0);
+    feishu_opts.watch_groups = watch_groups;
+
+    let prepare_ctx = PrepareContext::default();
+    let feishu_plugin = FeishuChannelPlugin::prepare(&prepare_ctx, feishu_opts)
+        .unwrap()
+        .unwrap();
+    let channel_driver = Arc::new(
+        ChannelPluginDriver::prepare(
+            &prepare_ctx,
+            vec![ChannelPluginFactory::pinned(Arc::new(feishu_plugin))],
+        )
+        .unwrap(),
+    );
+    let runner = DaemonSessionRunner::new(build_coding_config(&repo_dir, &agent_dir), store.clone())
+        .unwrap()
+        .with_channel_driver(Arc::clone(&channel_driver))
+        .with_signal_router(Arc::clone(&signal_router));
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
+
+    let engine = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        channel_driver,
+        host,
+        None,
+        DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(25),
+            outbox_dispatch_interval: Duration::from_millis(25),
+            idle_check_interval: Duration::from_millis(30),
+            prepare_context: prepare_ctx,
+            signal_router: Some(Arc::clone(&signal_router)),
+            ..DaemonEngineOptions::default()
+        },
+    )
+    .unwrap()
+    .spawn();
+    let ipc = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    feishu
+        .wait_for_ws_connections(1, Duration::from_secs(5))
+        .await;
+
+    let ack = feishu
+        .push_event(
+            "m_mention_top",
+            group_text_event(
+                "ev_mention_top",
+                "om_mention_top",
+                "oc_team_e2e",
+                "ou_alice",
+                "@Owner tomorrow meetings?",
+                Vec::new(),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(ack.response_code, 200);
+    assert!(ack.elapsed < Duration::from_secs(3));
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_delivered_text("Draft reply ready for Alice")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 1, Duration::from_secs(5)).await;
+
+    let reqs = openai.captured_requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[0].to_string().contains("爱丽丝 (ou_alice)"),
+        "first turn prompt must include resolved sender display name: {}",
+        reqs[0]
+    );
+    let second_str = reqs[1].to_string();
+    assert!(
+        second_str.contains("Let us check Q4 launch sync")
+            && second_str.contains("We need tomorrow schedule")
+            && second_str.contains("鲍勃"),
+        "standalone top-level channel_thread_context must include preceding group history with display names: {second_str}"
+    );
+    assert!(
+        second_str.contains("MEETING_10AM_SYNC"),
+        "blessed allowReadOnly bash CLI must execute in plan mode: {second_str}"
+    );
+    assert_eq!(
+        feishu.state.chat_member_queries.load(Ordering::SeqCst),
+        1,
+        "shared ChatMemberNameCache should only fetch /members once across inbound and thread_context"
     );
 
     engine.stop_and_join().await.expect("clean daemon stop");
