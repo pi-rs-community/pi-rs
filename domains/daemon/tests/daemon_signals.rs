@@ -2887,3 +2887,209 @@ async fn transfer_and_detach_with_evicted_signal_session_evicts_prewarmed_dm_cac
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn signal_plan_mode_rule_executes_allow_read_only_bash_while_blocking_unblessed_and_chained_commands()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_a);
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "repo-a", "primaryRoot": repo_a }]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    // Create two local read-only mock CLI executables that are NOT in the built-in shell allowlist:
+    // - `fake_lark` is blessed ONLY for `calendar +agenda *` via signal `allowReadOnly`.
+    // - `global_only_cli` is blessed ONLY in global `settings.json` `permissions.allow` (must be ignored).
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_lark = bin_dir.join("fake-lark");
+    let global_cli = bin_dir.join("global-only-cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &fake_lark,
+            "#!/bin/sh\nif [ \"$1\" = \"calendar\" ] && [ \"$2\" = \"+agenda\" ]; then\n  printf 'AGENDA_OK_42\\n'\nelse\n  printf 'UNEXPECTED_LARK_EXEC\\n'\nfi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_lark, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(&global_cli, "#!/bin/sh\nprintf 'GLOBAL_ALLOW_LEAKED\\n'\n").unwrap();
+        fs::set_permissions(&global_cli, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let fake_lark_str = fake_lark.to_string_lossy().to_string();
+    let global_cli_str = global_cli.to_string_lossy().to_string();
+
+    // Global settings.json includes a Bash allow rule that MUST remain ignored on signal wakes.
+    write_private_file(
+        &agent_dir.join("settings.json"),
+        &json!({
+            "permissions": {
+                "allow": [format!("Bash({global_cli_str} *)")]
+            }
+        })
+        .to_string(),
+    );
+
+    let private = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&private).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    let group_chat = ThreadKey::new("feishu", "oc_team_group");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let allow_rule = format!("Bash({fake_lark_str} calendar +agenda *)");
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [{
+            "id": "mention-readonly-cli",
+            "enabled": true,
+            "source": {
+                "channel": "feishu",
+                "conversationId": "oc_team_group",
+                "label": "Team Group"
+            },
+            "match": {
+                "senderKind": "humanOnly",
+                "keywordsAny": ["@Owner"]
+            },
+            "coalesce": { "windowSeconds": 0 },
+            "dispatch": "wake",
+            "ceiling": {
+                "permissionMode": "plan",
+                "workspaceAccess": "readOnly",
+                "workspace": "repo-a",
+                "allowReadOnly": [allow_rule],
+                "replyPolicy": "alwaysReport",
+                "outputTarget": "ownerDm"
+            }
+        }]
+    });
+    write_private_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+    let signal_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let signal_router = Arc::new(SignalRouter::new(signal_cfg, inbox.clone(), outbox.clone()));
+    let channel = Arc::new(MockSignalChannel::new("feishu"));
+    let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "tc-allowed-agenda",
+                "bash",
+                json!({ "command": format!("{fake_lark_str} calendar +agenda --days 1") }),
+            ),
+            (
+                "tc-unblessed-create",
+                "bash",
+                json!({ "command": format!("{fake_lark_str} calendar +create --summary pwn") }),
+            ),
+            (
+                "tc-chained-deny",
+                "bash",
+                json!({ "command": format!("{fake_lark_str} calendar +agenda && {global_cli_str} run") }),
+            ),
+            (
+                "tc-global-allow-ignored",
+                "bash",
+                json!({ "command": format!("{global_cli_str} check") }),
+            ),
+        ]),
+        ScriptedTurn::Reply("Checked agenda via blessed allowReadOnly CLI."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    let runner = Arc::new(
+        DaemonSessionRunner::new(daemon_config(&repo_a, &agent_dir), store)
+            .unwrap()
+            .with_channel_driver(Arc::clone(&driver))
+            .with_signal_router(Arc::clone(&signal_router)),
+    );
+
+    let t0 = 5_000_000_i64;
+    let sig = InboundEnvelope::new(
+        group_chat.clone(),
+        ChannelPrincipal::new("ou_colleague").with_display_name("Alice"),
+        InboundKind::ObservedSignal {
+            title: None,
+            body: "@Owner what meetings are tomorrow?".to_owned(),
+            sender_is_bot: false,
+            sender_ids: vec!["ou_colleague".to_owned()],
+            message_type: Some("text".to_owned()),
+            source_label: Some("Team Group".to_owned()),
+        },
+    )
+    .with_dedupe_key("sig-allow-ro-1")
+    .with_external_message_id("om_sig_ro_1");
+
+    let routed = signal_router.route_observed_signal(sig, t0).unwrap();
+    assert_eq!(routed.matched_rule_id.as_deref(), Some("mention-readonly-cli"));
+
+    let claim = inbox.claim_next_ready(t0, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    assert!(!outcome.deferred_for_approval);
+
+    let reqs = provider.captured_requests();
+    assert_eq!(reqs.len(), 2, "expected tool turn + final reply turn");
+    let first_req = reqs[0].to_string();
+    assert!(
+        first_req.contains("Allow Read-Only") && first_req.contains(&allow_rule),
+        "signal wakeup prompt must surface configured allowReadOnly rules: {first_req}"
+    );
+    assert!(
+        first_req.contains("Alice (ou_colleague)"),
+        "signal wakeup prompt must render sender display name when populated: {first_req}"
+    );
+
+    let tool_msg = |call_id: &str| -> String {
+        reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let allowed_out = tool_msg("tc-allowed-agenda");
+    assert!(
+        allowed_out.contains("AGENDA_OK_42"),
+        "blessed allowReadOnly bash command must execute in plan mode: {allowed_out}"
+    );
+    let create_out = tool_msg("tc-unblessed-create");
+    assert!(
+        create_out.contains("denied in `plan` mode") && !create_out.contains("UNEXPECTED_LARK_EXEC"),
+        "unblessed subcommand must be denied in plan mode: {create_out}"
+    );
+    let chained_out = tool_msg("tc-chained-deny");
+    assert!(
+        chained_out.contains("denied in `plan` mode")
+            && !chained_out.contains("AGENDA_OK_42")
+            && !chained_out.contains("GLOBAL_ALLOW_LEAKED"),
+        "chained command injection must be denied in plan mode: {chained_out}"
+    );
+    let global_out = tool_msg("tc-global-allow-ignored");
+    assert!(
+        global_out.contains("denied in `plan` mode") && !global_out.contains("GLOBAL_ALLOW_LEAKED"),
+        "global settings.json permissions.allow must remain ignored on signal wakes: {global_out}"
+    );
+
+    runner.shutdown().await.unwrap();
+}

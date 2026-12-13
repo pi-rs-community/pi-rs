@@ -156,11 +156,19 @@ impl PermissionRuleSet {
 
     /// Returns the first matching rule string in `allow`, if any.
     pub fn match_allow(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
-        self.allow.iter().map(String::as_str).find(|raw| {
-            PermissionRule::parse(raw)
-                .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
-        })
+        match_allow_rules(&self.allow, tool_name, canonical_args)
     }
+}
+
+pub(super) fn match_allow_rules<'a>(
+    rules: &'a [String],
+    tool_name: &str,
+    canonical_args: &Value,
+) -> Option<&'a str> {
+    rules.iter().map(String::as_str).find(|raw| {
+        PermissionRule::parse(raw)
+            .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
+    })
 }
 
 pub(super) fn match_restrict_rules<'a>(

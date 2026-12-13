@@ -1068,6 +1068,12 @@ pub(super) fn render_signal_wake_prompt(
             policy.extra_ask.join("`, `")
         ));
     }
+    if !policy.allow_read_only.is_empty() {
+        header_lines.push(format!(
+            "- **Allow Read-Only**: `{}`",
+            policy.allow_read_only.join("`, `")
+        ));
+    }
     sections.push(header_lines.join("\n"));
 
     if let Some(ref pb) = policy.playbook

@@ -3926,6 +3926,212 @@ mod approval_gate_tests {
         );
     }
 
+    #[test]
+    fn signal_allow_read_only_permits_blessed_cli_in_plan_mode_while_blocking_injection_and_high_risk()
+    {
+        let make_policy = |mode| crate::SignalExecutionPolicy {
+            rule_id: "mention-me".to_owned(),
+            source_label: Some("Team Group".to_owned()),
+            source_thread: pi_plugin::channel::ThreadKey::thread("feishu", "oc_group", "om_1"),
+            dispatch: crate::SignalDispatch::Wake,
+            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            permission_mode: mode,
+            workspace_access: crate::SignalWorkspaceAccess::ReadOnly,
+            allowed_workspace: Some("repo-a".to_owned()),
+            extra_deny: Vec::new(),
+            extra_ask: Vec::new(),
+            allow_read_only: vec![
+                "Bash(team-cli calendar +agenda *)".to_owned(),
+                "mcp__pulse__*".to_owned(),
+            ],
+            reply_policy: crate::SignalReplyPolicy::AlwaysReport,
+            output_target: crate::SignalOutputTarget::OwnerDm,
+            playbook: None,
+            coalesce_key: Some("signal:mention-me".to_owned()),
+            coalesce_bucket_id: Some("b-1".to_owned()),
+        };
+
+        let bg_profile = crate::AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+
+        let plan_eval = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_signal_policy(make_policy(OwnerPermissionMode::Plan));
+
+        // Blessed read-only CLI and MCP tools pass even in Plan mode.
+        assert_eq!(
+            plan_eval.evaluate(&bg_profile, "bash", &json!({"command": "team-cli calendar +agenda"})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            plan_eval.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({"command": "team-cli calendar +agenda --days 1 2>/dev/null"})
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            plan_eval.evaluate(&bg_profile, "mcp__pulse__query_metrics", &json!({"q": "p99"})),
+            PolicyDecision::Allow
+        );
+
+        // Unblessed subcommand, compound shell injection, substitution, redirection, high-risk, and writes stay blocked.
+        for blocked_cmd in [
+            "team-cli calendar +create --summary pwn",
+            "team-cli calendar +agenda && whoami",
+            "team-cli calendar +agenda $(cat ~/.ssh/id_rsa)",
+            "team-cli calendar +agenda > /tmp/out",
+            "team-cli calendar +agenda --file ~/.ssh/id_rsa",
+            "team-cli calendar +agenda --env .env",
+        ] {
+            assert!(
+                plan_eval
+                    .evaluate(&bg_profile, "bash", &json!({"command": blocked_cmd}))
+                    .is_deny(),
+                "Plan mode must deny `{blocked_cmd}`"
+            );
+        }
+
+        // Under Default mode, Step 6 high-risk still defers for approval rather than being auto-allowed.
+        let default_eval = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_signal_policy(make_policy(OwnerPermissionMode::Default));
+        assert!(
+            matches!(
+                default_eval.evaluate(
+                    &bg_profile,
+                    "bash",
+                    &json!({"command": "team-cli calendar +agenda --file ~/.ssh/id_rsa"})
+                ),
+                PolicyDecision::DeferForApproval { .. }
+            ),
+            "Step 6 high-risk guardrail must supersede signal allowReadOnly"
+        );
+
+        // Mutating file tools and wiki_note_save remain hard-denied.
+        assert!(
+            plan_eval
+                .evaluate(
+                    &bg_profile,
+                    "write",
+                    &json!({"path": "src/lib.rs", "content": "x"})
+                )
+                .is_deny()
+        );
+        assert!(
+            plan_eval
+                .evaluate(
+                    &bg_profile,
+                    "wiki_note_save",
+                    &json!({"topic": "x", "content": "y"})
+                )
+                .is_deny()
+        );
+    }
+
+    #[test]
+    fn signal_allow_read_only_never_overrides_global_or_signal_deny_and_ask() {
+        let bg_profile = crate::AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+        let cmd = json!({"command": "team-cli calendar +agenda --days 1"});
+
+        let base_policy = |mode, extra_deny: Vec<String>, extra_ask: Vec<String>| {
+            crate::SignalExecutionPolicy {
+                rule_id: "mention-me".to_owned(),
+                source_label: None,
+                source_thread: pi_plugin::channel::ThreadKey::thread("feishu", "oc_group", "om_1"),
+                dispatch: crate::SignalDispatch::Wake,
+                forward_level: pi_plugin::channel::OutboundLevel::Digest,
+                permission_mode: mode,
+                workspace_access: crate::SignalWorkspaceAccess::None,
+                allowed_workspace: None,
+                extra_deny,
+                extra_ask,
+                allow_read_only: vec!["Bash(team-cli calendar +agenda *)".to_owned()],
+                reply_policy: crate::SignalReplyPolicy::AlwaysReport,
+                output_target: crate::SignalOutputTarget::OwnerDm,
+                playbook: None,
+                coalesce_key: None,
+                coalesce_bucket_id: None,
+            }
+        };
+
+        // Signal extraDeny beats allowReadOnly.
+        let sig_deny = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_signal_policy(base_policy(
+                OwnerPermissionMode::Default,
+                vec!["Bash(team-cli calendar +agenda *)".to_owned()],
+                Vec::new(),
+            ));
+        assert!(sig_deny.evaluate(&bg_profile, "bash", &cmd).is_deny());
+
+        // Global permissions.deny beats allowReadOnly.
+        let mut global_deny_rules = PermissionRuleSet::default();
+        global_deny_rules
+            .deny
+            .push("Bash(team-cli calendar +agenda *)".to_owned());
+        let global_deny = UnattendedPolicy::new()
+            .with_permission_config(PermissionConfig::new(
+                OwnerPermissionMode::Auto,
+                global_deny_rules,
+            ))
+        .with_signal_policy(base_policy(
+            OwnerPermissionMode::Default,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(global_deny.evaluate(&bg_profile, "bash", &cmd).is_deny());
+
+        // Signal extraAsk beats allowReadOnly (Defers in Default, Denies in Plan).
+        let sig_ask_default = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_signal_policy(base_policy(
+                OwnerPermissionMode::Default,
+                Vec::new(),
+                vec!["Bash(team-cli calendar +agenda *)".to_owned()],
+            ));
+        assert!(matches!(
+            sig_ask_default.evaluate(&bg_profile, "bash", &cmd),
+            PolicyDecision::DeferForApproval { .. }
+        ));
+        let sig_ask_plan = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_signal_policy(base_policy(
+                OwnerPermissionMode::Plan,
+                Vec::new(),
+                vec!["Bash(team-cli calendar +agenda *)".to_owned()],
+            ));
+        assert!(sig_ask_plan.evaluate(&bg_profile, "bash", &cmd).is_deny());
+
+        // Global permissions.ask beats allowReadOnly.
+        let mut global_ask_rules = PermissionRuleSet::default();
+        global_ask_rules
+            .ask
+            .push("Bash(team-cli calendar +agenda *)".to_owned());
+        let global_ask = UnattendedPolicy::new()
+            .with_permission_config(PermissionConfig::new(
+                OwnerPermissionMode::Auto,
+                global_ask_rules,
+            ))
+        .with_signal_policy(base_policy(
+            OwnerPermissionMode::Default,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(matches!(
+            global_ask.evaluate(&bg_profile, "bash", &cmd),
+            PolicyDecision::DeferForApproval { .. }
+        ));
+    }
+
     impl PolicyDecision {
         fn summary_or_empty(&self) -> String {
             match self {
