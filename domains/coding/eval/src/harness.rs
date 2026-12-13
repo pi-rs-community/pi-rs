@@ -88,12 +88,13 @@ fn prepare_target(
         &isolated_home,
         &config.agent_dir,
         context.active_tools.as_deref(),
+        &variant.feature_overrides,
     )?;
 
     config.cwd = context.workspace.clone();
     config.agent_dir = agent_dir.clone();
     config.session_path = context.session_path;
-    config.trust_override = Some(true);
+    config.trust_override = Some(options.trust_project);
     config.discover_extensions = options.discover_extensions;
     config.load_mcp_config = false;
     config.extensions = config

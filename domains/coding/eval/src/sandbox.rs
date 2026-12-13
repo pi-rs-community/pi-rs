@@ -1,13 +1,17 @@
 //! Isolated evaluation home, bootstrap files, and prompt treatments.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pi_eval::EvalError;
+
+use crate::CodingFeatureFlag;
 
 pub(crate) fn prepare_isolated_agent_dir(
     isolated_home: &Path,
     source_agent_dir: &Path,
     active_tools: Option<&[String]>,
+    feature_overrides: &BTreeMap<CodingFeatureFlag, bool>,
 ) -> Result<PathBuf, EvalError> {
     let agent_dir = isolated_home.join(".pi/agent");
     std::fs::create_dir_all(&agent_dir)
@@ -15,11 +19,15 @@ pub(crate) fn prepare_isolated_agent_dir(
     for name in ["auth.json", "models.json"] {
         copy_bootstrap_file(source_agent_dir, &agent_dir, name)?;
     }
+    let memory_enabled = feature_overrides
+        .get(&CodingFeatureFlag::Memory)
+        .copied()
+        .unwrap_or(false);
     std::fs::write(
         agent_dir.join("memory.json"),
-        "{\"version\":1,\"enabled\":false}\n",
+        format!("{{\"version\":1,\"enabled\":{memory_enabled}}}\n"),
     )
-    .map_err(|error| EvalError::Fixture(format!("cannot disable eval memory: {error}")))?;
+    .map_err(|error| EvalError::Fixture(format!("cannot write eval memory config: {error}")))?;
 
     let mut settings = serde_json::Map::new();
     settings.insert(
@@ -32,6 +40,16 @@ pub(crate) fn prepare_isolated_agent_dir(
             serde_json::to_value(active_tools)
                 .map_err(|error| EvalError::Fixture(error.to_string()))?,
         );
+    }
+    if !feature_overrides.is_empty() {
+        let mut features = serde_json::Map::new();
+        for (flag, enabled) in feature_overrides {
+            features.insert(
+                flag.settings_key().to_string(),
+                serde_json::Value::Bool(*enabled),
+            );
+        }
+        settings.insert("features".to_string(), serde_json::Value::Object(features));
     }
     let encoded = serde_json::to_string_pretty(&settings)
         .map_err(|error| EvalError::Fixture(error.to_string()))?;
@@ -181,5 +199,52 @@ mod tests {
         ] {
             assert!(prefix.contains(name), "missing {name}");
         }
+    }
+
+    #[test]
+    fn feature_overrides_write_settings_keys_and_toggle_isolated_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let source_agent = root.path().join("source");
+        std::fs::create_dir_all(&source_agent).unwrap();
+
+        let overrides = std::collections::BTreeMap::from([
+            (crate::CodingFeatureFlag::Hashline, true),
+            (crate::CodingFeatureFlag::PromptTemplates, false),
+            (crate::CodingFeatureFlag::Memory, true),
+        ]);
+        let home_with_memory = root.path().join("home-with-memory");
+        let agent_with_memory =
+            prepare_isolated_agent_dir(&home_with_memory, &source_agent, None, &overrides).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_with_memory.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["features"]["hashline"], serde_json::json!(true));
+        assert_eq!(
+            settings["features"]["promptTemplates"],
+            serde_json::json!(false)
+        );
+        assert_eq!(settings["features"]["memory"], serde_json::json!(true));
+        let memory: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_with_memory.join("memory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(memory["enabled"], serde_json::json!(true));
+
+        let overrides_no_memory =
+            std::collections::BTreeMap::from([(crate::CodingFeatureFlag::Hashline, true)]);
+        let home_without_memory = root.path().join("home-without-memory");
+        let agent_without_memory = prepare_isolated_agent_dir(
+            &home_without_memory,
+            &source_agent,
+            None,
+            &overrides_no_memory,
+        )
+        .unwrap();
+        let memory: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(agent_without_memory.join("memory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(memory["enabled"], serde_json::json!(false));
     }
 }
