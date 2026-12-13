@@ -73,3 +73,64 @@ The temporary workspace is isolation from user configuration, not an operating
 system sandbox. Documentation cases intentionally read the source checkout,
 and coding cases enable filesystem or shell tools. Run them in a container or
 VM when model access to the host would be unsafe.
+
+## External Benchmarks (`exec`, `compare`, and SWE-bench)
+
+`pi-eval` provides two generic subcommands for driving external benchmarks while
+retaining isolated `HOME`/`agent_dir` setup, Pi v4 `session.jsonl` transcripts,
+token/cost accounting, and paired comparison reports:
+
+- `pi-eval exec`: runs one prompt (inline `--prompt` or `--prompt-file`) in place
+  inside a caller-owned `--workspace` directory (preserving `.git` and never
+  deleting the directory), with optional `--tools`, `--feature <name>[=true|false]`,
+  `--step-timeout`, `--max-turns`, `--no-workspace-snapshot`, and `--result-out`
+  machine-readable JSON summary. External workspaces default to untrusted
+  (`--trust-project` is off) so target `.pi/settings.json` or `.pi/plugins/`
+  cannot override eval isolation while `AGENTS.md`/`CLAUDE.md` discovery remains
+  active.
+- `pi-eval compare`: reads an existing `<artifact_dir>/runs.jsonl`, optionally
+  overlays external grades from `--grades-file <path.jsonl>`, and writes paired
+  `report.json` and `report.txt`. Pass `--dedupe-latest` after resumed runs that
+  retried errored tasks.
+
+### Lightweight Docker-Free SWE-bench (`scripts/swebench-eval.py`)
+
+`scripts/swebench-eval.py` uses Python 3.9+ standard library only (no `pip`,
+`uv`, `datasets`, or local Docker required) to run `SWE-bench Lite` (`dev` 23
+tasks / `test` 300 tasks) or `SWE-bench Verified` (`test` 500 tasks) slices via
+`pi-eval exec`:
+
+```bash
+# Run a 5-task smoke slice of SWE-bench Lite dev
+./scripts/swebench-eval.py \
+  --dataset lite \
+  --split dev \
+  --limit 5 \
+  --provider openai \
+  --model gpt-5.4 \
+  --max-turns 40
+
+# Resume an interrupted or partially errored batch
+./scripts/swebench-eval.py \
+  --dataset lite \
+  --split dev \
+  --limit 5 \
+  --provider openai \
+  --model gpt-5.4 \
+  --artifact-dir .eval/swebench-lite-dev-<timestamp> \
+  --resume
+
+# Compare two variants (e.g. default vs --feature hashline) using patch-grades.jsonl
+# or an external grades JSONL derived from official sb-cli verdicts:
+cargo run --bin pi-eval -- compare \
+  --artifact-dir .eval/swebench-compare \
+  --eval-set "SWE-bench Lite dev" \
+  --baseline default \
+  --candidate hashline \
+  --grades-file .eval/swebench-compare/patch-grades.jsonl \
+  --dedupe-latest
+```
+
+Local runs check patch sanity (non-empty unified diff applying cleanly to
+`base_commit`) and emit official `predictions.jsonl` ready for cloud grading
+with `sb-cli submit` (or local Docker `swebench.harness.run_evaluation`).
