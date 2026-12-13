@@ -90,6 +90,23 @@ class HarborPiRsCoreTests(unittest.TestCase):
             "https://api.openai.com/v1",
         )
 
+        # Default-port loopback URLs (no explicit :port) default to 80/443
+        default_port_models = {
+            "providers": {
+                "p80": {"baseUrl": "http://127.0.0.1/v1", "models": [{"id": "m"}]},
+            }
+        }
+        self.assertEqual(core.extract_loopback_ports(default_port_models, "p80"), [80])
+        rewritten_80 = core.rewrite_models_json_for_container(
+            default_port_models,
+            host_gateway="host.lima.internal",
+            port_map={80: 55080},
+        )
+        self.assertEqual(
+            rewritten_80["providers"]["p80"]["baseUrl"],
+            "http://host.lima.internal:55080/v1",
+        )
+
     def test_build_container_agent_files_materializes_env_credentials_and_settings(self) -> None:
         import harbor_pi_rs_core as core
 
@@ -104,8 +121,21 @@ class HarborPiRsCoreTests(unittest.TestCase):
                                 "apiKey": "$FERRY_TOKEN",
                                 "headers": {"X-Custom": "Bearer ${CUSTOM_HDR}"},
                                 "models": [{"id": "ferry-gpt-6-2-sol"}],
-                            }
+                            },
+                            "other-provider": {
+                                "baseUrl": "https://other.example/v1",
+                                "apiKey": "other-secret-do-not-leak",
+                                "models": [{"id": "other-m"}],
+                            },
                         }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (agent_dir / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "unrelated": {"type": "api_key", "key": "personal-token"},
                     }
                 ),
                 encoding="utf-8",
@@ -118,7 +148,7 @@ class HarborPiRsCoreTests(unittest.TestCase):
 
             files = core.build_container_agent_files(
                 agent_dir,
-                provider="openai",
+                provider="ferry-openai",
                 host_gateway="host.lima.internal",
                 port_map={8790: 51234},
                 tools="read,write,edit,bash,grep,find,ls",
@@ -127,6 +157,7 @@ class HarborPiRsCoreTests(unittest.TestCase):
             )
 
             models = json.loads(files["models.json"])
+            self.assertEqual(list(models["providers"].keys()), ["ferry-openai"])
             self.assertEqual(
                 models["providers"]["ferry-openai"]["baseUrl"],
                 "http://host.lima.internal:51234/v1",
@@ -136,9 +167,24 @@ class HarborPiRsCoreTests(unittest.TestCase):
                 models["providers"]["ferry-openai"]["headers"]["X-Custom"],
                 "Bearer hdr-val",
             )
+            # Unrelated auth.json entries must NOT be copied into the container
+            self.assertNotIn("auth.json", files)
 
-            auth = json.loads(files["auth.json"])
-            self.assertEqual(auth["openai"], {"type": "api_key", "key": "sk-env-openai"})
+            # Env-var provider materializes into auth.json without copying unrelated auth entries
+            files_openai = core.build_container_agent_files(
+                agent_dir,
+                provider="openai",
+                host_gateway="host.lima.internal",
+                port_map=None,
+                tools=None,
+                features=None,
+                env=env,
+            )
+            auth = json.loads(files_openai["auth.json"])
+            self.assertEqual(auth, {"openai": {"type": "api_key", "key": "sk-env-openai"}})
+
+            # Empty env value must be treated as unset (matching pi-plugin-models resolver)
+            self.assertEqual(core.expand_env_templates("$EMPTY_VAR", {"EMPTY_VAR": ""}), "$EMPTY_VAR")
 
             settings = json.loads(files["settings.json"])
             self.assertEqual(
@@ -180,18 +226,41 @@ class HarborPiRsCoreTests(unittest.TestCase):
                                 "baseUrl": "http://127.0.0.1:8790/v1",
                                 "apiKey": "literal-key",
                                 "models": [{"id": "ferry-gpt-6-2-sol"}],
-                            }
+                            },
+                            "env-broken": {
+                                "baseUrl": "http://127.0.0.1:8790/v1",
+                                "apiKey": "$MISSING_API_KEY",
+                                "models": [{"id": "m1"}],
+                            },
+                            "hdr-broken": {
+                                "baseUrl": "http://127.0.0.1:8790/v1",
+                                "apiKey": "literal-key",
+                                "headers": {"X-Auth": "Bearer ${MISSING_HDR}"},
+                                "models": [{"id": "m1"}],
+                            },
+                            "keyless-local": {
+                                "baseUrl": "http://127.0.0.1:11434/v1",
+                                "models": [{"id": "llama3"}],
+                            },
                         }
                     }
                 ),
                 encoding="utf-8",
             )
             (agent_dir / "auth.json").write_text(
-                json.dumps({"custom-auth": {"type": "api_key", "key": "k"}}),
+                json.dumps(
+                    {
+                        "custom-auth": {"type": "api_key", "key": "k"},
+                        "empty-auth": {},
+                    }
+                ),
                 encoding="utf-8",
             )
             self.assertIsNone(
                 core.validate_local_credentials("ferry-openai", "ferry-gpt-6-2-sol", agent_dir, {})
+            )
+            self.assertIsNone(
+                core.validate_local_credentials("keyless-local", "llama3", agent_dir, {})
             )
             self.assertIsNone(
                 core.validate_local_credentials("custom-auth", "m1", agent_dir, {})
@@ -201,6 +270,15 @@ class HarborPiRsCoreTests(unittest.TestCase):
                     "anthropic", "claude-sonnet-4", agent_dir, {"ANTHROPIC_API_KEY": "sk-ant"}
                 )
             )
+            # Unresolved $ENV_VAR in apiKey/headers must fail even when baseUrl is present
+            err_env = core.validate_local_credentials("env-broken", "m1", agent_dir, {})
+            self.assertIsNotNone(err_env)
+            self.assertIn("MISSING_API_KEY", err_env or "")
+            err_hdr = core.validate_local_credentials("hdr-broken", "m1", agent_dir, {})
+            self.assertIsNotNone(err_hdr)
+            self.assertIn("MISSING_HDR", err_hdr or "")
+            err_empty = core.validate_local_credentials("empty-auth", "m1", agent_dir, {})
+            self.assertIsNotNone(err_empty)
             err = core.validate_local_credentials("unknown-provider", "m1", agent_dir, {})
             self.assertIsNotNone(err)
             self.assertIn("unknown-provider", err or "")
@@ -552,6 +630,72 @@ class HarborPiRsCoreTests(unittest.TestCase):
             http_server.shutdown()
             http_server.server_close()
 
+        # Verify IPv6 Host bracketing, 100 Continue handling, and oversized header rejection
+        ipv6_head = mod._rewrite_http_head(
+            b"POST /v1 HTTP/1.1\r\nHost: host.lima.internal:1234",
+            "::1",
+            8790,
+        )
+        self.assertIn(b"Host: [::1]:8790", ipv6_head)
+        self.assertIn(b"Connection: close", ipv6_head)
+
+        class ContinueAndOversizeHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    raw += chunk
+                self.request.sendall(
+                    b"HTTP/1.1 100 Continue\r\n\r\n"
+                    b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"
+                )
+
+        c_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), ContinueAndOversizeHandler)
+        c_thread = threading.Thread(target=c_server.serve_forever, daemon=True)
+        c_thread.start()
+        try:
+            c_port = c_server.server_address[1]
+            with mod.LoopbackTcpRelay(target_port=c_port, bind_host="127.0.0.1") as relay:
+                with socket.create_connection(("127.0.0.1", relay.listen_port), timeout=5) as sock:
+                    sock.sendall(
+                        f"POST /v1 HTTP/1.1\r\nHost: host.lima.internal:{relay.listen_port}\r\nExpect: 100-continue\r\n\r\n".encode(
+                            "latin1"
+                        )
+                    )
+                    sock.shutdown(socket.SHUT_WR)
+                    chunks = []
+                    while True:
+                        part = sock.recv(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    resp = b"".join(chunks)
+                self.assertIn(b"100 Continue", resp)
+                self.assertIn(b"200 OK", resp)
+                self.assertIn(b"Connection: close", resp)
+                self.assertNotIn(b"keep-alive", resp.lower())
+
+                # Oversized HTTP header (>64 KiB without terminator) must be rejected with 431
+                with socket.create_connection(("127.0.0.1", relay.listen_port), timeout=5) as sock:
+                    try:
+                        sock.sendall(b"POST /v1 HTTP/1.1\r\nX-Pad: " + (b"A" * 70000) + b"\r\n\r\n")
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    try:
+                        resp_big = sock.recv(4096)
+                    except ConnectionResetError:
+                        resp_big = b""
+                self.assertTrue(
+                    resp_big == b"" or b"431 " in resp_big,
+                    f"expected 431 or close for oversized header, got: {resp_big!r}",
+                )
+        finally:
+            c_server.shutdown()
+            c_server.server_close()
+
     def test_tbench_eval_dry_run_resolves_defaults_and_harbor_flags(self) -> None:
         script_path = SCRIPTS_DIR / "tbench-eval.py"
         self.assertTrue(script_path.is_file(), f"missing {script_path}")
@@ -609,6 +753,50 @@ class HarborPiRsCoreTests(unittest.TestCase):
             self.assertIn("features=hashline", out)
             self.assertIn("tools=read,write,edit,bash", out)
             self.assertIn("PYTHONPATH=", out)
+
+            # Duplicate provider/model prefix dedup, --tools "", --thinking max
+            proc_edge = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--agent-dir",
+                    str(agent_dir),
+                    "--provider",
+                    "ferry-openai",
+                    "--model",
+                    "ferry-openai/ferry-gpt-6-2-sol",
+                    "--tools",
+                    "",
+                    "--thinking",
+                    "max",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_edge.returncode, 0, proc_edge.stdout + proc_edge.stderr)
+            self.assertIn("--model ferry-openai/ferry-gpt-6-2-sol", proc_edge.stdout)
+            self.assertNotIn("ferry-openai/ferry-openai/", proc_edge.stdout)
+            self.assertIn("tools=", proc_edge.stdout)
+            self.assertIn("thinking=max", proc_edge.stdout)
+
+            # Invalid --feature exits cleanly with status 2 (no raw traceback)
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--agent-dir",
+                    str(agent_dir),
+                    "--feature",
+                    "nonexistent-flag",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+            self.assertIn("error:", proc_bad.stderr)
+            self.assertNotIn("Traceback", proc_bad.stderr)
 
 
 if __name__ == "__main__":

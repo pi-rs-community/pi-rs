@@ -126,13 +126,27 @@ def parse_port_map(raw: Optional[str]) -> dict[int, int]:
     return mapping
 
 
+def _url_effective_port(parsed: urllib.parse.SplitResult) -> Optional[int]:
+    if parsed.port is not None:
+        return parsed.port
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "http":
+        return 80
+    if scheme == "https":
+        return 443
+    return None
+
+
 def _rewrite_url(url: str, host_gateway: str, port_map: dict[int, int]) -> str:
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
     if host not in LOOPBACK_HOSTS:
         return url
-    port = parsed.port
-    mapped_port = port_map.get(port, port) if port is not None else None
+    effective_port = _url_effective_port(parsed)
+    if effective_port is not None and effective_port in port_map:
+        mapped_port: Optional[int] = port_map[effective_port]
+    else:
+        mapped_port = parsed.port
     userinfo = ""
     if parsed.username is not None:
         userinfo = parsed.username
@@ -160,8 +174,10 @@ def extract_loopback_ports(
         if not isinstance(candidate, str) or not candidate.strip():
             return
         parsed = urllib.parse.urlsplit(candidate.strip())
-        if (parsed.hostname or "").lower() in LOOPBACK_HOSTS and parsed.port is not None:
-            ports.add(parsed.port)
+        if (parsed.hostname or "").lower() in LOOPBACK_HOSTS:
+            port = _url_effective_port(parsed)
+            if port is not None:
+                ports.add(port)
 
     for prov_name, prov_cfg in providers.items():
         if provider is not None and prov_name != provider:
@@ -207,8 +223,9 @@ def rewrite_models_json_for_container(
 def expand_env_templates(value: str, env: Mapping[str, str]) -> str:
     def _replace(match: re.Match) -> str:
         name = match.group(1) or match.group(2)
-        if name in env:
-            return env[name]
+        resolved = env.get(name, "")
+        if resolved:
+            return resolved
         return match.group(0)
 
     return _ENV_TEMPLATE_RE.sub(_replace, value)
@@ -291,6 +308,28 @@ def _resolve_provider_env_api_key(
     return None
 
 
+def _has_valid_auth_entry(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return bool(entry.strip())
+    if not isinstance(entry, dict) or not entry:
+        return False
+    if entry.get("type") == "api_key":
+        key = entry.get("key")
+        return isinstance(key, str) and bool(key.strip())
+    return any(
+        bool(v.strip()) if isinstance(v, str) else bool(v)
+        for v in entry.values()
+    )
+
+
+def _find_unresolved_template(value: str, env: Mapping[str, str]) -> Optional[str]:
+    expanded = expand_env_templates(value, env)
+    match = _ENV_TEMPLATE_RE.search(expanded)
+    if match is not None:
+        return match.group(1) or match.group(2)
+    return None
+
+
 def build_container_agent_files(
     source_agent_dir: Path,
     *,
@@ -305,14 +344,28 @@ def build_container_agent_files(
 
     models_data = _read_optional_json(source_agent_dir / "models.json")
     if models_data is not None:
+        scoped_models = copy.deepcopy(models_data)
+        if provider and isinstance(scoped_models.get("providers"), dict):
+            providers_map = scoped_models["providers"]
+            if provider in providers_map:
+                scoped_models["providers"] = {provider: providers_map[provider]}
+            else:
+                scoped_models["providers"] = {}
         rewritten = rewrite_models_json_for_container(
-            models_data, host_gateway=host_gateway, port_map=port_map
+            scoped_models, host_gateway=host_gateway, port_map=port_map
         )
         rewritten = _expand_models_env(rewritten, env)
-        files["models.json"] = json.dumps(rewritten, indent=2) + "\n"
+        if not provider or rewritten.get("providers"):
+            files["models.json"] = json.dumps(rewritten, indent=2) + "\n"
 
     auth_data = _read_optional_json(source_agent_dir / "auth.json")
-    auth_out: dict[str, Any] = copy.deepcopy(auth_data) if auth_data is not None else {}
+    auth_out: dict[str, Any] = {}
+    if auth_data is not None:
+        if provider:
+            if provider in auth_data and _has_valid_auth_entry(auth_data[provider]):
+                auth_out[provider] = copy.deepcopy(auth_data[provider])
+        else:
+            auth_out = copy.deepcopy(auth_data)
 
     # Materialize host env-var API key into 0600 auth.json so child `bash` tools
     # inside the container never inherit provider keys via process env.
@@ -324,8 +377,10 @@ def build_container_agent_files(
                 providers_map.get(provider), dict
             ):
                 raw_key = providers_map[provider].get("apiKey")
-                if isinstance(raw_key, str) and expand_env_templates(raw_key, env).strip():
-                    has_models_key = True
+                if isinstance(raw_key, str):
+                    expanded = expand_env_templates(raw_key, env).strip()
+                    if expanded and not _ENV_TEMPLATE_RE.search(expanded):
+                        has_models_key = True
         if not has_models_key:
             env_key = _resolve_provider_env_api_key(provider, env)
             if env_key:
@@ -363,14 +418,49 @@ def validate_local_credentials(
             providers = models_data.get("providers")
             if isinstance(providers, dict) and isinstance(providers.get(provider), dict):
                 pcfg = providers[provider]
-                raw_key = pcfg.get("apiKey")
-                if isinstance(raw_key, str):
+                headers = pcfg.get("headers")
+                if isinstance(headers, dict):
+                    for hk, hv in headers.items():
+                        if isinstance(hv, str):
+                            missing = _find_unresolved_template(hv, env)
+                            if missing is not None:
+                                return (
+                                    f"unresolved env variable `{missing}` in models.json "
+                                    f"provider `{provider}` header `{hk}`"
+                                )
+                models_list = pcfg.get("models")
+                if isinstance(models_list, list):
+                    for entry in models_list:
+                        if (
+                            isinstance(entry, dict)
+                            and entry.get("id") == model_id
+                            and isinstance(entry.get("headers"), dict)
+                        ):
+                            for hk, hv in entry["headers"].items():
+                                if isinstance(hv, str):
+                                    missing = _find_unresolved_template(hv, env)
+                                    if missing is not None:
+                                        return (
+                                            f"unresolved env variable `{missing}` in models.json "
+                                            f"model `{provider}/{model_id}` header `{hk}`"
+                                        )
+                if "apiKey" in pcfg and pcfg["apiKey"] is not None:
+                    raw_key = pcfg["apiKey"]
+                    if not isinstance(raw_key, str):
+                        return f"invalid non-string apiKey for provider `{provider}` in models.json"
+                    missing = _find_unresolved_template(raw_key, env)
+                    if missing is not None:
+                        return (
+                            f"unresolved env variable `{missing}` in models.json "
+                            f"provider `{provider}` apiKey"
+                        )
                     expanded = expand_env_templates(raw_key, env).strip()
-                    if expanded and not _ENV_TEMPLATE_RE.search(expanded):
+                    if expanded:
                         return None
+                    return f"empty apiKey for provider `{provider}` in models.json"
                 if isinstance(pcfg.get("baseUrl"), str) and pcfg["baseUrl"].strip():
                     return None
-        if auth_data is not None and provider in auth_data:
+        if auth_data is not None and _has_valid_auth_entry(auth_data.get(provider)):
             return None
         if _resolve_provider_env_api_key(provider, env) is not None:
             return None
@@ -380,7 +470,9 @@ def validate_local_credentials(
         )
 
     # No explicit provider: accept if any models.json / auth.json / known env var exists.
-    if models_data is not None or auth_data is not None:
+    if models_data is not None and isinstance(models_data.get("providers"), dict) and models_data["providers"]:
+        return None
+    if auth_data is not None and any(_has_valid_auth_entry(v) for v in auth_data.values()):
         return None
     for env_names in PROVIDER_ENV_KEYS.values():
         for name in env_names:

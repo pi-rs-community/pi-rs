@@ -25,8 +25,15 @@ from pydantic import Field
 from harbor.agents.agent_auth_resolution import MissingModelCredentialError
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import (
+    AgentAuthenticationError,
+    ApiInternalServerError,
+    ApiOverloadedError,
+    ApiRateLimitError,
+    ApiResponseStalledError,
     BaseInstalledAgent,
+    ErrorPattern,
     NonZeroAgentExitCodeError,
+    UnknownApiError,
     with_prompt_template,
 )
 from harbor.agents.options import InstalledAgentOptions
@@ -110,7 +117,7 @@ class PiRsOptions(InstalledAgentOptions):
         default=None,
         description="Comma-separated Coding feature toggles (e.g. hashline,memory=false).",
     )
-    thinking: Literal["off", "minimal", "low", "medium", "high", "xhigh"] | None = Field(
+    thinking: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
         default=None,
         description="Thinking level passed to pi --thinking (overrides reasoning_effort).",
     )
@@ -121,6 +128,19 @@ class PiRsAgent(BaseInstalledAgent):
         reasoning_effort=True,
         atif=True,
     )
+
+    ERROR_PATTERNS = [
+        *BaseInstalledAgent.ERROR_PATTERNS,
+        ErrorPattern(pattern=r"\bHTTP 500\b", exception=ApiInternalServerError),
+        ErrorPattern(pattern=r"\bHTTP 50[234]\b", exception=ApiOverloadedError),
+        ErrorPattern(pattern=r"\bHTTP 429\b", exception=ApiRateLimitError),
+        ErrorPattern(pattern=r"\bHTTP 40[13]\b", exception=AgentAuthenticationError),
+        ErrorPattern(
+            pattern=r"stream read timed out after \d+s",
+            exception=ApiResponseStalledError,
+        ),
+        ErrorPattern(pattern=r"\bHTTP request failed:", exception=UnknownApiError),
+    ]
 
     _OUTPUT_FILENAME = "pi.jsonl"
     _TRAJECTORY_FILENAME = "trajectory.json"
@@ -148,13 +168,21 @@ class PiRsAgent(BaseInstalledAgent):
             return
         provider = getattr(connection, "provider", None)
         model_id = getattr(connection, "model_id", None)
-        if not provider and not model_id:
-            raw_model = getattr(connection, "model_name", None)
-            if not raw_model:
-                return
-            provider, model_id = parse_provider_and_model(raw_model)
+        if not provider and isinstance(model_id, str) and "/" in model_id:
+            provider, model_id = parse_provider_and_model(model_id)
+        if not provider or not model_id:
+            raw_model = getattr(connection, "model_name", None) or (kwargs or {}).get("model_name")
+            if isinstance(raw_model, str) and raw_model.strip():
+                try:
+                    parsed_prov, parsed_model = parse_provider_and_model(raw_model)
+                except ValueError as exc:
+                    raise MissingModelCredentialError(str(exc)) from exc
+                provider = provider or parsed_prov
+                model_id = model_id or parsed_model
         if not model_id:
-            return
+            raise MissingModelCredentialError(
+                "missing model_name for pi-rs agent; pass --model <provider>/<model>"
+            )
         agent_dir_opt = (kwargs or {}).get("agent_dir")
         source_agent_dir = _default_source_agent_dir(
             str(agent_dir_opt) if agent_dir_opt is not None else None
@@ -295,6 +323,10 @@ class PiRsAgent(BaseInstalledAgent):
         port_map = parse_port_map(
             self.options.loopback_port_map if self.options else None
         )
+        effective_env = dict(os.environ)
+        extra_env = getattr(self, "_extra_env", None)
+        if isinstance(extra_env, Mapping):
+            effective_env.update(extra_env)
         config_files = build_container_agent_files(
             source_agent_dir,
             provider=provider,
@@ -302,7 +334,7 @@ class PiRsAgent(BaseInstalledAgent):
             port_map=port_map,
             tools=self.options.tools if self.options else None,
             features=self.options.features if self.options else None,
-            env=os.environ,
+            env=effective_env,
         )
 
         quoted_dir = shlex.quote(REMOTE_AGENT_DIR)
@@ -325,6 +357,11 @@ class PiRsAgent(BaseInstalledAgent):
                 remote_path=remote_path,
                 filename=filename,
             )
+            if environment.default_user is None:
+                await self.exec_as_root(
+                    environment,
+                    command=f"chmod 600 {shlex.quote(remote_path)}",
+                )
 
         # Minimal containers (e.g. stripped Ubuntu images without `ca-certificates`)
         # lack `/etc/ssl/certs`, which causes rustls-native-certs inside static `pi`
