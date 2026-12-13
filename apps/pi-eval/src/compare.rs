@@ -76,7 +76,10 @@ pub(crate) fn execute(args: CompareArgs) -> Result<(), String> {
             if let Some(overlaid) = grades.get(&key) {
                 run.grades = overlaid.clone();
                 run.passed = run.execution_outcome == pi_eval::EvalExecutionOutcome::Completed
-                    && run.grades.iter().all(|grade| !grade.required || grade.passed);
+                    && run
+                        .grades
+                        .iter()
+                        .all(|grade| !grade.required || grade.passed);
             }
         }
     }
@@ -99,7 +102,8 @@ pub(crate) fn execute(args: CompareArgs) -> Result<(), String> {
         args.repetitions,
     );
     let report = summarize_comparisons(&[definition], &runs)?;
-    let artifact_store = ArtifactStore::new(&args.artifact_dir).map_err(|error| error.to_string())?;
+    let artifact_store =
+        ArtifactStore::new(&args.artifact_dir).map_err(|error| error.to_string())?;
     artifact_store
         .persist_comparison_report(&report)
         .map_err(|error| error.to_string())?;
