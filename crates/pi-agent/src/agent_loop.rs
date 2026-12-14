@@ -20,7 +20,8 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::llm_callbacks::StreamFnError;
 use crate::{
-    AgentEventSink, AssistantResponse, ConvertToLlm, StreamFn, ToolScheduler, TransformContext,
+    AgentEventSink, AssistantResponse, ConvertToLlm, StreamFn, ToolIntentSink, ToolScheduler,
+    TransformContext,
 };
 
 mod response_stream;
@@ -257,6 +258,7 @@ pub struct AgentLoopServices {
     pub provider_plugins: Arc<ProviderPluginDriver>,
     pub queues: Arc<dyn AgentMessageQueues>,
     pub turn_control: Arc<dyn AgentTurnControl>,
+    pub intent_sink: Option<Arc<dyn ToolIntentSink>>,
     pub telemetry: TelemetryContext,
     pub events: Arc<dyn AgentEventSink>,
 }
@@ -371,6 +373,7 @@ async fn run_loop(
         provider_plugins,
         queues,
         turn_control,
+        intent_sink,
         telemetry,
         events,
     } = services;
@@ -385,7 +388,8 @@ async fn run_loop(
         Arc::clone(&registries),
         Arc::clone(&plugins),
         config.max_parallel_tools,
-    );
+    )
+    .with_intent_sink(intent_sink.clone());
     let response_services = AssistantResponseServices {
         stream_fn,
         generation,
@@ -510,6 +514,11 @@ async fn run_loop(
                 break 'run;
             }
 
+            if let Some(intent_sink) = &intent_sink {
+                intent_sink
+                    .record_assistant_step_attempt()
+                    .map_err(AgentLoopError::Event)?;
+            }
             let assistant = stream_assistant_response(
                 &run_id,
                 Arc::make_mut(&mut context),

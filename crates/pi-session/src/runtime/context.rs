@@ -98,7 +98,23 @@ impl ContextUpdates {
         activation: ContextActivation,
         origin: crate::EntryAppendOrigin,
     ) -> Result<ContextCommit, SessionError> {
-        let record = self.store.append_session_record(entry)?;
+        self.append_provisioned_from(
+            crate::ProvisionedEntry {
+                id: next_unique_id("entry"),
+                entry: Arc::new(entry),
+            },
+            activation,
+            origin,
+        )
+    }
+
+    pub(super) fn append_provisioned_from(
+        &self,
+        provisioned: crate::ProvisionedEntry,
+        activation: ContextActivation,
+        origin: crate::EntryAppendOrigin,
+    ) -> Result<ContextCommit, SessionError> {
+        let record = self.store.append_entry(provisioned, crate::MAIN_LANE)?;
         let context = self.current()?;
         self.activate_and_publish(&context, std::slice::from_ref(&record), activation, origin)?;
         Ok(ContextCommit { record, context })
@@ -165,10 +181,24 @@ impl ContextUpdates {
         summary: BranchSummaryEntry,
         label: Option<String>,
     ) -> Result<SharedSessionRecord, SessionError> {
+        self.branch_provisioned(leaf_id, next_unique_id("entry"), summary, label)
+    }
+
+    pub(super) fn branch_provisioned(
+        &self,
+        leaf_id: Option<&str>,
+        summary_entry_id: String,
+        summary: BranchSummaryEntry,
+        label: Option<String>,
+    ) -> Result<SharedSessionRecord, SessionError> {
         self.store.move_lane(crate::MAIN_LANE, leaf_id)?;
-        let record = self
-            .store
-            .append_session_record(SessionEntry::BranchSummary(summary))?;
+        let record = self.store.append_entry(
+            crate::ProvisionedEntry {
+                id: summary_entry_id,
+                entry: Arc::new(SessionEntry::BranchSummary(summary)),
+            },
+            crate::MAIN_LANE,
+        )?;
         let label_record = label
             .map(|label| self.store.set_label_with_entry(&record.id, Some(label)))
             .transpose()?;

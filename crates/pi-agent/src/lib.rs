@@ -26,7 +26,7 @@ pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformCont
 pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
 pub use pi_core::AgentContext;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
-pub use tool_scheduler::{ExecutedToolBatch, ToolScheduler};
+pub use tool_scheduler::{ExecutedToolBatch, ToolExecutionIntent, ToolIntentSink, ToolScheduler};
 
 #[cfg(test)]
 mod conformance_tests;

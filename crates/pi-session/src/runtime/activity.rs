@@ -54,6 +54,9 @@ struct ActiveSessionRun {
     id: String,
     generation: u64,
     pending: Vec<PendingSessionMessage>,
+    provisioned_assistant_entry_id: Option<String>,
+    last_assistant_entry_id: Option<String>,
+    provisioned_tool_results: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -259,6 +262,9 @@ impl SessionActivity {
             id: run_id.clone(),
             generation,
             pending,
+            provisioned_assistant_entry_id: None,
+            last_assistant_entry_id: None,
+            provisioned_tool_results: Vec::new(),
         });
         self.phase.send_replace(ActivityPhase::Running);
         Ok(run_id)
@@ -544,47 +550,86 @@ impl SessionActivity {
                         .position(|pending| pending_message_matches(pending, message))
                 })
         });
-        let (entry, queue) = if let Some(index) = matched {
-            let run = state
-                .active_run
-                .as_mut()
-                .expect("matched input has an active run");
-            let pending = &run.pending[index];
-            let mut target = pending.target.clone();
-            if !pending_message_equivalent(pending, message) {
-                target.entry = shared_entry_for_message(message)?;
-                {
-                    self.store.append_record(NewLaneRecord {
-                        id: next_unique_id("message-replacement"),
-                        lane: MAIN_LANE.to_string(),
-                        record: Arc::new(LaneRecordEntry::WriteDeferred {
-                            run_id: run.id.clone(),
-                            target: target.clone(),
-                        }),
-                    })?;
+        let (entry, queue) =
+            if let Some(index) = matched {
+                let run = state
+                    .active_run
+                    .as_mut()
+                    .expect("matched input has an active run");
+                let pending = &run.pending[index];
+                let mut target = pending.target.clone();
+                if !pending_message_equivalent(pending, message) {
+                    target.entry = shared_entry_for_message(message)?;
+                    {
+                        self.store.append_record(NewLaneRecord {
+                            id: next_unique_id("message-replacement"),
+                            lane: MAIN_LANE.to_string(),
+                            record: Arc::new(LaneRecordEntry::WriteDeferred {
+                                run_id: run.id.clone(),
+                                target: target.clone(),
+                            }),
+                        })?;
+                    }
                 }
-            }
-            let record = self.store.append_entry(target, MAIN_LANE)?;
-            let pending = run.pending.remove(index);
-            (
-                record,
-                (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot()),
-            )
-        } else {
-            let entry = shared_entry_for_message(message)?;
-            if let Some(selection) = selection {
-                // The tool result and loadout share the normal journal batch.
-                // A resumed or branched session restores the selection record,
-                // never an inferred union of historical tool-result metadata.
-                let mut records = self
-                    .store
-                    .append_shared_batch_records([entry, Arc::new(selection)])?;
-                configuration = records.pop();
-                (records.pop().expect("message batch has a result"), None)
+                let record = self.store.append_entry(target, MAIN_LANE)?;
+                let pending = run.pending.remove(index);
+                (
+                    record,
+                    (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot()),
+                )
             } else {
-                (self.store.append_shared_session_record(entry)?, None)
-            }
-        };
+                let entry_id =
+                    match message {
+                        Message::Assistant(_) => state
+                            .active_run
+                            .as_mut()
+                            .and_then(|run| run.provisioned_assistant_entry_id.take())
+                            .unwrap_or_else(|| next_unique_id("entry")),
+                        Message::ToolResult(tool_result) => state
+                            .active_run
+                            .as_mut()
+                            .and_then(|run| {
+                                let pos = run.provisioned_tool_results.iter().position(
+                                    |(call_id, _)| call_id == tool_result.tool_call_id.as_str(),
+                                )?;
+                                Some(run.provisioned_tool_results.remove(pos).1)
+                            })
+                            .unwrap_or_else(|| next_unique_id("entry")),
+                        _ => next_unique_id("entry"),
+                    };
+                let entry = shared_entry_for_message(message)?;
+                let record = if let Some(selection) = selection {
+                    // The tool result and loadout share the normal journal batch.
+                    // A resumed or branched session restores the selection record,
+                    // never an inferred union of historical tool-result metadata.
+                    let mut records = self.store.append_provisioned_batch_records([
+                        ProvisionedEntry {
+                            id: entry_id,
+                            entry,
+                        },
+                        ProvisionedEntry {
+                            id: next_unique_id("entry"),
+                            entry: Arc::new(selection),
+                        },
+                    ])?;
+                    configuration = records.pop();
+                    records.pop().expect("message batch has a result")
+                } else {
+                    self.store.append_entry(
+                        ProvisionedEntry {
+                            id: entry_id,
+                            entry,
+                        },
+                        MAIN_LANE,
+                    )?
+                };
+                if matches!(message, Message::Assistant(_))
+                    && let Some(run) = state.active_run.as_mut()
+                {
+                    run.last_assistant_entry_id = Some(record.id.clone());
+                }
+                (record, None)
+            };
         if matches!(message, Message::User(_) | Message::Assistant(_)) {
             self.store.materialize()?;
         }
@@ -757,6 +802,52 @@ impl SessionActivity {
             }),
         })?;
         Ok(())
+    }
+
+    pub(super) fn record_step_attempt_for_run(
+        &self,
+        run_id: &str,
+        step: crate::StepKind,
+        compaction_reason: Option<crate::CompactionReason>,
+    ) -> Result<String, SessionError> {
+        let records = self.store.find_records(&crate::RecordQuery {
+            lane: Some(MAIN_LANE.to_string()),
+            run_id: Some(run_id.to_string()),
+            record_type: Some(crate::LaneRecordType::StepAttempt),
+            order: crate::EntryOrder::OldestFirst,
+            ..Default::default()
+        })?;
+        let (attempt, result_entry_id) = match records.last().and_then(|record| {
+            let LaneRecordEntry::StepAttempt {
+                step: prev_step,
+                attempt: prev_attempt,
+                result_entry_id: prev_result_id,
+                ..
+            } = record.record.as_ref()
+            else {
+                return None;
+            };
+            Some((*prev_step, *prev_attempt, prev_result_id.clone()))
+        }) {
+            Some((prev_step, prev_attempt, prev_result_id))
+                if prev_step == step && self.store.get_entry(&prev_result_id).is_none() =>
+            {
+                (prev_attempt.saturating_add(1), prev_result_id)
+            }
+            _ => (1, next_unique_id("entry")),
+        };
+        self.store.append_record(NewLaneRecord {
+            id: next_unique_id("step"),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: run_id.to_string(),
+                step,
+                attempt,
+                result_entry_id: result_entry_id.clone(),
+                compaction_reason,
+            }),
+        })?;
+        Ok(result_entry_id)
     }
 
     pub(super) async fn begin(&self, phase: ActivityPhase) -> ActivityGuard<'_> {
@@ -1269,4 +1360,98 @@ fn queue_snapshot<'a>(items: impl IntoIterator<Item = &'a PendingSessionMessage>
         }
     }
     snapshot
+}
+
+impl pi_agent::ToolIntentSink for SessionActivity {
+    fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
+        let mut state = self.lock();
+        let Some(run) = state.active_run.as_ref() else {
+            return Ok(None);
+        };
+        let run_id = run.id.clone();
+        let result_entry_id = self
+            .record_step_attempt_for_run(&run_id, crate::StepKind::Assistant, None)
+            .map_err(|err| err.to_string())?;
+        let run = state
+            .active_run
+            .as_mut()
+            .expect("active run remains locked");
+        run.provisioned_assistant_entry_id = Some(result_entry_id.clone());
+        run.provisioned_tool_results.clear();
+        Ok(Some(result_entry_id))
+    }
+
+    fn record_tool_started(&self, intent: pi_agent::ToolExecutionIntent) -> Result<String, String> {
+        let mut state = self.lock();
+        let Some(run) = state.active_run.as_ref() else {
+            return Ok(next_unique_id("entry"));
+        };
+        let Some(assistant_entry_id) = run.last_assistant_entry_id.clone() else {
+            return Ok(next_unique_id("entry"));
+        };
+        let run_id = run.id.clone();
+        let existing = self
+            .store
+            .find_records(&crate::RecordQuery {
+                lane: Some(MAIN_LANE.to_string()),
+                run_id: Some(run_id.clone()),
+                record_type: Some(crate::LaneRecordType::ToolStarted),
+                order: crate::EntryOrder::OldestFirst,
+                ..Default::default()
+            })
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .find_map(|record| match record.record.as_ref() {
+                LaneRecordEntry::ToolStarted {
+                    assistant_entry_id: existing_assistant,
+                    tool_index,
+                    result_entry_id,
+                    ..
+                } if existing_assistant == &assistant_entry_id
+                    && *tool_index == intent.tool_index =>
+                {
+                    Some(result_entry_id.clone())
+                }
+                _ => None,
+            });
+        let result_entry_id = if let Some(existing_id) = existing {
+            existing_id
+        } else {
+            let id = next_unique_id("entry");
+            let effective_args = if pi_core::json::raw_value_kind(&intent.effective_args)
+                == pi_core::json::JsonKind::Object
+            {
+                intent.effective_args
+            } else {
+                pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
+            };
+            self.store
+                .append_record(NewLaneRecord {
+                    id: next_unique_id("tool-start"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::ToolStarted {
+                        run_id,
+                        assistant_entry_id,
+                        tool_index: intent.tool_index,
+                        tool_call_id: intent.tool_call_id.as_str().to_owned(),
+                        tool_name: intent.tool_name,
+                        effective_args,
+                        result_entry_id: id.clone(),
+                        replay: intent.replay,
+                    }),
+                })
+                .map_err(|err| err.to_string())?;
+            id
+        };
+        state
+            .active_run
+            .as_mut()
+            .expect("active run remains locked")
+            .provisioned_tool_results
+            .push((
+                intent.tool_call_id.as_str().to_owned(),
+                result_entry_id.clone(),
+            ));
+        Ok(result_entry_id)
+    }
 }

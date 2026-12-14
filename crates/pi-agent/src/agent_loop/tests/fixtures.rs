@@ -325,6 +325,7 @@ impl TestLoop {
                 provider_plugins: Arc::new(provider_plugins),
                 queues: Arc::new(NoopMessageQueues),
                 turn_control: Arc::new(NoopAgentTurnControl),
+                intent_sink: None,
                 telemetry: TelemetryContext::noop(),
                 events: events.clone(),
             },

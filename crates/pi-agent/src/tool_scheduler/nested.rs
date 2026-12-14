@@ -168,6 +168,7 @@ impl InvocationNestedExecutor {
         }
         let scheduler = ToolScheduler {
             parent_call_id: Some(self.parent.id.clone()),
+            intent_sink: None,
             ..self.scheduler.clone()
         };
         scheduler
