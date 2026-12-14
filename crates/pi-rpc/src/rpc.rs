@@ -124,6 +124,11 @@ enum RpcCommand {
     },
     GetMessages {},
     GetCommands {},
+    ResumeInterrupted {
+        #[serde(default)]
+        restart_limit: Option<u32>,
+    },
+    AbandonInterrupted {},
     #[serde(other)]
     Unknown,
 }
@@ -191,6 +196,8 @@ impl RpcCommand {
             Self::SetSessionName { .. } => "set_session_name",
             Self::GetMessages { .. } => "get_messages",
             Self::GetCommands { .. } => "get_commands",
+            Self::ResumeInterrupted { .. } => "resume_interrupted",
+            Self::AbandonInterrupted { .. } => "abandon_interrupted",
         }
     }
 }
@@ -822,6 +829,37 @@ async fn handle_command(
                 .collect::<Vec<_>>();
             Ok(Some(json!({"commands":commands})))
         }
+        RpcCommand::ResumeInterrupted { restart_limit } => {
+            let options = pi_session::ReplayOptions {
+                restart_limit: restart_limit
+                    .unwrap_or_else(|| pi_session::ReplayOptions::default().restart_limit),
+            };
+            let outcome = session
+                .current()
+                .resume_interrupted(options)
+                .await
+                .map_err(session_error_message)?;
+            let data = match outcome {
+                pi_session::ResumeOutcome::NothingToResume => {
+                    json!({"status": "nothing_to_resume"})
+                }
+                pi_session::ResumeOutcome::Completed(_) => json!({"status": "completed"}),
+                pi_session::ResumeOutcome::CircuitBroken { run_id, attempts } => json!({
+                    "status": "circuit_broken",
+                    "runId": run_id,
+                    "attempts": attempts,
+                }),
+            };
+            Ok(Some(data))
+        }
+        RpcCommand::AbandonInterrupted {} => {
+            let abandoned = session
+                .current()
+                .abandon_interrupted()
+                .await
+                .map_err(session_error_message)?;
+            Ok(Some(json!({"abandoned": abandoned})))
+        }
     }
 }
 
@@ -953,6 +991,7 @@ fn state_json(session: &AgentSession) -> Result<Value, String> {
         "autoCompactionEnabled": session.auto_compaction_enabled(),
         "messageCount": session.context_messages().map_err(|error| error.to_string())?.len(),
         "pendingMessageCount": snapshot.queue.steering.len() + snapshot.queue.follow_up.len(),
+        "pendingRecovery": snapshot.pending_recovery,
     })))
 }
 

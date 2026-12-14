@@ -1333,3 +1333,282 @@ async fn last_assistant_text_matches_executed_legacy_oracle() {
         manager.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_completion() {
+    use pi_core::{ToolCallId, ToolReplay, ToolResult};
+    use pi_plugin::{Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink};
+    use pi_session::{
+        LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, StepKind,
+    };
+    use pi_test_support::ScriptedTurn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RpcSafeEcho(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Tool for RpcSafeEcho {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "safe_echo".to_string(),
+                label: "Safe Echo".to_string(),
+                description: "Safe echo".to_string(),
+                parameters: raw_json_value(
+                    &json!({"type": "object", "properties": {"v": {"type": "string"}}}),
+                ),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: pi_core::ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+        fn replay_policy(&self) -> ToolReplay {
+            ToolReplay::Safe
+        }
+        async fn execute(
+            &self,
+            _ctx: ToolContext,
+            _id: ToolCallId,
+            params: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let parsed: Value = serde_json::from_str(params.get()).unwrap_or_default();
+            Ok(ToolResult::text(
+                parsed
+                    .get("v")
+                    .and_then(Value::as_str)
+                    .unwrap_or("replayed")
+                    .to_string(),
+            ))
+        }
+    }
+
+    struct RpcRecoveryTools(Arc<AtomicUsize>);
+    #[pi_plugin::plugin]
+    impl Plugin for RpcRecoveryTools {
+        fn id(&self) -> PluginId {
+            PluginId::new("rpc-recovery-tools")
+        }
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_tool(Arc::new(RpcSafeEcho(Arc::clone(&self.0))))?;
+            Ok(())
+        }
+    }
+
+    let safe_runs = Arc::new(AtomicUsize::new(0));
+    let safe_runs_for_factory = Arc::clone(&safe_runs);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        move |_request: SessionGenerationRequest| {
+            let safe_runs = Arc::clone(&safe_runs_for_factory);
+            async move {
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "RPC resumed cleanly".to_string(),
+                    )]))
+                    .provider(Models(models(&["a"])))
+                    .plugin(RpcRecoveryTools(safe_runs))
+                    .agent_options(AgentOptions {
+                        provider_id: "scripted".into(),
+                        model_id: "a".into(),
+                        thinking_level: ThinkingLevel::Off,
+                        active_tools: vec!["safe_echo".to_string()],
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default(),
+                ))
+            }
+        },
+    ));
+
+    // 1. Settled session must omit `pendingRecovery` so v3 RPC `get_state` shape stays intact.
+    let settled = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let settled_state = success(&settled, json!({"type": "get_state"})).await;
+    assert!(
+        settled_state.get("pendingRecovery").is_none(),
+        "settled session must omit pendingRecovery: {settled_state}"
+    );
+    manager.shutdown().await.unwrap();
+
+    // 2. Build an interrupted v4 store with a `ToolReplay::Safe` in-flight tool call.
+    let store = SessionStore::ephemeral(SessionHeader::new("rpc-interrupted")).unwrap();
+    let user_entry: SessionEntry = serde_json::from_value(json!({
+        "type": "message",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "check safe_echo"}],
+            "timestamp": 100
+        }
+    }))
+    .unwrap();
+    let user_msg = match &user_entry {
+        SessionEntry::Message(entry) => entry.message.clone(),
+        _ => unreachable!(),
+    };
+    let user_prov = ProvisionedEntry {
+        id: "u1".to_string(),
+        entry: Arc::new(user_entry),
+    };
+    store
+        .append_record(NewLaneRecord {
+            id: "run-rpc-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: vec![user_msg],
+                    initial_messages: vec![user_prov.clone()],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            }),
+        })
+        .unwrap();
+    store.append_entry(user_prov, MAIN_LANE).unwrap();
+    store
+        .append_record(NewLaneRecord {
+            id: "step-rpc-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-rpc-1".to_string(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "a1".to_string(),
+                compaction_reason: None,
+            }),
+        })
+        .unwrap();
+    let assistant_entry: SessionEntry = serde_json::from_value(json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-safe-1",
+                "name": "safe_echo",
+                "arguments": {"v": "hello-rpc"}
+            }],
+            "api": "scripted",
+            "provider": "scripted",
+            "model": "a",
+            "usage": {
+                "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2,
+                "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}
+            },
+            "stopReason": "toolUse",
+            "timestamp": 103
+        }
+    }))
+    .unwrap();
+    store
+        .append_entry(
+            ProvisionedEntry {
+                id: "a1".to_string(),
+                entry: Arc::new(assistant_entry),
+            },
+            MAIN_LANE,
+        )
+        .unwrap();
+    store
+        .append_record(NewLaneRecord {
+            id: "ts-rpc-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::ToolStarted {
+                run_id: "run-rpc-1".to_string(),
+                assistant_entry_id: "a1".to_string(),
+                tool_index: 0,
+                tool_call_id: "call-safe-1".to_string(),
+                tool_name: "safe_echo".to_string(),
+                effective_args: raw_json_value(&json!({"v": "hello-rpc"})),
+                replay: ToolReplay::Safe,
+                result_entry_id: "tr1".to_string(),
+            }),
+        })
+        .unwrap();
+
+    let manager2 = MultiSessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        {
+            let safe_runs = Arc::clone(&safe_runs);
+            move |_request: SessionGenerationRequest| {
+                let safe_runs = Arc::clone(&safe_runs);
+                async move {
+                    let runtime = PiRuntime::builder()
+                        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                            "RPC resumed cleanly".to_string(),
+                        )]))
+                        .provider(Models(models(&["a"])))
+                        .plugin(RpcRecoveryTools(safe_runs))
+                        .agent_options(AgentOptions {
+                            provider_id: "scripted".into(),
+                            model_id: "a".into(),
+                            thinking_level: ThinkingLevel::Off,
+                            active_tools: vec!["safe_echo".to_string()],
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    Ok(PreparedSessionGeneration::new(
+                        runtime,
+                        AgentSessionOptions::default(),
+                    ))
+                }
+            }
+        },
+    ));
+    let resumed = manager2
+        .open_session(
+            pi_session::SessionSource::Store(store.clone()),
+            OpenSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(safe_runs.load(Ordering::SeqCst), 0);
+
+    let pending_state = success(&resumed, json!({"type": "get_state"})).await;
+    assert_eq!(pending_state["pendingRecovery"]["runId"], "run-rpc-1");
+    assert_eq!(
+        pending_state["pendingRecovery"]["phase"]["type"],
+        "tool_batch"
+    );
+    assert_eq!(
+        pending_state["pendingRecovery"]["unresolvedTools"][0]["toolName"],
+        "safe_echo"
+    );
+    assert_eq!(
+        pending_state["pendingRecovery"]["unresolvedTools"][0]["canReplaySafely"],
+        true
+    );
+
+    let mut sub = resumed.current().subscribe();
+    let resume_resp = success(&resumed, json!({"type": "resume_interrupted"})).await;
+    assert_eq!(resume_resp["status"], "completed");
+    assert_eq!(safe_runs.load(Ordering::SeqCst), 1);
+
+    let mut saw_settled = false;
+    while let Ok(ev) = sub.events.try_recv() {
+        if matches!(
+            ev.event,
+            pi_session::AgentSessionEvent::AgentSettled { aborted: false }
+        ) {
+            saw_settled = true;
+        }
+    }
+    assert!(
+        saw_settled,
+        "resume_interrupted must stream session completion events"
+    );
+    assert_eq!(
+        success(&resumed, json!({"type": "get_last_assistant_text"})).await["text"],
+        "RPC resumed cleanly"
+    );
+    let post_state = success(&resumed, json!({"type": "get_state"})).await;
+    assert!(post_state.get("pendingRecovery").is_none());
+    manager2.shutdown().await.unwrap();
+}

@@ -70,6 +70,12 @@ pub(in crate::tui) const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         help_description: "list or open sessions",
     },
     BuiltinSlashCommand {
+        invocation: "/continue",
+        argument_hint: None,
+        completion_description: "continue interrupted run",
+        help_description: "continue an interrupted run with safe tool replay",
+    },
+    BuiltinSlashCommand {
         invocation: "/reload",
         argument_hint: None,
         completion_description: "reload all plugins/resources",
@@ -1034,15 +1040,21 @@ pub(in crate::tui) fn spawn_effect(
     let input = input.into();
     // Commands may only open UI or update settings. Their actual agent work, if
     // any, starts the indicator through runtime events instead of submission.
+    let is_continue = input.images().is_empty() && input.text().trim() == "/continue";
     if !input.text().trim_start().starts_with('/') || !input.images().is_empty() {
         app.awaiting_assistant = true;
         app.working_started_at = Some(Instant::now());
         app.status = "Working...".to_string();
+    } else if is_continue && app.pending_recovery.is_some() {
+        app.awaiting_assistant = true;
+        app.working_started_at = Some(Instant::now());
+        app.status = "Resuming interrupted run...".to_string();
     }
     let epoch = app.epoch;
     tokio::spawn(async move {
-        let refresh_transcript = input.images().is_empty() && input.text().starts_with("/tree ");
+        let is_tree = input.images().is_empty() && input.text().starts_with("/tree ");
         let status = run_effect(&session_handle, &session, input, mode).await;
+        let refresh_transcript = is_tree || (is_continue && status.is_err());
         let _ = sender.send(EffectDone {
             epoch,
             status,
@@ -1095,6 +1107,31 @@ pub(in crate::tui) async fn run_effect(
             .await
             .map_err(|error| error.to_string())?;
         return Ok("Reloaded complete session generation".to_string());
+    }
+    if input == "/continue" {
+        if session.pending_recovery().is_some() {
+            return match session
+                .resume_interrupted(pi_session::ReplayOptions::default())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                pi_session::ResumeOutcome::Completed(_) => Ok("Ready".to_string()),
+                pi_session::ResumeOutcome::NothingToResume => {
+                    Ok("No interrupted run to continue".to_string())
+                }
+                pi_session::ResumeOutcome::CircuitBroken { attempts, .. } => Err(format!(
+                    "Interrupted operation exceeded restart limit ({attempts} attempts)"
+                )),
+            };
+        }
+        if session.has_pending_messages() {
+            session
+                .run_next_queued()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok("Ready".to_string());
+        }
+        return Ok("No interrupted run to continue".to_string());
     }
     if let Some(arguments) = input.strip_prefix("/compact")
         && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))

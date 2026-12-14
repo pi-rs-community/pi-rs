@@ -182,7 +182,7 @@ enum ResolvedSessionTarget {
     },
     Existing {
         store: SessionStore,
-        recovery: SessionRecoveryPlan,
+        recovery: Box<SessionRecoveryPlan>,
     },
 }
 
@@ -318,7 +318,14 @@ impl ResolvedSessionTarget {
             header_metadata: header.metadata,
             header_wire_fields: header.extra,
         };
-        Ok((Self::Existing { store, recovery }, request, snapshot))
+        Ok((
+            Self::Existing {
+                store,
+                recovery: Box::new(recovery),
+            },
+            request,
+            snapshot,
+        ))
     }
 }
 
@@ -868,7 +875,7 @@ impl SessionSlot {
             ResolvedSessionTarget::Existing { store, recovery } => {
                 options.parent_session_id = None;
                 options.session_id = None;
-                AgentSession::prepare_reuse_with_recovery(runtime, store, options, recovery)
+                AgentSession::prepare_reuse_with_recovery(runtime, store, options, *recovery)
             }
         };
         let prepared = match prepared {

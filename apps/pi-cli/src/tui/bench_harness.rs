@@ -101,6 +101,7 @@ pub(crate) mod bench_support {
                 input_history: InputHistory::default(),
                 status: "Working…".to_string(),
                 queue: QueueSnapshot::default(),
+                pending_recovery: None,
                 command_specs: Vec::new(),
                 command_catalog: Vec::new(),
                 command_completions: Vec::new(),

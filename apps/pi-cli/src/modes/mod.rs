@@ -34,12 +34,15 @@ pub(crate) struct CliShutdown<'a> {
 pub(crate) enum CliMode {
     Tui {
         initial_prompt: Option<SessionInput>,
+        resume_run: bool,
     },
     Print {
-        input: SessionInput,
+        input: Option<SessionInput>,
+        resume_run: bool,
     },
     Json {
-        input: SessionInput,
+        input: Option<SessionInput>,
+        resume_run: bool,
     },
     Rpc,
     Acp,
@@ -73,27 +76,36 @@ impl CliMode {
             return Ok(Self::Rpc);
         }
         if Self::requested_presentation(cli, stdin_is_terminal) == PresentationMode::Json {
-            let error = if cli.json {
-                "--json requires a prompt or stdin"
-            } else {
-                "JSON mode requires a prompt or stdin"
-            };
-            return input
-                .map(|input| Self::Json { input })
-                .ok_or_else(|| error.to_string());
+            if input.is_none() && !cli.resume_run {
+                let error = if cli.json {
+                    "--json requires a prompt or stdin"
+                } else {
+                    "JSON mode requires a prompt or stdin"
+                };
+                return Err(error.to_string());
+            }
+            return Ok(Self::Json {
+                input,
+                resume_run: cli.resume_run,
+            });
         }
         if Self::requested_presentation(cli, stdin_is_terminal) == PresentationMode::Print {
-            let error = if cli.print || !stdin_is_terminal {
-                "--print requires a prompt or stdin"
-            } else {
-                "text mode requires a prompt or stdin"
-            };
-            return input
-                .map(|input| Self::Print { input })
-                .ok_or_else(|| error.to_string());
+            if input.is_none() && !cli.resume_run {
+                let error = if cli.print || !stdin_is_terminal {
+                    "--print requires a prompt or stdin"
+                } else {
+                    "text mode requires a prompt or stdin"
+                };
+                return Err(error.to_string());
+            }
+            return Ok(Self::Print {
+                input,
+                resume_run: cli.resume_run,
+            });
         }
         Ok(Self::Tui {
             initial_prompt: input,
+            resume_run: cli.resume_run,
         })
     }
 
@@ -174,7 +186,7 @@ async fn run_mode(
     dream_config: pi_coding::Config,
 ) -> Result<(), String> {
     match mode {
-        CliMode::Json { input } => json::run_json(session, input).await,
+        CliMode::Json { input, resume_run } => json::run_json(session, input, resume_run).await,
         CliMode::Rpc => {
             let connection = interactive_requests
                 .rpc_connection
@@ -182,12 +194,16 @@ async fn run_mode(
             rpc::run_rpc(session, connection).await
         }
         CliMode::Acp => Err("ACP mode must start before creating a CLI session".to_string()),
-        CliMode::Print { input } => print::run_print(session, input).await,
-        CliMode::Tui { initial_prompt } => {
+        CliMode::Print { input, resume_run } => print::run_print(session, input, resume_run).await,
+        CliMode::Tui {
+            initial_prompt,
+            resume_run,
+        } => {
             tui::run(
                 session,
                 fullscreen,
                 initial_prompt,
+                resume_run,
                 project_trust,
                 interactive_requests,
                 agent_dir,
@@ -262,7 +278,8 @@ mod tests {
         assert_eq!(
             tui,
             CliMode::Tui {
-                initial_prompt: None
+                initial_prompt: None,
+                resume_run: false,
             }
         );
         assert!(tui.is_interactive());
@@ -272,7 +289,8 @@ mod tests {
         assert_eq!(
             print,
             CliMode::Print {
-                input: "piped".into()
+                input: Some("piped".into()),
+                resume_run: false,
             }
         );
         assert!(!print.is_interactive());

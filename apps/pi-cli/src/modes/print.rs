@@ -1,16 +1,63 @@
 use pi_core::{Message, StopReason};
 use pi_session::{
-    AgentSessionEvent, PiSession, PromptOutcome, RevisionedAgentSessionEvent, SessionInput,
-    ShellExecutionOptions,
+    AgentSessionEvent, PiSession, PromptOutcome, ReplayOptions, ResumeOutcome,
+    RevisionedAgentSessionEvent, SessionInput, ShellExecutionOptions,
 };
 
 use super::{assistant_text, shell_command};
 
 pub(crate) async fn run_print(
     session_handle: PiSession,
-    input: SessionInput,
+    input: Option<SessionInput>,
+    resume_run: bool,
 ) -> Result<(), String> {
     let session = session_handle.current();
+    if resume_run && session.pending_recovery().is_some() {
+        let mut subscription = session.subscribe();
+        let resumption = session.resume_interrupted(ReplayOptions::default());
+        tokio::pin!(resumption);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut resumption => {
+                    let outcome = result.map_err(|error| error.to_string())?;
+                    while let Ok(event) = subscription.events.try_recv() {
+                        print_extension_notice(&subscription, event);
+                    }
+                    break outcome;
+                }
+                event = subscription.events.recv() => match event {
+                    Ok(event) => print_extension_notice(&subscription, event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        subscription.snapshot = session.snapshot();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("session event stream closed during print recovery".to_string());
+                    }
+                }
+            }
+        };
+        match outcome {
+            ResumeOutcome::Completed(Some(agent_outcome)) => {
+                if input.is_none()
+                    && let Some(text) = print_agent_outcome(&agent_outcome.new_messages)?
+                {
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                }
+            }
+            ResumeOutcome::Completed(None) | ResumeOutcome::NothingToResume => {}
+            ResumeOutcome::CircuitBroken { attempts, .. } => {
+                return Err(format!(
+                    "Interrupted operation exceeded restart limit ({attempts} attempts)"
+                ));
+            }
+        }
+    }
+    let Some(input) = input else {
+        return Ok(());
+    };
     if let Some((command, excluded)) = input
         .images()
         .is_empty()

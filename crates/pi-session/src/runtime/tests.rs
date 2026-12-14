@@ -3536,15 +3536,17 @@ mod safe_replay_recovery_tests {
         }
     }
 
+    type RecoveryTestToolEntry = (
+        &'static str,
+        ToolReplay,
+        ToolExecutionMode,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+    );
+
     #[derive(Clone)]
     struct RecoveryTestPlugin {
-        tools: Vec<(
-            &'static str,
-            ToolReplay,
-            ToolExecutionMode,
-            Arc<AtomicUsize>,
-            Arc<Mutex<Vec<String>>>,
-        )>,
+        tools: Vec<RecoveryTestToolEntry>,
         deny_tool: Option<&'static str>,
     }
 

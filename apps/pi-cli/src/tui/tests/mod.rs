@@ -127,6 +127,7 @@ fn demo_app() -> App {
             follow_up: vec!["完成后跑完整测试".to_string()],
             items: Vec::new(),
         },
+        pending_recovery: None,
         command_specs: vec![CommandSpec {
             name: "skill:code-review".to_string(),
             description: "Review changes against repository standards".to_string(),

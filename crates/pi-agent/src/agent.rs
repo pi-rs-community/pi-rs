@@ -576,8 +576,14 @@ impl Agent {
         assistant: AssistantMessage,
         plans: Vec<crate::ToolCallRecoveryPlan>,
     ) -> Result<AgentLoopOutcome, AgentError> {
-        self.run(RunKind::RecoverTools { assistant, plans }, true)
-            .await
+        self.run(
+            RunKind::RecoverTools {
+                assistant: Box::new(assistant),
+                plans,
+            },
+            true,
+        )
+        .await
     }
 
     pub fn steer(&self, message: Message) {
@@ -1288,7 +1294,7 @@ impl Agent {
             RunKind::RecoverTools { assistant, plans } => {
                 crate::run_agent_loop_recover_tools(
                     run_id,
-                    assistant,
+                    *assistant,
                     plans,
                     context,
                     config,
@@ -1401,7 +1407,7 @@ enum RunKind {
     },
     Continue,
     RecoverTools {
-        assistant: AssistantMessage,
+        assistant: Box<AssistantMessage>,
         plans: Vec<crate::ToolCallRecoveryPlan>,
     },
 }

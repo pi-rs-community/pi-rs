@@ -1,18 +1,37 @@
 use std::sync::Arc;
 
 use pi_rpc::json_wire::{session_event_json, session_header_json};
-use pi_session::{PiSession, RevisionedAgentSessionEvent, SessionInput, ShellExecutionOptions};
+use pi_session::{
+    PiSession, ReplayOptions, ResumeOutcome, RevisionedAgentSessionEvent, SessionError,
+    SessionInput, ShellExecutionOptions,
+};
 use serde_json::Value;
 
 use super::shell_command;
 
-pub(crate) async fn run_json(session_handle: PiSession, input: SessionInput) -> Result<(), String> {
+pub(crate) async fn run_json(
+    session_handle: PiSession,
+    input: Option<SessionInput>,
+    resume_run: bool,
+) -> Result<(), String> {
     let session = session_handle.current();
     let mut subscription = session.subscribe();
     emit(session_header_json(&session.history().header())?);
     let worker = {
         let session = Arc::clone(&session);
         tokio::spawn(async move {
+            if resume_run
+                && session.pending_recovery().is_some()
+                && let ResumeOutcome::CircuitBroken { attempts, .. } =
+                    session.resume_interrupted(ReplayOptions::default()).await?
+            {
+                return Err(SessionError::Runtime(format!(
+                    "Interrupted operation exceeded restart limit ({attempts} attempts)"
+                )));
+            }
+            let Some(input) = input else {
+                return Ok(());
+            };
             if let Some((command, excluded)) = input
                 .images()
                 .is_empty()

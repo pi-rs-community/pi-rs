@@ -197,6 +197,7 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
         .max(available_after_chrome.min(3));
     let max_visible_suggestions =
         usize::from(app.ui_settings.autocomplete_max_visible.clamp(3, 20));
+    let has_recovery_banner = !app.is_running && app.pending_recovery.is_some();
     let context_count = if has_completion_panel {
         // Reserve one trailing blank row beneath completion entries/notices so text does not
         // collide visually with full-height footer pills (e.g. Starline).
@@ -207,9 +208,16 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
             suggestions.len().min(max_visible_suggestions) + overflow_row
         };
         content_rows.saturating_add(1)
-    } else if queue_count > 0 {
-        // Spacer(1) + queued messages + " ↳ alt+up to edit all queued messages"
-        queue_count.saturating_add(2)
+    } else if queue_count > 0 || has_recovery_banner {
+        let mut rows = 1usize; // Leading spacer row
+        if has_recovery_banner {
+            rows = rows.saturating_add(1);
+        }
+        if queue_count > 0 {
+            // queued messages + " ↳ alt+up to edit all queued messages"
+            rows = rows.saturating_add(queue_count.saturating_add(1));
+        }
+        rows
     } else {
         0
     };
@@ -1689,8 +1697,18 @@ pub(in crate::tui) fn draw_context_panel(
         vec![Line::from(Span::styled("  No matching commands", muted))]
     } else if suggestions.is_empty() {
         let mut queue_lines = Vec::new();
-        if !app.queue.steering.is_empty() || !app.queue.follow_up.is_empty() {
+        let show_recovery = !app.is_running && app.pending_recovery.is_some();
+        let has_queue = !app.queue.steering.is_empty() || !app.queue.follow_up.is_empty();
+        if show_recovery || has_queue {
             queue_lines.push(Line::default());
+        }
+        if !app.is_running
+            && let Some(ref recovery) = app.pending_recovery
+        {
+            let warn = active_theme.fg(theme::FgToken::Warning);
+            queue_lines.push(pending_recovery_banner_line(recovery, warn, dim));
+        }
+        if has_queue {
             for text in &app.queue.steering {
                 queue_lines.push(Line::from(Span::styled(format!(" Steering: {text}"), dim)));
             }
@@ -1721,6 +1739,51 @@ pub(in crate::tui) fn draw_context_panel(
         return;
     };
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn pending_recovery_banner_line(
+    summary: &pi_session::PendingRecoverySummary,
+    warn_style: Style,
+    dim_style: Style,
+) -> Line<'static> {
+    let phase_text = match &summary.phase {
+        pi_session::PendingRecoveryPhase::ToolBatch => {
+            if summary.unresolved_tools.is_empty() {
+                "Interrupted tool batch".to_string()
+            } else {
+                let tools = summary
+                    .unresolved_tools
+                    .iter()
+                    .filter(|t| !t.result_exists)
+                    .map(|t| {
+                        let action = if !t.started {
+                            "pending"
+                        } else if t.can_replay_safely {
+                            "safe replay"
+                        } else {
+                            "interrupted"
+                        };
+                        format!("{} ({action})", t.tool_name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Interrupted tools: {tools}")
+            }
+        }
+        pi_session::PendingRecoveryPhase::DeferredPoll { handle_id, .. } => {
+            format!("Interrupted deferred response ({handle_id})")
+        }
+        pi_session::PendingRecoveryPhase::ModelStep => "Interrupted model response".to_string(),
+        pi_session::PendingRecoveryPhase::Compaction => "Interrupted compaction".to_string(),
+        pi_session::PendingRecoveryPhase::Navigation => "Interrupted branch summary".to_string(),
+    };
+    Line::from(vec![
+        Span::styled(format!(" ⚠ {phase_text}"), warn_style),
+        Span::styled(
+            " · /continue to resume · enter prompt to start fresh",
+            dim_style,
+        ),
+    ])
 }
 
 pub(in crate::tui) fn draw_command_palette(
