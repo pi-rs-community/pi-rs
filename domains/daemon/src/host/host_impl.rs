@@ -25,8 +25,8 @@ use tokio::sync::oneshot;
 
 use super::guest_sandbox::{GuestTurnGuard, GuestTurnSnapshot, render_guest_user_prompt};
 use super::wakeup_prompt::{
-    is_background_timer_or_alert_claim, render_coalesced_alerts, render_coalesced_prompts,
-    render_inbound_envelope, render_signal_wake_prompt,
+    is_background_timer_or_alert_claim, load_validated_signal_playbook, render_coalesced_alerts,
+    render_coalesced_prompts, render_inbound_envelope, render_signal_wake_prompt,
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
@@ -1039,6 +1039,22 @@ impl DaemonSessionRunner {
             now_ms,
         );
 
+        // Preload and validate any configured public Guest `playbook.file` BEFORE acquiring the
+        // session or sending a single token to the LLM, so missing/insecure/oversized playbooks
+        // fail closed instead of tripping `PluginDriver::before_agent_start` error swallowing.
+        let preloaded_playbook_file = if let Some(file) = sig_policy
+            .playbook
+            .as_ref()
+            .and_then(|pb| pb.file.as_deref())
+        {
+            Some(load_validated_signal_playbook(
+                &self.base_config.agent_dir,
+                file,
+            )?)
+        } else {
+            None
+        };
+
         let prompt_text = render_guest_user_prompt(sig_policy, &claim.envelopes);
 
         let mut cached = self
@@ -1051,8 +1067,12 @@ impl DaemonSessionRunner {
             .guest_state()
             .cloned()
             .ok_or_else(|| DaemonError::InvalidInput("expected guest session state".to_owned()))?;
-        let turn_snapshot =
-            GuestTurnSnapshot::from_claim_envelopes(sig_policy, &claim.envelopes, now_ms);
+        let turn_snapshot = GuestTurnSnapshot::from_claim_envelopes(
+            sig_policy,
+            &claim.envelopes,
+            now_ms,
+            preloaded_playbook_file,
+        );
         guest_state.begin_turn(turn_snapshot);
         let mut turn_guard = GuestTurnGuard::new(Arc::clone(&guest_state));
 

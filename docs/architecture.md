@@ -5219,24 +5219,30 @@ idle session RAM between discrete wakes:
      isolated, ephemeral Guest sandbox without bumping `CHANNEL_PLUGIN_ABI_VERSION` (v5) or SQLite
      `SCHEMA_VERSION` (v5). Config loading fails fast unless `isolation: "guest"` pairs with
      `dispatch: wake`, `permissionMode: plan`, `workspaceAccess: none`, `workspace: None`,
-     `allowReadOnly: []`, and `playbook.skill: None` (and `guestMentionBot: true` requires
-     `isolation: "guest"` and forbids `senderKind: botOnly`; optional `ceiling.escalateToRule` must
-     target an enabled, non-self `Standard` + `Wake` + `OwnerDm` rule). External `ObservedSignal`
-     payloads can never spoof `guestMentionBot: true`: only `NotifyingInboxSink` after
-     `PairingService` classifies a group `InboundKind::Prompt` as `NotOwner` (in both `Batch` and
-     `Steer` modes, excluding 6-digit pairing codes and P2P DMs) calls
-     `SignalRouter::route_guest_bot_mention`, while `pi-plugin-feishu` enriches human `@Bot`
-     `ChannelPrincipal.display_name` via `ChatMemberNameCache`. `DaemonSessionRunner` executes
-     Guest claims on a dedicated stripped `guest_manager` (`Features::none()`, zero extensions,
-     MCP, skills, prompt templates, or workspace config, empty `0700` `daemon/guest-sandbox` cwd,
-     `CreateSessionOptions::ephemeral()` writing zero `.jsonl`/`.thread.json`/`.workspace.json`
-     files and hidden from `list_sessions` and Dreaming Wiki). `GuestSessionPlugin` replaces the
-     entire system prompt via `RunSystemPrompt::without_section_updates().with_text(...)` (zero
-     `USER.md`/`SOUL.md`/`instructions.md`/Wiki/Outbox/`SYSTEM.md` leaks; optional bounded public
-     `playbook.file`/`playbook.instructions` only), activates only `["channel_thread_context",
-     "escalate_to_owner"]` (with `channel_thread_context` locked to `source_thread`), and
-     hard-blocks all other tool calls in `tool_call`. `escalate_to_owner` enforces a 1-per-turn
-     atomic cap, never returns Owner data or target rule IDs, invokes
+     `allowReadOnly: []`, `outputTarget: sourceThread`, `replyPolicy: alwaysReport`, and
+     `playbook.skill: None` (omitted `outputTarget`/`replyPolicy` default to `sourceThread` /
+     `alwaysReport` for Guest rules; `guestMentionBot: true` requires `isolation: "guest"` and
+     forbids `senderKind: botOnly`; optional `ceiling.escalateToRule` must target an enabled,
+     non-self `Standard` + `Wake` + `OwnerDm` rule). External `ObservedSignal` payloads can never
+     spoof `guestMentionBot: true`: only `NotifyingInboxSink` after `PairingService` classifies a
+     group `InboundKind::Prompt` as `NotOwner` (in both `Batch` and `Steer` modes, excluding 6-digit
+     pairing codes and P2P DMs) calls `SignalRouter::route_guest_bot_mention` (returning a
+     `guest-signal:` receipt prefix so `pi-plugin-feishu` `follow_up_without_mention` never
+     activates Guest threads or non-Owner replies), while `pi-plugin-feishu` enriches human `@Bot`
+     `ChannelPrincipal.display_name` via `ChatMemberNameCache`. `DaemonSessionRunner` preloads and
+     validates any configured `playbook.file` fail-closed before calling the LLM, then executes
+     Guest claims on a dedicated stripped `guest_manager` (`Features::none()`,
+     `discover_native_plugins = false`, `discover_prompt_resources = false`, `trust_override =
+     Some(false)`, zero extensions, MCP, skills, prompt templates, or workspace config, empty
+     `0700` `daemon/guest-sandbox` cwd, `CreateSessionOptions::ephemeral()` writing zero
+     `.jsonl`/`.thread.json`/`.workspace.json` files and hidden from `list_sessions` and Dreaming
+     Wiki). `GuestSessionPlugin` replaces the entire system prompt infallibly via
+     `RunSystemPrompt::without_section_updates().with_text(...)` (zero
+     `USER.md`/`SOUL.md`/`instructions.md`/Wiki/Outbox/`SYSTEM.md`/`AGENTS.md` leaks; optional
+     preloaded public `playbook.file`/`playbook.instructions` only), activates only
+     `["channel_thread_context", "escalate_to_owner"]` (with `channel_thread_context` locked to
+     `source_thread`), and hard-blocks all other tool calls in `tool_call`. `escalate_to_owner`
+     enforces a 1-per-turn atomic cap, never returns Owner data or target rule IDs, invokes
      `SignalRouter::dispatch_escalated_rule` when `escalateToRule` is configured (respecting
      target pause/cooldown/daily cap), and gracefully falls back to a 0-Token `OwnerDm` card when
      unconfigured or when the target rule is unavailable.

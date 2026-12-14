@@ -116,6 +116,8 @@ struct PersistedThreadBinding {
     thread: ThreadKey,
     session_id: String,
     jsonl_path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_model_override: bool,
 }
 
 #[derive(Clone)]
@@ -139,6 +141,7 @@ struct CachedDaemonSession {
     last_active_at: Instant,
     diagnostics_reported: Arc<AtomicBool>,
     applied_signal_model: Option<String>,
+    manual_model_override: bool,
 }
 
 impl CachedDaemonSession {
@@ -287,9 +290,12 @@ impl DaemonSessionRunner {
         guest_config.workspace = None;
         guest_config.workspace_preset = None;
         guest_config.additional_dirs.clear();
+        guest_config.trust_override = Some(false);
         guest_config.native_plugins.clear();
+        guest_config.discover_native_plugins = false;
         guest_config.extensions.clear();
         guest_config.discover_extensions = false;
+        guest_config.discover_prompt_resources = false;
         guest_config.discover_skills = false;
         guest_config.explicit_skill_paths.clear();
         guest_config.discover_prompt_templates = false;
@@ -1004,12 +1010,34 @@ impl DaemonSessionRunner {
         Ok(())
     }
 
+    fn default_catalog_model(&self) -> Option<(String, String)> {
+        let catalog = pi_coding::load_offline_model_catalog(&self.base_config);
+        catalog
+            .default_provider
+            .zip(catalog.default_model)
+            .or_else(|| {
+                self.base_config
+                    .model
+                    .as_ref()
+                    .map(|model_id| (self.base_config.provider.clone(), model_id.clone()))
+            })
+    }
+
+    async fn reset_session_to_default_model(&self, session: &PiSession) {
+        if let Some((provider, model_id)) = self.default_catalog_model() {
+            let _ = session
+                .current()
+                .set_model_with_hooks(provider.into(), model_id.into())
+                .await;
+        }
+    }
+
     async fn apply_signal_model_override(
         &self,
         session: &PiSession,
         rule_id: &str,
         model_spec: &str,
-    ) {
+    ) -> bool {
         let trimmed = model_spec.trim();
         let Some((provider, model_id)) = trimmed.split_once('/') else {
             self.log_event(
@@ -1019,7 +1047,7 @@ impl DaemonSessionRunner {
                     "signal rule `{rule_id}` has malformed model `{trimmed}`; falling back to default model"
                 ),
             );
-            return;
+            return false;
         };
         let catalog = pi_coding::load_offline_model_catalog(&self.base_config);
         let exists_in_catalog = catalog
@@ -1034,7 +1062,7 @@ impl DaemonSessionRunner {
                     "signal rule `{rule_id}` model `{trimmed}` not found in offline model catalog; falling back to default model"
                 ),
             );
-            return;
+            return false;
         }
         if let Err(err) = session
             .current()
@@ -1048,7 +1076,9 @@ impl DaemonSessionRunner {
                     "signal rule `{rule_id}` model `{trimmed}` could not be applied ({err}); falling back to default model"
                 ),
             );
+            return false;
         }
+        true
     }
 
     async fn sync_cached_signal_model(
@@ -1057,6 +1087,35 @@ impl DaemonSessionRunner {
         cached: &mut CachedDaemonSession,
         sig_policy: Option<&SignalExecutionPolicy>,
     ) {
+        let pending_model = self
+            .pending_model_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned();
+        if let Some((provider, model_id)) = pending_model
+            && cached
+                .session
+                .current()
+                .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
+                .await
+                .is_ok()
+        {
+            self.pending_model_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(thread);
+            cached.manual_model_override = true;
+            if let Some(policy) = sig_policy {
+                cached.applied_signal_model = policy.model.clone();
+            }
+            self.mark_thread_manual_model_override(thread, true);
+            return;
+        }
+
+        if cached.manual_model_override {
+            return;
+        }
         let Some(policy) = sig_policy else {
             return;
         };
@@ -1064,17 +1123,14 @@ impl DaemonSessionRunner {
             return;
         }
         if let Some(ref model_spec) = policy.model {
-            self.apply_signal_model_override(&cached.session, &policy.rule_id, model_spec)
+            let applied = self
+                .apply_signal_model_override(&cached.session, &policy.rule_id, model_spec)
                 .await;
-        } else if let Some(ref default_model) = self.base_config.model {
-            let _ = cached
-                .session
-                .current()
-                .set_model_with_hooks(
-                    self.base_config.provider.clone().into(),
-                    default_model.clone().into(),
-                )
-                .await;
+            if !applied {
+                self.reset_session_to_default_model(&cached.session).await;
+            }
+        } else {
+            self.reset_session_to_default_model(&cached.session).await;
         }
         cached.applied_signal_model = policy.model.clone();
         if let Some(entry) = self
@@ -1112,7 +1168,7 @@ impl DaemonSessionRunner {
             self.close_cached_session(&evicted).await;
         }
 
-        let guest_state = Arc::new(GuestRunState::new(self.base_config.agent_dir.clone()));
+        let guest_state = Arc::new(GuestRunState::new());
         let state_for_plugin = Arc::clone(&guest_state);
         let channel_driver = self.channel_driver.clone();
         let signal_router = self.signal_router.clone();
@@ -1146,7 +1202,29 @@ impl DaemonSessionRunner {
             .set_active_tools(allowed_tools)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
-        if let Some(ref model_spec) = policy.model {
+        let mut manual_model_override = false;
+        let pending_model = self
+            .pending_model_overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .cloned();
+        if let Some((provider, model_id)) = pending_model {
+            session
+                .current()
+                .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
+                .await
+                .map_err(|err| {
+                    DaemonError::InvalidInput(format!(
+                        "failed applying pending model {provider}/{model_id}: {err}"
+                    ))
+                })?;
+            self.pending_model_overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(thread);
+            manual_model_override = true;
+        } else if let Some(ref model_spec) = policy.model {
             self.apply_signal_model_override(&session, &policy.rule_id, model_spec)
                 .await;
         }
@@ -1160,6 +1238,7 @@ impl DaemonSessionRunner {
             last_active_at: Instant::now(),
             diagnostics_reported: Arc::new(AtomicBool::new(false)),
             applied_signal_model: policy.model.clone(),
+            manual_model_override,
         };
         let mut guard = self
             .cache
@@ -1297,7 +1376,10 @@ impl DaemonSessionRunner {
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
         };
 
-        let mut applied_signal_model = None;
+        let mut manual_model_override = self
+            .load_thread_binding(thread)
+            .is_some_and(|binding| binding.manual_model_override);
+        let mut applied_signal_model = initial_signal_model.clone();
         let pending_model = self
             .pending_model_overrides
             .lock()
@@ -1318,16 +1400,32 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(thread);
-        } else if let Some(ref model_spec) = initial_signal_model {
-            let rule_label = initial_signal_rule_id.as_deref().unwrap_or("signal");
-            self.apply_signal_model_override(&session, rule_label, model_spec)
-                .await;
-            applied_signal_model = Some(model_spec.clone());
+            manual_model_override = true;
+        } else if !manual_model_override {
+            if let Some(ref model_spec) = initial_signal_model {
+                let rule_label = initial_signal_rule_id.as_deref().unwrap_or("signal");
+                let applied = self
+                    .apply_signal_model_override(&session, rule_label, model_spec)
+                    .await;
+                if !applied && jsonl_path.exists() {
+                    self.reset_session_to_default_model(&session).await;
+                }
+            } else {
+                if initial_signal_rule_id.is_some() && jsonl_path.exists() {
+                    self.reset_session_to_default_model(&session).await;
+                }
+                applied_signal_model = None;
+            }
         }
 
         let session_id = session.id();
         state.set_session_id_hint(session_id.clone());
-        self.record_thread_binding(thread, &session_id, &jsonl_path);
+        self.record_thread_binding_with_manual(
+            thread,
+            &session_id,
+            &jsonl_path,
+            Some(manual_model_override),
+        );
 
         let entry = CachedDaemonSession {
             thread: thread.clone(),
@@ -1339,6 +1437,7 @@ impl DaemonSessionRunner {
             diagnostics_reported: inherited_diagnostics_reported
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             applied_signal_model,
+            manual_model_override,
         };
         let mut guard = self
             .cache
@@ -1604,7 +1703,40 @@ impl DaemonSessionRunner {
         Ok(())
     }
 
+    fn load_thread_binding(&self, thread: &ThreadKey) -> Option<PersistedThreadBinding> {
+        let binding_path = self.thread_binding_path_for_thread(thread);
+        let raw = fs::read_to_string(&binding_path).ok()?;
+        serde_json::from_str::<PersistedThreadBinding>(&raw).ok()
+    }
+
+    pub(super) fn mark_thread_manual_model_override(&self, thread: &ThreadKey, manual: bool) {
+        if let Some(entry) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(thread)
+        {
+            entry.manual_model_override = manual;
+        }
+        if let Some(mut binding) = self.load_thread_binding(thread)
+            && binding.manual_model_override != manual
+        {
+            binding.manual_model_override = manual;
+            let _ = self.write_thread_binding_file(&binding);
+        }
+    }
+
     fn record_thread_binding(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
+        self.record_thread_binding_with_manual(thread, session_id, jsonl_path, None);
+    }
+
+    fn record_thread_binding_with_manual(
+        &self,
+        thread: &ThreadKey,
+        session_id: &str,
+        jsonl_path: &Path,
+        manual_override: Option<bool>,
+    ) {
         if is_dream_thread(thread)
             || jsonl_path.file_name().and_then(|n| n.to_str()) == Some(DREAM_SESSION_FILENAME)
         {
@@ -1616,10 +1748,15 @@ impl DaemonSessionRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(session_id.to_owned(), thread.clone());
         }
+        let preserved_manual = manual_override.unwrap_or_else(|| {
+            self.load_thread_binding(thread)
+                .is_some_and(|existing| existing.manual_model_override)
+        });
         let binding = PersistedThreadBinding {
             thread: thread.clone(),
             session_id: session_id.to_owned(),
             jsonl_path: jsonl_path.to_path_buf(),
+            manual_model_override: preserved_manual,
         };
         let _ = self.write_thread_binding_file(&binding);
     }
@@ -1720,6 +1857,9 @@ impl DaemonSessionRunner {
             thread: dm_thread.clone(),
             session_id: session_id.clone(),
             jsonl_path,
+            manual_model_override: old_binding
+                .as_ref()
+                .is_some_and(|b| b.manual_model_override),
         };
         self.write_thread_binding_file(&new_binding)?;
         {

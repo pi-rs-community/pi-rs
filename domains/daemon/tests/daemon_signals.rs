@@ -3643,3 +3643,339 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn guest_playbook_failure_fails_closed_native_plugins_ignored_and_manual_model_precedence_survives_reload_and_eviction()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_a);
+
+    // Plant private host prompt files that must NEVER leak even if Guest playbook fails.
+    write_private_file(
+        &agent_dir.join("SYSTEM.md"),
+        "PRIVATE_SYSTEM_MD_SENTINEL_7711",
+    );
+    write_private_file(
+        &agent_dir.join("AGENTS.md"),
+        "PRIVATE_AGENTS_MD_SENTINEL_7712",
+    );
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    // Configure settings.json default provider/model (with Config.model = None!) to test default revert.
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-fixture",
+            "defaultModel": "settings-default-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Plant an intentionally corrupt native plugin manifest under `<agent_dir>/plugins`.
+    // If `guest_manager` scanned `<agent_dir>/plugins`, Guest session boot would fail!
+    let bad_native_dir = agent_dir.join("plugins").join("corrupt-native-plugin");
+    fs::create_dir_all(&bad_native_dir).unwrap();
+    fs::write(
+        bad_native_dir.join("pi-plugin.json"),
+        "{not valid json native manifest",
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+    let guest_group = ThreadKey::thread("feishu", "oc_guest_fc", "om_fc_1");
+    let ops_group = ThreadKey::new("feishu", "oc_ops_model");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let build_signals = |triage_model: Option<&str>| {
+        let mut triage_ceiling = json!({
+            "permissionMode": "plan",
+            "workspaceAccess": "none",
+            "outputTarget": "ownerDm",
+            "replyPolicy": "alwaysReport"
+        });
+        if let Some(m) = triage_model {
+            triage_ceiling["model"] = json!(m);
+        }
+        json!({
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "guest-fail-closed",
+                    "enabled": true,
+                    "source": { "channel": "feishu", "conversationId": "oc_guest_fc" },
+                    "match": { "senderKind": "humanOnly", "guestMentionBot": true },
+                    "coalesce": { "windowSeconds": 0 },
+                    "dispatch": "wake",
+                    "ceiling": { "isolation": "guest" },
+                    "playbook": { "file": "playbooks/guest-fc.md" }
+                },
+                {
+                    "id": "triage-model-rule",
+                    "enabled": true,
+                    "source": { "channel": "feishu", "conversationId": "oc_ops_model" },
+                    "match": { "senderKind": "humanOnly", "keywordsAny": ["TRIAGE"] },
+                    "coalesce": { "windowSeconds": 0, "keyRegex": "case=([a-z0-9_-]+)" },
+                    "dispatch": "wake",
+                    "ceiling": triage_ceiling
+                }
+            ]
+        })
+    };
+    write_private_file(
+        &agent_dir.join("signals.json"),
+        &build_signals(Some("daemon-fixture/triage-model")).to_string(),
+    );
+    let signal_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let signal_router = Arc::new(SignalRouter::new(signal_cfg, inbox.clone(), outbox.clone()));
+    let channel = Arc::new(MockSignalChannel::new("feishu"));
+    let driver = Arc::new(ChannelPluginDriver::new(vec![channel.clone()]).unwrap());
+
+    let provider = MockOpenAiServer::start(vec![
+        // 1. Valid Guest turn after playbook is fixed to 0600 (while corrupt native plugin still exists!)
+        ScriptedTurn::Reply("Guest ok with valid 0600 playbook."),
+        // 2. Cold manual /model override Wake #1
+        ScriptedTurn::Reply("Manual override wake 1."),
+        // 3. Reopened after idle eviction Wake #2 (must preserve manual /model!)
+        ScriptedTurn::Reply("Manual override wake 2."),
+        // 4. Separate non-manual signal thread Wake #1 (ceiling.model = triage-model)
+        ScriptedTurn::Reply("Rule ceiling model wake 1."),
+        // 5. Same warm signal thread after hot-reload removing ceiling.model -> settings-default-model!
+        ScriptedTurn::Reply("Reverted to settings default model."),
+    ])
+    .await;
+
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [
+                        { "id": "settings-default-model", "contextWindow": 100000, "maxTokens": 1024 },
+                        { "id": "triage-model", "contextWindow": 100000, "maxTokens": 1024 },
+                        { "id": "manual-model", "contextWindow": 100000, "maxTokens": 1024 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Base config has `model = None` so default model comes purely from `settings.json`.
+    let mut cfg = daemon_config(&repo_a, &agent_dir);
+    cfg.model = None;
+    let runner = Arc::new(
+        DaemonSessionRunner::new(cfg, store)
+            .unwrap()
+            .with_channel_driver(Arc::clone(&driver))
+            .with_signal_router(Arc::clone(&signal_router)),
+    );
+
+    let t0 = 6_000_000_i64;
+    let make_guest_env = |dedupe: &str, msg_id: &str| {
+        InboundEnvelope::new(
+            guest_group.clone(),
+            ChannelPrincipal::new("ou_colleague").with_display_name("Alice"),
+            InboundKind::ObservedSignal {
+                title: None,
+                body: "hello guest".to_owned(),
+                sender_is_bot: false,
+                sender_ids: vec!["ou_colleague".to_owned()],
+                message_type: Some("text".to_owned()),
+                source_label: Some("Guest Group".to_owned()),
+            },
+        )
+        .with_dedupe_key(dedupe)
+        .with_external_message_id(msg_id)
+    };
+
+    // 1a. Missing `playbook.file` -> MUST fail closed BEFORE sending any LLM request!
+    signal_router
+        .route_guest_bot_mention(make_guest_env("g-missing", "om_fc_1"), t0)
+        .unwrap();
+    let claim_missing = inbox.claim_next_ready(t0, 4).unwrap().unwrap();
+    let err_missing = runner
+        .execute_claim(claim_missing.clone())
+        .await
+        .expect_err("missing Guest playbook.file must fail closed");
+    assert!(
+        err_missing.to_string().contains("guest-fc.md"),
+        "unexpected missing playbook error: {err_missing}"
+    );
+    assert_eq!(
+        provider.captured_requests().len(),
+        0,
+        "missing Guest playbook must send 0 LLM requests (never fail open with SYSTEM.md/AGENTS.md)"
+    );
+    inbox
+        .complete_claim(&claim_missing.claim_id, t0 + 10)
+        .unwrap();
+
+    // 1b. World-readable `0644` `playbook.file` -> MUST ALSO fail closed with 0 LLM requests!
+    let playbook_path = agent_dir
+        .join("daemon")
+        .join("home")
+        .join("playbooks")
+        .join("guest-fc.md");
+    fs::create_dir_all(playbook_path.parent().unwrap()).unwrap();
+    fs::write(&playbook_path, "Guest safe persona.").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&playbook_path, fs::Permissions::from_mode(0o644)).unwrap();
+        signal_router
+            .route_guest_bot_mention(make_guest_env("g-0644", "om_fc_2"), t0 + 100)
+            .unwrap();
+        let claim_0644 = inbox.claim_next_ready(t0 + 100, 4).unwrap().unwrap();
+        let err_0644 = runner
+            .execute_claim(claim_0644.clone())
+            .await
+            .expect_err("0644 Guest playbook.file must fail closed");
+        assert!(
+            matches!(err_0644, pi_daemon::DaemonError::InsecurePath(_)),
+            "expected InsecurePath for 0644 playbook, got: {err_0644:?}"
+        );
+        assert_eq!(
+            provider.captured_requests().len(),
+            0,
+            "0644 Guest playbook must send 0 LLM requests"
+        );
+        inbox
+            .complete_claim(&claim_0644.claim_id, t0 + 110)
+            .unwrap();
+
+        // Fix permissions to 0600 -> now succeeds EVEN WITH corrupt `<agent_dir>/plugins` present!
+        fs::set_permissions(&playbook_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    signal_router
+        .route_guest_bot_mention(make_guest_env("g-ok", "om_fc_3"), t0 + 200)
+        .unwrap();
+    let claim_ok = inbox.claim_next_ready(t0 + 200, 4).unwrap().unwrap();
+    runner
+        .execute_claim(claim_ok)
+        .await
+        .expect("Guest session must boot cleanly while ignoring corrupt <agent_dir>/plugins");
+    let reqs_1 = provider.captured_requests();
+    assert_eq!(reqs_1.len(), 1);
+    let guest_req_str = reqs_1[0].to_string();
+    assert!(
+        guest_req_str.contains("Guest safe persona.")
+            && !guest_req_str.contains("PRIVATE_SYSTEM_MD_SENTINEL_7711")
+            && !guest_req_str.contains("PRIVATE_AGENTS_MD_SENTINEL_7712"),
+        "Guest prompt must contain valid playbook and zero SYSTEM.md/AGENTS.md leaks: {guest_req_str}"
+    );
+
+    // Remove corrupt native plugin before booting standard Owner signal sessions.
+    fs::remove_dir_all(&bad_native_dir).unwrap();
+
+    // 2. Cold manual `/model` override on a `ceiling.model` signal thread keeps precedence on
+    //    Wake #1 AND across idle eviction/reopen on Wake #2!
+    let make_triage_sig = |case_id: &str, dedupe: &str| {
+        InboundEnvelope::new(
+            ops_group.clone(),
+            ChannelPrincipal::new("ou_colleague").with_display_name("Alice"),
+            InboundKind::ObservedSignal {
+                title: None,
+                body: format!("TRIAGE case={case_id}"),
+                sender_is_bot: false,
+                sender_ids: vec!["ou_colleague".to_owned()],
+                message_type: Some("text".to_owned()),
+                source_label: Some("Ops".to_owned()),
+            },
+        )
+        .with_dedupe_key(dedupe)
+    };
+
+    signal_router
+        .route_observed_signal(make_triage_sig("m1", "triage-m1-1"), t0 + 1_000)
+        .unwrap();
+    let claim_m1_1 = inbox.claim_next_ready(t0 + 1_000, 4).unwrap().unwrap();
+    let manual_signal_thread = claim_m1_1.thread.clone();
+    let ctrl_ctx = pi_daemon::DaemonControlContext::default();
+    let reply = runner
+        .handle_control_action(
+            &manual_signal_thread,
+            ControlAction::Command {
+                command: "/model daemon-fixture/manual-model".to_owned(),
+            },
+            &ctrl_ctx,
+            t0 + 1_001,
+        )
+        .await
+        .expect("apply cold /model override");
+    assert!(
+        reply
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("manual-model")),
+        "expected manual model confirmation toast: {reply:?}"
+    );
+    runner.execute_claim(claim_m1_1).await.unwrap();
+    assert_eq!(
+        provider.captured_requests()[1]["model"].as_str(),
+        Some("manual-model"),
+        "Cold manual /model override MUST NOT be overwritten by ceiling.model on Wake #1"
+    );
+
+    // Evict from memory and wake again -> `.thread.json` manual_model_override must survive eviction!
+    assert!(runner.release_session_lease(&manual_signal_thread).await);
+    signal_router
+        .route_observed_signal(make_triage_sig("m1", "triage-m1-2"), t0 + 2_000)
+        .unwrap();
+    let claim_m1_2 = inbox.claim_next_ready(t0 + 2_000, 4).unwrap().unwrap();
+    runner.execute_claim(claim_m1_2).await.unwrap();
+    assert_eq!(
+        provider.captured_requests()[2]["model"].as_str(),
+        Some("manual-model"),
+        "Manual /model override must survive idle eviction and reopen from disk"
+    );
+
+    // 3. Non-manual signal thread uses `ceiling.model` on Wake #1, then reverts to `settings.json`
+    //    default (`settings-default-model`) when `ceiling.model` is removed on hot-reload!
+    signal_router
+        .route_observed_signal(make_triage_sig("auto1", "triage-a1-1"), t0 + 3_000)
+        .unwrap();
+    let claim_a1_1 = inbox.claim_next_ready(t0 + 3_000, 4).unwrap().unwrap();
+    runner.execute_claim(claim_a1_1).await.unwrap();
+    assert_eq!(
+        provider.captured_requests()[3]["model"].as_str(),
+        Some("triage-model"),
+        "Non-manual signal rule must apply ceiling.model"
+    );
+
+    let reloaded_cfg =
+        pi_daemon::SignalConfig::from_json_str(&build_signals(None).to_string()).unwrap();
+    signal_router.reload(reloaded_cfg);
+    signal_router
+        .route_observed_signal(make_triage_sig("auto1", "triage-a1-2"), t0 + 4_000)
+        .unwrap();
+    let claim_a1_2 = inbox.claim_next_ready(t0 + 4_000, 4).unwrap().unwrap();
+    runner.execute_claim(claim_a1_2).await.unwrap();
+    assert_eq!(
+        provider.captured_requests()[4]["model"].as_str(),
+        Some("settings-default-model"),
+        "Removing ceiling.model on hot-reload must revert warm session to settings.json default model"
+    );
+
+    runner.shutdown().await.unwrap();
+}

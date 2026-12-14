@@ -1106,7 +1106,12 @@ impl NotifyingInboxSink {
                 ),
             );
         }
-        let receipt = route_outcome.admit_outcome.to_receipt();
+        let mut receipt = route_outcome.admit_outcome.to_receipt();
+        if !receipt.ignored {
+            // Prefix guest-routed receipt IDs so channels supporting `follow_up_without_mention`
+            // never register a non-Owner Guest thread as an Owner interactive thread.
+            receipt.receipt_id = format!("guest-signal:{}", receipt.receipt_id);
+        }
         if (!receipt.ignored && !receipt.deduplicated) || route_outcome.cap_reminder_enqueued {
             self.wake_notify.notify_one();
         }
