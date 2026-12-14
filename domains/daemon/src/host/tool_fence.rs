@@ -372,6 +372,10 @@ impl Tool for DaemonBoundTool {
         self.inner.reaches_tools()
     }
 
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        self.inner.replay_policy()
+    }
+
     fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         self.inner.structured_output(result)
     }

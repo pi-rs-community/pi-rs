@@ -242,6 +242,7 @@ mod tests {
                 }),
                 ..ToolDiscovery::default()
             },
+            replay: pi_core::ToolReplay::Never,
         }
     }
 

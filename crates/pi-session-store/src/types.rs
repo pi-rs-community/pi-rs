@@ -631,12 +631,7 @@ pub enum QueueKind {
     NextRun,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolReplay {
-    Never,
-    Safe,
-}
+pub use pi_core::ToolReplay;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

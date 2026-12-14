@@ -284,6 +284,10 @@ impl Plugin for ConfiguredReadPlugin {
 
 #[async_trait]
 impl Tool for ReadTool {
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        pi_core::ToolReplay::Safe
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut tool = with_prompt(
             spec(
@@ -325,6 +329,10 @@ impl Tool for ReadTool {
 
 #[async_trait]
 impl Tool for ConfiguredReadTool {
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        pi_core::ToolReplay::Safe
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut spec = ReadTool.spec();
         if self.hashline {

@@ -228,3 +228,113 @@ async fn registered_sampling_overrides_survive_active_loadout_and_provider_proje
         );
     }
 }
+
+#[tokio::test]
+async fn builtin_coding_tools_declare_expected_replay_policy() {
+    use pi_coding::{Config, CreateSessionOptionsWorkspaceExt, Features, Pi, WorkspacePlugin};
+    use pi_core::ToolReplay;
+    use pi_session::CreateSessionOptions;
+
+    // 1. Direct built-in tool contracts.
+    assert_eq!(pi_plugin_read::ReadTool.replay_policy(), ToolReplay::Safe);
+    assert_eq!(pi_plugin_grep::GrepTool.replay_policy(), ToolReplay::Safe);
+    assert_eq!(pi_plugin_find::FindTool.replay_policy(), ToolReplay::Safe);
+    assert_eq!(pi_plugin_ls::LsTool.replay_policy(), ToolReplay::Safe);
+    assert_eq!(
+        pi_plugin_tool_search::tool_search_tool().replay_policy(),
+        ToolReplay::Safe
+    );
+
+    assert_eq!(
+        pi_plugin_write::WriteTool.replay_policy(),
+        ToolReplay::Never
+    );
+    assert_eq!(pi_plugin_edit::EditTool.replay_policy(), ToolReplay::Never);
+    assert_eq!(pi_plugin_bash::BashTool.replay_policy(), ToolReplay::Never);
+    assert_eq!(
+        pi_plugin_powershell::PowerShellTool.replay_policy(),
+        ToolReplay::Never
+    );
+
+    // 2. Full Coding runtime generation (ConfiguredReadPlugin, ConfiguredGrepPlugin,
+    // HashlineEditPlugin, ConfiguredCodemodePlugin, ToolSearchPlugin, etc.).
+    let directory = tempfile::tempdir().unwrap();
+    let agent = directory.path().join("agent");
+    let cwd = directory.path().join("project");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"features":{"hashline":true}}"#,
+    )
+    .unwrap();
+
+    let mut config = Config::new(cwd.clone(), agent);
+    config.features = Features::none();
+    config.features.hashline = true;
+    config.discover_extensions = false;
+    config.trust_override = Some(false);
+    let pi = Pi::builder(config).build().unwrap();
+    let session = pi
+        .sessions()
+        .create_session(
+            CreateSessionOptions::ephemeral()
+                .with_cwd(&cwd)
+                .expect("attach test cwd"),
+        )
+        .await
+        .unwrap();
+    let tool_infos = session.current().catalog().tool_infos();
+
+    for safe_name in ["read", "grep", "find", "ls", "tool_search"] {
+        let info = tool_infos
+            .iter()
+            .find(|info| info.spec.name == safe_name)
+            .unwrap_or_else(|| panic!("expected built-in tool {safe_name}"));
+        assert_eq!(
+            info.replay,
+            ToolReplay::Safe,
+            "{safe_name} must declare ToolReplay::Safe"
+        );
+    }
+
+    for never_name in [
+        "write",
+        "edit",
+        "hashline_edit",
+        "bash",
+        "powershell",
+        "codemode",
+    ] {
+        let info = tool_infos
+            .iter()
+            .find(|info| info.spec.name == never_name)
+            .unwrap_or_else(|| panic!("expected built-in tool {never_name}"));
+        assert_eq!(
+            info.replay,
+            ToolReplay::Never,
+            "{never_name} must declare ToolReplay::Never in C1"
+        );
+    }
+
+    // 3. WorkspaceBoundTool wrappers registered by standalone WorkspacePlugin.
+    let (_driver, ws_registries) = RegistriesBuilder::new()
+        .register_plugins(vec![Arc::new(
+            WorkspacePlugin::default().read_write().with_bash(true),
+        )])
+        .unwrap();
+    for safe_name in ["read", "grep", "find", "ls"] {
+        assert_eq!(
+            ws_registries.tool(safe_name).unwrap().replay_policy(),
+            ToolReplay::Safe,
+            "WorkspaceBoundTool<{safe_name}> must forward ToolReplay::Safe"
+        );
+    }
+    for never_name in ["write", "edit", "bash"] {
+        assert_eq!(
+            ws_registries.tool(never_name).unwrap().replay_policy(),
+            ToolReplay::Never,
+            "WorkspaceBoundTool<{never_name}> must preserve ToolReplay::Never"
+        );
+    }
+}

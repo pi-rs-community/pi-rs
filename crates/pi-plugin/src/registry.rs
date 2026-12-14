@@ -593,7 +593,12 @@ impl FrozenRegistries {
             .into_iter()
             .filter_map(|spec| {
                 let discovery = self.tool_discovery.get(&spec.name)?.clone();
-                Some(crate::ToolInfo { spec, discovery })
+                let replay = self.tool(&spec.name)?.replay_policy();
+                Some(crate::ToolInfo {
+                    spec,
+                    discovery,
+                    replay,
+                })
             })
             .collect()
     }
@@ -606,9 +611,11 @@ impl FrozenRegistries {
                 discovery.exposure == crate::ToolExposure::Deferred && !active.contains(name)
             })
             .filter_map(|(name, discovery)| {
+                let tool = self.tool(name)?;
                 Some(crate::ToolInfo {
-                    spec: self.tool(name)?.spec(),
+                    spec: tool.spec(),
                     discovery: discovery.clone(),
+                    replay: tool.replay_policy(),
                 })
             })
             .collect::<Vec<_>>();
@@ -630,6 +637,7 @@ impl FrozenRegistries {
                 (!tool.model_only()).then(|| crate::ToolInfo {
                     spec: tool.spec(),
                     discovery: discovery.clone(),
+                    replay: tool.replay_policy(),
                 })
             })
             .collect()
@@ -699,6 +707,9 @@ impl FrozenRegistries {
                 .map(|spec| crate::ToolInfo {
                     spec: spec.clone(),
                     discovery: self.tool_discovery(&spec.name).cloned().unwrap_or_default(),
+                    replay: self
+                        .tool(&spec.name)
+                        .map_or(crate::ToolReplay::Never, |tool| tool.replay_policy()),
                 })
                 .collect(),
             callable: self.nested_tools(active),

@@ -180,6 +180,7 @@ pub trait SessionContextAccess: Send + Sync {
             .map(|spec| crate::ToolInfo {
                 spec,
                 discovery: crate::ToolDiscovery::default(),
+                replay: crate::ToolReplay::Never,
             })
             .collect())
     }

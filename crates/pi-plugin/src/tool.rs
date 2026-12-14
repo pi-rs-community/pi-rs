@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     AbortSignal, ContextParts, ModelsContext, PluginContextHandle, RunId, SessionContext,
-    ToolCallId, ToolResult, ToolSpec, ToolUpdate, UiContext,
+    ToolCallId, ToolReplay, ToolResult, ToolSpec, ToolUpdate, UiContext,
 };
 
 /// Whether a tool is declared by default or loaded through discovery.
@@ -48,6 +48,7 @@ pub struct ToolDiscovery {
 pub struct ToolInfo {
     pub spec: ToolSpec,
     pub discovery: ToolDiscovery,
+    pub replay: ToolReplay,
 }
 
 /// Original metadata for one request. Description rewrites never feed back into this view.
@@ -281,6 +282,14 @@ impl Tool for ScopedTool {
         self.allowed && self.inner.reaches_tools()
     }
 
+    fn replay_policy(&self) -> ToolReplay {
+        if self.allowed {
+            self.inner.replay_policy()
+        } else {
+            ToolReplay::Never
+        }
+    }
+
     fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         self.inner.structured_output(result)
     }
@@ -344,6 +353,12 @@ pub trait Tool: Send + Sync {
     /// use this marker when making discovery entry points available.
     fn reaches_tools(&self) -> bool {
         false
+    }
+
+    /// Declares whether an interrupted invocation of this tool may be safely
+    /// re-executed during opt-in crash recovery without external side effects.
+    fn replay_policy(&self) -> ToolReplay {
+        ToolReplay::Never
     }
 
     /// Opt in to structured nested results. Ordinary tools expose text; their
@@ -491,5 +506,93 @@ mod tests {
             origin: "child".into(),
         };
         assert!(!wrapped.reaches_tools());
+    }
+
+    struct SafeProbeTool;
+    #[async_trait]
+    impl Tool for SafeProbeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "safe_probe".into(),
+                ..ReachingTool.spec()
+            }
+        }
+        fn replay_policy(&self) -> crate::ToolReplay {
+            crate::ToolReplay::Safe
+        }
+        async fn execute(
+            &self,
+            _: ToolContext,
+            _: ToolCallId,
+            _: Arc<RawValue>,
+            _: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("catalog query")
+        }
+    }
+
+    #[test]
+    fn replay_policy_defaults_to_never_and_denied_scope_downgrades_safe_to_never() {
+        let default_tool = NamedTool("default_never");
+        assert_eq!(default_tool.replay_policy(), crate::ToolReplay::Never);
+
+        let safe_tool: Arc<dyn Tool> = Arc::new(SafeProbeTool);
+        assert_eq!(safe_tool.replay_policy(), crate::ToolReplay::Safe);
+
+        let allowed_scope = ScopedTool {
+            inner: Arc::clone(&safe_tool),
+            allowed: true,
+            origin: "parent".into(),
+        };
+        assert_eq!(allowed_scope.replay_policy(), crate::ToolReplay::Safe);
+
+        let denied_scope = ScopedTool {
+            inner: Arc::clone(&safe_tool),
+            allowed: false,
+            origin: "parent".into(),
+        };
+        assert_eq!(denied_scope.replay_policy(), crate::ToolReplay::Never);
+
+        let mut builder = crate::RegistriesBuilder::new();
+        builder
+            .register_tool("tools".into(), Arc::new(NamedTool("default_never")))
+            .unwrap();
+        builder
+            .register_tool("tools".into(), Arc::new(SafeProbeTool))
+            .unwrap();
+        let frozen = builder.freeze();
+        let active = vec!["default_never".to_string(), "safe_probe".to_string()];
+
+        let nested = frozen.nested_tools(&active);
+        assert_eq!(
+            nested
+                .iter()
+                .map(|info| (info.spec.name.as_str(), info.replay))
+                .collect::<Vec<_>>(),
+            vec![
+                ("default_never", crate::ToolReplay::Never),
+                ("safe_probe", crate::ToolReplay::Safe),
+            ]
+        );
+
+        assert_eq!(
+            frozen
+                .tool_infos()
+                .iter()
+                .find(|info| info.spec.name == "safe_probe")
+                .unwrap()
+                .replay,
+            crate::ToolReplay::Safe
+        );
+
+        let denied_registries = frozen.scope_tool_execution(&[], "denied-scope");
+        assert_eq!(
+            denied_registries
+                .tool("safe_probe")
+                .unwrap()
+                .replay_policy(),
+            crate::ToolReplay::Never
+        );
+        assert!(denied_registries.tool_infos().is_empty());
     }
 }

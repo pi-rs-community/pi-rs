@@ -16,8 +16,8 @@ pub use pi_core::{
     ModelSelection, ModelSpec, ModelType, PluginId, PromptContribution, ProviderId,
     ResponseMetadata, ResponseMetadataPatch, RunId, StopReason, StreamEvent, SystemMessage,
     TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, ToolCall, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolResultMessage, ToolSchemaStrict, ToolSpec, ToolUpdate,
-    Usage, UsageCost, UserMessage, session,
+    ToolExecutionMode, ToolReplay, ToolResult, ToolResultMessage, ToolSchemaStrict, ToolSpec,
+    ToolUpdate, Usage, UsageCost, UserMessage, session,
 };
 mod activity;
 mod command;

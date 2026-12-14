@@ -37,6 +37,7 @@ fn deferred(name: &str, description: &str) -> ToolInfo {
             exposure: ToolExposure::Deferred,
             namespace: None,
         },
+        replay: pi_plugin::ToolReplay::Never,
     }
 }
 
