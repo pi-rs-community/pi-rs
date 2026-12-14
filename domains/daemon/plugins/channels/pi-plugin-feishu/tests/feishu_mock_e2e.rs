@@ -5204,10 +5204,11 @@ async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_co
         )
         .unwrap(),
     );
-    let runner = DaemonSessionRunner::new(build_coding_config(&repo_dir, &agent_dir), store.clone())
-        .unwrap()
-        .with_channel_driver(Arc::clone(&channel_driver))
-        .with_signal_router(Arc::clone(&signal_router));
+    let runner =
+        DaemonSessionRunner::new(build_coding_config(&repo_dir, &agent_dir), store.clone())
+            .unwrap()
+            .with_channel_driver(Arc::clone(&channel_driver))
+            .with_signal_router(Arc::clone(&signal_router));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
     let engine = DaemonEngine::bind_with_dir(

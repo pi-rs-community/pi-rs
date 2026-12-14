@@ -5196,7 +5196,13 @@ idle session RAM between discrete wakes:
      to `DurableOutbox`; `dispatch: wake` runs in an isolated session thread
      (`ThreadKey::thread("signal", rule_id, Some(coalesce_bucket_id))`) fenced by orthogonal
      `SignalExecutionPolicy` ceilings (`intersect_permission_mode`, global `permissions.allow`
-     ignored, non-worktree writes hard-denied even under `AcceptEdits`, `<agent_dir>/signals.json`
+     ignored, optional rule-scoped `ceiling.allowReadOnly`—union-merged from `presets` and `rules`,
+     fail-fast validated to forbid mutating/side-effect/orchestration tools, bare wildcards, and
+     shell compound/substitution/redirection injection, and evaluated at Step 6b of
+     `UnattendedPolicy::evaluate` strictly after constitutional guards, global/signal `deny`/`ask`,
+     non-worktree write fences, `wiki_note_save` denial, and Step 6 high-risk shell guardrails so
+     blessed read-only CLIs/MCP tools execute even under `Plan` mode—non-worktree writes
+     hard-denied even under `AcceptEdits`, `<agent_dir>/signals.json`
      and `daemon/home/{index.md, notes/**, playbooks/**}` strictly read-only, `channel_thread_context`
      locked to the original `source_thread`, approval cards pinned to `default_owner_route()`
      with `ApproveForSession` omitted and rejected server-side, `<untrusted_signal>` prompt fence,
@@ -5252,7 +5258,17 @@ idle session RAM between discrete wakes:
     `app_id` / `open_id` / `user_id`) pass fail-closed self-loop checks (ignoring self `app_id`,
     cached `bot_open_id`, or unidentifiable `app` senders), extract text/`post`/simplified+Schema-2.0
     `interactive` cards via shared `extract_interactive_card_title_and_body`, and emit
-    `InboundKind::ObservedSignal` while preserving interactive `@Bot` priority for humans. Inbound slash
+    `InboundKind::ObservedSignal` while preserving interactive `@Bot` priority for humans. For
+    human senders in `watch_groups` and `read_thread_context`, a shared bounded
+    `ChatMemberNameCache` (`src/members.rs`, 10-minute TTL, 64-chat cap, passive mention harvesting
+    + `GET /open-apis/im/v1/chats/:chat_id/members` with 400ms inbound WS-ACK budget and negative
+    caching on missing-scope `403`/`99991671`/`99991672`/`99991679`) enriches
+    `ChannelPrincipal.display_name` with graceful degradation to `ou_xxx`. When
+    `read_thread_context` targets an `om_*` anchor in a non-topic group that is a standalone
+    top-level message (`root_id == None && parent_id == None`) with zero replies, it falls back to
+    the anchor plus preceding same-chat messages up to `limit` in chronological order (stopping
+    pagination early once buffered) while preserving strict thread filtering for real threads and
+    empty results for unknown anchors. Inbound slash
     shortcuts (`/panel`, `/status`, `/mode`, `/model`, `/workspace`, `/budget`, `/dream`,
     `/approvals`, `/jobs`, `/signals`, `/help`, `/stop`, `/adopt <id>`) bypass LLM queuing via
     `InboundKind::Control`, `build_control_panel_card_json` renders `ControlPanel` IR into Schema 2.0

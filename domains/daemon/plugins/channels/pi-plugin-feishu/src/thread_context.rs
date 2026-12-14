@@ -918,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_top_level_group_message_falls_back_to_preceding_chat_messages_and_stops_early()
-    {
+     {
         #[derive(Clone, Default)]
         struct StandaloneState {
             message_hits: Arc<AtomicUsize>,
@@ -1135,7 +1135,10 @@ mod tests {
         .expect("missing member scope must not fail thread context");
         assert_eq!(degraded.len(), 2);
         assert_eq!(degraded[1].sender.display_name, None);
-        assert_eq!(state.member_hits.load(Ordering::SeqCst), before_member_hits + 1);
+        assert_eq!(
+            state.member_hits.load(Ordering::SeqCst),
+            before_member_hits + 1
+        );
 
         // Second call hits negative cache: 0 additional `/members` requests.
         let degraded_again = fetch_thread_context_with_members(
@@ -1148,7 +1151,10 @@ mod tests {
         .await
         .expect("negative-cached scope fallback");
         assert_eq!(degraded_again.len(), 2);
-        assert_eq!(state.member_hits.load(Ordering::SeqCst), before_member_hits + 1);
+        assert_eq!(
+            state.member_hits.load(Ordering::SeqCst),
+            before_member_hits + 1
+        );
     }
 
     #[test]

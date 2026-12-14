@@ -279,8 +279,11 @@ async fn fetch_chat_members_pages(
     let mut page_token: Option<String> = None;
 
     for _ in 0..MAX_MEMBER_PAGES {
-        let mut url = Url::parse(&auth.api_url(&format!("/open-apis/im/v1/chats/{chat_id}/members")))
-            .map_err(|err| FeishuApiError::Config(format!("invalid Feishu members URL: {err}")))?;
+        let mut url =
+            Url::parse(&auth.api_url(&format!("/open-apis/im/v1/chats/{chat_id}/members")))
+                .map_err(|err| {
+                    FeishuApiError::Config(format!("invalid Feishu members URL: {err}"))
+                })?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("member_id_type", "open_id");

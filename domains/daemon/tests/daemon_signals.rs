@@ -2890,7 +2890,7 @@ async fn transfer_and_detach_with_evicted_signal_session_evicts_prewarmed_dm_cac
 
 #[tokio::test]
 async fn signal_plan_mode_rule_executes_allow_read_only_bash_while_blocking_unblessed_and_chained_commands()
-{
+ {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
@@ -3039,7 +3039,10 @@ async fn signal_plan_mode_rule_executes_allow_read_only_bash_while_blocking_unbl
     .with_external_message_id("om_sig_ro_1");
 
     let routed = signal_router.route_observed_signal(sig, t0).unwrap();
-    assert_eq!(routed.matched_rule_id.as_deref(), Some("mention-readonly-cli"));
+    assert_eq!(
+        routed.matched_rule_id.as_deref(),
+        Some("mention-readonly-cli")
+    );
 
     let claim = inbox.claim_next_ready(t0, 4).unwrap().unwrap();
     let outcome = runner.execute_claim(claim).await.unwrap();
@@ -3075,7 +3078,8 @@ async fn signal_plan_mode_rule_executes_allow_read_only_bash_while_blocking_unbl
     );
     let create_out = tool_msg("tc-unblessed-create");
     assert!(
-        create_out.contains("denied in `plan` mode") && !create_out.contains("UNEXPECTED_LARK_EXEC"),
+        create_out.contains("denied in `plan` mode")
+            && !create_out.contains("UNEXPECTED_LARK_EXEC"),
         "unblessed subcommand must be denied in plan mode: {create_out}"
     );
     let chained_out = tool_msg("tc-chained-deny");
