@@ -269,13 +269,28 @@ impl FeishuInboundRouter {
                 && (mentioned_bot || is_follow_up)
                 && let Some(sender_open_id) = identity.open_id.clone()
             {
+                let mut principal = ChannelPrincipal::new(sender_open_id);
+                if let Some(display_name) = self
+                    .shared
+                    .members
+                    .resolve_name(
+                        &self.shared.auth,
+                        &chat_id,
+                        &principal.external_user_id,
+                        Some(self.shared.member_lookup_timeout),
+                        None,
+                    )
+                    .await
+                {
+                    principal = principal.with_display_name(display_name);
+                }
                 return self
                     .admit_interactive_message(
                         runtime,
                         message,
                         message_id,
                         thread,
-                        ChannelPrincipal::new(sender_open_id),
+                        principal,
                         dedupe_key,
                         received_at_ms,
                         bot_open_id.as_deref(),
@@ -4238,5 +4253,30 @@ mod tests {
         assert_eq!(slow_batch.len(), 1);
         assert_eq!(slow_batch[0].sender.external_user_id, "ou_alice");
         assert_eq!(slow_batch[0].sender.display_name, None);
+
+        // 3. Human `@Bot` message in a watch group also populates `sender.display_name` from cache.
+        state.delay_ms.store(0, Ordering::SeqCst);
+        let ev_at_bot = make_raw_sender_message_event(
+            "ev_name_at_bot",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_team",
+            "group",
+            "om_name_at_bot",
+            None,
+            "text",
+            json!({ "text": "@_user_1 你是什么成分" }),
+            json!([{
+                "key": "@_user_1",
+                "id": { "open_id": BOT_OPEN_ID },
+                "name": "Bot"
+            }]),
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_at_bot, &runtime)
+            .await;
+        let bot_batch = inbox.take_all().await;
+        assert_eq!(bot_batch.len(), 1);
+        assert!(matches!(bot_batch[0].kind, InboundKind::Prompt { .. }));
+        assert_eq!(bot_batch[0].sender.display_name.as_deref(), Some("爱丽丝"));
     }
 }

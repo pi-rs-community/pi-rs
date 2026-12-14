@@ -2412,4 +2412,291 @@ mod engine_tests {
             .collect();
         assert_eq!(texts, vec!["queued-in-batch", "after-idle"]);
     }
+
+    #[tokio::test]
+    async fn non_owner_group_prompt_routes_to_guest_rule_while_owner_p2p_and_pairing_stay_isolated()
+    {
+        struct ModeHost {
+            mode: Mutex<MidRunPromptMode>,
+        }
+        #[async_trait]
+        impl DaemonSessionHost for ModeHost {
+            async fn execute_claim(
+                &self,
+                claim: InboxClaim,
+            ) -> Result<HostClaimOutcome, DaemonError> {
+                Ok(HostClaimOutcome {
+                    claim_id: claim.claim_id,
+                    thread: claim.thread,
+                    session_id: "sess-mode".to_owned(),
+                    session_jsonl_path: None,
+                    active_cwd: PathBuf::from("/tmp"),
+                    active_workspace: None,
+                    deferred_for_approval: false,
+                    diagnostics: Vec::new(),
+                })
+            }
+            async fn evict_idle_sessions(&self) -> usize {
+                0
+            }
+            fn active_in_memory_session_count(&self) -> usize {
+                0
+            }
+            fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+                None
+            }
+            async fn list_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn session_snapshot(
+                &self,
+                _target: &str,
+                _now_ms: i64,
+            ) -> Result<DaemonSessionSnapshot, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn steer_or_resolve_idle_session(
+                &self,
+                _target: &str,
+                _text: &str,
+            ) -> Result<(String, ThreadKey, bool), DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn interrupt_session(
+                &self,
+                _target: &str,
+            ) -> Result<(String, bool), DaemonError> {
+                Ok(("sess-mode".into(), false))
+            }
+            async fn release_session_lease(
+                &self,
+                _target: &str,
+            ) -> Result<SessionLeaseRelease, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            async fn handoff_session(
+                &self,
+                _thread: &ThreadKey,
+                _session_id_or_path: &str,
+            ) -> Result<DaemonHandoffReport, DaemonError> {
+                Err(DaemonError::InvalidInput("none".into()))
+            }
+            fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn prune_worktrees(
+                &self,
+                _max_idle_ms: i64,
+            ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn mid_run_prompt_mode(&self) -> MidRunPromptMode {
+                *self.mode.lock().unwrap()
+            }
+            async fn shutdown(&self) -> Result<(), DaemonError> {
+                Ok(())
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let owner_dm = ThreadKey::new("feishu", "oc_owner_dm");
+        pairing
+            .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+        let sig_cfg = crate::SignalConfig::from_json_str(
+            &serde_json::json!({
+                "schema": 1,
+                "rules": [{
+                    "id": "yanggu-guest",
+                    "enabled": true,
+                    "source": { "channel": "feishu", "conversationId": "oc_yanggu", "label": "养蛊" },
+                    "match": { "senderKind": "humanOnly", "guestMentionBot": true },
+                    "coalesce": { "windowSeconds": 0 },
+                    "dispatch": "wake",
+                    "ceiling": {
+                        "isolation": "guest",
+                        "permissionMode": "plan",
+                        "workspaceAccess": "none",
+                        "outputTarget": "sourceThread",
+                        "replyPolicy": "alwaysReport"
+                    },
+                    "limits": { "cooldownSeconds": 0, "maxWakesPerDay": 20 }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("parse guest config");
+        let router = Arc::new(crate::SignalRouter::new(
+            sig_cfg,
+            inbox.clone(),
+            outbox.clone(),
+        ));
+        let host = Arc::new(ModeHost {
+            mode: Mutex::new(MidRunPromptMode::Batch),
+        });
+        let sink = NotifyingInboxSink::new(
+            inbox.clone(),
+            outbox,
+            host.clone(),
+            Arc::new(Notify::new()),
+            1_000,
+            Arc::new(ChannelPluginDriver::empty()),
+            None,
+        )
+        .with_optional_signal_router(Some(router));
+
+        // 1. Non-owner P2P DM stays silently ignored (no guest fallback for P2P).
+        let p2p_res = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::new("feishu", "oc_stranger_dm"),
+                    ChannelPrincipal::new("ou_colleague"),
+                    InboundKind::Prompt {
+                        text: "hello".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-p2p"),
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert!(p2p_res.ignored);
+
+        // 2. Non-owner group @Bot in unconfigured group stays silently ignored.
+        let uncfg_res = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::thread("feishu", "oc_other_group", "om_other"),
+                    ChannelPrincipal::new("ou_colleague"),
+                    InboundKind::Prompt {
+                        text: "hello".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-other"),
+                2_100,
+            )
+            .await
+            .unwrap();
+        assert!(uncfg_res.ignored);
+
+        // 3. Non-owner group @Bot in `oc_yanggu` routes to `yanggu-guest` in Batch mode
+        //    AND also works in Steer mode (while explicit `/steer` stays ignored for non-owner).
+        let guest_batch = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::thread("feishu", "oc_yanggu", "om_g1"),
+                    ChannelPrincipal::new("ou_colleague").with_display_name("赵倍庆"),
+                    InboundKind::Prompt {
+                        text: "你是什么成分".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-g1")
+                .with_external_message_id("om_g1"),
+                2_200,
+            )
+            .await
+            .unwrap();
+        assert!(!guest_batch.ignored);
+
+        *host.mode.lock().unwrap() = MidRunPromptMode::Steer;
+        let guest_steer = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::thread("feishu", "oc_yanggu", "om_g2"),
+                    ChannelPrincipal::new("ou_colleague").with_display_name("赵倍庆"),
+                    InboundKind::Prompt {
+                        text: "再来一句".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-g2")
+                .with_external_message_id("om_g2"),
+                2_300,
+            )
+            .await
+            .unwrap();
+        assert!(!guest_steer.ignored);
+
+        // Explicit `/steer` from non-owner MUST stay ignored.
+        let non_owner_steer = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::thread("feishu", "oc_yanggu", "om_g2"),
+                    ChannelPrincipal::new("ou_colleague"),
+                    InboundKind::Control {
+                        action: ControlAction::Steer {
+                            text: "hijack".into(),
+                        },
+                    },
+                )
+                .with_dedupe_key("d-hijack"),
+                2_350,
+            )
+            .await
+            .unwrap();
+        assert!(non_owner_steer.ignored);
+
+        // 4. Owner @Bot in `oc_yanggu` still queues as normal interactive Owner Prompt (not Guest).
+        *host.mode.lock().unwrap() = MidRunPromptMode::Batch;
+        let owner_group = sink
+            .admit_with_now_ms(
+                InboundEnvelope::new(
+                    ThreadKey::thread("feishu", "oc_yanggu", "om_owner_1"),
+                    ChannelPrincipal::new("ou_owner"),
+                    InboundKind::Prompt {
+                        text: "帮我查代码".into(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key("d-owner-1")
+                .with_external_message_id("om_owner_1"),
+                2_400,
+            )
+            .await
+            .unwrap();
+        assert!(!owner_group.ignored);
+
+        // Drain 3 queued claims: 2 guest signals + 1 interactive owner group prompt.
+        let mut guest_claims = 0usize;
+        let mut owner_claims = 0usize;
+        while let Some(claim) = inbox.claim_next_ready(3_000, 8).unwrap() {
+            if let Some(ref sig) = claim.signal_policy {
+                assert_eq!(sig.rule_id, "yanggu-guest");
+                assert_eq!(sig.isolation, crate::SignalIsolation::Guest);
+                assert_eq!(
+                    claim.envelopes[0].sender.display_name.as_deref(),
+                    Some("赵倍庆")
+                );
+                guest_claims += 1;
+            } else {
+                assert_eq!(claim.thread, ThreadKey::thread("feishu", "oc_yanggu", "om_owner_1"));
+                owner_claims += 1;
+            }
+            inbox.complete_claim(&claim.claim_id, 3_000).unwrap();
+        }
+        assert_eq!(guest_claims, 2);
+        assert_eq!(owner_claims, 1);
+    }
 }
