@@ -628,9 +628,12 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
   request, preventing dangling tool calls after restore.
 - `/resume` restores cwd, model, message tree, queues, and compaction state. Executable plugins and
   resources are rebuilt from the current generation rather than deserialized from session data.
-- Opening an interrupted session reconciles accepted deferred writes and undelivered input, then
-  closes the interrupted operation as aborted. It never performs provider I/O or blindly replays a
-  tool with unknown external side effects.
+- Opening an interrupted session is strictly side-effect-free (zero provider or tool I/O) and
+  surfaces a pending recovery state: submitting a new prompt or navigating automatically closes the
+  interrupted operation as aborted with paired interrupted tool results, while `/continue`,
+  `--continue --resume-run`, or RPC `resume_interrupted` explicitly redeems `DeferredHandle`
+  background responses and replays `ToolReplay::Safe` tools (including journaled `codemode` scripts)
+  without re-executing `ToolReplay::Never` side effects.
 
 ## Architecture
 
@@ -748,7 +751,6 @@ Interface and artifact layout.
 
 ## Open boundaries
 
-- Add explicit safe-tool/deferred replay adapters without replaying side effects during open.
 - Add publisher signatures, Git/OCI sources, update/rollback, and CAS garbage collection to native
   plugin distribution.
 - Continue using `legacy/pi` as the oracle for user-visible behavior and cross-platform terminal

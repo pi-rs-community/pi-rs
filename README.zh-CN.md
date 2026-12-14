@@ -496,8 +496,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
   出现 dangling tool call。
 - `/resume` 会恢复会话 cwd、模型、消息树、队列和压缩状态；插件代码与资源始终从当前
   generation 重新构建，不从会话文件反序列化。
-- 打开中断会话时会协调已接受的 deferred write 与未投递输入，并将中断操作关闭为
-  aborted；打开过程不会发起 Provider I/O，也不会盲目重放外部副作用未知的工具。
+- 打开中断会话保持严格零副作用（不发起任何 Provider 或工具 I/O）并暴露待恢复状态：直接发送新消息或切分支会自动补齐中断 tool result 并将旧操作闭合为 aborted；显式执行 `/continue`、`--continue --resume-run` 或 RPC `resume_interrupted` 时，仅安全兑现 `DeferredHandle` 后台响应并重放 `ToolReplay::Safe` 工具（含带边界重放账本的 `codemode` 脚本），绝不盲目重跑 `ToolReplay::Never` 外部副作用工具。
 
 ## 架构
 
@@ -596,6 +595,5 @@ test，但尚未签名或 notarize。发布 Interface 与产物布局见
 
 ## 尚未完成的边界
 
-- 增加显式的 safe-tool/deferred replay adapter，且打开会话时不重放副作用；
 - 为原生插件分发增加发布者签名、Git/OCI source、update/rollback 与 CAS 垃圾回收；
 - 继续以 `legacy/pi` 为 oracle 补齐用户可见行为和跨平台终端兼容。
