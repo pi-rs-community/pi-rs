@@ -1046,7 +1046,7 @@ mod tests {
                 output_schema:None,constrained_sampling:Some(pi_core::ConstrainedSampling::JsonSchema {strict:*strict}),
                 execution_mode:pi_core::ToolExecutionMode::Parallel,prompt_snippet:None,prompt_guidelines:vec![],
             }).collect(),thinking_level:ThinkingLevel::Off,thinking_budgets:None,max_output_tokens:Some(100),cache_retention:None,headers:BTreeMap::new(),sampling_params:BTreeMap::new(),session_id:session.map(str::to_string),
-         service_tier: None, thinking_display: None, metadata_user_id: None }
+         service_tier: None, thinking_display: None, metadata_user_id: None, deferred: false }
     }
 
     #[tokio::test]
@@ -1275,6 +1275,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let context = ProviderCallContext::without_plugins(
             ProviderId::new("custom-provider"),
@@ -1333,6 +1334,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let context = ProviderCallContext::without_plugins("openrouter".into(), req.model.clone());
         let _ = provider
@@ -1513,6 +1515,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
 
         let run_turn = |req: ProviderRequest| {

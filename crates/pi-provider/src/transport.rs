@@ -101,6 +101,29 @@ pub trait HttpTransport: Send + Sync {
         let _ = retry_override;
         self.post_json(url, headers, body, signal).await
     }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = (url, headers, signal);
+        Err(TransportError::InvalidConfiguration(
+            "HTTP GET is not implemented by this transport".to_string(),
+        ))
+    }
+
+    async fn get_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = retry_override;
+        self.get(url, headers, signal).await
+    }
 }
 
 /// Executes one JSON HTTP request through the provider wire-hook lifecycle.
@@ -140,6 +163,47 @@ pub async fn post_json_with_provider_hooks_and_retry_override(
     let headers = context.before_provider_headers(&signal, headers).await;
     let response = transport
         .post_json_with_retry_override(url, &headers, body, retry_override, signal.clone())
+        .await?;
+    context
+        .after_provider_response(
+            &signal,
+            response.status,
+            response.headers.iter().cloned().collect(),
+        )
+        .await;
+    Ok(response)
+}
+
+/// Executes one HTTP GET request through the provider wire-hook lifecycle.
+pub async fn get_with_provider_hooks(
+    transport: &dyn HttpTransport,
+    context: &ProviderCallContext,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    signal: AbortSignal,
+) -> Result<HttpResponse, TransportError> {
+    get_with_provider_hooks_and_retry_override(
+        transport,
+        context,
+        url,
+        headers,
+        TransportRetryOverride::default(),
+        signal,
+    )
+    .await
+}
+
+pub async fn get_with_provider_hooks_and_retry_override(
+    transport: &dyn HttpTransport,
+    context: &ProviderCallContext,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    retry_override: TransportRetryOverride<'_>,
+    signal: AbortSignal,
+) -> Result<HttpResponse, TransportError> {
+    let headers = context.before_provider_headers(&signal, headers).await;
+    let response = transport
+        .get_with_retry_override(url, &headers, retry_override, signal.clone())
         .await?;
     context
         .after_provider_response(
@@ -290,45 +354,13 @@ impl ReqwestTransport {
             DEFAULT_REMOTE_STREAM_IDLE_TIMEOUT
         })
     }
-}
 
-fn resolve_connect_timeout(configured: Option<Duration>) -> Option<Duration> {
-    if let Some(timeout) = configured {
-        return (!timeout.is_zero()).then_some(timeout);
-    }
-    Some(DEFAULT_CONNECT_TIMEOUT)
-}
-
-impl Default for ReqwestTransport {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl HttpTransport for ReqwestTransport {
-    async fn post_json(
+    async fn execute_request(
         &self,
+        method: reqwest::Method,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Arc<RawValue>,
-        signal: AbortSignal,
-    ) -> Result<HttpResponse, TransportError> {
-        self.post_json_with_retry_override(
-            url,
-            headers,
-            body,
-            TransportRetryOverride::default(),
-            signal,
-        )
-        .await
-    }
-
-    async fn post_json_with_retry_override(
-        &self,
-        url: &str,
-        headers: &BTreeMap<String, String>,
-        body: &Arc<RawValue>,
+        body: Option<Vec<u8>>,
         retry_override: TransportRetryOverride<'_>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
@@ -354,7 +386,6 @@ impl HttpTransport for ReqwestTransport {
         }
 
         signal.check().map_err(|_| TransportError::Aborted)?;
-        let body = body.get().as_bytes().to_vec();
         let max_retries = retry_override
             .max_retries
             .unwrap_or(self.config.max_retries);
@@ -366,13 +397,13 @@ impl HttpTransport for ReqwestTransport {
                     .clone()
                     .await
                     .map_err(TransportError::InvalidConfiguration)?;
-                client
-                    .post(url)
-                    .headers(request_headers.clone())
-                    .body(body.clone())
-                    .send()
-                    .await
-                    .map_err(reqwest_request_error)
+                let mut builder = client
+                    .request(method.clone(), url)
+                    .headers(request_headers.clone());
+                if let Some(body) = &body {
+                    builder = builder.body(body.clone());
+                }
+                builder.send().await.map_err(reqwest_request_error)
             };
             let result = if let Some(timeout) = self.timeout_for(url) {
                 tokio::select! {
@@ -479,6 +510,86 @@ impl HttpTransport for ReqwestTransport {
             headers: response_headers,
             body: Box::pin(output),
         })
+    }
+}
+
+fn resolve_connect_timeout(configured: Option<Duration>) -> Option<Duration> {
+    if let Some(timeout) = configured {
+        return (!timeout.is_zero()).then_some(timeout);
+    }
+    Some(DEFAULT_CONNECT_TIMEOUT)
+}
+
+impl Default for ReqwestTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn post_json(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &Arc<RawValue>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.post_json_with_retry_override(
+            url,
+            headers,
+            body,
+            TransportRetryOverride::default(),
+            signal,
+        )
+        .await
+    }
+
+    async fn post_json_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &Arc<RawValue>,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.execute_request(
+            reqwest::Method::POST,
+            url,
+            headers,
+            Some(body.get().as_bytes().to_vec()),
+            retry_override,
+            signal,
+        )
+        .await
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.get_with_retry_override(url, headers, TransportRetryOverride::default(), signal)
+            .await
+    }
+
+    async fn get_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.execute_request(
+            reqwest::Method::GET,
+            url,
+            headers,
+            None,
+            retry_override,
+            signal,
+        )
+        .await
     }
 }
 
@@ -660,8 +771,8 @@ mod tests {
 
     use super::{
         DEFAULT_REMOTE_TIMEOUT, HttpResponse, HttpTransport, ReqwestTransport,
-        ReqwestTransportConfig, TransportError, post_json_with_provider_hooks, read_error_response,
-        response_is_retryable, retry_delay,
+        ReqwestTransportConfig, TransportError, get_with_provider_hooks,
+        post_json_with_provider_hooks, read_error_response, response_is_retryable, retry_delay,
     };
     fn payload(bytes: &[u8]) -> Arc<serde_json::value::RawValue> {
         pi_core::json::parse_raw_value(bytes).unwrap()
@@ -937,6 +1048,25 @@ mod tests {
                 })),
             })
         }
+
+        async fn get(
+            &self,
+            _url: &str,
+            headers: &BTreeMap<String, String>,
+            _signal: AbortSignal,
+        ) -> Result<HttpResponse, TransportError> {
+            *self.headers.lock().unwrap() = Some(headers.clone());
+            let body_polls = Arc::clone(&self.body_polls);
+            Ok(HttpResponse {
+                status: 429,
+                content_type: Some("application/json".to_string()),
+                headers: vec![("retry-after".to_string(), "2".to_string())],
+                body: Box::pin(futures::stream::poll_fn(move |_context| {
+                    body_polls.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(None)
+                })),
+            })
+        }
     }
 
     struct WireObserver {
@@ -1069,6 +1199,52 @@ mod tests {
                 ("X-Remove".to_string(), "remove-me".to_string()),
             ]),
             &payload(br#"{"prompt":"hello"}"#),
+            signal,
+        )
+        .await
+        .unwrap();
+
+        let sent_headers = transport.headers.lock().unwrap().clone().unwrap();
+        assert_eq!(sent_headers["Existing"], "yes");
+        assert_eq!(sent_headers["X-Trace"], "trace-1");
+        assert!(!sent_headers.contains_key("X-Remove"));
+        assert_eq!(*observations.lock().unwrap(), vec!["429:2"]);
+        assert_eq!(body_polls.load(Ordering::SeqCst), 0);
+
+        assert!(response.body.next().await.is_none());
+        assert_eq!(body_polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn get_with_provider_hooks_applies_header_mutations_and_response_observers() {
+        let body_polls = Arc::new(AtomicUsize::new(0));
+        let transport = CapturingTransport {
+            headers: Mutex::new(None),
+            body_polls: Arc::clone(&body_polls),
+        };
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let plugins = Arc::new(
+            ProviderPluginDriver::new(vec![Arc::new(WireObserver {
+                observations: Arc::clone(&observations),
+            })])
+            .unwrap(),
+        );
+        let context = ProviderCallContext::new(
+            11,
+            ProviderId::new("provider"),
+            ModelId::new("model"),
+            plugins,
+        );
+        let (_, signal) = pi_core::AbortHandle::new();
+
+        let mut response = get_with_provider_hooks(
+            &transport,
+            &context,
+            "https://example.test/v1/responses/resp_123",
+            BTreeMap::from([
+                ("Existing".to_string(), "yes".to_string()),
+                ("X-Remove".to_string(), "remove-me".to_string()),
+            ]),
             signal,
         )
         .await

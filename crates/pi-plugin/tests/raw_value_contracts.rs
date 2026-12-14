@@ -85,6 +85,7 @@ fn public_plugin_open_json_contracts_are_raw_values() {
         service_tier: None,
         thinking_display: None,
         metadata_user_id: None,
+        deferred: false,
     };
     assert_raw(&request.sampling_params["fixture"]);
 }

@@ -75,6 +75,7 @@ async fn body(reasoning: bool, level: ThinkingLevel, explicit: Value) -> Value {
                 service_tier: None,
                 thinking_display: None,
                 metadata_user_id: None,
+                deferred: false,
             },
             ProviderCallContext::without_plugins("sampling-fixture".into(), "model".into()),
             signal,

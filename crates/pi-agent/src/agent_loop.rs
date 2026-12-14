@@ -926,6 +926,7 @@ async fn stream_assistant_response(
         service_tier: None,
         thinking_display: None,
         metadata_user_id: None,
+        deferred: false,
     };
 
     events.record_context_request(&request);

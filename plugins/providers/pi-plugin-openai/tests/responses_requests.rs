@@ -66,6 +66,7 @@ fn request(provider: &str, base_url: &str) -> ProviderRequest {
         service_tier: None,
         thinking_display: None,
         metadata_user_id: None,
+        deferred: false,
     }
 }
 

@@ -640,6 +640,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
@@ -694,6 +695,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let _ = provider
             .stream(

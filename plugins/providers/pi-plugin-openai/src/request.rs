@@ -1423,6 +1423,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request).unwrap();
         assert_eq!(body["max_completion_tokens"], 123);
@@ -1479,6 +1480,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request).unwrap();
         assert_eq!(body["messages"][0]["role"], "tool");
@@ -1555,6 +1557,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request).unwrap();
         let headers = affinity_headers(&request);
@@ -1616,6 +1619,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request).unwrap();
 
@@ -1674,6 +1678,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let zai_body = request_body(&zai_req).unwrap();
         assert_eq!(zai_body["thinking"], json!({"type": "disabled"}));
@@ -1696,6 +1701,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let ant_body = request_body(&ant_req).unwrap();
         assert_eq!(ant_body["thinking"], json!({"type": "enabled"}));
@@ -1774,6 +1780,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&req).unwrap();
         // requiresToolsWithToolHistory defaults false, so no empty tools array is emitted.

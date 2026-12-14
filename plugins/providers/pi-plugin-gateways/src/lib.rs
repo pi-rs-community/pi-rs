@@ -536,6 +536,7 @@ mod tests {
                 service_tier: None,
                 thinking_display: None,
                 metadata_user_id: None,
+                deferred: false,
             };
             let (_, signal) = AbortHandle::new();
             let context = ProviderCallContext::without_plugins(id.into(), model.id.clone());
@@ -619,6 +620,7 @@ mod tests {
                 service_tier: None,
                 thinking_display: None,
                 metadata_user_id: None,
+                deferred: false,
             };
             let context = ProviderCallContext::without_plugins(
                 definition.id.clone().into(),

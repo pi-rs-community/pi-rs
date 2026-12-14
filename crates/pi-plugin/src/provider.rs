@@ -7,8 +7,8 @@ use futures_core::Stream;
 use serde_json::value::RawValue;
 
 use crate::{
-    AbortSignal, Message, ModelId, ModelSpec, ProviderId, ProviderPluginDriver, StreamEvent,
-    ThinkingBudgets, ThinkingLevel, ToolSpec,
+    AbortSignal, DeferredHandle, Message, ModelId, ModelSpec, ProviderId, ProviderPluginDriver,
+    StreamEvent, ThinkingBudgets, ThinkingLevel, ToolSpec,
 };
 
 /// Request-local prompt-cache policy. An absent override preserves the provider default.
@@ -51,6 +51,9 @@ pub struct ProviderRequest {
     pub thinking_display: Option<String>,
     /// Optional end-user / routing metadata identifier (e.g. Anthropic `metadata.user_id`).
     pub metadata_user_id: Option<String>,
+    /// Requests asynchronous background execution (`StopReason::Deferred` + `DeferredHandle`)
+    /// when supported by the target provider.
+    pub deferred: bool,
 }
 
 pub type ProviderStream =
@@ -243,6 +246,37 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::Protocol(
             "provider does not support chat".into(),
         ))
+    }
+
+    fn supports_deferred(&self) -> bool {
+        false
+    }
+
+    async fn fetch_deferred(
+        &self,
+        model: &ModelSpec,
+        handle: &DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        let _ = (model, handle, headers, context, signal);
+        Err(ProviderError::Protocol(format!(
+            "provider {} does not support deferred responses",
+            self.id()
+        )))
+    }
+
+    async fn cancel_deferred(
+        &self,
+        model: &ModelSpec,
+        handle: &DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        let _ = (model, handle, headers, context, signal);
+        Ok(())
     }
 
     async fn classify(

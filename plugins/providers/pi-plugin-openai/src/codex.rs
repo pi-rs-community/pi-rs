@@ -982,6 +982,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = responses_request_body(&request).unwrap();
         assert!(body.get("instructions").is_none());
@@ -1030,6 +1031,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
 
         let body = responses_request_body(&request).unwrap();
@@ -1611,6 +1613,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         }
     }
 
