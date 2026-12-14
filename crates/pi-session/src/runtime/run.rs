@@ -220,6 +220,7 @@ impl AgentSession {
                 continue;
             }
             self.ensure_open()?;
+            self.abandon_interrupted_locked()?;
             break operation;
         };
         let (prepared, run_id) = match submission {
@@ -359,7 +360,7 @@ impl AgentSession {
     /// A failed result write must not leave its discovered selection active;
     /// a batch that did commit remains authoritative even if a later listener
     /// failed. This is an in-memory repair and appends no history entry.
-    fn restore_discovery_selection_after_failure(&self) -> Result<(), SessionError> {
+    pub(super) fn restore_discovery_selection_after_failure(&self) -> Result<(), SessionError> {
         if let Some(selected) = self.store.selected_active_tools()? {
             let effective = self.activity.tool_selection.without_unavailable(selected);
             if effective != self.runtime.active_tools() {

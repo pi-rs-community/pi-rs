@@ -129,6 +129,7 @@ impl AgentSession {
     async fn execute_delivery(&self, plan: DeliveryPlan) -> Result<(), SessionError> {
         match plan {
             DeliveryPlan::Enqueue { message, kind } => {
+                self.abandon_interrupted().await?;
                 self.enqueue_message(message, kind).map(|_| ())
             }
             DeliveryPlan::Run(message) => self.run_messages(vec![message]).await.map(|_| ()),
@@ -136,7 +137,10 @@ impl AgentSession {
             DeliveryPlan::Append {
                 message,
                 wait: false,
-            } => self.append_custom_message(message).map(|_| ()),
+            } => {
+                self.abandon_interrupted().await?;
+                self.append_custom_message(message).map(|_| ())
+            }
             DeliveryPlan::Append {
                 message,
                 wait: true,
@@ -145,6 +149,7 @@ impl AgentSession {
                 // between an idle notification and this context write.
                 let _operation = self.activity.begin(ActivityPhase::Updating).await;
                 self.ensure_open()?;
+                self.abandon_interrupted_locked()?;
                 self.append_custom_message_locked(message)?;
                 Ok(())
             }

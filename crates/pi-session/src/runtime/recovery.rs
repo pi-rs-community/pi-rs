@@ -1,17 +1,95 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::activity::RecoveredQueue;
-use crate::{
-    EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationOutcome,
-    ProvisionedEntry, RecordQuery, SessionEntry, SessionError, SessionStore, next_unique_id,
+use pi_agent::{AgentLoopOutcome, AgentLoopStop, ToolCallRecoveryPlan};
+use pi_core::{
+    AgentContext, AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason,
+    TextContent, ToolCallId, ToolReplay, ToolResultMessage,
 };
+use pi_plugin::FrozenRegistries;
+use pi_runtime::PiRuntime;
+use serde::{Deserialize, Serialize};
+
+use super::activity::{ActivityPhase, RecoveredQueue};
+use super::context::ContextActivation;
+use super::{AgentSession, CompactionActivation};
+use crate::{
+    AgentMessage, CompactionReason, EntryOrder, LaneOperationState, LaneRecordEntry, MAIN_LANE,
+    NewLaneRecord, OperationError, OperationIntent, OperationKind, OperationOutcome,
+    ProvisionedEntry, RecordQuery, SessionEntry, SessionError, SessionStore, StepKind,
+    next_unique_id, now_ms,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayOptions {
+    pub restart_limit: u32,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self { restart_limit: 5 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PendingRecoveryPhase {
+    ModelStep,
+    DeferredPoll {
+        provider: ProviderId,
+        model_id: ModelId,
+        handle_id: String,
+    },
+    ToolBatch,
+    Compaction,
+    Navigation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingToolSummary {
+    pub tool_index: usize,
+    pub tool_call_id: ToolCallId,
+    pub tool_name: String,
+    pub started: bool,
+    pub result_exists: bool,
+    pub can_replay_safely: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRecoverySummary {
+    pub run_id: String,
+    pub kind: OperationKind,
+    pub phase: PendingRecoveryPhase,
+    pub unresolved_tools: Vec<PendingToolSummary>,
+    pub consecutive_restarts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResumeOutcome {
+    NothingToResume,
+    Completed(Option<AgentLoopOutcome>),
+    CircuitBroken { run_id: String, attempts: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSessionRecovery {
+    pub(crate) summary: PendingRecoverySummary,
+}
 
 /// Read-only recovery preparation shared by generation configuration and journal repair.
 /// Only interrupted sessions require the reducer's complete document view.
 #[derive(Default)]
 pub(crate) struct SessionRecoveryPlan {
-    pending_writes: Vec<ProvisionedEntry>,
-    missing_initial_messages: Vec<ProvisionedEntry>,
+    pub(crate) pending_writes: Vec<ProvisionedEntry>,
+    pub(crate) operation: Option<LaneOperationState>,
+    pub(crate) started_seq: Option<u64>,
 }
 
 impl SessionRecoveryPlan {
@@ -55,8 +133,9 @@ impl SessionRecoveryPlan {
         Ok(state
             .operation
             .map_or_else(Self::default, |operation| Self {
-                pending_writes: operation.pending_writes,
-                missing_initial_messages: operation.missing_initial_messages,
+                pending_writes: operation.pending_writes.clone(),
+                operation: Some(operation),
+                started_seq: Some(started.seq),
             }))
     }
 
@@ -67,8 +146,6 @@ impl SessionRecoveryPlan {
         let mut active_tools = store.selected_active_tools()?;
         let header = store.header();
         let mut historical_selected_tool_names = header.initial_active_tools()?.unwrap_or_default();
-        // The existing typed query filters before cloning: no message payloads
-        // or complete document snapshots are needed for this policy preview.
         for record in store.find_entries(&crate::EntryQuery {
             entry_type: Some(crate::SessionEntryType::ActiveToolsChange),
             order: EntryOrder::OldestFirst,
@@ -78,14 +155,13 @@ impl SessionRecoveryPlan {
                 historical_selected_tool_names.extend(change.active_tool_names.iter().cloned());
             }
         }
-        // The repair below appends accepted writes in this exact reducer-provided order.
         for target in &self.pending_writes {
             if let SessionEntry::ActiveToolsChange(change) = target.entry.as_ref() {
                 active_tools = Some(change.active_tool_names.clone());
                 historical_selected_tool_names.extend(change.active_tool_names.iter().cloned());
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         historical_selected_tool_names.retain(|name| seen.insert(name.clone()));
         Ok(crate::RestoredSessionConfiguration {
             historical_selected_tool_names,
@@ -97,55 +173,745 @@ impl SessionRecoveryPlan {
     }
 }
 
-pub(super) fn recover_interrupted_state(
+pub(crate) fn compute_recovery_anchor_seq(
     store: &SessionStore,
+    started_seq: u64,
+) -> Result<u64, SessionError> {
+    let max_entry_seq = store
+        .branch_entries()?
+        .iter()
+        .filter(|entry| {
+            !matches!(
+                entry.entry.as_ref(),
+                SessionEntry::ModelChange(_)
+                    | SessionEntry::ThinkingLevelChange(_)
+                    | SessionEntry::ActiveToolsChange(_)
+            )
+        })
+        .map(|entry| entry.seq)
+        .max()
+        .unwrap_or(started_seq);
+    Ok(started_seq.max(max_entry_seq))
+}
+
+fn summarize_operation(
+    operation: &LaneOperationState,
+    consecutive_restarts: u32,
+    registries: &FrozenRegistries,
+) -> PendingRecoverySummary {
+    let phase = match operation.kind {
+        OperationKind::Compaction => PendingRecoveryPhase::Compaction,
+        OperationKind::Navigation => PendingRecoveryPhase::Navigation,
+        OperationKind::Run => {
+            if let Some(deferred) = &operation.deferred {
+                PendingRecoveryPhase::DeferredPoll {
+                    provider: deferred.provider.clone(),
+                    model_id: deferred.model_id.clone(),
+                    handle_id: deferred.id.clone(),
+                }
+            } else if operation
+                .tool_batch
+                .as_ref()
+                .is_some_and(|batch| batch.unresolved)
+            {
+                PendingRecoveryPhase::ToolBatch
+            } else if operation
+                .step
+                .as_ref()
+                .is_some_and(|step| step.kind == StepKind::Compaction)
+            {
+                PendingRecoveryPhase::Compaction
+            } else {
+                PendingRecoveryPhase::ModelStep
+            }
+        }
+    };
+
+    let unresolved_tools = operation
+        .tool_batch
+        .as_ref()
+        .map(|batch| {
+            batch
+                .calls
+                .iter()
+                .filter(|call| !call.result_exists)
+                .map(|call| {
+                    let can_replay_safely = match &call.started {
+                        Some(started) => match started.record.as_ref() {
+                            LaneRecordEntry::ToolStarted { replay, .. } => {
+                                *replay == ToolReplay::Safe
+                                    && registries.tool(&call.tool_call.name).is_some_and(|tool| {
+                                        tool.replay_policy() == ToolReplay::Safe
+                                    })
+                            }
+                            _ => false,
+                        },
+                        None => !batch.truncated,
+                    };
+                    PendingToolSummary {
+                        tool_index: call.tool_index,
+                        tool_call_id: call.tool_call.id.clone(),
+                        tool_name: call.tool_call.name.clone(),
+                        started: call.started.is_some(),
+                        result_exists: call.result_exists,
+                        can_replay_safely,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    PendingRecoverySummary {
+        run_id: operation.id.clone(),
+        kind: operation.kind,
+        phase,
+        unresolved_tools,
+        consecutive_restarts,
+    }
+}
+
+/// Phase 1 (`open_session`): commits accepted `pending_writes` with zero provider
+/// or tool I/O. If an open operation exists, preserves it on disk and returns its
+/// read-only [`PendingSessionRecovery`] summary instead of writing `OperationFinished`.
+pub(super) fn prepare_phase_one_recovery(
+    store: &SessionStore,
+    runtime: &PiRuntime,
     plan: SessionRecoveryPlan,
-) -> Result<RecoveredQueue, SessionError> {
-    let SessionRecoveryPlan {
-        pending_writes,
-        missing_initial_messages,
-    } = plan;
-    // Accepted writes are idempotent: the reducer only returns targets with absent IDs.
-    for target in pending_writes {
+) -> Result<(RecoveredQueue, Option<PendingSessionRecovery>), SessionError> {
+    for target in plan.pending_writes {
         store.append_entry(target, MAIN_LANE)?;
     }
 
-    // Queue recovery and operation closure only need the append-only record
-    // ledger. Query it after reducer repairs so this view is current without
-    // cloning the entry tree, facts, lane pointers, and interleaved log.
     let records = store.find_records(&RecordQuery {
         order: EntryOrder::OldestFirst,
         ..RecordQuery::default()
     })?;
-    // Preserve provisioned and undelivered input as durable next-run items.
-    // Recovery never invokes providers or replays tool execution.
-    let recovered = RecoveredQueue::recover(store, &records, missing_initial_messages)?;
 
-    let finished = records
-        .iter()
-        .filter_map(|record| match record.record.as_ref() {
-            LaneRecordEntry::OperationFinished { run_id, .. } => Some(run_id.as_str()),
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-    for operation in records.iter().filter(|record| {
-        matches!(
-            record.record.as_ref(),
-            LaneRecordEntry::OperationStarted { .. }
-        ) && !finished.contains(record.id.as_str())
-    }) {
-        store.append_record(NewLaneRecord {
+    if plan.operation.is_none() {
+        let recovered = RecoveredQueue::recover(store, &records, Vec::new())?;
+        return Ok((recovered, None));
+    }
+
+    // Re-reduce after pending_writes so PendingRecoverySummary reflects the repaired branch.
+    let refreshed = SessionRecoveryPlan::prepare(store)?;
+    let Some(operation) = refreshed.operation else {
+        let recovered = RecoveredQueue::recover(store, &records, Vec::new())?;
+        return Ok((recovered, None));
+    };
+    let started_seq = refreshed.started_seq.unwrap_or(0);
+    let anchor_seq = compute_recovery_anchor_seq(store, started_seq)?;
+    let consecutive_restarts =
+        store.consecutive_recovery_attempts(MAIN_LANE, &operation.id, anchor_seq)?;
+    let recovered = RecoveredQueue::recover_idle_next_run(store, &records, &operation)?;
+    let summary = summarize_operation(&operation, consecutive_restarts, &runtime.registries());
+    Ok((recovered, Some(PendingSessionRecovery { summary })))
+}
+
+fn interrupted_tool_result_entry(
+    tool_call_id: ToolCallId,
+    tool_name: String,
+    reason: String,
+) -> Result<Arc<SessionEntry>, SessionError> {
+    let message = Message::tool_result(ToolResultMessage {
+        duration_ms: None,
+        tool_call_id,
+        tool_name,
+        content: vec![ContentBlock::Text(TextContent::new(reason))],
+        details: Some(pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")),
+        usage: None,
+        added_tool_names: None,
+        is_error: true,
+        timestamp_ms: now_ms(),
+    });
+    let wire = AgentMessage::from_message(message)?;
+    Ok(Arc::new(SessionEntry::message(wire)))
+}
+
+impl AgentSession {
+    /// Returns the read-only summary of an interrupted operation awaiting explicit
+    /// [`Self::resume_interrupted`] or [`Self::abandon_interrupted`], if any.
+    pub fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
+        self.pending_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|pending| pending.summary.clone())
+    }
+
+    pub(super) fn clear_pending_recovery(&self) {
+        let had = self
+            .pending_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some();
+        if had {
+            self.events.set_pending_recovery(None);
+        }
+    }
+
+    /// Explicitly closes a pending interrupted operation without re-executing any
+    /// tools or provider requests, persisting interrupted `ToolResult` entries for
+    /// unresolved tool calls so no dangling `toolCall` remains in the v4 journal.
+    pub async fn abandon_interrupted(&self) -> Result<bool, SessionError> {
+        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        self.ensure_open()?;
+        self.abandon_interrupted_locked()
+    }
+
+    pub(crate) fn abandon_interrupted_locked(&self) -> Result<bool, SessionError> {
+        let has_pending = self
+            .pending_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !has_pending
+            && self
+                .store
+                .find_open_operations(MAIN_LANE, Some(1))?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+
+        let plan = SessionRecoveryPlan::prepare(&self.store)?;
+        for target in plan.pending_writes {
+            self.store.append_entry(target, MAIN_LANE)?;
+        }
+        let Some(op) = plan.operation else {
+            self.clear_pending_recovery();
+            return Ok(false);
+        };
+
+        self.persist_unresolved_tool_errors(&op, |name, started| {
+            if started {
+                format!(
+                    "Tool \"{name}\" was interrupted before recording a result and may have partially run. Continue without assuming it succeeded."
+                )
+            } else {
+                format!("Tool \"{name}\" was not executed because the previous run was interrupted.")
+            }
+        })?;
+
+        self.activity
+            .absorb_abandoned_operation_queues(op.missing_initial_messages)?;
+
+        self.store.append_record(NewLaneRecord {
             id: next_unique_id("recovery"),
-            lane: operation.lane.clone(),
+            lane: MAIN_LANE.to_string(),
             record: Arc::new(LaneRecordEntry::OperationFinished {
-                run_id: operation.id.clone(),
+                run_id: op.id,
                 outcome: OperationOutcome::Aborted,
                 error: Some(OperationError {
                     code: "interrupted".to_string(),
-                    message: "operation was interrupted by process termination".to_string(),
+                    message: "operation was interrupted before completion".to_string(),
                 }),
             }),
         })?;
+        self.clear_pending_recovery();
+        Ok(true)
     }
-    Ok(recovered)
+
+    fn persist_unresolved_tool_errors(
+        &self,
+        op: &LaneOperationState,
+        format_reason: impl Fn(&str, bool) -> String,
+    ) -> Result<(), SessionError> {
+        let Some(batch) = &op.tool_batch else {
+            return Ok(());
+        };
+        if !batch.unresolved {
+            return Ok(());
+        }
+        let mut provisioned_entries = Vec::new();
+        for call in &batch.calls {
+            if call.result_exists {
+                continue;
+            }
+            let (id, started) = match &call.started {
+                Some(record) => match record.record.as_ref() {
+                    LaneRecordEntry::ToolStarted {
+                        result_entry_id, ..
+                    } => (result_entry_id.clone(), true),
+                    _ => (next_unique_id("entry"), false),
+                },
+                None => (next_unique_id("entry"), false),
+            };
+            let entry = interrupted_tool_result_entry(
+                call.tool_call.id.clone(),
+                call.tool_call.name.clone(),
+                format_reason(&call.tool_call.name, started),
+            )?;
+            provisioned_entries.push(ProvisionedEntry { id, entry });
+        }
+        if !provisioned_entries.is_empty() {
+            let committed = self
+                .store
+                .append_provisioned_batch_records(provisioned_entries)?;
+            let context = self.context_updates.current()?;
+            self.context_updates.activate_and_publish(
+                &context,
+                &committed,
+                ContextActivation::KeepConfiguration,
+                crate::EntryAppendOrigin::Agent,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly resumes an interrupted operation using opt-in dual-end `Safe`
+    /// tool replay and crash-loop circuit breaking.
+    pub async fn resume_interrupted(
+        &self,
+        options: ReplayOptions,
+    ) -> Result<ResumeOutcome, SessionError> {
+        if let Some(current) = self.refreshed_generation().await? {
+            return Box::pin(current.resume_interrupted(options)).await;
+        }
+        let _operation = self.activity.begin(ActivityPhase::Running).await;
+        if let Some(current) = self.replacement_generation() {
+            drop(_operation);
+            return Box::pin(current.resume_interrupted(options)).await;
+        }
+        self.ensure_open()?;
+
+        let plan = SessionRecoveryPlan::prepare(&self.store)?;
+        for target in plan.pending_writes {
+            self.store.append_entry(target, MAIN_LANE)?;
+        }
+        let refreshed = SessionRecoveryPlan::prepare(&self.store)?;
+        let Some(op) = refreshed.operation else {
+            self.clear_pending_recovery();
+            return Ok(ResumeOutcome::NothingToResume);
+        };
+        let started_seq = refreshed.started_seq.unwrap_or(0);
+        let anchor_seq = compute_recovery_anchor_seq(&self.store, started_seq)?;
+        let consecutive = self
+            .store
+            .consecutive_recovery_attempts(MAIN_LANE, &op.id, anchor_seq)?;
+
+        if consecutive >= options.restart_limit {
+            let limit = options.restart_limit;
+            self.persist_unresolved_tool_errors(&op, |name, _| {
+                format!(
+                    "Tool \"{name}\" was aborted because recovery exceeded the restart limit ({limit})."
+                )
+            })?;
+            self.activity
+                .absorb_abandoned_operation_queues(op.missing_initial_messages)?;
+            let run_id = op.id;
+            self.store.append_record(NewLaneRecord {
+                id: next_unique_id("recovery-circuit-break"),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationFinished {
+                    run_id: run_id.clone(),
+                    outcome: OperationOutcome::Failed,
+                    error: Some(OperationError {
+                        code: "restart_limit".to_string(),
+                        message: format!("interrupted operation exceeded restart limit ({limit})"),
+                    }),
+                }),
+            })?;
+            self.clear_pending_recovery();
+            return Ok(ResumeOutcome::CircuitBroken {
+                run_id,
+                attempts: consecutive,
+            });
+        }
+
+        // Persist the attempt marker BEFORE running any potentially crashing tool or provider step.
+        self.store.record_recovery_attempt(
+            MAIN_LANE,
+            &op.id,
+            anchor_seq,
+            consecutive.saturating_add(1),
+        )?;
+        self.clear_pending_recovery();
+
+        match &op.intent {
+            OperationIntent::Compaction {
+                custom_instructions,
+                result_entry_id,
+            } => {
+                if self.store.get_entry(result_entry_id).is_none() {
+                    let _ = self.activity.record_step_attempt_for_run(
+                        &op.id,
+                        StepKind::Compaction,
+                        Some(CompactionReason::Manual),
+                    )?;
+                    self.resume_standalone_compaction_locked(
+                        &op.id,
+                        custom_instructions.clone(),
+                        result_entry_id.clone(),
+                    )
+                    .await?;
+                } else {
+                    self.store.append_record(NewLaneRecord {
+                        id: next_unique_id("compaction-finish"),
+                        lane: MAIN_LANE.to_string(),
+                        record: Arc::new(LaneRecordEntry::OperationFinished {
+                            run_id: op.id.clone(),
+                            outcome: OperationOutcome::Completed,
+                            error: None,
+                        }),
+                    })?;
+                }
+                Ok(ResumeOutcome::Completed(None))
+            }
+            OperationIntent::Navigation {
+                target_id,
+                summarize,
+                custom_instructions,
+                label,
+                summary_entry_id,
+            } => {
+                if *summarize
+                    && let Some(summary_id) = summary_entry_id
+                    && self.store.get_entry(summary_id).is_none()
+                    && let Some(leaf) = target_id.as_deref()
+                {
+                    let _ = self.activity.record_step_attempt_for_run(
+                        &op.id,
+                        StepKind::BranchSummary,
+                        None,
+                    )?;
+                    self.resume_standalone_branch_summary_locked(
+                        &op.id,
+                        leaf,
+                        custom_instructions.clone(),
+                        label.clone(),
+                        summary_id.clone(),
+                    )
+                    .await?;
+                } else {
+                    if self.store.leaf_id() != *target_id {
+                        let context = self.store.context_at_with_options(
+                            target_id.as_deref(),
+                            self.context_updates.options(),
+                        )?;
+                        self.context_updates
+                            .checkout(target_id.as_deref(), &context)?;
+                    }
+                    self.store.append_record(NewLaneRecord {
+                        id: next_unique_id("navigation-finish"),
+                        lane: MAIN_LANE.to_string(),
+                        record: Arc::new(LaneRecordEntry::OperationFinished {
+                            run_id: op.id.clone(),
+                            outcome: OperationOutcome::Completed,
+                            error: None,
+                        }),
+                    })?;
+                }
+                Ok(ResumeOutcome::Completed(None))
+            }
+            OperationIntent::Run { .. } => self.resume_run_operation_locked(op).await,
+        }
+    }
+
+    async fn resume_standalone_compaction_locked(
+        &self,
+        op_id: &str,
+        custom_instructions: Option<String>,
+        result_entry_id: String,
+    ) -> Result<(), SessionError> {
+        let completed = self
+            .run_compaction_with_provisioned_id_locked(
+                CompactionReason::Manual,
+                false,
+                custom_instructions,
+                CompactionActivation::Immediate,
+                Some(result_entry_id),
+            )
+            .await;
+        let (outcome, error) = match &completed {
+            Ok(_) => (OperationOutcome::Completed, None),
+            Err(SessionError::Cancelled(_)) => (OperationOutcome::Aborted, None),
+            Err(err) => (
+                OperationOutcome::Failed,
+                Some(OperationError {
+                    code: "compaction_failed".to_string(),
+                    message: err.to_string(),
+                }),
+            ),
+        };
+        self.store.append_record(NewLaneRecord {
+            id: next_unique_id("compaction-finish"),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationFinished {
+                run_id: op_id.to_string(),
+                outcome,
+                error,
+            }),
+        })?;
+        completed.map(|_| ())
+    }
+
+    async fn resume_standalone_branch_summary_locked(
+        &self,
+        op_id: &str,
+        leaf_id: &str,
+        custom_instructions: Option<String>,
+        label: Option<String>,
+        summary_entry_id: String,
+    ) -> Result<(), SessionError> {
+        let completed = self
+            .summarize_branch_with_provisioned_id_locked(
+                leaf_id,
+                custom_instructions,
+                false,
+                label,
+                summary_entry_id,
+            )
+            .await;
+        let (outcome, error) = match &completed {
+            Ok(_) => (OperationOutcome::Completed, None),
+            Err(SessionError::Cancelled(_)) => (OperationOutcome::Aborted, None),
+            Err(err) => (
+                OperationOutcome::Failed,
+                Some(OperationError {
+                    code: "navigation_summary_failed".to_string(),
+                    message: err.to_string(),
+                }),
+            ),
+        };
+        self.store.append_record(NewLaneRecord {
+            id: next_unique_id("navigation-finish"),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationFinished {
+                run_id: op_id.to_string(),
+                outcome,
+                error,
+            }),
+        })?;
+        completed.map(|_| ())
+    }
+
+    async fn resume_run_operation_locked(
+        &self,
+        op: LaneOperationState,
+    ) -> Result<ResumeOutcome, SessionError> {
+        let run_id = op.id.clone();
+        if !op.missing_initial_messages.is_empty() {
+            let committed = self
+                .store
+                .append_provisioned_batch_records(op.missing_initial_messages.clone())?;
+            self.store.materialize()?;
+            let context = self.context_updates.current()?;
+            self.context_updates.activate_and_publish(
+                &context,
+                &committed,
+                ContextActivation::KeepConfiguration,
+                crate::EntryAppendOrigin::Agent,
+            )?;
+        }
+
+        self.activity
+            .resume_existing_run(&op, self.runtime.generation(), self.runtime.agent())?;
+
+        let recorded: Result<AgentLoopOutcome, SessionError> = if op.deferred.is_some() {
+            Err(SessionError::Runtime(
+                "deferred response redemption requires provider deferred support".to_string(),
+            ))
+        } else if let Some(tool_batch) = &op.tool_batch
+            && tool_batch.unresolved
+        {
+            match self.build_tool_batch_recovery(&run_id, tool_batch) {
+                Ok((assistant, plans)) => self
+                    .runtime
+                    .resume_tool_batch_activity(assistant, plans)
+                    .await
+                    .map_err(SessionError::from),
+                Err(err) => Err(err),
+            }
+        } else {
+            // ModelStep continuation: omit a trailing failed/aborted assistant before re-invoking.
+            let last_msg = self.runtime.agent().state().messages.last().cloned();
+            match last_msg {
+                Some(Message::Assistant(assistant))
+                    if matches!(
+                        assistant.stop_reason,
+                        StopReason::Error | StopReason::Aborted
+                    ) =>
+                {
+                    self.context_updates.omit_failed_assistant(&assistant)?;
+                    self.runtime
+                        .continue_run()
+                        .await
+                        .map_err(SessionError::from)
+                }
+                Some(Message::Assistant(_))
+                    if op.step.is_none()
+                        && op.pending_steer.is_empty()
+                        && op.pending_follow_up.is_empty() =>
+                {
+                    let state = self.runtime.agent().state();
+                    Ok(AgentLoopOutcome {
+                        new_messages: Vec::new(),
+                        final_context: AgentContext {
+                            system_prompt: state.system_prompt,
+                            messages: state.messages.as_ref().clone(),
+                            active_tools: state.active_tools,
+                        },
+                        stop: AgentLoopStop::Completed,
+                    })
+                }
+                _ => self
+                    .runtime
+                    .continue_run()
+                    .await
+                    .map_err(SessionError::from),
+            }
+        };
+
+        let mut result = match recorded {
+            Ok(outcome) => self.finish_prompt_locked(outcome).await,
+            Err(error) => Err(error),
+        };
+        if let Err(original) = &result
+            && let Err(recovery) = self.restore_discovery_selection_after_failure()
+        {
+            result = Err(SessionError::Runtime(format!(
+                "{original}; restoring the saved tool selection failed: {recovery}"
+            )));
+        }
+        if let Err(error) = self.context_updates.reconcile()
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
+        let finish_result = self
+            .activity
+            .finish_run(self.runtime.agent(), &run_id, &result);
+        self.emit_agent_settled().await;
+        match (result, finish_result) {
+            (Ok(outcome), Ok(())) => Ok(ResumeOutcome::Completed(Some(outcome))),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    fn build_tool_batch_recovery(
+        &self,
+        run_id: &str,
+        tool_batch: &crate::ToolBatchState,
+    ) -> Result<(AssistantMessage, Vec<ToolCallRecoveryPlan>), SessionError> {
+        let assistant_record = self
+            .store
+            .get_entry(&tool_batch.assistant_entry_id)
+            .ok_or_else(|| {
+                SessionError::InvalidEntry(format!(
+                    "missing assistant entry {} for interrupted tool batch",
+                    tool_batch.assistant_entry_id
+                ))
+            })?;
+        let SessionEntry::Message(msg_entry) = assistant_record.entry.as_ref() else {
+            return Err(SessionError::InvalidEntry(
+                "interrupted tool batch does not point to a message entry".to_string(),
+            ));
+        };
+        let Some(Message::Assistant(assistant_arc)) = msg_entry.message.as_standard() else {
+            return Err(SessionError::InvalidEntry(
+                "interrupted tool batch does not point to an assistant message".to_string(),
+            ));
+        };
+        let assistant = assistant_arc.as_ref().clone();
+
+        let branch = self.store.branch_entries()?;
+        let registries = self.runtime.registries();
+        let mut plans = Vec::with_capacity(tool_batch.calls.len());
+
+        for call in &tool_batch.calls {
+            if call.result_exists {
+                let result_record = call
+                    .started
+                    .as_ref()
+                    .and_then(|started| match started.record.as_ref() {
+                        LaneRecordEntry::ToolStarted {
+                            result_entry_id, ..
+                        } => self.store.get_entry(result_entry_id),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        branch
+                            .iter()
+                            .find(|entry| {
+                                if entry.seq <= assistant_record.seq {
+                                    return false;
+                                }
+                                let SessionEntry::Message(m) = entry.entry.as_ref() else {
+                                    return false;
+                                };
+                                matches!(
+                                    m.message.as_standard(),
+                                    Some(Message::ToolResult(tr)) if tr.tool_call_id == call.tool_call.id
+                                )
+                            })
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        SessionError::InvalidEntry(format!(
+                            "missing settled tool result for {} in run {run_id}",
+                            call.tool_call.id
+                        ))
+                    })?;
+                let SessionEntry::Message(m) = result_record.entry.as_ref() else {
+                    return Err(SessionError::InvalidEntry(
+                        "settled tool result is not a message entry".to_string(),
+                    ));
+                };
+                let Some(Message::ToolResult(tr)) = m.message.as_standard() else {
+                    return Err(SessionError::InvalidEntry(
+                        "settled tool result is not a ToolResult message".to_string(),
+                    ));
+                };
+                plans.push(ToolCallRecoveryPlan::AlreadySettled {
+                    message: tr.as_ref().clone(),
+                    terminate: call.terminate.unwrap_or(false),
+                });
+            } else if tool_batch.truncated {
+                plans.push(ToolCallRecoveryPlan::FailInterrupted {
+                    call: call.tool_call.clone(),
+                    effective_args: call.tool_call.arguments.clone(),
+                    reason: "Tool call was truncated because the response hit max_tokens"
+                        .to_string(),
+                });
+            } else if let Some(started_record) = &call.started {
+                let LaneRecordEntry::ToolStarted {
+                    effective_args,
+                    replay,
+                    ..
+                } = started_record.record.as_ref()
+                else {
+                    return Err(SessionError::InvalidPayload(
+                        "tool batch started slot does not hold ToolStarted".to_string(),
+                    ));
+                };
+                let is_dual_safe = *replay == ToolReplay::Safe
+                    && registries
+                        .tool(&call.tool_call.name)
+                        .is_some_and(|tool| tool.replay_policy() == ToolReplay::Safe);
+                if is_dual_safe {
+                    plans.push(ToolCallRecoveryPlan::ReplaySafe {
+                        call: call.tool_call.clone(),
+                        effective_args: Arc::clone(effective_args),
+                    });
+                } else {
+                    plans.push(ToolCallRecoveryPlan::FailInterrupted {
+                        call: call.tool_call.clone(),
+                        effective_args: Arc::clone(effective_args),
+                        reason: format!(
+                            "Tool \"{}\" was interrupted and may have partially run. Inspect current state before retrying.",
+                            call.tool_call.name
+                        ),
+                    });
+                }
+            } else {
+                plans.push(ToolCallRecoveryPlan::ExecuteFresh {
+                    call: call.tool_call.clone(),
+                });
+            }
+        }
+
+        Ok((assistant, plans))
+    }
 }

@@ -1083,6 +1083,22 @@ impl PiRuntime {
         self.finish_discovery(before, result)
     }
 
+    pub async fn resume_tool_batch_activity(
+        &self,
+        assistant: AssistantMessage,
+        plans: Vec<pi_agent::ToolCallRecoveryPlan>,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.refresh_discovery_prompt()?;
+        let before = self.active_tools();
+        let result = self
+            .agent
+            .resume_tool_batch(assistant, plans)
+            .await
+            .map_err(|error| RuntimeError::Agent(error.to_string()));
+        self.finish_discovery(before, result)
+    }
+
     /// Runs an isolated, tool-free provider completion without mutating the
     /// agent transcript or emitting agent lifecycle events.
     pub async fn complete(

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use pi_core::{
-    AbortHandle, AssistantStream, Message, ModelId, ProviderId, RunId, ThinkingBudgets,
-    ThinkingLevel, ToolCallId, ToolExecutionMode, UserMessage,
+    AbortHandle, AssistantMessage, AssistantStream, Message, ModelId, ProviderId, RunId,
+    ThinkingBudgets, ThinkingLevel, ToolCallId, ToolExecutionMode, UserMessage,
 };
 use pi_plugin::{
     BeforeAgentStartEvent, FrozenRegistries, PluginDriver, ProviderPluginDriver, RunSystemPrompt,
@@ -571,6 +571,15 @@ impl Agent {
         self.run(RunKind::Continue, false).await
     }
 
+    pub async fn resume_tool_batch(
+        &self,
+        assistant: AssistantMessage,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(RunKind::RecoverTools { assistant, plans }, true)
+            .await
+    }
+
     pub fn steer(&self, message: Message) {
         self.inner.steering.enqueue(message);
     }
@@ -1130,7 +1139,7 @@ impl Agent {
         };
         let input_messages = match &kind {
             RunKind::Prompt { messages, .. } => messages.clone(),
-            RunKind::Continue => Vec::new(),
+            RunKind::Continue | RunKind::RecoverTools { .. } => Vec::new(),
         };
         let hook = if prepare_input {
             match runtime
@@ -1276,6 +1285,18 @@ impl Agent {
                 )
                 .await
             }
+            RunKind::RecoverTools { assistant, plans } => {
+                crate::run_agent_loop_recover_tools(
+                    run_id,
+                    assistant,
+                    plans,
+                    context,
+                    config,
+                    services,
+                    abort_signal,
+                )
+                .await
+            }
         };
 
         if let Err(error) = &result {
@@ -1379,4 +1400,8 @@ enum RunKind {
         skip_initial_steering_poll: bool,
     },
     Continue,
+    RecoverTools {
+        assistant: AssistantMessage,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
+    },
 }

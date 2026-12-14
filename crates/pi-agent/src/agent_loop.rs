@@ -20,8 +20,8 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::llm_callbacks::StreamFnError;
 use crate::{
-    AgentEventSink, AssistantResponse, ConvertToLlm, StreamFn, ToolIntentSink, ToolScheduler,
-    TransformContext,
+    AgentEventSink, AssistantResponse, ConvertToLlm, StreamFn, ToolCallRecoveryPlan,
+    ToolIntentSink, ToolScheduler, TransformContext,
 };
 
 mod response_stream;
@@ -333,6 +333,7 @@ pub async fn run_agent_loop(
         services,
         signal,
         Some(tools),
+        None,
     )
     .await
 }
@@ -353,9 +354,48 @@ pub async fn run_agent_loop_continue(
     }
     emit(&events, AgentEvent::AgentStart, &signal).await?;
     emit(&events, AgentEvent::TurnStart, &signal).await?;
-    run_loop(run_id, context, Vec::new(), config, services, signal, None).await
+    run_loop(
+        run_id,
+        context,
+        Vec::new(),
+        config,
+        services,
+        signal,
+        None,
+        None,
+    )
+    .await
 }
 
+pub async fn run_agent_loop_recover_tools(
+    run_id: RunId,
+    assistant: AssistantMessage,
+    plans: Vec<ToolCallRecoveryPlan>,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    services: AgentLoopServices,
+    signal: AbortSignal,
+) -> Result<AgentLoopOutcome, AgentLoopError> {
+    let events = Arc::clone(&services.events);
+    if context.messages.is_empty() {
+        return Err(AgentLoopError::EmptyContext);
+    }
+    emit(&events, AgentEvent::AgentStart, &signal).await?;
+    emit(&events, AgentEvent::TurnStart, &signal).await?;
+    run_loop(
+        run_id,
+        context,
+        Vec::new(),
+        config,
+        services,
+        signal,
+        None,
+        Some((assistant, plans)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     run_id: RunId,
     context: AgentContext,
@@ -364,6 +404,7 @@ async fn run_loop(
     services: AgentLoopServices,
     signal: AbortSignal,
     mut initial_tools: Option<PreparedToolLoadout>,
+    mut initial_tool_recovery: Option<(AssistantMessage, Vec<ToolCallRecoveryPlan>)>,
 ) -> Result<AgentLoopOutcome, AgentLoopError> {
     let AgentLoopServices {
         default_stream_fn,
@@ -440,6 +481,75 @@ async fn run_loop(
                     pending = queues.drain_steering();
                 }
                 emit(&events, AgentEvent::TurnStart, &signal).await?;
+            }
+
+            if let Some((assistant, plans)) = initial_tool_recovery.take() {
+                tool_iterations = tool_iterations.saturating_add(1);
+                let batch = scheduler
+                    .execute_recovery_batch(
+                        &run_id,
+                        &assistant,
+                        Arc::clone(&context),
+                        plans,
+                        config.tool_execution,
+                        signal.clone(),
+                        Arc::clone(&events),
+                        now_ms(),
+                    )
+                    .await
+                    .map_err(|error| AgentLoopError::ToolScheduling(error.to_string()))?;
+                should_continue = !batch.terminate;
+                last_batch_terminated = batch.terminate;
+                let tool_results = batch.messages;
+                {
+                    let ctx = Arc::make_mut(&mut context);
+                    if let Some(last_assistant_pos) =
+                        ctx.messages.iter().rposition(Message::is_assistant)
+                    {
+                        ctx.messages.truncate(last_assistant_pos + 1);
+                    }
+                    for result in &tool_results {
+                        if !result.is_error
+                            && let Some(names) = &result.added_tool_names
+                        {
+                            let additions = registries.tool_additions(names, &ctx.active_tools);
+                            ctx.active_tools.extend(additions);
+                        }
+                        ctx.messages.push(Message::tool_result(result.clone()));
+                    }
+                }
+                for result in batch.new_messages {
+                    Arc::make_mut(&mut new_messages).push(Message::tool_result(result));
+                }
+
+                emit(
+                    &events,
+                    AgentEvent::TurnEnd {
+                        message: assistant.clone().into(),
+                        tool_results: tool_results.clone(),
+                    },
+                    &signal,
+                )
+                .await?;
+
+                let completed_turn = AgentTurnContext {
+                    message: Arc::new(assistant),
+                    tool_results: Arc::new(tool_results),
+                    context: Arc::clone(&context),
+                    new_messages: Arc::clone(&new_messages),
+                };
+                if turn_control
+                    .should_stop_after_turn(completed_turn.clone(), signal.clone())
+                    .await?
+                {
+                    break 'run;
+                }
+                should_continue |= turn_control
+                    .should_continue_after_turn(completed_turn.clone(), signal.clone())
+                    .await?;
+                last_completed_turn = Some(completed_turn);
+                pending = queues.drain_steering();
+                continue;
             }
 
             let tools = match initial_tools.take() {

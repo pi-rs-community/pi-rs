@@ -204,6 +204,7 @@ pub struct AgentSessionSnapshot {
     pub bash: Option<BashExecutionSnapshot>,
     pub name: Option<String>,
     pub activities: Vec<pi_plugin::ActivitySnapshot>,
+    pub pending_recovery: Option<crate::PendingRecoverySummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +233,7 @@ impl AgentSessionEventHub {
         agent: AgentStateSnapshot,
         name: Option<String>,
         queue: QueueSnapshot,
+        pending_recovery: Option<crate::PendingRecoverySummary>,
     ) -> Arc<Self> {
         let (sender, _) = broadcast::channel(DEFAULT_EVENT_CAPACITY);
         Arc::new(Self {
@@ -244,10 +246,23 @@ impl AgentSessionEventHub {
                 bash: None,
                 name,
                 activities: Vec::new(),
+                pending_recovery,
             }),
             sender,
             observers: Arc::default(),
         })
+    }
+
+    pub(crate) fn set_pending_recovery(
+        &self,
+        pending_recovery: Option<crate::PendingRecoverySummary>,
+    ) {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.pending_recovery = pending_recovery;
+        snapshot.revision = snapshot.revision.saturating_add(1);
     }
 
     pub(crate) fn snapshot(&self) -> AgentSessionSnapshot {
@@ -681,6 +696,7 @@ mod tests {
             agent_state(),
             Some("before".to_string()),
             QueueSnapshot::default(),
+            None,
         );
         hub.publish_queue(QueueSnapshot {
             steering: vec!["queued".to_string()],
@@ -706,7 +722,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribed_receivers_do_not_affect_snapshot_publication() {
-        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default());
+        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
         let subscription = hub.subscribe();
         drop(subscription);
 
@@ -725,7 +741,7 @@ mod tests {
 
     #[test]
     fn activity_projection_tracks_published_queue_and_compaction() {
-        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default());
+        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
         assert!(hub.snapshot().compaction.is_none());
         assert!(hub.snapshot().queue.steering.is_empty());
 
@@ -746,7 +762,8 @@ mod tests {
     fn concurrent_publishers_preserve_revision_and_snapshot_order() {
         const WORKERS: usize = 8;
         const PER_WORKER: usize = 512;
-        let mut hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default());
+        let mut hub =
+            AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
         Arc::get_mut(&mut hub).unwrap().sender = broadcast::channel(WORKERS * PER_WORKER).0;
         let mut subscription = hub.subscribe();
         let barrier = std::sync::Barrier::new(WORKERS);
