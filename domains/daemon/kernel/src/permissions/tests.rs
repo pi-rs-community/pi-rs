@@ -3928,7 +3928,7 @@ mod approval_gate_tests {
 
     #[test]
     fn signal_allow_read_only_permits_blessed_cli_in_plan_mode_while_blocking_injection_and_high_risk()
-    {
+     {
         let make_policy = |mode| crate::SignalExecutionPolicy {
             rule_id: "mention-me".to_owned(),
             source_label: Some("Team Group".to_owned()),
@@ -3963,7 +3963,11 @@ mod approval_gate_tests {
 
         // Blessed read-only CLI and MCP tools pass even in Plan mode.
         assert_eq!(
-            plan_eval.evaluate(&bg_profile, "bash", &json!({"command": "team-cli calendar +agenda"})),
+            plan_eval.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({"command": "team-cli calendar +agenda"})
+            ),
             PolicyDecision::Allow
         );
         assert_eq!(
@@ -3975,7 +3979,11 @@ mod approval_gate_tests {
             PolicyDecision::Allow
         );
         assert_eq!(
-            plan_eval.evaluate(&bg_profile, "mcp__pulse__query_metrics", &json!({"q": "p99"})),
+            plan_eval.evaluate(
+                &bg_profile,
+                "mcp__pulse__query_metrics",
+                &json!({"q": "p99"})
+            ),
             PolicyDecision::Allow
         );
 
@@ -4042,8 +4050,8 @@ mod approval_gate_tests {
         };
         let cmd = json!({"command": "team-cli calendar +agenda --days 1"});
 
-        let base_policy = |mode, extra_deny: Vec<String>, extra_ask: Vec<String>| {
-            crate::SignalExecutionPolicy {
+        let base_policy =
+            |mode, extra_deny: Vec<String>, extra_ask: Vec<String>| crate::SignalExecutionPolicy {
                 rule_id: "mention-me".to_owned(),
                 source_label: None,
                 source_thread: pi_plugin::channel::ThreadKey::thread("feishu", "oc_group", "om_1"),
@@ -4060,8 +4068,7 @@ mod approval_gate_tests {
                 playbook: None,
                 coalesce_key: None,
                 coalesce_bucket_id: None,
-            }
-        };
+            };
 
         // Signal extraDeny beats allowReadOnly.
         let sig_deny = UnattendedPolicy::new()
@@ -4083,11 +4090,11 @@ mod approval_gate_tests {
                 OwnerPermissionMode::Auto,
                 global_deny_rules,
             ))
-        .with_signal_policy(base_policy(
-            OwnerPermissionMode::Default,
-            Vec::new(),
-            Vec::new(),
-        ));
+            .with_signal_policy(base_policy(
+                OwnerPermissionMode::Default,
+                Vec::new(),
+                Vec::new(),
+            ));
         assert!(global_deny.evaluate(&bg_profile, "bash", &cmd).is_deny());
 
         // Signal extraAsk beats allowReadOnly (Defers in Default, Denies in Plan).
@@ -4121,11 +4128,11 @@ mod approval_gate_tests {
                 OwnerPermissionMode::Auto,
                 global_ask_rules,
             ))
-        .with_signal_policy(base_policy(
-            OwnerPermissionMode::Default,
-            Vec::new(),
-            Vec::new(),
-        ));
+            .with_signal_policy(base_policy(
+                OwnerPermissionMode::Default,
+                Vec::new(),
+                Vec::new(),
+            ));
         assert!(matches!(
             global_ask.evaluate(&bg_profile, "bash", &cmd),
             PolicyDecision::DeferForApproval { .. }

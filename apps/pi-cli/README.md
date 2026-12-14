@@ -1188,6 +1188,10 @@ or escalate `defaultMode`):
    - `im:message.group_msg` (receive non-`@Bot` human messages in watched groups)
    - `im:message.group_msg.include_bot:read` (receive third-party app bot alerts/cards via
      `im.message.receive_v1` in watched groups)
+   - `im:chat.members:read` *(optional)* — resolves sender display names (`Name (ou_xxx)`) in
+     watched-group signals and `channel_thread_context`; when not granted, `pi-plugin-feishu`
+     gracefully degrades to raw `open_id`s (plus names passively harvested from `@mentions`) and
+     negative-caches the missing scope for 10 minutes.
    *(Note: legacy custom Feishu group webhook bots do not emit `im.message.receive_v1` events; route
    them via `POST /v1/signals/{source}` or an enterprise app bot instead.)*
 5. Use one dedicated `App ID` per running `pi daemon` instance so Feishu WebSocket delivery does
@@ -1209,6 +1213,7 @@ conversations automatically populate `FeishuOptions.watch_groups` on startup and
       "ceiling": {
         "permissionMode": "plan",
         "workspaceAccess": "readOnly",
+        "allowReadOnly": ["Bash(team-cli calendar +agenda *)", "Bash(team-cli task +get-my-tasks *)"],
         "extraDeny": ["codemode"],
         "extraAsk": ["Bash(curl:*)"],
         "replyPolicy": "silentUnlessActionable",
@@ -1239,6 +1244,8 @@ conversations automatically populate `FeishuOptions.watch_groups` on startup and
 ```
 
 - **Permission ceilings & prompt isolation:** Signal wakes never exceed `intersect(globalMode, rule.ceiling.permissionMode)` (clamped below `bypass`), bypass global `settings.json` `permissions.allow`, block all non-home file writes prior to `workspace_enter(isolated_worktree)` even under `accept-edits`, keep `<agent-dir>/signals.json` and `daemon/home/{index.md, notes/**, playbooks/**}` read-only, suppress `"📌 记住规则"` (`ApproveForSession`), and fence external alert payloads inside `<untrusted_signal>`.
+  - **Rule-scoped `ceiling.allowReadOnly`:** To let a specific rule run blessed read-only CLIs or read-only MCP tools without raising `permissionMode` out of `plan`, list narrow patterns in `ceiling.allowReadOnly` (union-merged across `presets` and `rules`, surfaced by `pi daemon signals list` / `signals test`). Config loading fails fast if any entry targets a mutating/side-effect tool (`write`/`edit`/`outbox_send`/`wiki_note_save`/`workspace_enter`/`schedule`/`subagent`/`codemode`), uses a bare wildcard (`Bash` / `Bash(*)` / `*`), or contains shell compound/substitution/redirection syntax (`&&`, `||`, `;`, `|`, `` ` ``, `$(`, `>`, `<`). At runtime, `allowReadOnly` is evaluated only after global/signal `deny`/`ask` and built-in high-risk shell guardrails—never overriding them.
+- **Standalone group context fallback:** In non-topic Feishu groups, calling `channel_thread_context` on a standalone top-level `om_*` message with zero replies automatically returns that message plus preceding same-chat history up to `limit` in chronological order (real threads with replies remain strictly thread-scoped).
 - **DM quote-reply Transfer & Detach:** Replying (quoting) a signal result or approval card in your Owner DM atomically transfers ownership of that isolated session, workspace sidecar, and managed worktree into your DM thread as an interactive Owner turn while rotating the signal's coalesce bucket so subsequent alerts remain isolated.
 - **Custom webhook bots & `POST /v1/signals/{source}`:** Start with `--webhook-addr 127.0.0.1:0 --webhook-secret <token>` and `POST` JSON payloads (`{"body":"...", "title":"...", "senderId":"ci-bot", "senderIsBot":true}`, optionally with `"dedupeKey"` / `"sourceLabel"`) with `Authorization: Bearer <token>` to `http://<addr>/v1/signals/<source>`. Unmatched or paused rules are dropped fail-closed (`POST /v1/inbox/{source}` remains available for direct owner prompts).
 
