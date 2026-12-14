@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use pi_daemon::{
     DaemonIpcClient, OwnerPermissionMode, SIGNALS_CONFIG_FILE_NAME, SignalDispatch,
-    SignalRuleStatusSnapshot, SignalTestInput, SignalTestResult, intersect_permission_mode,
-    load_signals_config, redact_sensitive_text,
+    SignalIsolation, SignalRuleStatusSnapshot, SignalTestInput, SignalTestResult,
+    intersect_permission_mode, load_signals_config, redact_sensitive_text,
 };
 use pi_settings::{SettingsContext, SettingsManager};
 use serde::Serialize;
@@ -74,7 +74,8 @@ fn resolve_global_permission_mode_offline(
     Ok(channels_mode.or(settings_mode).unwrap_or_default())
 }
 
-pub(super) fn evaluate_signal_test_offline(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_signal_test_offline_with_origin(
     agent_dir: &Path,
     cwd: &Path,
     rule_id: &str,
@@ -82,6 +83,7 @@ pub(super) fn evaluate_signal_test_offline(
     text: &str,
     sender_is_bot: bool,
     sender_ids: &[String],
+    guest_mention_bot: bool,
 ) -> Result<SignalTestEvaluation, String> {
     let cfg = load_signals_config(agent_dir)
         .map_err(|err| err.to_string())?
@@ -96,7 +98,7 @@ pub(super) fn evaluate_signal_test_offline(
         body: text.to_owned(),
         sender_is_bot,
         sender_ids: sender_ids.to_vec(),
-        guest_mention_bot: false,
+        guest_mention_bot,
     };
     let result = cfg
         .test_rule(rule_id, &sample)
@@ -124,6 +126,28 @@ pub(super) fn evaluate_signal_test_offline(
         playbook_path,
         playbook_exists,
     })
+}
+
+#[cfg(test)]
+pub(super) fn evaluate_signal_test_offline(
+    agent_dir: &Path,
+    cwd: &Path,
+    rule_id: &str,
+    title: Option<&str>,
+    text: &str,
+    sender_is_bot: bool,
+    sender_ids: &[String],
+) -> Result<SignalTestEvaluation, String> {
+    evaluate_signal_test_offline_with_origin(
+        agent_dir,
+        cwd,
+        rule_id,
+        title,
+        text,
+        sender_is_bot,
+        sender_ids,
+        false,
+    )
 }
 
 fn format_rule_status_line(rule: &SignalRuleStatusSnapshot) -> String {
@@ -160,13 +184,29 @@ fn format_rule_status_line(rule: &SignalRuleStatusSnapshot) -> String {
         .as_deref()
         .map(|ws| format!(":{ws}"))
         .unwrap_or_default();
+    let isolation = match rule.ceiling.isolation {
+        SignalIsolation::Standard => String::new(),
+        SignalIsolation::Guest => " [guest]".to_owned(),
+    };
     let allow_ro = if rule.ceiling.allow_read_only.is_empty() {
         String::new()
     } else {
         format!("  allow: {}", rule.ceiling.allow_read_only.len())
     };
+    let model_info = rule
+        .ceiling
+        .model
+        .as_deref()
+        .map(|m| format!("  model: {}", redact_sensitive_text(m, &[])))
+        .unwrap_or_default();
+    let escalate_info = rule
+        .ceiling
+        .escalate_to_rule
+        .as_deref()
+        .map(|target| format!("  escalate: {}", redact_sensitive_text(target, &[])))
+        .unwrap_or_default();
     format!(
-        "{:<20} {:<8} {:<8} {}:{} {label}\n  ceiling: {} / {:?}{workspace}{allow_ro}  target: {:?}  wakes: {}/{}  cooldown: {cooldown}",
+        "{:<20} {:<8} {:<8} {}:{} {label}{isolation}\n  ceiling: {} / {:?}{workspace}{allow_ro}{model_info}{escalate_info}  target: {:?}  wakes: {}/{}  cooldown: {cooldown}",
         redact_sensitive_text(&rule.rule_id, &[]),
         state,
         dispatch,
@@ -216,6 +256,7 @@ pub(crate) async fn run_daemon_signals(
             title,
             sender_bot,
             sender_ids,
+            guest_mention_bot,
             json,
         } => {
             let cwd = cli
@@ -223,7 +264,7 @@ pub(crate) async fn run_daemon_signals(
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let eval = evaluate_signal_test_offline(
+            let eval = evaluate_signal_test_offline_with_origin(
                 &agent_dir,
                 &cwd,
                 rule_id,
@@ -231,6 +272,7 @@ pub(crate) async fn run_daemon_signals(
                 text,
                 *sender_bot,
                 sender_ids,
+                *guest_mention_bot,
             )?;
             if *json {
                 println!(
@@ -248,6 +290,11 @@ pub(crate) async fn run_daemon_signals(
                     println!("Coalesce key:         {key}");
                 }
                 println!("Dispatch:             {:?}", eval.result.dispatch);
+                let isolation_str = match eval.result.ceiling.isolation {
+                    SignalIsolation::Standard => "standard",
+                    SignalIsolation::Guest => "guest",
+                };
+                println!("Isolation:            {isolation_str}");
                 println!(
                     "Effective ceiling:    {} (global={}, rule={}, workspace={:?})",
                     eval.effective_permission_mode.as_str(),
@@ -255,6 +302,12 @@ pub(crate) async fn run_daemon_signals(
                     eval.result.ceiling.permission_mode.as_str(),
                     eval.result.ceiling.workspace_access,
                 );
+                if let Some(ref model) = eval.result.ceiling.model {
+                    println!("Model:                {model}");
+                }
+                if let Some(ref target_rule) = eval.result.ceiling.escalate_to_rule {
+                    println!("Escalate to rule:     {target_rule}");
+                }
                 if !eval.result.ceiling.allow_read_only.is_empty() {
                     println!(
                         "Allow read-only:      {}",
@@ -948,6 +1001,140 @@ mod tests {
         assert!(
             status_line.contains("allow: 2"),
             "status line should summarize allowReadOnly count: {status_line}"
+        );
+    }
+
+    #[test]
+    fn signals_test_cli_parses_guest_mention_bot_and_formats_guest_model_and_escalation() {
+        use clap::Parser as _;
+
+        let parsed = Cli::try_parse_from([
+            "pi",
+            "daemon",
+            "signals",
+            "test",
+            "team-guest-chat",
+            "--text",
+            "hi bot",
+            "--guest-mention-bot",
+        ])
+        .expect("parse --guest-mention-bot flag");
+        match parsed.command {
+            Some(CliCommand::Daemon {
+                command:
+                    DaemonCommand::Signals {
+                        command:
+                            DaemonSignalsCommand::Test {
+                                rule_id,
+                                guest_mention_bot,
+                                ..
+                            },
+                    },
+            }) => {
+                assert_eq!(rule_id, "team-guest-chat");
+                assert!(guest_mention_bot);
+            }
+            other => panic!("unexpected parsed CLI command: {other:?}"),
+        }
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let cwd = sandbox.path().join("repo");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let signals_json = json!({
+            "schema": 1,
+            "rules": [
+                {
+                    "id": "owner-triage",
+                    "source": { "channel": "feishu", "conversationId": "oc_team" },
+                    "match": { "senderKind": "humanOnly", "keywordsAny": ["@Owner"] },
+                    "dispatch": "wake",
+                    "ceiling": { "permissionMode": "plan", "outputTarget": "ownerDm" }
+                },
+                {
+                    "id": "team-guest-chat",
+                    "source": { "channel": "feishu", "conversationId": "oc_team", "label": "Team" },
+                    "match": { "senderKind": "humanOnly", "guestMentionBot": true },
+                    "dispatch": "wake",
+                    "ceiling": {
+                        "isolation": "guest",
+                        "permissionMode": "plan",
+                        "workspaceAccess": "none",
+                        "outputTarget": "sourceThread",
+                        "replyPolicy": "alwaysReport",
+                        "model": "ferry-anthropic/claude-deepseek-v4-1-flash",
+                        "escalateToRule": "owner-triage"
+                    }
+                }
+            ]
+        });
+        write_0600(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+        let eval_without_flag = super::evaluate_signal_test_offline_with_origin(
+            &agent_dir,
+            &cwd,
+            "team-guest-chat",
+            None,
+            "hi bot",
+            false,
+            &[],
+            false,
+        )
+        .expect("offline eval without guest flag");
+        assert!(!eval_without_flag.result.matched);
+
+        let eval_with_flag = super::evaluate_signal_test_offline_with_origin(
+            &agent_dir,
+            &cwd,
+            "team-guest-chat",
+            None,
+            "hi bot",
+            false,
+            &[],
+            true,
+        )
+        .expect("offline eval with guest flag");
+        assert!(eval_with_flag.result.matched);
+        assert_eq!(
+            eval_with_flag.result.ceiling.isolation,
+            pi_daemon::SignalIsolation::Guest
+        );
+        assert_eq!(
+            eval_with_flag.result.ceiling.model.as_deref(),
+            Some("ferry-anthropic/claude-deepseek-v4-1-flash")
+        );
+        assert_eq!(
+            eval_with_flag.result.ceiling.escalate_to_rule.as_deref(),
+            Some("owner-triage")
+        );
+
+        let snap = pi_daemon::SignalRuleStatusSnapshot {
+            rule_id: "team-guest-chat".to_owned(),
+            enabled: true,
+            paused: false,
+            source: pi_daemon::SignalSource {
+                channel: "feishu".to_owned(),
+                conversation_id: "oc_team".to_owned(),
+                label: Some("Team".to_owned()),
+            },
+            dispatch: pi_daemon::SignalDispatch::Wake,
+            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            ceiling: eval_with_flag.result.ceiling.clone(),
+            limits: pi_daemon::SignalLimits::default(),
+            wakes_today: 0,
+            wake_date_local: None,
+            last_matched_at_ms: None,
+            last_triggered_at_ms: None,
+            cooldown_remaining_ms: 0,
+        };
+        let status_line = super::format_rule_status_line(&snap);
+        assert!(
+            status_line.contains("guest")
+                && status_line.contains("model: ferry-anthropic/claude-deepseek-v4-1-flash")
+                && status_line.contains("escalate: owner-triage"),
+            "status line must display guest isolation, model, and escalateToRule: {status_line}"
         );
     }
 }

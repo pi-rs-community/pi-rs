@@ -23,13 +23,17 @@ use pi_daemon_kernel::{
 use pi_plugin::channel::{ControlAction, ControlReply, InboundEnvelope, InboundKind, ThreadKey};
 use tokio::sync::oneshot;
 
+use super::guest_sandbox::{GuestTurnGuard, GuestTurnSnapshot, render_guest_user_prompt};
 use super::wakeup_prompt::{
     is_background_timer_or_alert_claim, render_coalesced_alerts, render_coalesced_prompts,
     render_inbound_envelope, render_signal_wake_prompt,
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
-use super::{DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest, PersistedThreadBinding};
+use super::{
+    CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest,
+    PersistedThreadBinding,
+};
 
 const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
 
@@ -407,12 +411,15 @@ impl DaemonSessionRunner {
                     let (session_id, session_file, active_cwd, active_workspace) =
                         if let Some(entry) = maybe_cached {
                             entry.session.abort();
-                            (
-                                entry.session.id(),
-                                entry.session.session_file(),
-                                entry.state.active_cwd(),
-                                entry.state.active_workspace_name(),
-                            )
+                            let (cwd, ws) = match &entry.kind {
+                                CachedSessionKind::Standard { state, .. } => {
+                                    (state.active_cwd(), state.active_workspace_name())
+                                }
+                                CachedSessionKind::Guest { .. } => {
+                                    (self.guest_sandbox_dir.clone(), None)
+                                }
+                            };
+                            (entry.session.id(), entry.session.session_file(), cwd, ws)
                         } else {
                             (String::new(), None, self.home_dir.clone(), None)
                         };
@@ -505,8 +512,17 @@ impl DaemonSessionRunner {
             };
             drop(old_turn_guard);
             if let Some(displaced) = displaced {
-                let _ = self.owner_manager.close_session(&displaced.session).await;
+                self.close_cached_session(&displaced).await;
             }
+        }
+
+        // Dedicated zero-private ephemeral Guest sandbox execution path:
+        // Never touches `DaemonSessionState`, Owner Wiki, `USER.md`/`SOUL.md`/`instructions.md`,
+        // `ApprovalGatePlugin`, `SignalHandoffMetadata`, `.jsonl`, `.thread.json`, or `.workspace.json`.
+        if let Some(ref sig_policy) = claim.signal_policy
+            && sig_policy.isolation.is_guest()
+        {
+            return self.execute_guest_claim(claim, sig_policy, now_ms).await;
         }
 
         // Resolve any `ApprovalDecision` envelopes, minting `ApprovalGrant`s and locating the
@@ -738,12 +754,27 @@ impl DaemonSessionRunner {
             )
             .await?;
 
+        self.sync_cached_signal_model(&target_thread, &mut cached, active_signal_policy.as_ref())
+            .await;
+
+        let (cached_state, cached_jsonl_path) = match &cached.kind {
+            CachedSessionKind::Standard { state, jsonl_path } => {
+                (Arc::clone(state), jsonl_path.clone())
+            }
+            CachedSessionKind::Guest { .. } => {
+                return Err(DaemonError::InvalidInput(
+                    "guest session unexpectedly returned for standard claim".to_owned(),
+                ));
+            }
+        };
+
         let session_id = cached.session.id();
-        cached.state.set_session_id_hint(session_id.clone());
+        cached_state.set_session_id_hint(session_id.clone());
         run_ctx = run_ctx
-            .with_allowed_attachment_roots(cached.state.allowed_attachment_roots())
+            .with_allowed_attachment_roots(cached_state.allowed_attachment_roots())
             .with_agent_dir(self.base_config.agent_dir.clone());
         if let Some(ref sig_policy) = active_signal_policy
+            && !sig_policy.isolation.is_guest()
             && sig_policy.output_target == SignalOutputTarget::OwnerDm
             && target_thread.channel_id == "signal"
         {
@@ -756,13 +787,11 @@ impl DaemonSessionRunner {
                 });
         }
 
-        cached.state.set_signal_policy(active_signal_policy.clone());
-        cached.state.set_background_wake(use_subagent_origin);
-        cached
-            .state
-            .set_run_context(Some(run_ctx.clone()), chain_depth);
+        cached_state.set_signal_policy(active_signal_policy.clone());
+        cached_state.set_background_wake(use_subagent_origin);
+        cached_state.set_run_context(Some(run_ctx.clone()), chain_depth);
         let mut state_cleanup_guard =
-            SignalRunStateGuard::new(Arc::clone(&cached.state), chain_depth);
+            SignalRunStateGuard::new(Arc::clone(&cached_state), chain_depth);
         if cached.last_target != *run_ctx.target() {
             cached
                 .session
@@ -795,9 +824,7 @@ impl DaemonSessionRunner {
             )
         });
 
-        cached
-            .state
-            .set_current_user_prompt(Some(prompt_text.clone()));
+        cached_state.set_current_user_prompt(Some(prompt_text.clone()));
         let session_input = if inbound_images.is_empty() {
             SessionInput::new(prompt_text)
         } else {
@@ -842,7 +869,7 @@ impl DaemonSessionRunner {
                 break;
             }
             let follow_text = residual_texts.join("\n\n");
-            cached.state.append_steered_user_prompt(&follow_text);
+            cached_state.append_steered_user_prompt(&follow_text);
             prompt_result = current.prompt(SessionInput::new(follow_text)).await;
         }
 
@@ -907,8 +934,7 @@ impl DaemonSessionRunner {
                 run_ctx.record_explicit_send();
             }
             if let Some(newest_pending) = all_approvals_after.last() {
-                let active_ws = cached
-                    .state
+                let active_ws = cached_state
                     .active_workspace_name()
                     .or_else(|| run_ctx.workspace().map(str::to_owned));
                 let checkpoint = match active_ws {
@@ -930,8 +956,7 @@ impl DaemonSessionRunner {
 
         let assistant_text = extract_assistant_text(&prompt_outcome, deferred_for_approval);
         let finalize_now_ms = advance_claim_now_ms(now_ms);
-        let effective_finalize_ctx = cached
-            .state
+        let effective_finalize_ctx = cached_state
             .effective_run_context()
             .unwrap_or_else(|| run_ctx.clone());
         let finalize_outcome = self.outbox.finalize_run_output(
@@ -941,7 +966,7 @@ impl DaemonSessionRunner {
         )?;
 
         state_cleanup_guard.clear();
-        self.touch_cached_session(&target_thread, &session_id, &cached.jsonl_path);
+        self.touch_cached_session(&target_thread, &session_id, &cached_jsonl_path);
 
         let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {
             cached
@@ -973,13 +998,110 @@ impl DaemonSessionRunner {
             claim_id: claim.claim_id.clone(),
             thread: target_thread,
             session_id,
-            session_file: cached.session.session_file().or(Some(cached.jsonl_path)),
-            active_cwd: cached.state.active_cwd(),
-            active_workspace: cached.state.active_workspace_name(),
+            session_file: cached.session.session_file().or(Some(cached_jsonl_path)),
+            active_cwd: cached_state.active_cwd(),
+            active_workspace: cached_state.active_workspace_name(),
             assistant_text,
             finalize_outcome,
             diagnostics,
             deferred_for_approval,
+        })
+    }
+
+    async fn execute_guest_claim(
+        &self,
+        claim: &InboxClaim,
+        sig_policy: &SignalExecutionPolicy,
+        now_ms: i64,
+    ) -> Result<DaemonClaimOutcome, DaemonError> {
+        let target_thread = claim.thread.clone();
+        let _thread_turn_guard = self.thread_turn_gate(&target_thread).lock_owned().await;
+
+        let claim_reply_to_message_id = claim.envelopes.iter().rev().find_map(|env| {
+            env.external_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
+        let (resolved_target, reply_to_id) = match sig_policy.output_target {
+            SignalOutputTarget::OwnerDm => (OutboxTarget::DefaultOwner, None),
+            SignalOutputTarget::SourceThread => (
+                OutboxTarget::thread(sig_policy.source_thread.clone()),
+                claim_reply_to_message_id,
+            ),
+        };
+        let run_ctx = build_signal_run_context(
+            sig_policy,
+            &target_thread,
+            resolved_target,
+            reply_to_id,
+            now_ms,
+        );
+
+        let prompt_text = render_guest_user_prompt(sig_policy, &claim.envelopes);
+
+        let mut cached = self
+            .acquire_guest_session_for_thread(&target_thread, sig_policy, &run_ctx)
+            .await?;
+        self.sync_cached_signal_model(&target_thread, &mut cached, Some(sig_policy))
+            .await;
+
+        let guest_state = cached
+            .guest_state()
+            .cloned()
+            .ok_or_else(|| DaemonError::InvalidInput("expected guest session state".to_owned()))?;
+        let turn_snapshot =
+            GuestTurnSnapshot::from_claim_envelopes(sig_policy, &claim.envelopes, now_ms);
+        guest_state.begin_turn(turn_snapshot);
+        let mut turn_guard = GuestTurnGuard::new(Arc::clone(&guest_state));
+
+        let session_id = cached.session.id();
+        let prompt_outcome = cached
+            .session
+            .current()
+            .prompt(SessionInput::new(prompt_text))
+            .await
+            .map_err(|err| DaemonError::TransientStorage(format!("guest session run failed: {err}")))?;
+
+        let assistant_text = extract_assistant_text(&prompt_outcome, false);
+        let finalize_now_ms = advance_claim_now_ms(now_ms);
+        let finalize_outcome = self.outbox.finalize_run_output(
+            &run_ctx,
+            assistant_text.as_deref(),
+            finalize_now_ms,
+        )?;
+
+        turn_guard.clear();
+        self.touch_cached_guest_session(&target_thread);
+
+        let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {
+            cached
+                .session
+                .current()
+                .runtime_inventory()
+                .diagnostics()
+                .iter()
+                .map(|diag| diag.message.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        self.inbox
+            .complete_claim(&claim.claim_id, finalize_now_ms)?;
+
+        Ok(DaemonClaimOutcome {
+            claim_id: claim.claim_id.clone(),
+            thread: target_thread,
+            session_id,
+            session_file: None,
+            active_cwd: self.guest_sandbox_dir.clone(),
+            active_workspace: None,
+            assistant_text,
+            finalize_outcome,
+            diagnostics,
+            deferred_for_approval: false,
         })
     }
 
@@ -1063,15 +1185,20 @@ impl DaemonSessionRunner {
             .collect();
 
         for cached in cached_entries {
+            let CachedSessionKind::Standard {
+                ref state,
+                ref jsonl_path,
+            } = cached.kind
+            else {
+                continue;
+            };
             if is_dream_thread(&cached.thread)
-                || cached.jsonl_path.file_name().and_then(|n| n.to_str())
-                    == Some(DREAM_SESSION_FILENAME)
+                || jsonl_path.file_name().and_then(|n| n.to_str()) == Some(DREAM_SESSION_FILENAME)
             {
                 continue;
             }
             let sid = cached.session.id();
-            let ws_state = cached
-                .state
+            let ws_state = state
                 .workspace
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1079,7 +1206,7 @@ impl DaemonSessionRunner {
             let jsonl_path = cached
                 .session
                 .session_file()
-                .unwrap_or_else(|| cached.jsonl_path.clone());
+                .unwrap_or_else(|| jsonl_path.clone());
             let updated_at_ms = file_mtime_ms(&jsonl_path).unwrap_or(now_ms);
             let pending_count = pending_approvals
                 .iter()
@@ -1304,6 +1431,9 @@ impl DaemonSessionHost for DaemonSessionRunner {
         let Some(cached) = maybe_cached else {
             return Ok(false);
         };
+        let Some(cached_state) = cached.standard_state() else {
+            return Ok(false);
+        };
         let current = cached.session.current();
         if current.is_idle() {
             return Ok(false);
@@ -1322,7 +1452,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .steer(input)
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-        cached.state.append_steered_user_prompt(&text);
+        cached_state.append_steered_user_prompt(&text);
         Ok(true)
     }
 

@@ -1137,7 +1137,10 @@ impl DaemonSessionRunner {
             .get(thread)
             .cloned()
         {
-            return (entry.state.active_workspace_name(), false);
+            return (
+                entry.standard_state().and_then(|s| s.active_workspace_name()),
+                false,
+            );
         }
 
         let sidecar = self.workspace_sidecar_path_for_thread(thread);
