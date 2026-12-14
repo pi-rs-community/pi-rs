@@ -149,7 +149,7 @@ impl AgentSession {
                 // between an idle notification and this context write.
                 let _operation = self.activity.begin(ActivityPhase::Updating).await;
                 self.ensure_open()?;
-                self.abandon_interrupted_locked()?;
+                self.abandon_interrupted_locked().await?;
                 self.append_custom_message_locked(message)?;
                 Ok(())
             }

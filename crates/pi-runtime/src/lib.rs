@@ -1099,6 +1099,134 @@ impl PiRuntime {
         self.finish_discovery(before, result)
     }
 
+    pub async fn resume_deferred_activity(
+        &self,
+        handle: pi_core::DeferredHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.refresh_discovery_prompt()?;
+        let before = self.active_tools();
+        let result = self
+            .agent
+            .resume_deferred(handle)
+            .await
+            .map_err(|error| RuntimeError::Agent(error.to_string()));
+        self.finish_discovery(before, result)
+    }
+
+    pub async fn fetch_deferred(
+        &self,
+        handle: &pi_core::DeferredHandle,
+        signal: AbortSignal,
+    ) -> Result<AssistantMessage, RuntimeError> {
+        let generation = self.current_generation();
+        let provider = generation
+            .agent
+            .registries()
+            .provider(&handle.provider)
+            .ok_or_else(|| {
+                RuntimeError::Provider(format!("provider not found: {}", handle.provider))
+            })?;
+        let catalog_spec = generation
+            .agent
+            .registries()
+            .model(&handle.provider, &handle.model_id)
+            .cloned();
+        let model_cost = catalog_spec.as_ref().map(|model| model.cost.clone());
+        let model_spec = catalog_spec.unwrap_or_else(|| fallback_model_spec_for_deferred(handle));
+        let call_context = ProviderCallContext::new(
+            generation.agent.generation(),
+            handle.provider.clone(),
+            handle.model_id.clone(),
+            Arc::clone(generation.agent.provider_plugins()),
+        );
+        let mut stream = provider
+            .fetch_deferred(
+                &model_spec,
+                handle,
+                Default::default(),
+                call_context,
+                signal.child(),
+            )
+            .await
+            .map_err(|error| match error {
+                pi_plugin::ProviderError::Aborted => RuntimeError::Aborted,
+                other => RuntimeError::Provider(other.to_string()),
+            })?;
+        let mut assembler = StreamAssembler::new();
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = signal.wait() => return Err(RuntimeError::Aborted),
+                item = stream.next() => item,
+            };
+            let Some(item) = item else {
+                break;
+            };
+            let mut event = item.map_err(|error| RuntimeError::Provider(error.to_string()))?;
+            if let (Some(cost), StreamEvent::Done { usage, .. }) = (&model_cost, &mut event)
+                && usage.cost.total_from_provider != Some(true)
+            {
+                usage.cost = cost.calculate(usage);
+            }
+            assembler
+                .push(event)
+                .map_err(|error| RuntimeError::Assembly(error.to_string()))?;
+        }
+        assembler
+            .finish()
+            .map_err(|error| RuntimeError::Assembly(error.to_string()))
+    }
+
+    pub async fn cancel_deferred(
+        &self,
+        handle: &pi_core::DeferredHandle,
+        signal: AbortSignal,
+    ) -> Result<(), RuntimeError> {
+        let generation = self.current_generation();
+        let provider = generation
+            .agent
+            .registries()
+            .provider(&handle.provider)
+            .ok_or_else(|| {
+                RuntimeError::Provider(format!("provider not found: {}", handle.provider))
+            })?;
+        let model_spec = generation
+            .agent
+            .registries()
+            .model(&handle.provider, &handle.model_id)
+            .cloned()
+            .unwrap_or_else(|| fallback_model_spec_for_deferred(handle));
+        let call_context = ProviderCallContext::new(
+            generation.agent.generation(),
+            handle.provider.clone(),
+            handle.model_id.clone(),
+            Arc::clone(generation.agent.provider_plugins()),
+        );
+        provider
+            .cancel_deferred(
+                &model_spec,
+                handle,
+                Default::default(),
+                call_context,
+                signal,
+            )
+            .await
+            .map_err(|error| match error {
+                pi_plugin::ProviderError::Aborted => RuntimeError::Aborted,
+                other => RuntimeError::Provider(other.to_string()),
+            })
+    }
+
+    pub async fn cancel_deferred_best_effort(&self, handle: &pi_core::DeferredHandle) {
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.cancel_deferred(handle, signal),
+        )
+        .await;
+    }
+
     /// Runs an isolated, tool-free provider completion without mutating the
     /// agent transcript or emitting agent lifecycle events.
     pub async fn complete(
@@ -1427,6 +1555,27 @@ impl PiRuntime {
             .discovery_prompt_dirty
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+}
+
+fn fallback_model_spec_for_deferred(handle: &pi_core::DeferredHandle) -> pi_core::ModelSpec {
+    pi_core::ModelSpec {
+        provider: handle.provider.clone(),
+        id: handle.model_id.clone(),
+        name: handle.model_id.to_string(),
+        api: handle.api.clone(),
+        base_url: None,
+        reasoning: false,
+        input: Vec::new(),
+        input_limits: None,
+        prompt_cache: None,
+        cost: Default::default(),
+        context_window: 0,
+        max_tokens: 0,
+        thinking_level_map: Default::default(),
+        sampling_params: Default::default(),
+        sampling_params_by_thinking_level: None,
+        compat: None,
     }
 }
 

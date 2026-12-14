@@ -19,7 +19,7 @@ pub use agent_loop::{
     AgentLoopConfig, AgentLoopError, AgentLoopOutcome, AgentLoopServices, AgentLoopStop,
     AgentLoopTurnUpdate, AgentMessageQueues, AgentTurnContext, AgentTurnControl,
     AgentTurnControlError, FnTurnControl, NoopAgentTurnControl, NoopMessageQueues, run_agent_loop,
-    run_agent_loop_continue, run_agent_loop_recover_tools,
+    run_agent_loop_continue, run_agent_loop_recover_deferred, run_agent_loop_recover_tools,
 };
 pub use event_dispatcher::{AgentEventListener, AgentEventSink, EventError};
 pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformContext};

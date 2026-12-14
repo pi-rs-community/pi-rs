@@ -4451,3 +4451,454 @@ mod safe_replay_recovery_tests {
         session.shutdown().await;
     }
 }
+
+mod deferred_redemption_tests {
+    use super::*;
+    use crate::StepKind;
+    use pi_core::{AssistantMessage, DeferredHandle, ToolCall, ToolCallId, Usage};
+    use pi_test_support::{
+        ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin,
+    };
+
+    fn usage(input: u64, output: u64) -> Usage {
+        Usage {
+            input,
+            output,
+            total_tokens: input + output,
+            ..Usage::default()
+        }
+    }
+
+    fn seed_interrupted_deferred_store(handle_id: &str) -> SessionStore {
+        let store = SessionStore::ephemeral(SessionHeader::new("deferred-crash")).unwrap();
+        let user_msg =
+            AgentMessage::from_message(Message::User(UserMessage::text("long background job", 1)))
+                .unwrap();
+        let user_prov = ProvisionedEntry {
+            id: "u-def-1".to_string(),
+            entry: Arc::new(SessionEntry::message(user_msg.clone())),
+        };
+        store
+            .append_record(NewLaneRecord {
+                id: "run-deferred-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: None,
+                    intent: OperationIntent::Run {
+                        original_prompt: vec![user_msg],
+                        initial_messages: vec![user_prov.clone()],
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .unwrap();
+        store.append_entry(user_prov, MAIN_LANE).unwrap();
+        store
+            .append_record(NewLaneRecord {
+                id: "step-def-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: "run-deferred-1".to_string(),
+                    step: StepKind::Assistant,
+                    attempt: 1,
+                    result_entry_id: "a-def-1".to_string(),
+                    compaction_reason: None,
+                }),
+            })
+            .unwrap();
+        let placeholder = AssistantMessage {
+            duration_ms: None,
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: Vec::new(),
+            api: "scripted".to_string(),
+            provider: ProviderId::new("scripted"),
+            model: ModelId::new("test"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Deferred,
+            error_message: None,
+            deferred: Some(DeferredHandle {
+                provider: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                api: "scripted".to_string(),
+                id: handle_id.to_string(),
+                expires_at: None,
+                poll_after_ms: Some(500),
+                data: None,
+            }),
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 2,
+        };
+        store
+            .append_entry(
+                ProvisionedEntry {
+                    id: "a-def-1".to_string(),
+                    entry: Arc::new(SessionEntry::message(
+                        AgentMessage::from_message(Message::assistant(placeholder)).unwrap(),
+                    )),
+                },
+                MAIN_LANE,
+            )
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn deferred_response_polls_to_completion_and_continues_into_tool_calls_with_single_usage_charge()
+     {
+        let provider = Arc::new(
+            ScriptedProvider::new(
+                ProviderId::new("scripted"),
+                ModelId::new("test"),
+                [
+                    ScriptedTurn::deferred("def-live-1", Some(500)),
+                    ScriptedTurn::TextWithUsage(
+                        "all done after deferred tool".to_string(),
+                        usage(120, 30),
+                    ),
+                ],
+            )
+            .with_deferred_polls(
+                "def-live-1",
+                [
+                    ScriptedTurn::deferred("def-live-1", Some(500)),
+                    ScriptedTurn::ToolCallsWithUsage(
+                        vec![ToolCall::new(
+                            ToolCallId::new("call-echo-1"),
+                            "echo",
+                            pi_core::json::parse_raw_value(br#"{"value":"ping"}"#).unwrap(),
+                        )],
+                        usage(100, 50),
+                    ),
+                ],
+            ),
+        );
+        let runtime = PiRuntime::builder()
+            .plugin(TestToolsPlugin::new())
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                active_tools: vec!["echo".to_string()],
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+            .await
+            .unwrap();
+
+        let outcome = session.prompt("start background run").await.unwrap();
+        let PromptOutcome::Agent(agent_outcome) = outcome else {
+            panic!("expected agent outcome");
+        };
+        assert_eq!(agent_outcome.stop, AgentLoopStop::Completed);
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(provider.deferred_fetch_count(), 2);
+
+        let last_text = agent_outcome
+            .final_context
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::Assistant(a) => a.content.iter().find_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            });
+        assert_eq!(last_text.as_deref(), Some("all done after deferred tool"));
+
+        let doc = session.history().load().unwrap();
+        let total = crate::aggregate_document_usage(&doc);
+        assert_eq!(total.input, 220);
+        assert_eq!(total.output, 80);
+        assert_eq!(total.total_tokens, 300);
+
+        let max_seq = doc
+            .entries
+            .iter()
+            .map(|e| e.seq)
+            .chain(doc.records.iter().map(|r| r.seq))
+            .max()
+            .unwrap_or(0);
+        for cut in 1..=max_seq {
+            let prefix_entries: Vec<_> = doc
+                .entries
+                .iter()
+                .filter(|e| e.seq <= cut)
+                .cloned()
+                .collect();
+            let prefix_records: Vec<_> = doc
+                .records
+                .iter()
+                .filter(|r| r.lane == MAIN_LANE && r.seq <= cut)
+                .cloned()
+                .collect();
+            let finished_ids: std::collections::HashSet<&str> = prefix_records
+                .iter()
+                .filter_map(|r| match r.record.as_ref() {
+                    LaneRecordEntry::OperationFinished { run_id, .. } => Some(run_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let open_operations: Vec<_> = prefix_records
+                .iter()
+                .filter(|r| {
+                    matches!(r.record.as_ref(), LaneRecordEntry::OperationStarted { .. })
+                        && !finished_ids.contains(r.id.as_str())
+                })
+                .cloned()
+                .collect();
+            crate::history::validate_record_log(&crate::RecordLogSlice {
+                lane: MAIN_LANE.to_string(),
+                open_operations,
+                records: prefix_records,
+                entries: prefix_entries,
+            })
+            .unwrap_or_else(|err| panic!("invalid log at seq {cut}: {err}"));
+        }
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn crashed_deferred_operation_redeems_existing_handle_on_resume_without_second_stream_request()
+     {
+        let store = seed_interrupted_deferred_store("def-crash-1");
+        let provider = Arc::new(
+            ScriptedProvider::new(ProviderId::new("scripted"), ModelId::new("test"), [])
+                .with_deferred_polls(
+                    "def-crash-1",
+                    [ScriptedTurn::TextWithUsage(
+                        "redeemed across crash".to_string(),
+                        usage(80, 20),
+                    )],
+                ),
+        );
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = AgentSession::open_store(runtime, store, AgentSessionOptions::default())
+            .await
+            .unwrap();
+
+        // Phase 1: open performs zero I/O and surfaces DeferredPoll pending recovery.
+        assert_eq!(provider.requests().len(), 0);
+        assert_eq!(provider.deferred_fetch_count(), 0);
+        assert!(matches!(
+            session.pending_recovery().unwrap().phase,
+            crate::PendingRecoveryPhase::DeferredPoll { ref handle_id, .. } if handle_id == "def-crash-1"
+        ));
+
+        // Phase 2: resume_interrupted redeems the handle via fetch_deferred with zero stream POSTs.
+        let resumed = session
+            .resume_interrupted(crate::ReplayOptions::default())
+            .await
+            .unwrap();
+        let crate::ResumeOutcome::Completed(Some(agent_outcome)) = resumed else {
+            panic!("expected completed resume outcome, got: {resumed:?}");
+        };
+        assert_eq!(agent_outcome.stop, AgentLoopStop::Completed);
+        assert_eq!(provider.requests().len(), 0);
+        assert_eq!(provider.deferred_fetch_count(), 1);
+        assert!(session.pending_recovery().is_none());
+        assert!(
+            session
+                .store()
+                .find_open_operations(MAIN_LANE, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let doc = session.history().load().unwrap();
+        let total = crate::aggregate_document_usage(&doc);
+        assert_eq!(total.total_tokens, 100);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn expired_deferred_handle_fails_fast_without_network_polling() {
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [ScriptedTurn::deferred_with_expiry(
+                "def-expired-1",
+                Some(500),
+                Some(crate::now_ms() - 1_000),
+            )],
+        ));
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = AgentSession::create_ephemeral(
+            runtime,
+            AgentSessionOptions::default().retry(crate::AutoRetrySettings {
+                enabled: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let outcome = session.prompt("run expired handle").await.unwrap();
+        let PromptOutcome::Agent(agent_outcome) = outcome else {
+            panic!("expected agent outcome");
+        };
+        assert_eq!(agent_outcome.stop, AgentLoopStop::ProviderError);
+        assert_eq!(provider.deferred_fetch_count(), 0);
+        let last_err = agent_outcome
+            .final_context
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::Assistant(a) => a.error_message.clone(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(
+            last_err.contains("expired"),
+            "expected expiry error message, got: {last_err}"
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn abort_and_abandon_interrupted_invoke_cancel_deferred_best_effort() {
+        // Part A: Live abort while sleeping on a deferred handle calls cancel_deferred.
+        let live_provider = Arc::new(
+            ScriptedProvider::new(
+                ProviderId::new("scripted"),
+                ModelId::new("test"),
+                [ScriptedTurn::deferred("def-abort-live", Some(10_000))],
+            )
+            .with_deferred_polls("def-abort-live", [ScriptedTurn::WaitForAbort]),
+        );
+        let live_runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
+                &live_provider,
+            )))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let live_session = Arc::new(
+            AgentSession::create_ephemeral(live_runtime, AgentSessionOptions::default())
+                .await
+                .unwrap(),
+        );
+        let mut sub = live_session.subscribe();
+        let prompt_session = Arc::clone(&live_session);
+        let prompt_task = tokio::spawn(async move { prompt_session.prompt("slow job").await });
+        loop {
+            let ev = sub.events.recv().await.unwrap();
+            if let crate::AgentSessionEvent::EntryAppended { entry, .. } = ev.event
+                && let SessionEntry::Message(msg) = entry.entry.as_ref()
+                && let Some(Message::Assistant(a)) = msg.message.as_standard()
+                && a.stop_reason == StopReason::Deferred
+            {
+                break;
+            }
+        }
+        live_session.abort_and_wait().await;
+        let _ = prompt_task.await.unwrap();
+        assert_eq!(
+            live_provider.cancelled_deferred_handles(),
+            vec!["def-abort-live".to_string()]
+        );
+        live_session.shutdown().await;
+
+        // Part B: Sending a new prompt on a reopened interrupted deferred session auto-abandons
+        // and calls cancel_deferred on the orphaned handle before running the new prompt.
+        let crash_store = seed_interrupted_deferred_store("def-abandon-1");
+        let abandon_provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [ScriptedTurn::Text("fresh answer".to_string())],
+        ));
+        let abandon_runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
+                &abandon_provider,
+            )))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let abandon_session =
+            AgentSession::open_store(abandon_runtime, crash_store, AgentSessionOptions::default())
+                .await
+                .unwrap();
+        assert!(abandon_provider.cancelled_deferred_handles().is_empty());
+
+        let fresh = abandon_session.prompt("fresh question").await.unwrap();
+        assert!(matches!(fresh, PromptOutcome::Agent(_)));
+        assert_eq!(
+            abandon_provider.cancelled_deferred_handles(),
+            vec!["def-abandon-1".to_string()]
+        );
+        abandon_session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn transient_fetch_deferred_failure_retries_same_handle_without_new_stream_request() {
+        let provider = Arc::new(
+            ScriptedProvider::new(
+                ProviderId::new("scripted"),
+                ModelId::new("test"),
+                [ScriptedTurn::deferred("def-transient-1", Some(500))],
+            )
+            .with_deferred_polls(
+                "def-transient-1",
+                [
+                    ScriptedTurn::Error("503 Service Unavailable".to_string()),
+                    ScriptedTurn::TextWithUsage("recovered poll".to_string(), usage(40, 10)),
+                ],
+            ),
+        );
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+            .await
+            .unwrap();
+
+        let outcome = session.prompt("transient poll job").await.unwrap();
+        let PromptOutcome::Agent(agent_outcome) = outcome else {
+            panic!("expected agent outcome");
+        };
+        assert_eq!(agent_outcome.stop, AgentLoopStop::Completed);
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(provider.deferred_fetch_count(), 2);
+        session.shutdown().await;
+    }
+}

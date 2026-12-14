@@ -84,7 +84,13 @@ impl AgentEventDispatcher {
             }
             AgentEvent::MessageEnd { message } => {
                 state.snapshot.streaming_message = None;
-                Arc::make_mut(&mut state.snapshot.messages).push(message.clone());
+                let is_deferred_placeholder = matches!(
+                    message,
+                    Message::Assistant(assistant) if assistant.stop_reason == StopReason::Deferred
+                );
+                if !is_deferred_placeholder {
+                    Arc::make_mut(&mut state.snapshot.messages).push(message.clone());
+                }
             }
             AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
                 state

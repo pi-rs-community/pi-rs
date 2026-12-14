@@ -586,6 +586,19 @@ impl Agent {
         .await
     }
 
+    pub async fn resume_deferred(
+        &self,
+        handle: pi_core::DeferredHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(
+            RunKind::RecoverDeferred {
+                handle: Box::new(handle),
+            },
+            true,
+        )
+        .await
+    }
+
     pub fn steer(&self, message: Message) {
         self.inner.steering.enqueue(message);
     }
@@ -1145,7 +1158,9 @@ impl Agent {
         };
         let input_messages = match &kind {
             RunKind::Prompt { messages, .. } => messages.clone(),
-            RunKind::Continue | RunKind::RecoverTools { .. } => Vec::new(),
+            RunKind::Continue | RunKind::RecoverTools { .. } | RunKind::RecoverDeferred { .. } => {
+                Vec::new()
+            }
         };
         let hook = if prepare_input {
             match runtime
@@ -1303,6 +1318,17 @@ impl Agent {
                 )
                 .await
             }
+            RunKind::RecoverDeferred { handle } => {
+                crate::run_agent_loop_recover_deferred(
+                    run_id,
+                    *handle,
+                    context,
+                    config,
+                    services,
+                    abort_signal,
+                )
+                .await
+            }
         };
 
         if let Err(error) = &result {
@@ -1409,5 +1435,8 @@ enum RunKind {
     RecoverTools {
         assistant: Box<AssistantMessage>,
         plans: Vec<crate::ToolCallRecoveryPlan>,
+    },
+    RecoverDeferred {
+        handle: Box<pi_core::DeferredHandle>,
     },
 }
