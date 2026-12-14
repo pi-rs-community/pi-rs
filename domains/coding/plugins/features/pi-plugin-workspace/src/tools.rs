@@ -185,6 +185,10 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
         self.inner.spec()
     }
 
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        self.inner.replay_policy()
+    }
+
     async fn prepare_arguments(
         &self,
         context: &ToolContext,

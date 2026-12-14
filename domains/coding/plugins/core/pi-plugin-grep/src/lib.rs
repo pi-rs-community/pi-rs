@@ -182,6 +182,10 @@ impl Plugin for GrepPlugin {
 }
 #[async_trait]
 impl Tool for GrepTool {
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        pi_core::ToolReplay::Safe
+    }
+
     fn spec(&self) -> ToolSpec {
         with_prompt(
             spec(
@@ -213,6 +217,10 @@ impl Tool for GrepTool {
 
 #[async_trait]
 impl Tool for ConfiguredGrepTool {
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        pi_core::ToolReplay::Safe
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut spec = GrepTool.spec();
         if self.hashline {

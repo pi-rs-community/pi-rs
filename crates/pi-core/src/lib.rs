@@ -43,6 +43,6 @@ pub use model_operations::{
 pub use stream::{ContentMetadata, ResponseMetadataPatch, StreamEvent};
 pub use tool::{
     ConstrainedSampling, GrammarFormat, ToolDeclaration, ToolExecutionMode, ToolReference,
-    ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,
+    ToolReplay, ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,
 };
 pub use usage::{Usage, UsageCost};

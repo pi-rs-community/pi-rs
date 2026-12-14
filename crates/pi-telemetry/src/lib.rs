@@ -292,6 +292,11 @@ string_enum!(StepOutcome {
     Overflow => "overflow"
 });
 string_enum!(ToolReplay { Never => "never", Safe => "safe" });
+impl Default for ToolReplay {
+    fn default() -> Self {
+        Self::Never
+    }
+}
 string_enum!(HookOutcome {
     Completed => "completed",
     Skipped => "skipped",

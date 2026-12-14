@@ -163,6 +163,7 @@ mod tests {
                 prompt_guidelines: vec![],
             },
             discovery: ToolDiscovery::default(),
+            replay: pi_core::ToolReplay::Never,
         }
     }
 

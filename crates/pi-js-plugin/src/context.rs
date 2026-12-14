@@ -843,6 +843,7 @@ mod tests {
                             exposure: pi_plugin::ToolExposure::Direct,
                             namespace: None,
                         },
+                        replay: pi_plugin::ToolReplay::Safe,
                     },
                     pi_plugin::ToolInfo {
                         spec: pi_core::ToolSpec {
@@ -866,6 +867,7 @@ mod tests {
                                 instructions: None,
                             }),
                         },
+                        replay: pi_plugin::ToolReplay::Never,
                     },
                 ])
             }

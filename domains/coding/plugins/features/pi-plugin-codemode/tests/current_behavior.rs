@@ -387,6 +387,7 @@ async fn current_codemode_behavior() {
                         }),
                         ..ToolDiscovery::default()
                     },
+                    replay: pi_core::ToolReplay::Never,
                 }
             })
             .collect();

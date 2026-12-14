@@ -103,6 +103,10 @@ impl Plugin for LsPlugin {
 }
 #[async_trait]
 impl Tool for LsTool {
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        pi_core::ToolReplay::Safe
+    }
+
     fn spec(&self) -> ToolSpec {
         with_prompt(
             spec(

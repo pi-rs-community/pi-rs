@@ -235,6 +235,11 @@ fn fake_context(signal: AbortSignal, executor: Arc<dyn NestedToolExecutor>) -> T
                 prompt_guidelines: Vec::new(),
             },
             discovery: ToolDiscovery::default(),
+            replay: if name == "read" {
+                pi_core::ToolReplay::Safe
+            } else {
+                pi_core::ToolReplay::Never
+            },
         })
         .collect();
     ToolContext::standalone(signal).with_nested_executor(tools, executor)

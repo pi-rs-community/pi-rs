@@ -195,6 +195,10 @@ struct ToolSearchTool;
 
 #[async_trait]
 impl Tool for ToolSearchTool {
+    fn replay_policy(&self) -> pi_plugin::ToolReplay {
+        pi_plugin::ToolReplay::Safe
+    }
+
     fn model_only(&self) -> bool {
         true
     }
