@@ -863,9 +863,7 @@ impl DaemonSessionRunner {
                         state.active_cwd(),
                         state.active_workspace_name(),
                     ),
-                    CachedSessionKind::Guest { .. } => {
-                        (None, self.guest_sandbox_dir.clone(), None)
-                    }
+                    CachedSessionKind::Guest { .. } => (None, self.guest_sandbox_dir.clone(), None),
                 };
                 ActiveDaemonSessionInfo {
                     thread: entry.thread.clone(),
@@ -1761,15 +1759,15 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let prev_dm = guard.remove(dm_thread);
-            if let Some(mut entry) = guard.remove(old_thread) {
-                if let Some(state) = entry.standard_state().cloned() {
-                    entry.thread = dm_thread.clone();
-                    state.set_signal_policy(None);
-                    state.set_background_wake(false);
-                    state.set_state_sidecar_path(Some(new_sidecar_path));
-                    entry.last_active_at = Instant::now();
-                    guard.insert(dm_thread.clone(), entry);
-                }
+            if let Some(mut entry) = guard.remove(old_thread)
+                && let Some(state) = entry.standard_state().cloned()
+            {
+                entry.thread = dm_thread.clone();
+                state.set_signal_policy(None);
+                state.set_background_wake(false);
+                state.set_state_sidecar_path(Some(new_sidecar_path));
+                entry.last_active_at = Instant::now();
+                guard.insert(dm_thread.clone(), entry);
             }
             prev_dm.filter(|entry| entry.session.id() != session_id)
         };

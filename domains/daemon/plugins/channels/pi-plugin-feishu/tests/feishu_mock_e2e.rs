@@ -5287,7 +5287,7 @@ async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_co
 
 #[tokio::test]
 async fn feishu_watch_group_guest_mention_replies_in_group_and_escalates_privately_to_owner_dm_e2e()
- {
+{
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let agent_dir = root.join("agent");
@@ -5474,13 +5474,15 @@ async fn feishu_watch_group_guest_mention_replies_in_group_and_escalates_private
     {
         let sent = feishu.state.im_sent_messages.lock().unwrap();
         assert!(
-            sent.iter().any(|m| m.reply_to.as_deref() == Some("om_guest_at_bot")
-                && m.content.contains("收到啦韩梅梅")),
+            sent.iter()
+                .any(|m| m.reply_to.as_deref() == Some("om_guest_at_bot")
+                    && m.content.contains("收到啦韩梅梅")),
             "Guest reply must reply directly to colleague's message in group: {sent:?}"
         );
         assert!(
-            sent.iter().any(|m| m.receive_id.as_deref() == Some("oc_owner_dm")
-                && m.content.contains("私聊分诊：韩梅梅在养蛊群")),
+            sent.iter()
+                .any(|m| m.receive_id.as_deref() == Some("oc_owner_dm")
+                    && m.content.contains("私聊分诊：韩梅梅在养蛊群")),
             "Escalated triage report must be delivered privately to Owner DM: {sent:?}"
         );
     }

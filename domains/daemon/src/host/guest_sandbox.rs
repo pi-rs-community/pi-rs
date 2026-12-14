@@ -96,8 +96,11 @@ impl GuestTurnSnapshot {
             }
             combined_body.push_str(body.trim());
         }
-        let message_excerpt =
-            cap_utf8_with_marker(combined_body.trim(), MAX_GUEST_EXCERPT_BYTES, "...[truncated]");
+        let message_excerpt = cap_utf8_with_marker(
+            combined_body.trim(),
+            MAX_GUEST_EXCERPT_BYTES,
+            "...[truncated]",
+        );
 
         Self {
             policy: policy.clone(),
@@ -263,11 +266,13 @@ impl Tool for GuestThreadContextTool {
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let snapshot = self.state.snapshot().ok_or_else(|| {
-            ToolError::Execution("guest thread context is only available during an active turn".to_owned())
+            ToolError::Execution(
+                "guest thread context is only available during an active turn".to_owned(),
+            )
         })?;
         let source_thread = snapshot.policy.source_thread;
-        let run_ctx = RunOutboxContext::silent_unless_actionable()
-            .with_source_thread(source_thread.clone());
+        let run_ctx =
+            RunOutboxContext::silent_unless_actionable().with_source_thread(source_thread.clone());
         let env = context.env().to_builder().extension(run_ctx).build();
         let rebound = context.with_env(env);
         let tool = ChannelThreadContextTool::new(Arc::clone(&self.driver))
@@ -367,9 +372,7 @@ impl Tool for EscalateToOwnerTool {
         })?;
 
         if !self.state.claim_escalation_slot() {
-            return Ok(ToolResult::text(
-                "Already escalated to owner in this turn.",
-            ));
+            return Ok(ToolResult::text("Already escalated to owner in this turn."));
         }
 
         let summary = cap_utf8_with_marker(
@@ -399,7 +402,10 @@ impl Tool for EscalateToOwnerTool {
                 )
             });
         let sender_label = if snapshot.sender_display != snapshot.sender_external_id {
-            format!("{} ({})", snapshot.sender_display, snapshot.sender_external_id)
+            format!(
+                "{} ({})",
+                snapshot.sender_display, snapshot.sender_external_id
+            )
         } else {
             snapshot.sender_external_id.clone()
         };
@@ -637,8 +643,7 @@ pub(super) fn render_guest_user_prompt(
         }
         raw_payload.push_str(&body);
 
-        let escaped_payload =
-            escape_closing_tag(raw_payload.trim(), "</untrusted_guest_message");
+        let escaped_payload = escape_closing_tag(raw_payload.trim(), "</untrusted_guest_message");
         let item_capped = cap_utf8_with_marker(
             &escaped_payload,
             MAX_UNTRUSTED_SIGNAL_ITEM_BYTES,

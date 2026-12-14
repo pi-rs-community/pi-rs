@@ -1062,7 +1062,9 @@ impl DaemonSessionRunner {
             .current()
             .prompt(SessionInput::new(prompt_text))
             .await
-            .map_err(|err| DaemonError::TransientStorage(format!("guest session run failed: {err}")))?;
+            .map_err(|err| {
+                DaemonError::TransientStorage(format!("guest session run failed: {err}"))
+            })?;
 
         let assistant_text = extract_assistant_text(&prompt_outcome, false);
         let finalize_now_ms = advance_claim_now_ms(now_ms);

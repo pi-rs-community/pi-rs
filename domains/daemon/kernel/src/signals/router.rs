@@ -221,7 +221,6 @@ impl SignalRouter {
         envelope_source_label: Option<String>,
         now_ms: i64,
     ) -> Result<SignalRouteOutcome, DaemonError> {
-
         let dedupe_key = envelope
             .dedupe_key
             .as_deref()
@@ -464,8 +463,7 @@ fn normalize_signal_envelope(
     let conversation_id =
         require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?.to_owned();
     let sender_id =
-        require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?
-            .to_owned();
+        require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?.to_owned();
     envelope.thread.channel_id = channel_id.clone();
     envelope.thread.conversation_id = conversation_id;
     envelope.thread.thread_id = envelope
