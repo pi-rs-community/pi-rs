@@ -38,8 +38,9 @@ pub use runtime::compaction::{
 };
 pub(crate) use runtime::compaction::{compact, estimate_session_context_tokens, estimate_tokens};
 pub use runtime::{
-    AgentSession, PromptDisposition, PromptOutcome, SessionCompactionResult, SessionInput,
-    ShellExecutionOptions,
+    AgentSession, PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary,
+    PromptDisposition, PromptOutcome, ReplayOptions, ResumeOutcome, SessionCompactionResult,
+    SessionInput, ShellExecutionOptions,
 };
 
 pub use management::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};

@@ -13,7 +13,7 @@ use pi_runtime::PiRuntime;
 use super::activity::{RecoveredQueue, SessionActivity};
 use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};
-use super::recovery::{SessionRecoveryPlan, recover_interrupted_state};
+use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
 use super::{AgentSession, SESSION_OPEN, bridge};
 use crate::management::SessionPersistenceConfig;
@@ -228,6 +228,7 @@ impl AgentSession {
             store,
             options,
             RecoveredQueue::default(),
+            None,
             tool_selection,
         )?;
         Ok(PreparedAgentSession {
@@ -283,7 +284,9 @@ impl AgentSession {
     ) -> Result<PreparedAgentSession, SessionError> {
         let header = store.header();
         default_configure_session_message_conversion(&runtime)?;
-        let recovered_queue = recover_interrupted_state(&store, recovery)?;
+        let (recovered_queue, pending_recovery) =
+            prepare_phase_one_recovery(&store, &runtime, recovery)?;
+        let has_pending_recovery = pending_recovery.is_some();
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
         runtime.agent().set_session_id(Some(header.id.clone()));
         let mut context = store.context_with_options(&options.context)?;
@@ -300,36 +303,46 @@ impl AgentSession {
             options.initial_model.clone().session(context.model.clone()),
             &tool_selection,
         )?;
-        let session = Self::assemble(runtime, store, options, recovered_queue, tool_selection)?;
+        let session = Self::assemble(
+            runtime,
+            store,
+            options,
+            recovered_queue,
+            pending_recovery,
+            tool_selection,
+        )?;
         // Commit resolved configuration together after all initialization checks.
-        // Replay must retain explicit resume overrides and new generation tools.
-        let state = session.runtime.agent().state();
-        let mut configuration = Vec::new();
-        let model = SessionModel {
-            provider: state.provider_id.clone(),
-            model_id: state.model_id.clone(),
-        };
-        if stored_model.as_ref() != Some(&model) {
-            configuration.push(SessionEntry::ModelChange(ModelChangeEntry {
-                provider: state.provider_id,
-                model_id: state.model_id,
-            }));
+        // While an open operation awaits Phase 2 recovery, preserve its `own_entries`
+        // tail on disk untouched so `DeferredHandle` and `anchor_seq` remain exact.
+        if !has_pending_recovery {
+            let state = session.runtime.agent().state();
+            let mut configuration = Vec::new();
+            let model = SessionModel {
+                provider: state.provider_id.clone(),
+                model_id: state.model_id.clone(),
+            };
+            if stored_model.as_ref() != Some(&model) {
+                configuration.push(SessionEntry::ModelChange(ModelChangeEntry {
+                    provider: state.provider_id,
+                    model_id: state.model_id,
+                }));
+            }
+            if stored_thinking_level != state.thinking_level.as_str() {
+                configuration.push(SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
+                    thinking_level: state.thinking_level.as_str().to_string(),
+                }));
+            }
+            let desired_tools = session
+                .activity
+                .tool_selection
+                .reconcile(context.active_tool_names.unwrap_or(state.active_tools));
+            if stored_active_tools.as_ref() != Some(&desired_tools) {
+                configuration.push(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+                    active_tool_names: desired_tools,
+                }));
+            }
+            session.store.append_batch(configuration)?;
         }
-        if stored_thinking_level != state.thinking_level.as_str() {
-            configuration.push(SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
-                thinking_level: state.thinking_level.as_str().to_string(),
-            }));
-        }
-        let desired_tools = session
-            .activity
-            .tool_selection
-            .reconcile(context.active_tool_names.unwrap_or(state.active_tools));
-        if stored_active_tools.as_ref() != Some(&desired_tools) {
-            configuration.push(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
-                active_tool_names: desired_tools,
-            }));
-        }
-        session.store.append_batch(configuration)?;
         Ok(PreparedAgentSession {
             session,
             activation_commit: None,
@@ -341,12 +354,14 @@ impl AgentSession {
         store: SessionStore,
         options: AgentSessionOptions,
         recovered_queue: RecoveredQueue,
+        pending_recovery: Option<PendingSessionRecovery>,
         tool_selection: Arc<ToolSelection>,
     ) -> Result<Arc<Self>, SessionError> {
         let events = AgentSessionEventHub::new(
             runtime.agent().state(),
             store.name(),
             recovered_queue.snapshot(),
+            pending_recovery.as_ref().map(|p| p.summary.clone()),
         );
         let diagnostic_events = Arc::downgrade(&events);
         let diagnostic_subscriptions =
@@ -416,6 +431,7 @@ impl AgentSession {
             initial_model_fallback_message: std::sync::Mutex::new(
                 options.initial_model_fallback_message,
             ),
+            pending_recovery: std::sync::Mutex::new(pending_recovery),
             cached_context_tokens: std::sync::Mutex::new(None),
         });
         Self::install_session_turn_control(&session)?;

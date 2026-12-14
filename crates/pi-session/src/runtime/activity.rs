@@ -804,6 +804,106 @@ impl SessionActivity {
         Ok(())
     }
 
+    pub(super) fn absorb_abandoned_operation_queues(
+        &self,
+        missing_initial_messages: Vec<ProvisionedEntry>,
+    ) -> Result<(), SessionError> {
+        let _dispatch = self.events.defer_observers();
+        let mut activity = self.lock();
+        let before = activity.queue_snapshot();
+        let records = self.store.find_records(&crate::RecordQuery {
+            order: crate::EntryOrder::OldestFirst,
+            ..Default::default()
+        })?;
+        let recovered = RecoveredQueue::recover(&self.store, &records, missing_initial_messages)?;
+        activity.recovered_queue = recovered.0;
+        let after = activity.queue_snapshot();
+        if after != before {
+            self.events
+                .publish_queue_with_origin(after, crate::QueueUpdateOrigin::Mutation);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_existing_run(
+        &self,
+        op: &crate::LaneOperationState,
+        generation: u64,
+        agent: &Agent,
+    ) -> Result<(), SessionError> {
+        let _dispatch = self.events.defer_observers();
+        let mut state = self.lock();
+        if state.active_run.is_some() {
+            return Err(SessionError::Busy);
+        }
+        self.overflow_recovery_attempted
+            .store(op.overflow_recovery_used, Ordering::Release);
+
+        let mut pending = Vec::new();
+        for target in &op.pending_steer {
+            if let Some(mut item) = pending_session_message(
+                QueueKind::Steer,
+                Some(op.id.clone()),
+                target.clone(),
+                None,
+            )? {
+                item.deliver_on_prompt = true;
+                agent.enqueue_identified(
+                    item.target.id.clone(),
+                    clone_message(&item.message)?,
+                    pi_agent::QueueDestination::Steering,
+                );
+                pending.push(item);
+            }
+        }
+        for target in &op.pending_follow_up {
+            if let Some(mut item) = pending_session_message(
+                QueueKind::FollowUp,
+                Some(op.id.clone()),
+                target.clone(),
+                None,
+            )? {
+                item.deliver_on_prompt = true;
+                agent.enqueue_identified(
+                    item.target.id.clone(),
+                    clone_message(&item.message)?,
+                    pi_agent::QueueDestination::FollowUp,
+                );
+                pending.push(item);
+            }
+        }
+
+        let mut provisioned_tool_results = Vec::new();
+        let last_assistant_entry_id = op.tool_batch.as_ref().map(|batch| {
+            for call in &batch.calls {
+                if !call.result_exists
+                    && let Some(started) = &call.started
+                    && let LaneRecordEntry::ToolStarted {
+                        result_entry_id, ..
+                    } = started.record.as_ref()
+                {
+                    provisioned_tool_results.push((
+                        call.tool_call.id.as_str().to_owned(),
+                        result_entry_id.clone(),
+                    ));
+                }
+            }
+            batch.assistant_entry_id.clone()
+        });
+
+        state.active_run = Some(ActiveSessionRun {
+            id: op.id.clone(),
+            generation,
+            pending,
+            provisioned_assistant_entry_id: None,
+            last_assistant_entry_id,
+            provisioned_tool_results,
+        });
+        self.phase.send_replace(ActivityPhase::Running);
+        self.events.publish_queue(state.queue_snapshot());
+        Ok(())
+    }
+
     pub(super) fn record_step_attempt_for_run(
         &self,
         run_id: &str,
@@ -1128,6 +1228,27 @@ impl RecoveredQueue {
         }
         Ok(Self(recovered))
     }
+
+    /// Loads only `QueueKind::NextRun` items (`run_id.is_none()`) while leaving
+    /// an open operation's live `Steer`/`FollowUp` and `missing_initial_messages`
+    /// untouched on disk for Phase 2 (`resume_interrupted` or `abandon_interrupted`).
+    pub(super) fn recover_idle_next_run(
+        store: &SessionStore,
+        records: &[SharedLaneRecord],
+        open_operation: &crate::LaneOperationState,
+    ) -> Result<Self, SessionError> {
+        let initial_ids: std::collections::HashSet<&str> = match &open_operation.intent {
+            OperationIntent::Run {
+                initial_messages, ..
+            } => initial_messages.iter().map(|t| t.id.as_str()).collect(),
+            _ => std::collections::HashSet::new(),
+        };
+        let recovered = recover_pending_queue(store, records)?
+            .into_iter()
+            .filter(|item| item.run_id.is_none() && !initial_ids.contains(item.target.id.as_str()))
+            .collect();
+        Ok(Self(recovered))
+    }
 }
 
 pub(super) struct MessageCommit {
@@ -1443,15 +1564,20 @@ impl pi_agent::ToolIntentSink for SessionActivity {
                 .map_err(|err| err.to_string())?;
             id
         };
-        state
+        let active_run = state
             .active_run
             .as_mut()
-            .expect("active run remains locked")
+            .expect("active run remains locked");
+        if !active_run
             .provisioned_tool_results
-            .push((
+            .iter()
+            .any(|(id, entry)| id == intent.tool_call_id.as_str() && entry == &result_entry_id)
+        {
+            active_run.provisioned_tool_results.push((
                 intent.tool_call_id.as_str().to_owned(),
                 result_entry_id.clone(),
             ));
+        }
         Ok(result_entry_id)
     }
 }

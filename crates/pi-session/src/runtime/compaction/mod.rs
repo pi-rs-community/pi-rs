@@ -158,6 +158,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
+        self.abandon_interrupted_locked()?;
         let reason = crate::CompactionReason::Manual;
         let branch_entries = self.store.branch_entries()?;
         let (provider, model) = self.runtime.agent().model_selection();
@@ -306,6 +307,7 @@ impl AgentSession {
         self.abort_and_wait().await;
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
+        self.abandon_interrupted_locked()?;
         self.run_compaction_locked(
             crate::CompactionReason::Manual,
             false,
@@ -331,6 +333,24 @@ impl AgentSession {
         will_retry: bool,
         custom_instructions: Option<String>,
         activation: CompactionActivation,
+    ) -> Result<CompletedCompaction, SessionError> {
+        self.run_compaction_with_provisioned_id_locked(
+            reason,
+            will_retry,
+            custom_instructions,
+            activation,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn run_compaction_with_provisioned_id_locked(
+        &self,
+        reason: crate::CompactionReason,
+        will_retry: bool,
+        custom_instructions: Option<String>,
+        activation: CompactionActivation,
+        resumed_result_entry_id: Option<String>,
     ) -> Result<CompletedCompaction, SessionError> {
         let state = self.runtime.agent().state();
         let settings =
@@ -419,8 +439,8 @@ impl AgentSession {
         let replacement = before.and_then(|result| result.compaction);
         let from_extension = replacement.is_some();
         let mut standalone_operation_id: Option<String> = None;
-        let mut provisioned_result_id: Option<String> = None;
-        if replacement.is_none() {
+        let mut provisioned_result_id: Option<String> = resumed_result_entry_id;
+        if replacement.is_none() && provisioned_result_id.is_none() {
             if let Some(active_run_id) = self.activity.run_id() {
                 provisioned_result_id = Some(self.activity.record_step_attempt_for_run(
                     &active_run_id,

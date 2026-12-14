@@ -19,14 +19,17 @@ pub use agent_loop::{
     AgentLoopConfig, AgentLoopError, AgentLoopOutcome, AgentLoopServices, AgentLoopStop,
     AgentLoopTurnUpdate, AgentMessageQueues, AgentTurnContext, AgentTurnControl,
     AgentTurnControlError, FnTurnControl, NoopAgentTurnControl, NoopMessageQueues, run_agent_loop,
-    run_agent_loop_continue,
+    run_agent_loop_continue, run_agent_loop_recover_tools,
 };
 pub use event_dispatcher::{AgentEventListener, AgentEventSink, EventError};
 pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformContext};
 pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
 pub use pi_core::AgentContext;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
-pub use tool_scheduler::{ExecutedToolBatch, ToolExecutionIntent, ToolIntentSink, ToolScheduler};
+pub use tool_scheduler::{
+    ExecutedRecoveryToolBatch, ExecutedToolBatch, ToolCallRecoveryPlan, ToolExecutionIntent,
+    ToolIntentSink, ToolScheduler,
+};
 
 #[cfg(test)]
 mod conformance_tests;

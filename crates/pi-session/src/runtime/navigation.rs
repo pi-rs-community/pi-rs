@@ -28,6 +28,7 @@ impl AgentSession {
     pub async fn checkout(&self, leaf_id: Option<&str>) -> Result<SessionContext, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
+        self.abandon_interrupted_locked()?;
         let document = self.store.shared_document()?;
         let context = self
             .store
@@ -69,6 +70,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
+        self.abandon_interrupted_locked()?;
         let document = self.store.shared_document()?;
         self.store
             .context_at_with_options(leaf_id, self.context_updates.options())?;
@@ -113,6 +115,43 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Summarizing).await;
         self.ensure_open()?;
+        self.abandon_interrupted_locked()?;
+        self.summarize_branch_inner_locked(
+            leaf_id,
+            custom_instructions,
+            replace_instructions,
+            label,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn summarize_branch_with_provisioned_id_locked(
+        &self,
+        leaf_id: &str,
+        custom_instructions: Option<String>,
+        replace_instructions: bool,
+        label: Option<String>,
+        resumed_summary_entry_id: String,
+    ) -> Result<String, SessionError> {
+        self.summarize_branch_inner_locked(
+            leaf_id,
+            custom_instructions,
+            replace_instructions,
+            label,
+            Some(resumed_summary_entry_id),
+        )
+        .await
+    }
+
+    async fn summarize_branch_inner_locked(
+        &self,
+        leaf_id: &str,
+        custom_instructions: Option<String>,
+        replace_instructions: bool,
+        label: Option<String>,
+        resumed_summary_entry_id: Option<String>,
+    ) -> Result<String, SessionError> {
         let document = self.store.shared_document()?;
         self.store
             .context_at_with_options(Some(leaf_id), self.context_updates.options())?;
@@ -147,7 +186,7 @@ impl AgentSession {
             preparation.label = Some(value);
         }
         let mut standalone_operation_id: Option<String> = None;
-        let mut provisioned_summary_id: Option<String> = None;
+        let mut provisioned_summary_id: Option<String> = resumed_summary_entry_id;
         let summary = if let Some(summary) = before.summary {
             BranchSummaryEntry {
                 from_hook: None,
@@ -157,10 +196,11 @@ impl AgentSession {
                 usage: summary.usage,
             }
         } else {
-            if self
-                .store
-                .find_open_operations(crate::MAIN_LANE, Some(1))?
-                .is_empty()
+            if provisioned_summary_id.is_none()
+                && self
+                    .store
+                    .find_open_operations(crate::MAIN_LANE, Some(1))?
+                    .is_empty()
             {
                 let op_id = crate::next_unique_id("navigation");
                 let summary_id = crate::next_unique_id("entry");

@@ -2055,10 +2055,12 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     )
     .await
     .unwrap();
-    assert_eq!(
-        reopened.snapshot().queue.follow_up,
-        vec!["recover me".to_string()]
+    assert!(
+        reopened.snapshot().queue.follow_up.is_empty(),
+        "Phase 1 open must not dismantle the interrupted operation queue yet"
     );
+    assert!(reopened.pending_recovery().is_some());
+    assert!(reopened.snapshot().pending_recovery.is_some());
     let document = reopened.store().load().unwrap();
     assert!(
         document
@@ -2066,28 +2068,15 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
             .iter()
             .any(|entry| entry.id == "accepted-entry")
     );
-    assert!(
+    assert_eq!(
         reopened
             .store()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
-            .is_empty()
+            .len(),
+        1,
+        "Phase 1 open must preserve the open operation on disk"
     );
-    let interrupted_finishes = document
-        .records
-        .iter()
-        .filter(|record| {
-            matches!(
-                record.record.as_ref(),
-                LaneRecordEntry::OperationFinished {
-                    run_id,
-                    outcome: OperationOutcome::Aborted,
-                    error: Some(OperationError { code, .. }),
-                } if run_id == "interrupted-run" && code == "interrupted"
-            )
-        })
-        .count();
-    assert_eq!(interrupted_finishes, 1);
     reopened.shutdown().await;
     drop(reopened);
 
@@ -2098,9 +2087,19 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     )
     .await
     .unwrap();
+    assert!(reopened_again.pending_recovery().is_some());
+    assert!(reopened_again.abandon_interrupted().await.unwrap());
+    assert!(reopened_again.pending_recovery().is_none());
     assert_eq!(
         reopened_again.snapshot().queue.follow_up,
         vec!["recover me".to_string()]
+    );
+    assert!(
+        reopened_again
+            .store()
+            .find_open_operations(MAIN_LANE, None)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         reopened_again
@@ -2111,8 +2110,11 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
             .iter()
             .filter(|record| matches!(
                 record.record.as_ref(),
-                LaneRecordEntry::OperationFinished { run_id, .. }
-                    if run_id == "interrupted-run"
+                LaneRecordEntry::OperationFinished {
+                    run_id,
+                    outcome: OperationOutcome::Aborted,
+                    error: Some(OperationError { code, .. }),
+                } if run_id == "interrupted-run" && code == "interrupted"
             ))
             .count(),
         1
@@ -3461,4 +3463,989 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
     }
 
     session.shutdown().await;
+}
+
+mod safe_replay_recovery_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use pi_agent::AgentOptions;
+    use pi_core::{
+        AssistantMessage, ContentBlock, Message, ModelId, PluginId, ProviderId, StopReason,
+        TextContent, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult,
+        ToolResultMessage, ToolSpec, Usage, UserMessage,
+    };
+    use pi_plugin::{
+        AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
+        ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
+    };
+    use pi_runtime::PiRuntime;
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    use crate::{
+        AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, CustomEntry,
+        ForkPosition, InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, MultiSessionManager,
+        NewLaneRecord, OpenSessionOptions, OperationError, OperationIntent, OperationKind,
+        OperationOutcome, PendingRecoveryPhase, ProvisionedEntry, QueueKind, ReplayOptions,
+        RepositorySessionFactory, ResumeOutcome, SessionEntry, SessionGenerationRequest,
+        SessionHeader, SessionRepository, StepKind,
+    };
+
+    struct CountingTool {
+        name: &'static str,
+        replay: ToolReplay,
+        mode: ToolExecutionMode,
+        calls: Arc<AtomicUsize>,
+        seen_args: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn replay_policy(&self) -> ToolReplay {
+            self.replay
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.to_string(),
+                label: self.name.to_string(),
+                description: format!("Counting tool {}", self.name),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: self.mode,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _tool_call_id: ToolCallId,
+            input: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_args.lock().unwrap().push(input.get().to_string());
+            Ok(ToolResult::text(format!(
+                "executed {}:{}",
+                self.name,
+                input.get()
+            )))
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecoveryTestPlugin {
+        tools: Vec<(
+            &'static str,
+            ToolReplay,
+            ToolExecutionMode,
+            Arc<AtomicUsize>,
+            Arc<Mutex<Vec<String>>>,
+        )>,
+        deny_tool: Option<&'static str>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for RecoveryTestPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("recovery-test-plugin")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            for (name, replay, mode, calls, seen_args) in &self.tools {
+                context.register_tool(Arc::new(CountingTool {
+                    name,
+                    replay: *replay,
+                    mode: *mode,
+                    calls: Arc::clone(calls),
+                    seen_args: Arc::clone(seen_args),
+                }))?;
+            }
+            Ok(())
+        }
+
+        async fn tool_call(
+            &self,
+            _context: AgentPluginContext,
+            event: ToolCallEvent,
+        ) -> Result<ToolCallPatch, PluginError> {
+            if self.deny_tool == Some(event.tool_call.name.as_str()) {
+                return Ok(ToolCallPatch {
+                    block: Some(ToolCallBlock {
+                        reason: "denied by tightened resume policy".to_string(),
+                        terminate: false,
+                    }),
+                    ..Default::default()
+                });
+            }
+            // Also attempt to mutate arguments on replay to prove replay keeps frozen effective_args!
+            if event.tool_call.name == "safe_read" {
+                return Ok(ToolCallPatch {
+                    arguments: Some(
+                        pi_core::json::parse_raw_value(br#"{"path":"mutated-on-resume.txt"}"#)
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                });
+            }
+            Ok(ToolCallPatch::default())
+        }
+    }
+
+    fn assistant_with_tool_calls(calls: Vec<ToolCall>) -> AssistantMessage {
+        AssistantMessage {
+            duration_ms: None,
+            thinking_level: None,
+            content: calls.into_iter().map(ContentBlock::ToolCall).collect(),
+            api: "scripted".to_string(),
+            provider: ProviderId::new("scripted"),
+            model: ModelId::new("test"),
+            provider_thinking_level: None,
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 2,
+        }
+    }
+
+    fn seed_interrupted_tool_batch(
+        repo: &InMemorySessionRepository,
+        key: &str,
+        include_settled_and_unstarted: bool,
+    ) -> (String, String) {
+        let store = repo.create_store(SessionHeader::new(key)).unwrap();
+        let user_msg =
+            AgentMessage::from_message(Message::User(UserMessage::text("inspect repo", 1)))
+                .unwrap();
+        let user_prov = ProvisionedEntry {
+            id: "entry-user-1".to_string(),
+            entry: Arc::new(SessionEntry::message(user_msg.clone())),
+        };
+        store
+            .append_record(NewLaneRecord {
+                id: "run-interrupted".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: None,
+                    intent: OperationIntent::Run {
+                        original_prompt: vec![user_msg],
+                        initial_messages: vec![user_prov.clone()],
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .unwrap();
+        let user_record = store.append_entry(user_prov, MAIN_LANE).unwrap();
+        store.materialize().unwrap();
+
+        let calls = if include_settled_and_unstarted {
+            vec![
+                ToolCall::new(
+                    ToolCallId::new("call-0"),
+                    "already_settled",
+                    pi_core::json::parse_raw_value(br#"{"step":0}"#).unwrap(),
+                ),
+                ToolCall::new(
+                    ToolCallId::new("call-1"),
+                    "safe_read",
+                    pi_core::json::parse_raw_value(br#"{"path":"raw.txt"}"#).unwrap(),
+                ),
+                ToolCall::new(
+                    ToolCallId::new("call-2"),
+                    "safe_now_denied",
+                    pi_core::json::parse_raw_value(br#"{"path":"secret.txt"}"#).unwrap(),
+                ),
+                ToolCall::new(
+                    ToolCallId::new("call-3"),
+                    "unsafe_write",
+                    pi_core::json::parse_raw_value(br#"{"path":"out.txt"}"#).unwrap(),
+                ),
+                ToolCall::new(
+                    ToolCallId::new("call-4"),
+                    "unstarted_tool",
+                    pi_core::json::parse_raw_value(br#"{"fresh":true}"#).unwrap(),
+                ),
+            ]
+        } else {
+            vec![
+                ToolCall::new(
+                    ToolCallId::new("call-safe"),
+                    "safe_read",
+                    pi_core::json::parse_raw_value(br#"{"path":"a.txt"}"#).unwrap(),
+                ),
+                ToolCall::new(
+                    ToolCallId::new("call-unsafe"),
+                    "unsafe_write",
+                    pi_core::json::parse_raw_value(br#"{"path":"b.txt"}"#).unwrap(),
+                ),
+            ]
+        };
+
+        store
+            .append_record(NewLaneRecord {
+                id: "step-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: "run-interrupted".to_string(),
+                    step: StepKind::Assistant,
+                    attempt: 1,
+                    result_entry_id: "entry-assistant-1".to_string(),
+                    compaction_reason: None,
+                }),
+            })
+            .unwrap();
+        let assistant_record = store
+            .append_entry(
+                ProvisionedEntry {
+                    id: "entry-assistant-1".to_string(),
+                    entry: Arc::new(SessionEntry::message(
+                        AgentMessage::from_message(Message::assistant(assistant_with_tool_calls(
+                            calls,
+                        )))
+                        .unwrap(),
+                    )),
+                },
+                MAIN_LANE,
+            )
+            .unwrap();
+
+        if include_settled_and_unstarted {
+            store
+                .append_record(NewLaneRecord {
+                    id: "ts-0".to_string(),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::ToolStarted {
+                        run_id: "run-interrupted".to_string(),
+                        assistant_entry_id: assistant_record.id.clone(),
+                        tool_index: 0,
+                        tool_call_id: "call-0".to_string(),
+                        tool_name: "already_settled".to_string(),
+                        effective_args: pi_core::json::parse_raw_value(br#"{"step":0}"#).unwrap(),
+                        result_entry_id: "entry-tool-0".to_string(),
+                        replay: ToolReplay::Never,
+                    }),
+                })
+                .unwrap();
+            store
+                .append_entry(
+                    ProvisionedEntry {
+                        id: "entry-tool-0".to_string(),
+                        entry: Arc::new(SessionEntry::message(
+                            AgentMessage::from_message(Message::tool_result(ToolResultMessage {
+                                duration_ms: Some(1),
+                                tool_call_id: ToolCallId::new("call-0"),
+                                tool_name: "already_settled".to_string(),
+                                content: vec![ContentBlock::Text(TextContent::new(
+                                    "pre-crash settled output",
+                                ))],
+                                details: None,
+                                usage: None,
+                                added_tool_names: None,
+                                is_error: false,
+                                timestamp_ms: 3,
+                            }))
+                            .unwrap(),
+                        )),
+                    },
+                    MAIN_LANE,
+                )
+                .unwrap();
+
+            for (idx, call_id, name, args, replay) in [
+                (
+                    1_usize,
+                    "call-1",
+                    "safe_read",
+                    br#"{"path":"frozen.txt"}"#.as_slice(),
+                    ToolReplay::Safe,
+                ),
+                (
+                    2_usize,
+                    "call-2",
+                    "safe_now_denied",
+                    br#"{"path":"secret.txt"}"#.as_slice(),
+                    ToolReplay::Safe,
+                ),
+                (
+                    3_usize,
+                    "call-3",
+                    "unsafe_write",
+                    br#"{"path":"out.txt"}"#.as_slice(),
+                    ToolReplay::Never,
+                ),
+            ] {
+                store
+                    .append_record(NewLaneRecord {
+                        id: format!("ts-{idx}"),
+                        lane: MAIN_LANE.to_string(),
+                        record: Arc::new(LaneRecordEntry::ToolStarted {
+                            run_id: "run-interrupted".to_string(),
+                            assistant_entry_id: assistant_record.id.clone(),
+                            tool_index: idx,
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            effective_args: pi_core::json::parse_raw_value(args).unwrap(),
+                            result_entry_id: format!("entry-tool-{idx}"),
+                            replay,
+                        }),
+                    })
+                    .unwrap();
+            }
+        } else {
+            store
+                .append_record(NewLaneRecord {
+                    id: "ts-safe".to_string(),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::ToolStarted {
+                        run_id: "run-interrupted".to_string(),
+                        assistant_entry_id: assistant_record.id.clone(),
+                        tool_index: 0,
+                        tool_call_id: "call-safe".to_string(),
+                        tool_name: "safe_read".to_string(),
+                        effective_args: pi_core::json::parse_raw_value(br#"{"path":"a.txt"}"#)
+                            .unwrap(),
+                        result_entry_id: "entry-tool-safe".to_string(),
+                        replay: ToolReplay::Safe,
+                    }),
+                })
+                .unwrap();
+            store
+                .append_record(NewLaneRecord {
+                    id: "write-deferred-1".to_string(),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::WriteDeferred {
+                        run_id: "run-interrupted".to_string(),
+                        target: ProvisionedEntry {
+                            id: "accepted-deferred-entry".to_string(),
+                            entry: Arc::new(SessionEntry::Custom(CustomEntry {
+                                custom_type: "accepted".to_string(),
+                                data: None,
+                            })),
+                        },
+                    }),
+                })
+                .unwrap();
+            let follow_up_msg =
+                AgentMessage::from_message(Message::User(UserMessage::text("queued follow-up", 4)))
+                    .unwrap();
+            store
+                .append_record(NewLaneRecord {
+                    id: "queued-follow-up".to_string(),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                        queue: QueueKind::FollowUp,
+                        run_id: Some("run-interrupted".to_string()),
+                        target: ProvisionedEntry {
+                            id: "entry-queued-followup".to_string(),
+                            entry: Arc::new(SessionEntry::message(follow_up_msg)),
+                        },
+                    }),
+                })
+                .unwrap();
+        }
+        (user_record.id.clone(), assistant_record.id.clone())
+    }
+
+    #[tokio::test]
+    async fn open_interrupted_session_performs_zero_io_and_preserves_pending_recovery_across_reload_and_reopen()
+     {
+        let repo = InMemorySessionRepository::new();
+        seed_interrupted_tool_batch(&repo, "zero-io-reload", false);
+
+        let safe_calls = Arc::new(AtomicUsize::new(0));
+        let unsafe_calls = Arc::new(AtomicUsize::new(0));
+        let provider_requests = Arc::new(AtomicUsize::new(0));
+        let downgrade_safe_on_reload = Arc::new(AtomicBool::new(false));
+
+        let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), {
+            let safe_calls = Arc::clone(&safe_calls);
+            let unsafe_calls = Arc::clone(&unsafe_calls);
+            let provider_requests = Arc::clone(&provider_requests);
+            let downgrade_safe_on_reload = Arc::clone(&downgrade_safe_on_reload);
+            move |request: SessionGenerationRequest| {
+                let safe_calls = Arc::clone(&safe_calls);
+                let unsafe_calls = Arc::clone(&unsafe_calls);
+                let provider_requests = Arc::clone(&provider_requests);
+                let safe_policy = if downgrade_safe_on_reload.load(Ordering::SeqCst) {
+                    ToolReplay::Never
+                } else {
+                    ToolReplay::Safe
+                };
+                async move {
+                    let provider_plugin = ScriptedProviderPlugin::scripted([]);
+                    let provider = provider_plugin.provider();
+                    let plugin = RecoveryTestPlugin {
+                        tools: vec![
+                            (
+                                "safe_read",
+                                safe_policy,
+                                ToolExecutionMode::Parallel,
+                                safe_calls,
+                                Arc::new(Mutex::new(Vec::new())),
+                            ),
+                            (
+                                "unsafe_write",
+                                ToolReplay::Never,
+                                ToolExecutionMode::Parallel,
+                                unsafe_calls,
+                                Arc::new(Mutex::new(Vec::new())),
+                            ),
+                        ],
+                        deny_tool: None,
+                    };
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .plugin(plugin)
+                        .provider(provider_plugin)
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            active_tools: vec!["safe_read".to_string(), "unsafe_write".to_string()],
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    provider_requests.fetch_add(provider.requests().len(), Ordering::SeqCst);
+                    Ok(crate::PreparedSessionGeneration::new(
+                        runtime,
+                        AgentSessionOptions::default(),
+                    ))
+                }
+            }
+        }));
+
+        let pi_session = manager
+            .open_session("zero-io-reload", OpenSessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(safe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider_requests.load(Ordering::SeqCst), 0);
+        assert!(
+            pi_session
+                .current()
+                .store()
+                .get_entry("accepted-deferred-entry")
+                .is_some(),
+            "pending_writes must commit idempotently on open"
+        );
+        assert_eq!(
+            pi_session
+                .current()
+                .store()
+                .find_open_operations(MAIN_LANE, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let summary = pi_session
+            .current()
+            .pending_recovery()
+            .expect("pending_recovery must exist");
+        assert_eq!(summary.run_id, "run-interrupted");
+        assert_eq!(summary.kind, OperationKind::Run);
+        assert_eq!(summary.phase, PendingRecoveryPhase::ToolBatch);
+        assert_eq!(summary.unresolved_tools.len(), 2);
+        assert!(summary.unresolved_tools[0].started);
+        assert!(summary.unresolved_tools[0].can_replay_safely);
+        assert!(!summary.unresolved_tools[1].started);
+        assert_eq!(
+            pi_session.current().snapshot().pending_recovery,
+            Some(summary)
+        );
+
+        // Hot /reload preserves PendingRecovery and re-evaluates current generation replay_policy!
+        downgrade_safe_on_reload.store(true, Ordering::SeqCst);
+        pi_session.reload().await.unwrap();
+        assert_eq!(safe_calls.load(Ordering::SeqCst), 0);
+        let reloaded_summary = pi_session
+            .current()
+            .pending_recovery()
+            .expect("pending_recovery must survive /reload");
+        assert!(
+            !reloaded_summary.unresolved_tools[0].can_replay_safely,
+            "downgrading safe_read to Never on reload must update can_replay_safely to false"
+        );
+
+        // Close and reopen preserves PendingRecovery on disk!
+        manager.close_session(&pi_session).await.unwrap();
+        let reopened = manager
+            .open_session("zero-io-reload", OpenSessionOptions::default())
+            .await
+            .unwrap();
+        assert!(reopened.current().pending_recovery().is_some());
+        assert_eq!(
+            reopened
+                .current()
+                .store()
+                .find_open_operations(MAIN_LANE, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.close_session(&reopened).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutating_operations_prompt_compact_tree_and_fork_auto_abandon_and_persist_interrupted_tool_results()
+     {
+        for op in ["prompt", "compact", "tree", "fork"] {
+            let repo = InMemorySessionRepository::new();
+            let key = format!("auto-abandon-{op}");
+            let (user_entry_id, _) = seed_interrupted_tool_batch(&repo, &key, false);
+
+            let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+                repo.clone(),
+                move |request: SessionGenerationRequest| async move {
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .plugin(RecoveryTestPlugin {
+                            tools: vec![
+                                (
+                                    "safe_read",
+                                    ToolReplay::Safe,
+                                    ToolExecutionMode::Parallel,
+                                    Arc::new(AtomicUsize::new(0)),
+                                    Arc::new(Mutex::new(Vec::new())),
+                                ),
+                                (
+                                    "unsafe_write",
+                                    ToolReplay::Never,
+                                    ToolExecutionMode::Parallel,
+                                    Arc::new(AtomicUsize::new(0)),
+                                    Arc::new(Mutex::new(Vec::new())),
+                                ),
+                            ],
+                            deny_tool: None,
+                        })
+                        .provider(ScriptedProviderPlugin::scripted([
+                            ScriptedTurn::Text("new operation response".to_string()),
+                            ScriptedTurn::Text("extra turn".to_string()),
+                        ]))
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            active_tools: vec!["safe_read".to_string(), "unsafe_write".to_string()],
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    Ok(crate::PreparedSessionGeneration::new(
+                        runtime,
+                        AgentSessionOptions::default().compaction(CompactionSettings {
+                            enabled: false,
+                            keep_recent_tokens: 1,
+                            ..CompactionSettings::default()
+                        }),
+                    ))
+                },
+            ));
+
+            let pi_session = manager
+                .open_session(&key, OpenSessionOptions::default())
+                .await
+                .unwrap();
+            assert!(pi_session.current().pending_recovery().is_some());
+
+            match op {
+                "prompt" => {
+                    pi_session
+                        .current()
+                        .prompt("fresh user instruction")
+                        .await
+                        .unwrap();
+                }
+                "compact" => {
+                    pi_session
+                        .current()
+                        .compact_with_result(Some("compact after crash".to_string()))
+                        .await
+                        .unwrap();
+                }
+                "tree" => {
+                    pi_session
+                        .current()
+                        .checkout(Some(&user_entry_id))
+                        .await
+                        .unwrap();
+                }
+                "fork" => {
+                    pi_session
+                        .fork_session(user_entry_id.clone(), ForkPosition::At)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                pi_session.current().pending_recovery().is_none(),
+                "{op} must clear pending_recovery"
+            );
+            let source_store = repo.open(&key).unwrap();
+            assert!(
+                source_store
+                    .find_open_operations(MAIN_LANE, None)
+                    .unwrap()
+                    .is_empty(),
+                "{op} must close the interrupted operation in source store"
+            );
+            let safe_err_entry = source_store.get_entry("entry-tool-safe").expect(
+                "started tool call must persist interrupted ToolResult under result_entry_id",
+            );
+            let SessionEntry::Message(msg_entry) = safe_err_entry.entry.as_ref() else {
+                panic!("expected message entry");
+            };
+            let Some(Message::ToolResult(tr)) = msg_entry.message.as_standard() else {
+                panic!("expected ToolResult");
+            };
+            assert!(tr.is_error);
+            assert_eq!(tr.tool_call_id.as_str(), "call-safe");
+
+            // Also verify the unstarted tool call ("call-unsafe") received a persisted error ToolResult!
+            let doc = source_store.load().unwrap();
+            assert!(
+                doc.entries.iter().any(|record| matches!(
+                    record.entry.as_ref(),
+                    SessionEntry::Message(m)
+                        if matches!(
+                            m.message.as_standard(),
+                            Some(Message::ToolResult(r))
+                                if r.tool_call_id.as_str() == "call-unsafe" && r.is_error
+                        )
+                )),
+                "{op} must persist not-executed ToolResult for unstarted tool call"
+            );
+            assert!(
+                doc.records.iter().any(|record| matches!(
+                    record.record.as_ref(),
+                    LaneRecordEntry::OperationFinished {
+                        run_id,
+                        outcome: OperationOutcome::Aborted,
+                        ..
+                    } if run_id == "run-interrupted"
+                )),
+                "{op} must write OperationFinished::Aborted"
+            );
+            if op != "fork" {
+                assert_eq!(
+                    pi_session.current().snapshot().queue.follow_up,
+                    vec!["queued follow-up".to_string()],
+                    "{op} must recover queued follow-up into NextRun without preempting the new operation"
+                );
+            }
+            manager.close_session(&pi_session).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_interrupted_skips_settled_reruns_dual_safe_with_policy_recheck_and_errors_unsafe_before_continuing_llm()
+     {
+        for mode in [ToolExecutionMode::Parallel, ToolExecutionMode::Sequential] {
+            let repo = InMemorySessionRepository::new();
+            let key = format!("resume-batch-{mode:?}");
+            seed_interrupted_tool_batch(&repo, &key, true);
+
+            let settled_runs = Arc::new(AtomicUsize::new(0));
+            let safe_runs = Arc::new(AtomicUsize::new(0));
+            let safe_args = Arc::new(Mutex::new(Vec::new()));
+            let denied_runs = Arc::new(AtomicUsize::new(0));
+            let unsafe_runs = Arc::new(AtomicUsize::new(0));
+            let unstarted_runs = Arc::new(AtomicUsize::new(0));
+
+            let provider_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                "resumed final answer".to_string(),
+            )]);
+            let provider = provider_plugin.provider();
+            let runtime = PiRuntime::builder()
+                .plugin(RecoveryTestPlugin {
+                    tools: vec![
+                        (
+                            "already_settled",
+                            ToolReplay::Never,
+                            mode,
+                            Arc::clone(&settled_runs),
+                            Arc::new(Mutex::new(Vec::new())),
+                        ),
+                        (
+                            "safe_read",
+                            ToolReplay::Safe,
+                            mode,
+                            Arc::clone(&safe_runs),
+                            Arc::clone(&safe_args),
+                        ),
+                        (
+                            "safe_now_denied",
+                            ToolReplay::Safe,
+                            mode,
+                            Arc::clone(&denied_runs),
+                            Arc::new(Mutex::new(Vec::new())),
+                        ),
+                        (
+                            "unsafe_write",
+                            ToolReplay::Never,
+                            mode,
+                            Arc::clone(&unsafe_runs),
+                            Arc::new(Mutex::new(Vec::new())),
+                        ),
+                        (
+                            "unstarted_tool",
+                            ToolReplay::Never,
+                            mode,
+                            Arc::clone(&unstarted_runs),
+                            Arc::new(Mutex::new(Vec::new())),
+                        ),
+                    ],
+                    deny_tool: Some("safe_now_denied"),
+                })
+                .provider(provider_plugin)
+                .agent_options(AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    tool_execution: mode,
+                    active_tools: vec![
+                        "already_settled".to_string(),
+                        "safe_read".to_string(),
+                        "safe_now_denied".to_string(),
+                        "unsafe_write".to_string(),
+                        "unstarted_tool".to_string(),
+                    ],
+                    ..AgentOptions::default()
+                })
+                .build()
+                .unwrap();
+
+            let session = AgentSession::open_store(
+                runtime,
+                repo.open(&key).unwrap(),
+                AgentSessionOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            let outcome = session
+                .resume_interrupted(ReplayOptions::default())
+                .await
+                .unwrap();
+            assert!(matches!(outcome, ResumeOutcome::Completed(Some(_))));
+            assert!(session.pending_recovery().is_none());
+            assert!(session.snapshot().pending_recovery.is_none());
+
+            assert_eq!(
+                settled_runs.load(Ordering::SeqCst),
+                0,
+                "settled tool must not rerun"
+            );
+            assert_eq!(
+                safe_runs.load(Ordering::SeqCst),
+                1,
+                "dual-Safe tool must rerun once"
+            );
+            assert_eq!(
+                safe_args.lock().unwrap().as_slice(),
+                &[r#"{"path":"frozen.txt"}"#.to_string()],
+                "replay must use frozen effective_args from ToolStarted and ignore hook argument rewrites"
+            );
+            assert_eq!(
+                denied_runs.load(Ordering::SeqCst),
+                0,
+                "tightened tool_call block hook must prevent Safe tool execution"
+            );
+            assert_eq!(
+                unsafe_runs.load(Ordering::SeqCst),
+                0,
+                "Never tool must never rerun"
+            );
+            assert_eq!(
+                unstarted_runs.load(Ordering::SeqCst),
+                1,
+                "unstarted tool must execute once"
+            );
+
+            // Verify provisioned result_entry_ids were reused without duplicate ToolStarted!
+            for id in [
+                "entry-tool-0",
+                "entry-tool-1",
+                "entry-tool-2",
+                "entry-tool-3",
+            ] {
+                assert!(
+                    session.store().get_entry(id).is_some(),
+                    "expected committed result entry {id}"
+                );
+            }
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            let tool_results_sent: Vec<_> = requests[0]
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::ToolResult(tr) => Some((tr.tool_call_id.as_str(), tr.is_error)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tool_results_sent,
+                vec![
+                    ("call-0", false),
+                    ("call-1", false),
+                    ("call-2", true),
+                    ("call-3", true),
+                    ("call-4", false),
+                ]
+            );
+
+            // Validate full v4 record log integrity!
+            let doc = session.store().shared_document().unwrap();
+            assert!(
+                session
+                    .store()
+                    .find_open_operations(MAIN_LANE, None)
+                    .unwrap()
+                    .is_empty()
+            );
+            crate::history::validate_record_log(&crate::RecordLogSlice {
+                lane: MAIN_LANE.to_string(),
+                open_operations: Vec::new(),
+                records: doc.records.clone(),
+                entries: doc.entries.clone(),
+            })
+            .expect("resumed session must pass validate_record_log");
+
+            session.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_interrupted_trips_circuit_breaker_at_restart_limit_without_invoking_tools_or_provider()
+     {
+        let repo = InMemorySessionRepository::new();
+        seed_interrupted_tool_batch(&repo, "circuit-breaker", false);
+        let safe_runs = Arc::new(AtomicUsize::new(0));
+
+        // Commit pending_writes first (as the first post-crash open_session does), then simulate 3 crashed resume attempts.
+        {
+            let store = repo.open("circuit-breaker").unwrap();
+            store
+                .append_entry(
+                    ProvisionedEntry {
+                        id: "accepted-deferred-entry".to_string(),
+                        entry: Arc::new(SessionEntry::Custom(CustomEntry {
+                            custom_type: "accepted".to_string(),
+                            data: None,
+                        })),
+                    },
+                    MAIN_LANE,
+                )
+                .unwrap();
+        }
+        for attempt_idx in 1..=3 {
+            let store = repo.open("circuit-breaker").unwrap();
+            let open = store.find_open_operations(MAIN_LANE, None).unwrap();
+            let started_seq = open[0].seq;
+            let anchor_seq = store
+                .branch_entries()
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(started_seq)
+                .max(started_seq);
+            store
+                .record_recovery_attempt(MAIN_LANE, "run-interrupted", anchor_seq, attempt_idx)
+                .unwrap();
+        }
+
+        let provider_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            "must not be called".to_string(),
+        )]);
+        let provider = provider_plugin.provider();
+        let runtime = PiRuntime::builder()
+            .plugin(RecoveryTestPlugin {
+                tools: vec![
+                    (
+                        "safe_read",
+                        ToolReplay::Safe,
+                        ToolExecutionMode::Parallel,
+                        Arc::clone(&safe_runs),
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
+                    (
+                        "unsafe_write",
+                        ToolReplay::Never,
+                        ToolExecutionMode::Parallel,
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(Mutex::new(Vec::new())),
+                    ),
+                ],
+                deny_tool: None,
+            })
+            .provider(provider_plugin)
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                active_tools: vec!["safe_read".to_string(), "unsafe_write".to_string()],
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+
+        let session = AgentSession::open_store(
+            runtime,
+            repo.open("circuit-breaker").unwrap(),
+            AgentSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session
+                .pending_recovery()
+                .expect("pending_recovery present")
+                .consecutive_restarts,
+            3
+        );
+
+        let outcome = session
+            .resume_interrupted(ReplayOptions { restart_limit: 3 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ResumeOutcome::CircuitBroken {
+                ref run_id,
+                attempts: 3
+            } if run_id == "run-interrupted"
+        ));
+        assert_eq!(safe_runs.load(Ordering::SeqCst), 0);
+        assert!(provider.requests().is_empty());
+        assert!(session.pending_recovery().is_none());
+        assert!(
+            session
+                .store()
+                .find_open_operations(MAIN_LANE, None)
+                .unwrap()
+                .is_empty()
+        );
+        let doc = session.store().load().unwrap();
+        assert!(doc.records.iter().any(|r| matches!(
+            r.record.as_ref(),
+            LaneRecordEntry::OperationFinished {
+                run_id,
+                outcome: OperationOutcome::Failed,
+                error: Some(OperationError { code, .. }),
+            } if run_id == "run-interrupted" && code == "restart_limit"
+        )));
+        assert!(session.store().get_entry("entry-tool-safe").is_some());
+        session.shutdown().await;
+    }
 }

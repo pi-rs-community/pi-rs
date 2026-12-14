@@ -628,6 +628,7 @@ impl SessionSlot {
             return Ok(AgentSessionReplacement::Cancelled);
         }
 
+        current.abandon_interrupted().await?;
         let _session_transition = current.begin_replacement().await?;
         let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
