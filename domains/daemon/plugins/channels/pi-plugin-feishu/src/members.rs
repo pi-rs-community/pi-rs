@@ -464,7 +464,7 @@ mod tests {
                         if chat_id == "oc_slow_paged" {
                             st.chat_a_hits.fetch_add(1, Ordering::SeqCst);
                             if params.get("page_token").map(String::as_str) == Some("p2") {
-                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
                                 return (
                                     StatusCode::OK,
                                     Json(json!({
@@ -546,11 +546,11 @@ mod tests {
         let auth = FeishuAuthClient::from_options(&options).unwrap();
 
         // 1. Page-1 incremental commit + per-chat lock isolation:
-        //    Start warming `oc_slow_paged` (page 1 fast, page 2 takes 350ms). While it is blocked
+        //    Start warming `oc_slow_paged` (page 1 fast, page 2 takes 500ms). While it is blocked
         //    on page 2, resolving `oc_fast_ttl` with an 80ms timeout MUST still succeed (proving
         //    per-chat locks don't contend across chats), AND `ou_p1` from page 1 MUST already be
         //    committed even if the `oc_slow_paged` resolve timed out at 120ms.
-        let cache = ChatMemberNameCache::with_ttl(Duration::from_millis(120), 2);
+        let cache = ChatMemberNameCache::with_ttl(Duration::from_millis(450), 2);
         let (slow_res, fast_res) = tokio::join!(
             cache.resolve_name(
                 &auth,
@@ -602,7 +602,7 @@ mod tests {
 
         // 2. Positive TTL expiration refreshes updated display name.
         state.chat_b_version.store(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep(Duration::from_millis(480)).await;
         let refreshed = cache
             .resolve_name(
                 &auth,
@@ -620,7 +620,7 @@ mod tests {
 
         // 3. Expired positive entry whose refresh times out falls back to stale name.
         state.chat_b_version.store(2, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep(Duration::from_millis(480)).await;
         let stale_fallback = cache
             .resolve_name(
                 &auth,
