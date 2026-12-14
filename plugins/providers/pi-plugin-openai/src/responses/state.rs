@@ -1,5 +1,6 @@
 use pi_core::{
-    ContentMetadata, ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId,
+    ContentMetadata, DeferredHandle, ModelId, ModelSpec, ProviderId, ResponseMetadataPatch,
+    StopReason, StreamEvent, ToolCallId, Usage,
 };
 use pi_plugin::ProviderError;
 use pi_utils::time::unix_timestamp_ms as now_ms;
@@ -32,6 +33,12 @@ pub(super) struct StreamState {
     terminal: bool,
     pending_error: Option<ProviderError>,
     grammar_properties: BTreeMap<String, String>,
+    background_deferred: Option<(
+        ProviderId,
+        ModelId,
+        String,
+        Option<std::sync::Arc<serde_json::value::RawValue>>,
+    )>,
 }
 impl StreamState {
     pub(super) fn new(model: &ModelId) -> Self {
@@ -46,7 +53,18 @@ impl StreamState {
             terminal: false,
             pending_error: None,
             grammar_properties: BTreeMap::new(),
+            background_deferred: None,
         }
+    }
+    pub(super) fn with_background_deferred(
+        mut self,
+        provider: ProviderId,
+        model: ModelId,
+        api: impl Into<String>,
+        data: Option<std::sync::Arc<serde_json::value::RawValue>>,
+    ) -> Self {
+        self.background_deferred = Some((provider, model, api.into(), data));
+        self
     }
     pub(super) fn with_grammar(mut self, properties: BTreeMap<String, String>) -> Self {
         self.grammar_properties = properties;
@@ -246,6 +264,45 @@ impl StreamState {
         })?;
         let kind = value["type"].as_str().unwrap_or_default();
         let mut events = Vec::new();
+        if let Some((provider, model_id, api, data)) = &self.background_deferred
+            && matches!(
+                kind,
+                "response.created" | "response.queued" | "response.in_progress"
+            )
+        {
+            let response = &value["response"];
+            let status = response["status"].as_str();
+            if matches!(status, Some("queued" | "in_progress"))
+                && let Some(resp_id) = response["id"].as_str().filter(|id| !id.is_empty())
+            {
+                self.terminal = true;
+                events.push(StreamEvent::Metadata {
+                    patch: ResponseMetadataPatch {
+                        response_model: response["model"]
+                            .as_str()
+                            .filter(|m| *m != self.requested_model)
+                            .map(str::to_owned),
+                        response_id: Some(resp_id.to_owned()),
+                        raw_stop_reason: status.map(str::to_owned),
+                        deferred: Some(DeferredHandle {
+                            provider: provider.clone(),
+                            model_id: model_id.clone(),
+                            api: api.clone(),
+                            id: resp_id.to_owned(),
+                            expires_at: None,
+                            poll_after_ms: Some(2_000),
+                            data: data.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                });
+                events.push(StreamEvent::Done {
+                    reason: StopReason::Deferred,
+                    usage: Usage::default(),
+                });
+                return Ok(events);
+            }
+        }
         if matches!(
             kind,
             "response.created"

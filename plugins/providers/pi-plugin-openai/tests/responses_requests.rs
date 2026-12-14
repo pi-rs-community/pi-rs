@@ -422,3 +422,348 @@ async fn chatgpt_sign_in_omits_generated_fields_without_changing_api_keys_or_gat
         assert_eq!(body["store"], false);
     }
 }
+
+#[derive(Default)]
+struct BackgroundMockTransport {
+    posts: Mutex<Vec<CapturedRequest>>,
+    gets: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+    post_responses: Mutex<std::collections::VecDeque<(u16, &'static str, String)>>,
+    get_responses: Mutex<std::collections::VecDeque<(u16, &'static str, String)>>,
+}
+
+#[async_trait]
+impl HttpTransport for BackgroundMockTransport {
+    async fn post_json(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
+        _: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.posts.lock().unwrap().push((
+            url.into(),
+            headers.clone(),
+            serde_json::from_slice(body.get().as_bytes()).unwrap(),
+        ));
+        let (status, content_type, payload) = self
+            .post_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| (200, "application/json", "{}".to_string()));
+        Ok(HttpResponse {
+            status,
+            content_type: Some(content_type.to_string()),
+            headers: Vec::new(),
+            body: Box::pin(futures::stream::iter(vec![Ok(payload.into_bytes())])),
+        })
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        _: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.gets
+            .lock()
+            .unwrap()
+            .push((url.into(), headers.clone()));
+        let (status, content_type, payload) = self
+            .get_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("queued GET response");
+        Ok(HttpResponse {
+            status,
+            content_type: Some(content_type.to_string()),
+            headers: Vec::new(),
+            body: Box::pin(futures::stream::iter(vec![Ok(payload.into_bytes())])),
+        })
+    }
+}
+
+#[tokio::test]
+async fn background_mode_injects_store_true_emits_deferred_handle_polls_get_until_completed_with_tool_calls_and_reasoning()
+ {
+    use futures::StreamExt;
+    use pi_core::{StopReason, StreamEvent};
+
+    let transport = Arc::new(BackgroundMockTransport::default());
+    transport.post_responses.lock().unwrap().push_back((
+        200,
+        "application/json",
+        json!({
+            "id": "resp_bg_01",
+            "object": "response",
+            "status": "queued",
+            "model": "model"
+        })
+        .to_string(),
+    ));
+    transport.post_responses.lock().unwrap().push_back((
+        200,
+        "text/event-stream",
+        format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": "resp_bg_sse_02",
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": "model"
+                }
+            })
+        ),
+    ));
+    transport.get_responses.lock().unwrap().push_back((
+        200,
+        "application/json",
+        json!({
+            "id": "resp_bg_01",
+            "object": "response",
+            "status": "in_progress",
+            "model": "model"
+        })
+        .to_string(),
+    ));
+    transport.get_responses.lock().unwrap().push_back((
+        200,
+        "application/json",
+        json!({
+            "id": "resp_bg_01",
+            "object": "response",
+            "status": "completed",
+            "model": "model",
+            "output": [
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Plan step 1"}],
+                    "encrypted_content": "enc_sig_xyz"
+                },
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Checking files"}]
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read",
+                    "arguments": "{\"path\":\"Cargo.toml\"}"
+                }
+            ],
+            "usage": {
+                "input_tokens": 150,
+                "output_tokens": 45,
+                "total_tokens": 195,
+                "input_tokens_details": { "cached_tokens": 50 },
+                "output_tokens_details": { "reasoning_tokens": 20 }
+            }
+        })
+        .to_string(),
+    ));
+
+    let provider = OpenAiResponsesCompatibleProvider::with_transport(
+        OpenAiCompatibleConfig::new("https://gateway.example/v1", "gateway-key")
+            .provider_id("custom"),
+        transport.clone(),
+    )
+    .unwrap();
+    assert!(provider.supports_deferred());
+
+    // 1. `request.deferred = true` forces `"background": true` and `"store": true` and accepts JSON creation response.
+    let mut req = request("custom", "https://gateway.example/v1");
+    req.deferred = true;
+    let model_spec = req.model_spec.clone().unwrap();
+    let ctx = ProviderCallContext::without_plugins(provider.id(), req.model.clone());
+    let (_, signal) = AbortHandle::new();
+    let events: Vec<StreamEvent> = provider
+        .stream(req, ctx, signal.clone())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+
+    let post_body_1 = transport.posts.lock().unwrap()[0].2.clone();
+    assert_eq!(post_body_1["background"], true);
+    assert_eq!(post_body_1["store"], true);
+
+    let handle = events
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::Metadata { patch } => patch.deferred.clone(),
+            _ => None,
+        })
+        .expect("expected DeferredHandle metadata patch");
+    assert_eq!(handle.id, "resp_bg_01");
+    assert_eq!(handle.api, "openai-responses");
+    assert_eq!(handle.poll_after_ms, Some(2_000));
+    assert!(handle.data.is_none());
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::Done {
+            reason: StopReason::Deferred,
+            ..
+        })
+    ));
+
+    // 2. `sampling_params["background"] == true` ALSO forces `"store": true` and handles SSE queued/in_progress response.
+    let mut sampling_req = request("custom", "https://gateway.example/v1");
+    sampling_req
+        .sampling_params
+        .insert("background".into(), raw(json!(true)));
+    let ctx2 = ProviderCallContext::without_plugins(provider.id(), sampling_req.model.clone());
+    let sse_events: Vec<StreamEvent> = provider
+        .stream(sampling_req, ctx2, signal.clone())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    let post_body_2 = transport.posts.lock().unwrap()[1].2.clone();
+    assert_eq!(post_body_2["background"], true);
+    assert_eq!(post_body_2["store"], true);
+    assert!(matches!(
+        sse_events.last(),
+        Some(StreamEvent::Done {
+            reason: StopReason::Deferred,
+            ..
+        })
+    ));
+
+    // 3. First `fetch_deferred` returns `in_progress` -> `StopReason::Deferred`.
+    let poll_ctx_1 = ProviderCallContext::without_plugins(provider.id(), model_spec.id.clone());
+    let poll_1: Vec<StreamEvent> = provider
+        .fetch_deferred(
+            &model_spec,
+            &handle,
+            BTreeMap::new(),
+            poll_ctx_1,
+            signal.clone(),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert!(matches!(
+        poll_1.last(),
+        Some(StreamEvent::Done {
+            reason: StopReason::Deferred,
+            ..
+        })
+    ));
+
+    // 4. Second `fetch_deferred` returns `completed` with reasoning + text + function_call + usage.
+    let poll_ctx_2 = ProviderCallContext::without_plugins(provider.id(), model_spec.id.clone());
+    let poll_2: Vec<StreamEvent> = provider
+        .fetch_deferred(&model_spec, &handle, BTreeMap::new(), poll_ctx_2, signal)
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+
+    let gets = transport.gets.lock().unwrap();
+    assert_eq!(gets.len(), 2);
+    assert_eq!(gets[0].0, "https://gateway.example/v1/responses/resp_bg_01");
+    assert_eq!(
+        gets[0]
+            .1
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str()),
+        Some("Bearer gateway-key")
+    );
+
+    let thinking_sig = poll_2
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::ThinkingEnd {
+                thinking_signature: Some(sig),
+                ..
+            } => Some(sig.clone()),
+            _ => None,
+        })
+        .expect("expected signed thinking block");
+    assert!(thinking_sig.contains("enc_sig_xyz"));
+    assert!(poll_2.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ThinkingDelta { delta, .. } if delta == "Plan step 1"
+    )));
+    assert!(poll_2.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::TextDelta { delta, .. } if delta == "Checking files"
+    )));
+    assert!(poll_2.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ToolCallStart { id, name, .. } if id.as_str() == "call_1|fc_1" && name == "read"
+    )));
+    assert!(poll_2.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"path\":\"Cargo.toml\"}"
+    )));
+    let Some(StreamEvent::Done { reason, usage }) = poll_2.last() else {
+        panic!("expected Done event, got: {poll_2:?}");
+    };
+    assert_eq!(*reason, StopReason::ToolUse);
+    assert_eq!(usage.input, 100);
+    assert_eq!(usage.cache_read, 50);
+    assert_eq!(usage.output, 45);
+    assert_eq!(usage.reasoning, Some(20));
+    assert_eq!(usage.total_tokens, 195);
+}
+
+#[tokio::test]
+async fn cancel_deferred_posts_to_response_cancel_endpoint_with_url_encoded_handle_id() {
+    let transport = Arc::new(BackgroundMockTransport::default());
+    let provider = OpenAiResponsesCompatibleProvider::with_transport(
+        OpenAiCompatibleConfig::new(
+            "https://gateway.example/v1?api-version=2025-04-01",
+            "gateway-key",
+        )
+        .provider_id("custom"),
+        transport.clone(),
+    )
+    .unwrap();
+    let mut model = ModelSpec::new("custom", "model", "Model", "openai-responses");
+    model.base_url = Some("https://gateway.example/v1?api-version=2025-04-01".into());
+    let handle = pi_core::DeferredHandle {
+        provider: provider.id(),
+        model_id: model.id.clone(),
+        api: "openai-responses".into(),
+        id: "resp/with space?x=1#frag".into(),
+        expires_at: None,
+        poll_after_ms: Some(2_000),
+        data: None,
+    };
+    let ctx = ProviderCallContext::without_plugins(provider.id(), model.id.clone());
+    let (_, signal) = AbortHandle::new();
+
+    provider
+        .cancel_deferred(&model, &handle, BTreeMap::new(), ctx, signal)
+        .await
+        .unwrap();
+
+    let posts = transport.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].0,
+        "https://gateway.example/v1/responses/resp%2Fwith%20space%3Fx%3D1%23frag/cancel?api-version=2025-04-01"
+    );
+    assert_eq!(
+        posts[0]
+            .1
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str()),
+        Some("Bearer gateway-key")
+    );
+}

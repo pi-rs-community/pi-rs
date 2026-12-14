@@ -9,8 +9,9 @@ use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
 use pi_core::{
-    AbortSignal, Message, ModelSpec, ProviderId, ResponseMetadata, StreamEvent, SystemMessage,
-    ToolDeclaration, ToolSpec, Usage,
+    AbortSignal, DeferredHandle, Message, ModelSpec, ProviderId, ResponseMetadata,
+    ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage, ToolDeclaration, ToolSpec,
+    Usage,
 };
 use pi_plugin::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
@@ -18,8 +19,8 @@ use pi_plugin::{
 };
 use pi_provider::{
     HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransportError,
-    clamp_prompt_cache_key, insert_header, post_json_with_provider_hooks, read_error_response,
-    resolve_cache_retention, resolve_sampling_params,
+    clamp_prompt_cache_key, get_with_provider_hooks, insert_header, post_json_with_provider_hooks,
+    read_error_response, resolve_cache_retention, resolve_sampling_params,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
@@ -208,6 +209,25 @@ impl OpenAiResponsesCompatibleProvider {
         }
         headers
     }
+
+    fn json_headers(
+        &self,
+        extra_headers: &BTreeMap<String, String>,
+        include_content_type: bool,
+    ) -> BTreeMap<String, String> {
+        let mut headers = self.config.headers.clone();
+        insert_header(&mut headers, "Accept", "application/json");
+        if include_content_type {
+            insert_header(&mut headers, "Content-Type", "application/json");
+        }
+        if let Some(key) = &self.config.api_key {
+            insert_header(&mut headers, "Authorization", format!("Bearer {key}"));
+        }
+        for (name, value) in extra_headers {
+            insert_header(&mut headers, name, value);
+        }
+        headers
+    }
 }
 
 #[async_trait]
@@ -224,6 +244,10 @@ impl Provider for OpenAiResponsesCompatibleProvider {
         }
     }
 
+    fn supports_deferred(&self) -> bool {
+        true
+    }
+
     async fn stream(
         &self,
         request: ProviderRequest,
@@ -231,7 +255,6 @@ impl Provider for OpenAiResponsesCompatibleProvider {
         signal: AbortSignal,
     ) -> Result<ProviderStream, ProviderError> {
         let cache_retention = resolve_cache_retention(request.cache_retention, Some(context.env()));
-        let headers = self.headers(&request, cache_retention);
         let endpoint = request
             .model_spec
             .as_ref()
@@ -254,6 +277,15 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 .as_deref()
                 .is_some_and(|key| !key.starts_with("sk-"));
         let body = request_body_with_options(&request, cache_retention, chatgpt_sign_in)?;
+        let background_mode = body.get("background") == Some(&Value::Bool(true));
+        let mut headers = self.headers(&request, cache_retention);
+        if background_mode {
+            insert_header(
+                &mut headers,
+                "Accept",
+                "application/json, text/event-stream",
+            );
+        }
         let payload =
             raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!(
@@ -277,6 +309,46 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 .map_err(map_transport_error)?;
             return Err(ProviderError::Failure(message));
         }
+
+        let grammar = grammar_properties(&request)?;
+        let effort = configuration_effort(&request, chatgpt_sign_in);
+        let model_spec = request.model_spec.clone();
+        let service_tier = request.service_tier.clone();
+        let deferred_data = encode_deferred_grammar_data(&grammar);
+
+        let is_json = background_mode
+            && response
+                .content_type
+                .as_deref()
+                .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"));
+        if is_json {
+            let bytes = collect_http_body(response.body, &signal).await?;
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                ProviderError::Protocol(format!("invalid OpenAI Responses JSON: {error}"))
+            })?;
+            return Ok(Box::pin(
+                project_response_json_stream(
+                    self.config.provider_id.clone(),
+                    request.model,
+                    OPENAI_RESPONSES_API,
+                    parsed,
+                    None,
+                    grammar,
+                    deferred_data,
+                    model_spec,
+                    service_tier,
+                )
+                .map(move |event| {
+                    event.map(|mut event| {
+                        if let StreamEvent::Start { metadata } = &mut event {
+                            metadata.provider_thinking_level.clone_from(&effort);
+                        }
+                        event
+                    })
+                }),
+            ));
+        }
+
         if !response
             .content_type
             .as_deref()
@@ -288,12 +360,16 @@ impl Provider for OpenAiResponsesCompatibleProvider {
             )));
         }
 
-        let grammar = grammar_properties(&request)?;
-        let effort = configuration_effort(&request, chatgpt_sign_in);
-        let model_spec = request.model_spec.clone();
-        let service_tier = request.service_tier.clone();
+        let background_deferred = background_mode.then(|| {
+            (
+                self.config.provider_id.clone(),
+                request.model.clone(),
+                OPENAI_RESPONSES_API.to_string(),
+                deferred_data,
+            )
+        });
         Ok(Box::pin(
-            stream_with_options(
+            stream_with_options_inner(
                 self.config.provider_id.clone(),
                 request.model,
                 OPENAI_RESPONSES_API,
@@ -303,6 +379,7 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 model_spec,
                 service_tier,
                 false,
+                background_deferred,
             )
             .map(move |event| {
                 event.map(|mut event| {
@@ -313,6 +390,81 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 })
             }),
         ))
+    }
+
+    async fn fetch_deferred(
+        &self,
+        model: &ModelSpec,
+        handle: &DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        let base_url = model.base_url.as_deref().unwrap_or(&self.config.base_url);
+        let url = response_item_endpoint(base_url, &handle.id, None);
+        let req_headers = self.json_headers(&headers, false);
+        let response = get_with_provider_hooks(
+            self.transport.as_ref(),
+            &context,
+            &url,
+            req_headers,
+            signal.clone(),
+        )
+        .await
+        .map_err(map_transport_error)?;
+        if !(200..300).contains(&response.status) {
+            let message = read_error_response(response)
+                .await
+                .map_err(map_transport_error)?;
+            return Err(ProviderError::Failure(message));
+        }
+        let bytes = collect_http_body(response.body, &signal).await?;
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            ProviderError::Protocol(format!("invalid OpenAI Responses JSON: {error}"))
+        })?;
+        let grammar = decode_deferred_grammar_data(handle.data.as_ref());
+        Ok(project_response_json_stream(
+            self.config.provider_id.clone(),
+            model.id.clone(),
+            OPENAI_RESPONSES_API,
+            parsed,
+            Some(handle.id.clone()),
+            grammar,
+            handle.data.clone(),
+            Some(model.clone()),
+            None,
+        ))
+    }
+
+    async fn cancel_deferred(
+        &self,
+        model: &ModelSpec,
+        handle: &DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        let base_url = model.base_url.as_deref().unwrap_or(&self.config.base_url);
+        let url = response_item_endpoint(base_url, &handle.id, Some("cancel"));
+        let req_headers = self.json_headers(&headers, true);
+        let payload = raw_payload_adapter::build_request(b"{}".to_vec())?;
+        let response = post_json_with_provider_hooks(
+            self.transport.as_ref(),
+            &context,
+            &url,
+            req_headers,
+            &payload,
+            signal,
+        )
+        .await
+        .map_err(map_transport_error)?;
+        if !(200..300).contains(&response.status) {
+            let message = read_error_response(response)
+                .await
+                .map_err(map_transport_error)?;
+            return Err(ProviderError::Failure(message));
+        }
+        Ok(())
     }
 }
 
@@ -330,6 +482,40 @@ fn responses_endpoint(base: &str) -> String {
     } else {
         format!("{path}/responses{suffix}")
     }
+}
+
+fn response_item_endpoint(base: &str, response_id: &str, action: Option<&str>) -> String {
+    let base = base.trim();
+    let suffix_start = [base.find('?'), base.find('#')]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(base.len());
+    let (path, suffix) = base.split_at(suffix_start);
+    let path = path.trim_end_matches('/');
+    let root = if path.ends_with("/responses") {
+        path.to_string()
+    } else {
+        format!("{path}/responses")
+    };
+    let encoded_id = percent_encode_path_segment(response_id);
+    match action {
+        Some(action) => format!("{root}/{encoded_id}/{action}{suffix}"),
+        None => format!("{root}/{encoded_id}{suffix}"),
+    }
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// Projects semantic messages without a target model. Model-bound signatures
@@ -587,9 +773,29 @@ fn request_body_with_options(
             _ => {}
         }
     }
+    if request.deferred {
+        payload["background"] = Value::Bool(true);
+    }
     // Model + request samplingParams are applied last so explicit keys win.
     apply_sampling_params_to_payload(&mut payload, request)?;
+    enforce_background_mode_invariants(&mut payload, request);
     Ok(payload)
+}
+
+fn enforce_background_mode_invariants(payload: &mut Value, request: &ProviderRequest) {
+    if payload.get("background") == Some(&Value::Bool(true)) {
+        // OpenAI Responses Background Mode requires `store: true`.
+        payload["store"] = Value::Bool(true);
+        let explicit_stream = resolve_sampling_params(
+            request.model_spec.as_ref(),
+            request.thinking_level,
+            &request.sampling_params,
+        )
+        .contains_key("stream");
+        if !explicit_stream {
+            payload["stream"] = Value::Bool(false);
+        }
+    }
 }
 
 fn apply_sampling_params_to_payload(
@@ -1273,12 +1479,44 @@ pub fn stream_with_options(
     provider: ProviderId,
     model: pi_core::ModelId,
     api: impl Into<String>,
+    body: HttpBodyStream,
+    signal: AbortSignal,
+    grammar: BTreeMap<String, String>,
+    model_spec: Option<ModelSpec>,
+    service_tier: Option<String>,
+    is_codex: bool,
+) -> ProviderStream {
+    stream_with_options_inner(
+        provider,
+        model,
+        api,
+        body,
+        signal,
+        grammar,
+        model_spec,
+        service_tier,
+        is_codex,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_with_options_inner(
+    provider: ProviderId,
+    model: pi_core::ModelId,
+    api: impl Into<String>,
     mut body: HttpBodyStream,
     signal: AbortSignal,
     grammar: BTreeMap<String, String>,
     model_spec: Option<ModelSpec>,
     service_tier: Option<String>,
     is_codex: bool,
+    background_deferred: Option<(
+        ProviderId,
+        pi_core::ModelId,
+        String,
+        Option<Arc<serde_json::value::RawValue>>,
+    )>,
 ) -> ProviderStream {
     let api = api.into();
     Box::pin(stream! {
@@ -1289,6 +1527,9 @@ pub fn stream_with_options(
         let mut state = StreamState::new(&model)
             .with_grammar(grammar)
             .with_service_tier_pricing(model_spec, service_tier, is_codex);
+        if let Some((bg_provider, bg_model, bg_api, bg_data)) = background_deferred {
+            state = state.with_background_deferred(bg_provider, bg_model, bg_api, bg_data);
+        }
         loop {
             let next = tokio::select! {
                 _ = signal.wait() => { yield Err(ProviderError::Aborted); return; }
@@ -1342,6 +1583,177 @@ pub fn stream_with_options(
 }
 
 use state::StreamState;
+
+fn encode_deferred_grammar_data(
+    grammar: &BTreeMap<String, String>,
+) -> Option<Arc<serde_json::value::RawValue>> {
+    (!grammar.is_empty())
+        .then(|| serde_json::to_vec(&json!({ "grammar": grammar })).ok())
+        .flatten()
+        .and_then(|bytes| pi_core::json::parse_raw_value(&bytes).ok())
+}
+
+fn decode_deferred_grammar_data(
+    data: Option<&Arc<serde_json::value::RawValue>>,
+) -> BTreeMap<String, String> {
+    data.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        .and_then(|value| value.get("grammar").cloned())
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+async fn collect_http_body(
+    mut body: HttpBodyStream,
+    signal: &AbortSignal,
+) -> Result<Vec<u8>, ProviderError> {
+    let mut bytes = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = signal.wait() => return Err(ProviderError::Aborted),
+            next = body.next() => next,
+        };
+        match next {
+            Some(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+            Some(Err(error)) => return Err(map_transport_error(error)),
+            None => return Ok(bytes),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_response_json_stream(
+    provider: ProviderId,
+    model: pi_core::ModelId,
+    api: &'static str,
+    response: Value,
+    fallback_id: Option<String>,
+    grammar: BTreeMap<String, String>,
+    deferred_data: Option<Arc<serde_json::value::RawValue>>,
+    model_spec: Option<ModelSpec>,
+    service_tier: Option<String>,
+) -> ProviderStream {
+    Box::pin(stream! {
+        yield Ok(StreamEvent::Start {
+            metadata: ResponseMetadata::new(provider.clone(), model.clone(), api, now_ms()),
+        });
+        let status = response["status"].as_str().unwrap_or_default();
+        let resp_id = response["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or(fallback_id);
+
+        match status {
+            "queued" | "in_progress" => {
+                let Some(resp_id) = resp_id else {
+                    yield Err(ProviderError::Protocol(
+                        "OpenAI Responses background payload is missing response id".into(),
+                    ));
+                    return;
+                };
+                yield Ok(StreamEvent::Metadata {
+                    patch: ResponseMetadataPatch {
+                        response_model: response["model"]
+                            .as_str()
+                            .filter(|m| *m != model.as_str())
+                            .map(str::to_owned),
+                        response_id: Some(resp_id.clone()),
+                        raw_stop_reason: Some(status.to_owned()),
+                        deferred: Some(DeferredHandle {
+                            provider,
+                            model_id: model,
+                            api: api.to_owned(),
+                            id: resp_id,
+                            expires_at: None,
+                            poll_after_ms: Some(2_000),
+                            data: deferred_data,
+                        }),
+                        ..Default::default()
+                    },
+                });
+                yield Ok(StreamEvent::Done {
+                    reason: StopReason::Deferred,
+                    usage: Usage::default(),
+                });
+            }
+            "cancelled" => {
+                yield Err(ProviderError::Aborted);
+            }
+            "failed" => {
+                let message = response
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OpenAI Responses background request failed")
+                    .to_owned();
+                yield Err(ProviderError::Failure(message));
+            }
+            _ => {
+                let mut state = StreamState::new(&model)
+                    .with_grammar(grammar)
+                    .with_service_tier_pricing(model_spec, service_tier, false);
+                for (output_index, item) in response["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let item_event = json!({
+                        "type": "response.output_item.done",
+                        "output_index": output_index,
+                        "item": item,
+                    });
+                    match state.consume(&item_event.to_string()) {
+                        Ok(events) => {
+                            for event in events {
+                                yield Ok(event);
+                            }
+                            if let Some(error) = state.take_pending_error() {
+                                yield Err(error);
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            yield Err(error);
+                            return;
+                        }
+                    }
+                }
+                let terminal_type = if status == "incomplete" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                let terminal_event = json!({
+                    "type": terminal_type,
+                    "response": response,
+                });
+                match state.consume(&terminal_event.to_string()) {
+                    Ok(events) => {
+                        let pending_error = state.take_pending_error();
+                        for event in events {
+                            yield Ok(event);
+                        }
+                        if let Some(error) = pending_error {
+                            yield Err(error);
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+                for event in state.finish() {
+                    yield Ok(event);
+                }
+                if let Some(error) = state.take_pending_error() {
+                    yield Err(error);
+                }
+            }
+        }
+    })
+}
 
 fn response_usage(response: &Value) -> Usage {
     let usage = response.get("usage").unwrap_or(&Value::Null);
