@@ -547,6 +547,9 @@ impl NotifyingInboxSink {
                 now_ms,
             ) {
                 Ok(OwnerPrecheckOutcome::NotOwner) => {
+                    if !is_explicit_steer {
+                        return self.admit_guest_bot_mention_if_eligible(envelope, now_ms);
+                    }
                     return Ok(InboxReceipt::ignored());
                 }
                 Ok(OwnerPrecheckOutcome::Deduplicated { receipt_id }) => {
@@ -674,6 +677,11 @@ impl NotifyingInboxSink {
                 None => ThreadKey::new(trimmed_channel, trimmed_conversation).to_string(),
             }
         });
+        let guest_candidate = if self.signal_router.is_some() {
+            prompt_to_guest_signal_envelope(&envelope)
+        } else {
+            None
+        };
         let prompt_debounce_ms = if is_explicit_steer {
             0
         } else {
@@ -690,6 +698,11 @@ impl NotifyingInboxSink {
                 }
                 Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
             };
+        if matches!(outcome, AdmitOutcome::Dropped { .. })
+            && let Some(guest_env) = guest_candidate
+        {
+            return self.admit_guest_bot_mention_signal(guest_env, now_ms);
+        }
         if let Some(target) = interrupt_thread_target
             && matches!(outcome, AdmitOutcome::Queued { .. })
         {
@@ -1048,6 +1061,96 @@ impl NotifyingInboxSink {
         }
         Ok(receipt)
     }
+
+    fn admit_guest_bot_mention_if_eligible(
+        &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<InboxReceipt, InboxAdmitError> {
+        let Some(guest_env) = prompt_to_guest_signal_envelope(&envelope) else {
+            return Ok(InboxReceipt::ignored());
+        };
+        self.admit_guest_bot_mention_signal(guest_env, now_ms)
+    }
+
+    fn admit_guest_bot_mention_signal(
+        &self,
+        guest_env: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<InboxReceipt, InboxAdmitError> {
+        let Some(ref router) = self.signal_router else {
+            return Ok(InboxReceipt::ignored());
+        };
+        let route_outcome = match router.route_guest_bot_mention(guest_env, now_ms) {
+            Ok(outcome) => outcome,
+            Err(DaemonError::InvalidInput(message)) => {
+                return Err(InboxAdmitError::Rejected(message));
+            }
+            Err(error) => return Err(InboxAdmitError::Storage(error.to_string())),
+        };
+        if let Some(ref rule_id) = route_outcome.matched_rule_id {
+            let status_label = match &route_outcome.admit_outcome {
+                AdmitOutcome::Queued { .. } => "queued",
+                AdmitOutcome::Coalesced { .. } => "coalesced",
+                AdmitOutcome::Deduplicated { .. } => "deduplicated",
+                AdmitOutcome::Dropped { .. } => "dropped",
+                AdmitOutcome::Paired { .. } => "paired",
+            };
+            log_daemon_event(
+                &self.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.signals",
+                &format!(
+                    "routed guest @bot mention rule={rule_id} dispatch={:?} outcome={status_label}",
+                    route_outcome.dispatch
+                ),
+            );
+        }
+        let receipt = route_outcome.admit_outcome.to_receipt();
+        if (!receipt.ignored && !receipt.deduplicated) || route_outcome.cap_reminder_enqueued {
+            self.wake_notify.notify_one();
+        }
+        Ok(receipt)
+    }
+}
+
+fn prompt_to_guest_signal_envelope(envelope: &InboundEnvelope) -> Option<InboundEnvelope> {
+    // Guest fallback only applies to group threads (`thread_id.is_some()`), never P2P DMs.
+    envelope
+        .thread
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty())?;
+    let InboundKind::Prompt { text, .. } = &envelope.kind else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_six_digit_digits(trimmed) {
+        return None;
+    }
+    let sender_id = envelope.sender.external_user_id.trim();
+    if sender_id.is_empty() {
+        return None;
+    }
+    let mut sender = envelope.sender.clone();
+    sender.is_verified_owner = false;
+    let mut guest_env = InboundEnvelope::new(
+        envelope.thread.clone(),
+        sender,
+        InboundKind::ObservedSignal {
+            title: None,
+            body: trimmed.to_owned(),
+            sender_is_bot: false,
+            sender_ids: vec![sender_id.to_owned()],
+            message_type: Some("text".to_owned()),
+            source_label: None,
+        },
+    );
+    guest_env.dedupe_key = envelope.dedupe_key.clone();
+    guest_env.external_message_id = envelope.external_message_id.clone();
+    guest_env.received_at_ms = envelope.received_at_ms;
+    Some(guest_env)
 }
 
 #[async_trait]

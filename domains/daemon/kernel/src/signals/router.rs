@@ -4,7 +4,7 @@ use chrono_tz::Tz;
 use pi_plugin::channel::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
 
 use super::config::{SignalConfig, SignalRule};
-use super::policy::SignalDispatch;
+use super::policy::{SignalDispatch, SignalOutputTarget};
 use super::state::{
     SignalRuleStateRow, SignalRuleStatusSnapshot, SignalRuleStore, active_bucket_id_in_state,
     format_local_date, load_rule_state_in_conn, resolve_or_allocate_bucket_in_state,
@@ -115,44 +115,88 @@ impl SignalRouter {
     ///   `signal-forward:` virtual thread for `forward`).
     pub fn route_observed_signal(
         &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<SignalRouteOutcome, DaemonError> {
+        self.route_observed_signal_with_origin(envelope, false, now_ms)
+    }
+
+    /// Routes a verified non-owner group `@Bot` mention (converted by `NotifyingInboxSink` after
+    /// `PairingService` confirmed `NotOwner`) strictly against `match.guestMentionBot: true` rules.
+    ///
+    /// External `ObservedSignal` payloads cannot enter this path and therefore cannot spoof
+    /// `guestMentionBot: true`.
+    pub fn route_guest_bot_mention(
+        &self,
+        envelope: InboundEnvelope,
+        now_ms: i64,
+    ) -> Result<SignalRouteOutcome, DaemonError> {
+        self.route_observed_signal_with_origin(envelope, true, now_ms)
+    }
+
+    /// Dispatches a Guest-originated one-way escalation directly to an explicitly configured
+    /// standard `OwnerDm` `Wake` target rule (`ceiling.escalateToRule`), bypassing keyword matching
+    /// while still enforcing target pause state, cooldown, daily wake cap, and coalescing.
+    pub fn dispatch_escalated_rule(
+        &self,
+        target_rule_id: &str,
         mut envelope: InboundEnvelope,
         now_ms: i64,
     ) -> Result<SignalRouteOutcome, DaemonError> {
-        let channel_id =
-            require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
-        let conversation_id =
-            require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?
-                .to_owned();
-        let sender_id =
-            require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?
-                .to_owned();
-        envelope.thread.channel_id = channel_id.clone();
-        envelope.thread.conversation_id = conversation_id;
-        envelope.thread.thread_id = envelope
-            .thread
-            .thread_id
-            .take()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        envelope.sender.external_user_id = sender_id;
-        envelope.received_at_ms.get_or_insert(now_ms);
-
-        let envelope_source_label = match &envelope.kind {
-            InboundKind::ObservedSignal { source_label, .. } => source_label.clone(),
-            _ => {
-                return Err(DaemonError::InvalidInput(
-                    "SignalRouter::route_observed_signal requires InboundKind::ObservedSignal"
-                        .to_owned(),
-                ));
-            }
+        let (channel_id, envelope_source_label) = normalize_signal_envelope(&mut envelope, now_ms)?;
+        let target_rule: Option<SignalRule> = {
+            let guard = self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.rule(target_rule_id).cloned()
         };
+        let Some(rule) = target_rule else {
+            return Ok(SignalRouteOutcome {
+                admit_outcome: AdmitOutcome::Dropped {
+                    reason: format!("escalation target rule `{target_rule_id}` not found"),
+                },
+                matched_rule_id: None,
+                dispatch: None,
+                cap_reminder_enqueued: false,
+            });
+        };
+        if !rule.enabled
+            || rule.ceiling.isolation.is_guest()
+            || rule.dispatch != SignalDispatch::Wake
+            || rule.ceiling.output_target != SignalOutputTarget::OwnerDm
+        {
+            return Ok(SignalRouteOutcome {
+                admit_outcome: AdmitOutcome::Dropped {
+                    reason: format!(
+                        "escalation target rule `{}` is not an enabled standard ownerDm wake rule",
+                        rule.id
+                    ),
+                },
+                matched_rule_id: Some(rule.id),
+                dispatch: Some(rule.dispatch),
+                cap_reminder_enqueued: false,
+            });
+        }
+        self.route_signal_for_rule(rule, envelope, channel_id, envelope_source_label, now_ms)
+    }
+
+    fn route_observed_signal_with_origin(
+        &self,
+        mut envelope: InboundEnvelope,
+        is_guest_bot_mention: bool,
+        now_ms: i64,
+    ) -> Result<SignalRouteOutcome, DaemonError> {
+        let (channel_id, envelope_source_label) = normalize_signal_envelope(&mut envelope, now_ms)?;
 
         let matched_rule: Option<SignalRule> = {
             let guard = self
                 .config
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.find_first_matching_rule(&envelope).cloned()
+            guard
+                .find_first_matching_rule_with_origin(&envelope, is_guest_bot_mention)
+                .cloned()
         };
 
         let Some(rule) = matched_rule else {
@@ -165,6 +209,18 @@ impl SignalRouter {
                 cap_reminder_enqueued: false,
             });
         };
+
+        self.route_signal_for_rule(rule, envelope, channel_id, envelope_source_label, now_ms)
+    }
+
+    fn route_signal_for_rule(
+        &self,
+        rule: SignalRule,
+        envelope: InboundEnvelope,
+        channel_id: String,
+        envelope_source_label: Option<String>,
+        now_ms: i64,
+    ) -> Result<SignalRouteOutcome, DaemonError> {
 
         let dedupe_key = envelope
             .dedupe_key
@@ -397,4 +453,37 @@ fn build_signal_route_target(
         bucket_id,
     );
     (signal_thread, policy)
+}
+
+fn normalize_signal_envelope(
+    envelope: &mut InboundEnvelope,
+    now_ms: i64,
+) -> Result<(String, Option<String>), DaemonError> {
+    let channel_id =
+        require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
+    let conversation_id =
+        require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?.to_owned();
+    let sender_id =
+        require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?
+            .to_owned();
+    envelope.thread.channel_id = channel_id.clone();
+    envelope.thread.conversation_id = conversation_id;
+    envelope.thread.thread_id = envelope
+        .thread
+        .thread_id
+        .take()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    envelope.sender.external_user_id = sender_id;
+    envelope.received_at_ms.get_or_insert(now_ms);
+
+    let envelope_source_label = match &envelope.kind {
+        InboundKind::ObservedSignal { source_label, .. } => source_label.clone(),
+        _ => {
+            return Err(DaemonError::InvalidInput(
+                "SignalRouter requires InboundKind::ObservedSignal".to_owned(),
+            ));
+        }
+    };
+    Ok((channel_id, envelope_source_label))
 }

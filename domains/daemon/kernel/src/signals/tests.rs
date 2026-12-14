@@ -1836,3 +1836,127 @@ fn legacy_signal_execution_policy_json_without_guest_or_model_fields_deserialize
     assert_eq!(policy.model, None);
     assert_eq!(policy.escalate_to_rule, None);
 }
+
+#[test]
+fn guest_bot_mention_route_is_non_spoofable_and_dispatch_escalated_rule_respects_target_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = PrivateDaemonDir::open(&temp.path().join("agent")).unwrap();
+    let store = DaemonStore::open(&dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store, pairing);
+    let cfg = SignalConfig::from_json_str(&json!({
+        "schema": 1,
+        "rules": [
+            {
+                "id": "owner-triage",
+                "enabled": true,
+                "source": { "channel": "feishu", "conversationId": "oc_team_chat", "label": "研发讨论群" },
+                "match": { "senderKind": "humanOnly", "keywordsAny": ["@Owner"] },
+                "coalesce": { "windowSeconds": 0 },
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "readOnly",
+                    "outputTarget": "ownerDm"
+                },
+                "limits": { "cooldownSeconds": 60, "maxWakesPerDay": 1 }
+            },
+            {
+                "id": "team-guest",
+                "enabled": true,
+                "source": { "channel": "feishu", "conversationId": "oc_team_chat", "label": "研发讨论群" },
+                "match": { "senderKind": "humanOnly", "guestMentionBot": true },
+                "coalesce": { "windowSeconds": 0 },
+                "dispatch": "wake",
+                "ceiling": {
+                    "isolation": "guest",
+                    "permissionMode": "plan",
+                    "workspaceAccess": "none",
+                    "outputTarget": "sourceThread",
+                    "replyPolicy": "alwaysReport",
+                    "escalateToRule": "owner-triage"
+                },
+                "limits": { "cooldownSeconds": 0, "maxWakesPerDay": 10 }
+            }
+        ]
+    }).to_string())
+    .expect("parse guest + target config");
+
+    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(Shanghai);
+    let t0 = shanghai_ms(2026, 12, 14, 14, 0);
+
+    // 1. External ObservedSignal CANNOT spoof `guestMentionBot: true` rule.
+    let mut spoofed = observed_signal(
+        "feishu",
+        "oc_team_chat",
+        "ou_colleague",
+        false,
+        vec![],
+        None,
+        "你是什么成分",
+    );
+    spoofed.thread = ThreadKey::thread("feishu", "oc_team_chat", "om_g1");
+    let spoof_res = router
+        .route_observed_signal(spoofed.clone(), t0)
+        .expect("route observed");
+    assert!(spoof_res.admit_outcome.is_dropped());
+    assert_eq!(spoof_res.matched_rule_id, None);
+
+    // 2. Kernel `route_guest_bot_mention` matches `team-guest` and isolates per-thread bucket.
+    let guest_res = router
+        .route_guest_bot_mention(spoofed, t0)
+        .expect("route guest bot mention");
+    assert_eq!(guest_res.matched_rule_id.as_deref(), Some("team-guest"));
+    assert!(matches!(guest_res.admit_outcome, AdmitOutcome::Queued { .. }));
+
+    // 3. `dispatch_escalated_rule` bypasses keyword matching on target `owner-triage`,
+    //    queues into OwnerDm, and enforces target's daily cap / cooldown on 2nd call.
+    let mut esc_1 = observed_signal(
+        "feishu",
+        "oc_team_chat",
+        "ou_colleague",
+        false,
+        vec![],
+        Some("Guest Escalation"),
+        "同事想问下午 2 点开会吗（无 @Owner 关键词）",
+    );
+    esc_1.thread = ThreadKey::thread("feishu", "oc_team_chat", "om_g1");
+    let esc_res_1 = router
+        .dispatch_escalated_rule("owner-triage", esc_1, t0 + 1_000)
+        .expect("first escalation");
+    assert_eq!(esc_res_1.matched_rule_id.as_deref(), Some("owner-triage"));
+    assert!(matches!(esc_res_1.admit_outcome, AdmitOutcome::Queued { .. }));
+
+    // Second escalation within cooldown/cap is dropped so Guest cannot exhaust Owner quota.
+    let mut esc_2 = observed_signal(
+        "feishu",
+        "oc_team_chat",
+        "ou_colleague",
+        false,
+        vec![],
+        Some("Guest Escalation 2"),
+        "再来一次",
+    );
+    esc_2.thread = ThreadKey::thread("feishu", "oc_team_chat", "om_g2");
+    let esc_res_2 = router
+        .dispatch_escalated_rule("owner-triage", esc_2, t0 + 2_000)
+        .expect("second escalation cooldown/cap");
+    assert!(esc_res_2.admit_outcome.is_dropped());
+
+    // Attempting to escalate into a guest rule or unknown rule fails closed.
+    let mut esc_bad = observed_signal(
+        "feishu",
+        "oc_team_chat",
+        "ou_colleague",
+        false,
+        vec![],
+        None,
+        "loop",
+    );
+    esc_bad.thread = ThreadKey::thread("feishu", "oc_team_chat", "om_g3");
+    let esc_bad_res = router
+        .dispatch_escalated_rule("team-guest", esc_bad, t0 + 3_000)
+        .expect("reject guest recursion");
+    assert!(esc_bad_res.admit_outcome.is_dropped());
+}
