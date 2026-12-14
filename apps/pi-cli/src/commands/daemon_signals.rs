@@ -96,6 +96,7 @@ pub(super) fn evaluate_signal_test_offline(
         body: text.to_owned(),
         sender_is_bot,
         sender_ids: sender_ids.to_vec(),
+        guest_mention_bot: false,
     };
     let result = cfg
         .test_rule(rule_id, &sample)

@@ -6,8 +6,8 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::policy::{
-    SignalDispatch, SignalExecutionPolicy, SignalOutputTarget, SignalPlaybook, SignalReplyPolicy,
-    SignalWorkspaceAccess,
+    SignalDispatch, SignalExecutionPolicy, SignalIsolation, SignalOutputTarget, SignalPlaybook,
+    SignalReplyPolicy, SignalWorkspaceAccess,
 };
 use crate::permissions::shell_classifier::{
     has_command_substitution, has_unquoted_shell_compound_ops, strip_safe_dev_null_redirections,
@@ -77,6 +77,8 @@ pub struct SignalMatch {
     pub regex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_mention_bot: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_match_all: bool,
 }
@@ -89,6 +91,7 @@ impl SignalMatch {
             || !self.keywords_any.is_empty()
             || !self.keywords_all.is_empty()
             || self.regex.is_some()
+            || self.guest_mention_bot
     }
 }
 
@@ -124,6 +127,8 @@ pub struct SignalCoalesceOverlay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignalCeiling {
+    #[serde(default, skip_serializing_if = "SignalIsolation::is_standard")]
+    pub isolation: SignalIsolation,
     pub permission_mode: OwnerPermissionMode,
     pub workspace_access: SignalWorkspaceAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +139,10 @@ pub struct SignalCeiling {
     pub extra_ask: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_read_only: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_to_rule: Option<String>,
     pub reply_policy: SignalReplyPolicy,
     pub output_target: SignalOutputTarget,
 }
@@ -141,12 +150,15 @@ pub struct SignalCeiling {
 impl Default for SignalCeiling {
     fn default() -> Self {
         Self {
+            isolation: SignalIsolation::Standard,
             permission_mode: OwnerPermissionMode::Plan,
             workspace_access: SignalWorkspaceAccess::None,
             workspace: None,
             extra_deny: Vec::new(),
             extra_ask: Vec::new(),
             allow_read_only: Vec::new(),
+            model: None,
+            escalate_to_rule: None,
             reply_policy: SignalReplyPolicy::SilentUnlessActionable,
             output_target: SignalOutputTarget::OwnerDm,
         }
@@ -155,12 +167,14 @@ impl Default for SignalCeiling {
 
 /// Optional overlay for [`SignalCeiling`] in presets and unmerged JSON rules.
 ///
-/// Supports tightening overlays (`extraDeny`/`extraAsk`) and strictly validated read-only tool
-/// allowlists (`allowReadOnly`, evaluated after constitutional guards, deny/ask, and high-risk
-/// guardrails).
+/// Supports tightening overlays (`extraDeny`/`extraAsk`), strictly validated read-only tool
+/// allowlists (`allowReadOnly`), Guest sandbox isolation (`isolation: "guest"`, `escalateToRule`),
+/// and optional per-rule model override (`model`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignalCeilingOverlay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<SignalIsolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<OwnerPermissionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +187,10 @@ pub struct SignalCeilingOverlay {
     pub extra_ask: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_read_only: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalate_to_rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_policy: Option<SignalReplyPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,6 +292,16 @@ impl Eq for SignalRule {}
 impl SignalRule {
     /// Evaluates `self.matcher` against an [`InboundEnvelope`] carrying [`InboundKind::ObservedSignal`].
     pub fn match_observed_signal(&self, envelope: &InboundEnvelope) -> Result<(), &'static str> {
+        self.match_observed_signal_with_origin(envelope, false)
+    }
+
+    /// Evaluates `self.matcher` against an [`InboundEnvelope`] carrying [`InboundKind::ObservedSignal`],
+    /// enforcing strict channel-origin separation for `guestMentionBot: true` rules.
+    pub fn match_observed_signal_with_origin(
+        &self,
+        envelope: &InboundEnvelope,
+        is_guest_bot_mention: bool,
+    ) -> Result<(), &'static str> {
         let InboundKind::ObservedSignal {
             title,
             body,
@@ -284,12 +312,13 @@ impl SignalRule {
         else {
             return Err("inbound event is not ObservedSignal");
         };
-        self.match_parts(
+        self.match_parts_with_origin(
             *sender_is_bot,
             Some(envelope.sender.external_user_id.as_str()),
             sender_ids,
             title.as_deref(),
             body,
+            is_guest_bot_mention,
         )
     }
 
@@ -301,6 +330,31 @@ impl SignalRule {
         title: Option<&str>,
         body: &str,
     ) -> Result<(), &'static str> {
+        self.match_parts_with_origin(
+            sender_is_bot,
+            sender_ext_id,
+            sender_ids,
+            title,
+            body,
+            false,
+        )
+    }
+
+    pub fn match_parts_with_origin(
+        &self,
+        sender_is_bot: bool,
+        sender_ext_id: Option<&str>,
+        sender_ids: &[String],
+        title: Option<&str>,
+        body: &str,
+        is_guest_bot_mention: bool,
+    ) -> Result<(), &'static str> {
+        if self.matcher.guest_mention_bot && !is_guest_bot_mention {
+            return Err("rule requires non-owner group @bot mention (`guestMentionBot: true`)");
+        }
+        if !self.matcher.guest_mention_bot && is_guest_bot_mention {
+            return Err("non-owner group @bot mention only matches rules with `guestMentionBot: true`");
+        }
         match self.matcher.sender_kind {
             SignalSenderKind::BotOnly if !sender_is_bot => {
                 return Err("senderKind requires botOnly");
@@ -360,14 +414,28 @@ impl SignalRule {
         Ok(())
     }
 
-    /// Computes the burst coalesce key (`signal:<rule_id>:<group1>` or `signal:<rule_id>`).
+    /// Computes the burst coalesce key (`signal:<rule_id>:<group1>`, per-thread key for
+    /// `isolation: guest` when `keyRegex` is omitted, or `signal:<rule_id>`).
     pub fn extract_coalesce_key(&self, envelope: &InboundEnvelope) -> String {
-        match &envelope.kind {
+        let extracted = match &envelope.kind {
             InboundKind::ObservedSignal { title, body, .. } => {
                 self.extract_coalesce_key_from_parts(title.as_deref(), body)
             }
             _ => format!("signal:{}", self.id),
+        };
+        if self.ceiling.isolation.is_guest() && self.compiled.key_regex.is_none() {
+            let thread_anchor = envelope
+                .thread
+                .thread_id
+                .as_deref()
+                .or(envelope.external_message_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(anchor) = thread_anchor {
+                return format!("signal:{}:{anchor}", self.id);
+            }
         }
+        extracted
     }
 
     pub fn extract_coalesce_key_from_parts(&self, title: Option<&str>, body: &str) -> String {
@@ -404,12 +472,15 @@ impl SignalRule {
             source_thread,
             dispatch: self.dispatch,
             forward_level: self.forward_level,
+            isolation: self.ceiling.isolation,
             permission_mode: self.ceiling.permission_mode,
             workspace_access: self.ceiling.workspace_access,
             allowed_workspace: self.ceiling.workspace.clone(),
             extra_deny: self.ceiling.extra_deny.clone(),
             extra_ask: self.ceiling.extra_ask.clone(),
             allow_read_only: self.ceiling.allow_read_only.clone(),
+            model: self.ceiling.model.clone(),
+            escalate_to_rule: self.ceiling.escalate_to_rule.clone(),
             reply_policy: self.ceiling.reply_policy,
             output_target: self.ceiling.output_target,
             playbook: self.playbook.clone(),
@@ -429,6 +500,8 @@ pub struct SignalTestInput {
     pub sender_is_bot: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sender_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_mention_bot: bool,
 }
 
 /// Offline diagnostic evaluation result produced by [`SignalConfig::test_rule`].
@@ -508,13 +581,25 @@ impl SignalConfig {
 
     /// Returns the first enabled rule matching `envelope`'s source thread and `ObservedSignal` payload.
     pub fn find_first_matching_rule(&self, envelope: &InboundEnvelope) -> Option<&SignalRule> {
+        self.find_first_matching_rule_with_origin(envelope, false)
+    }
+
+    /// Returns the first enabled rule matching `envelope`'s source thread and `ObservedSignal`
+    /// payload for the specified channel origin (`is_guest_bot_mention`).
+    pub fn find_first_matching_rule_with_origin(
+        &self,
+        envelope: &InboundEnvelope,
+        is_guest_bot_mention: bool,
+    ) -> Option<&SignalRule> {
         let channel = envelope.thread.channel_id.trim();
         let conversation = envelope.thread.conversation_id.trim();
         self.rules.iter().find(|rule| {
             rule.enabled
                 && rule.source.channel == channel
                 && rule.source.conversation_id == conversation
-                && rule.match_observed_signal(envelope).is_ok()
+                && rule
+                    .match_observed_signal_with_origin(envelope, is_guest_bot_mention)
+                    .is_ok()
         })
     }
 
@@ -536,12 +621,13 @@ impl SignalConfig {
                 None,
             )
         } else {
-            match rule.match_parts(
+            match rule.match_parts_with_origin(
                 sample.sender_is_bot,
                 None,
                 &sample.sender_ids,
                 sample.title.as_deref(),
                 &sample.body,
+                sample.guest_mention_bot,
             ) {
                 Ok(()) => (
                     true,
@@ -598,6 +684,7 @@ struct RawSignalMatch {
     keywords_all: Vec<String>,
     regex: Option<String>,
     exclude_regex: Option<String>,
+    guest_mention_bot: Option<bool>,
     allow_match_all: Option<bool>,
 }
 
@@ -680,6 +767,8 @@ impl TryFrom<RawSignalConfig> for SignalConfig {
             rules.push(rule);
         }
 
+        validate_cross_rule_references(&rules)?;
+
         Ok(SignalConfig {
             schema: CURRENT_SIGNALS_SCHEMA_VERSION,
             presets: validated_presets,
@@ -713,6 +802,12 @@ fn validate_preset(name: &str, mut preset: SignalPreset) -> Result<SignalPreset,
         ceiling.allow_read_only = validate_signal_allow_readonly_rules(
             &ceiling.allow_read_only,
             &format!("preset `{name}` allowReadOnly"),
+        )?;
+        ceiling.model =
+            validate_signal_model(ceiling.model.take(), &format!("preset `{name}` ceiling.model"))?;
+        ceiling.escalate_to_rule = normalize_optional_non_empty(
+            ceiling.escalate_to_rule.take(),
+            &format!("preset `{name}` ceiling.escalateToRule"),
         )?;
     }
     if let Some(ref limits) = preset.limits
@@ -776,10 +871,14 @@ fn build_validated_rule(
         None => None,
     };
 
-    // Ceiling merge (scalars override, extraDeny & extraAsk union)
+    // Ceiling merge (scalars override, extraDeny & extraAsk & allowReadOnly union)
     let preset_ceiling = preset.and_then(|p| p.ceiling.as_ref());
     let rule_ceiling = raw.ceiling.as_ref();
     let defaults = SignalCeiling::default();
+    let isolation = rule_ceiling
+        .and_then(|c| c.isolation)
+        .or_else(|| preset_ceiling.and_then(|c| c.isolation))
+        .unwrap_or(defaults.isolation);
     let permission_mode = rule_ceiling
         .and_then(|c| c.permission_mode)
         .or_else(|| preset_ceiling.and_then(|c| c.permission_mode))
@@ -796,6 +895,17 @@ fn build_validated_rule(
         None => None,
     };
     let workspace = rule_ws.or_else(|| preset_ceiling.and_then(|c| c.workspace.clone()));
+    let rule_model = validate_signal_model(
+        rule_ceiling.and_then(|c| c.model.clone()),
+        &format!("rule `{id}` ceiling.model"),
+    )?;
+    let model = rule_model.or_else(|| preset_ceiling.and_then(|c| c.model.clone()));
+    let rule_escalate_to = normalize_optional_non_empty(
+        rule_ceiling.and_then(|c| c.escalate_to_rule.clone()),
+        &format!("rule `{id}` ceiling.escalateToRule"),
+    )?;
+    let escalate_to_rule =
+        rule_escalate_to.or_else(|| preset_ceiling.and_then(|c| c.escalate_to_rule.clone()));
     let reply_policy = rule_ceiling
         .and_then(|c| c.reply_policy)
         .or_else(|| preset_ceiling.and_then(|c| c.reply_policy))
@@ -904,6 +1014,7 @@ fn build_validated_rule(
         )?),
         None => None,
     };
+    let guest_mention_bot = raw.matcher.guest_mention_bot.unwrap_or(false);
     let allow_match_all =
         raw.matcher.allow_match_all.unwrap_or(false) || raw.allow_match_all.unwrap_or(false);
 
@@ -914,8 +1025,58 @@ fn build_validated_rule(
         keywords_all,
         regex: raw.matcher.regex,
         exclude_regex: raw.matcher.exclude_regex,
+        guest_mention_bot,
         allow_match_all,
     };
+
+    if matcher.guest_mention_bot {
+        if matcher.sender_kind == SignalSenderKind::BotOnly {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` cannot combine `match.guestMentionBot: true` with `senderKind: botOnly`"
+            )));
+        }
+        if !isolation.is_guest() {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` sets `match.guestMentionBot: true` and MUST set `ceiling.isolation: \"guest\"`"
+            )));
+        }
+    }
+
+    if isolation.is_guest() {
+        if dispatch != SignalDispatch::Wake {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` requires `dispatch: \"wake\"`"
+            )));
+        }
+        if permission_mode != OwnerPermissionMode::Plan {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` requires `ceiling.permissionMode: \"plan\"`"
+            )));
+        }
+        if workspace_access != SignalWorkspaceAccess::None || workspace.is_some() {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` forbids workspace access (`workspaceAccess` must be `none` and `workspace` must be unset)"
+            )));
+        }
+        if !allow_read_only.is_empty() {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` forbids `ceiling.allowReadOnly`"
+            )));
+        }
+        if playbook
+            .as_ref()
+            .and_then(|pb| pb.skill.as_deref())
+            .is_some()
+        {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` forbids `playbook.skill` (use public `playbook.file` or `playbook.instructions`)"
+            )));
+        }
+    } else if escalate_to_rule.is_some() {
+        return Err(DaemonError::InvalidInput(format!(
+            "signal rule `{id}` sets `ceiling.escalateToRule`, which is only permitted when `ceiling.isolation: \"guest\"`"
+        )));
+    }
 
     if dispatch == SignalDispatch::Wake
         && !matcher.has_positive_filter()
@@ -939,12 +1100,15 @@ fn build_validated_rule(
         dispatch,
         forward_level,
         ceiling: SignalCeiling {
+            isolation,
             permission_mode,
             workspace_access,
             workspace,
             extra_deny,
             extra_ask,
             allow_read_only,
+            model,
+            escalate_to_rule,
             reply_policy,
             output_target,
         },
@@ -959,6 +1123,85 @@ fn build_validated_rule(
             key_regex: compiled_key_regex,
         },
     })
+}
+
+fn validate_signal_model(
+    raw: Option<String>,
+    field: &str,
+) -> Result<Option<String>, DaemonError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::InvalidInput(format!(
+            "{field} must not be empty when specified"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(DaemonError::InvalidInput(format!(
+            "{field} (`{trimmed}`) must not contain whitespace or control characters"
+        )));
+    }
+    let Some((provider, model_id)) = trimmed.split_once('/') else {
+        return Err(DaemonError::InvalidInput(format!(
+            "{field} (`{trimmed}`) must use `<provider>/<model_id>` format"
+        )));
+    };
+    if provider.is_empty() || model_id.is_empty() {
+        return Err(DaemonError::InvalidInput(format!(
+            "{field} (`{trimmed}`) must have non-empty `<provider>` and `<model_id>`"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_cross_rule_references(rules: &[SignalRule]) -> Result<(), DaemonError> {
+    for rule in rules {
+        let Some(target_id) = rule.ceiling.escalate_to_rule.as_deref() else {
+            continue;
+        };
+        if target_id == rule.id {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` cannot reference itself",
+                rule.id
+            )));
+        }
+        let Some(target) = rules.iter().find(|candidate| candidate.id == target_id) else {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` references unknown rule `{target_id}`",
+                rule.id
+            )));
+        };
+        if !target.enabled {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` target `{target_id}` must be enabled",
+                rule.id
+            )));
+        }
+        if target.ceiling.isolation.is_guest() {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` target `{target_id}` must not be a guest rule",
+                rule.id
+            )));
+        }
+        if target.dispatch != SignalDispatch::Wake {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` target `{target_id}` must use `dispatch: \"wake\"`",
+                rule.id
+            )));
+        }
+        if target.ceiling.output_target != SignalOutputTarget::OwnerDm {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{}` `ceiling.escalateToRule` target `{target_id}` must use `ceiling.outputTarget: \"ownerDm\"`",
+                rule.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_rule_id(raw: &str) -> Result<String, DaemonError> {

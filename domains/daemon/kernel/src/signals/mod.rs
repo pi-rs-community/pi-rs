@@ -13,8 +13,8 @@ pub use config::{
     SignalTestInput, SignalTestResult, load_signals_config,
 };
 pub use policy::{
-    SignalDispatch, SignalExecutionPolicy, SignalOutputTarget, SignalPlaybook, SignalReplyPolicy,
-    SignalWorkspaceAccess,
+    SignalDispatch, SignalExecutionPolicy, SignalIsolation, SignalOutputTarget, SignalPlaybook,
+    SignalReplyPolicy, SignalWorkspaceAccess,
 };
 pub use router::{SignalRouteOutcome, SignalRouter};
 pub use state::{
