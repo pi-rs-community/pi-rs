@@ -36,10 +36,41 @@ pub(crate) struct Request {
     pub discovery: bool,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeterministicVmConfig {
+    pub seed: u32,
+    pub started_at_ms: i64,
+}
+
+#[allow(dead_code)]
+pub(crate) fn sandbox_fingerprint(models_enabled: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"pi-rs-codemode-det-v1\0");
+    hasher.update(include_str!("prelude.js").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(if models_enabled {
+        b"\0models=1"
+    } else {
+        b"\0models=0"
+    });
+    format!("{:x}", hasher.finalize())
+}
+
+#[allow(dead_code)]
+pub(crate) fn seed_from_key(seed_material: &str) -> u32 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(seed_material.as_bytes());
+    u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
 pub(crate) struct Reply {
     pub id: u32,
     /// None represents JavaScript undefined, distinct from JSON null.
     pub result: Result<Option<Arc<RawValue>>, String>,
+    pub settled_at_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -66,6 +97,7 @@ pub(crate) struct VmInput {
     pub deadline: Option<Instant>,
     pub memory_limit: usize,
     pub models: bool,
+    pub deterministic: Option<DeterministicVmConfig>,
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
@@ -311,11 +343,19 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
             .iter()
             .map(|(key, value)| (key.clone(), Value::String(value.get().to_owned())))
             .collect();
+        let deterministic_json = input.deterministic.map(|det| {
+            serde_json::to_string(&json!({
+                "seed": det.seed,
+                "startedAtMs": det.started_at_ms,
+            }))
+            .unwrap()
+        });
         let api: Object = prelude.call((
             bridge,
             input.catalog.declarations.as_str(),
             serde_json::to_string(&globals).unwrap(),
             serde_json::to_string(&store).unwrap(),
+            deterministic_json,
         ))?;
         let run: Function = api.get("run")?;
         let script = compile_script(&ctx, &input.source.code)?;
@@ -382,7 +422,13 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                             Ok(value) => (true, value.map(|value| value.get().to_owned())),
                             Err(error) => (false, Some(error)),
                         };
-                        settle.call::<_, ()>((reply.id, ok, payload))
+                        settle.call::<_, ()>((
+                            reply.id,
+                            ok,
+                            payload,
+                            rquickjs::Undefined,
+                            reply.settled_at_ms,
+                        ))
                     })
                     .map_err(|error| context.with(|ctx| describe_error(&ctx, error)))?;
             }

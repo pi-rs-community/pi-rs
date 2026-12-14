@@ -3687,11 +3687,13 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-plugin-tool-search",
+ "pi-utils",
  "rquickjs",
  "ryu-js",
  "serde",
  "serde_json",
  "serde_stacker",
+ "sha2",
  "tempfile",
  "tokio",
 ]
