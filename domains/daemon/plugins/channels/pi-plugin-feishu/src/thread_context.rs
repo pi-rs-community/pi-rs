@@ -221,10 +221,11 @@ pub(crate) async fn fetch_thread_context_with_members(
     if let Some(chat_id) = chat_id_for_members
         && !collected.is_empty()
     {
+        let now = std::time::Instant::now();
         let has_unresolved_open_id = collected.iter().any(|msg| {
             msg.sender.external_user_id.starts_with("ou_")
                 && members
-                    .lookup_cached(chat_id, &msg.sender.external_user_id)
+                    .lookup_fresh_cached(chat_id, &msg.sender.external_user_id, now)
                     .is_none()
         });
         if has_unresolved_open_id {

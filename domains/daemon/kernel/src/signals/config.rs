@@ -1068,6 +1068,10 @@ fn validate_signal_allow_readonly_rules(
         "spawnagent",
         "sendmessage",
         "followuptask",
+        "checkpointsave",
+        "interruptagent",
+        "memory",
+        "powershell",
     ];
     const FORBIDDEN_SHELL_EXECUTORS: &[&str] = &[
         "sh",
@@ -1086,6 +1090,10 @@ fn validate_signal_allow_readonly_rules(
         "exec",
         "eval",
         "xargs",
+        "command",
+        "builtin",
+        "nohup",
+        "time",
     ];
 
     let mut out = Vec::with_capacity(rules.len());
@@ -1122,7 +1130,7 @@ fn validate_signal_allow_readonly_rules(
             }
         }
 
-        if matches!(tool_lower.as_str(), "bash" | "powershell") {
+        if tool_lower == "bash" {
             let Some(spec) = parsed.specifier.as_deref().map(str::trim) else {
                 return Err(DaemonError::InvalidInput(format!(
                     "`{trimmed}` in {field} must specify a concrete read-only command prefix (bare `{}` or `(*)` is forbidden)",
@@ -1139,10 +1147,15 @@ fn validate_signal_allow_readonly_rules(
                 || strip_safe_dev_null_redirections(spec).is_none()
             {
                 return Err(DaemonError::InvalidInput(format!(
-                    "`{trimmed}` in {field} must not contain shell compound operators, command substitutions, or redirections"
+                    "`{trimmed}` in {field} must not contain shell compound operators, command substitutions, comments, ANSI-C quoting, or redirections"
                 )));
             }
             let raw_first = spec.split_whitespace().next().unwrap_or_default();
+            if raw_first.contains(['\'', '"', '\\']) {
+                return Err(DaemonError::InvalidInput(format!(
+                    "`{trimmed}` in {field} must specify an unquoted, unescaped executable name (`{raw_first}`)"
+                )));
+            }
             let first_clean = raw_first.strip_suffix(":*").unwrap_or(raw_first);
             let exe_name = first_clean
                 .rsplit(['/', '\\'])

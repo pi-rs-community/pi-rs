@@ -288,7 +288,10 @@ pub(crate) fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
                     idx += 2;
                 }
                 b';' | b'|' | b'&' | b'<' | b'>' | b'\n' | b'\r' | b'\0' | b'`' => return true,
-                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'(' => return true,
+                b'$' if idx + 1 < bytes.len() && matches!(bytes[idx + 1], b'(' | b'\'' | b'"') => {
+                    return true;
+                }
+                b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => return true,
                 _ => idx += 1,
             }
         }
@@ -299,11 +302,21 @@ pub(crate) fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
 pub(crate) fn has_command_substitution(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut idx = 0;
     while idx < bytes.len() {
         let ch = bytes[idx];
-        if in_single {
+        if in_ansi_single {
+            if ch == b'\\' {
+                idx = (idx + 2).min(bytes.len());
+                continue;
+            }
+            if ch == b'\'' {
+                in_ansi_single = false;
+            }
+            idx += 1;
+        } else if in_single {
             if ch == b'\'' {
                 in_single = false;
             }
@@ -332,8 +345,24 @@ pub(crate) fn has_command_substitution(cmd: &str) -> bool {
                     in_double = true;
                     idx += 1;
                 }
+                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' => {
+                    in_ansi_single = true;
+                    idx += 2;
+                }
+                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'"' => {
+                    in_double = true;
+                    idx += 2;
+                }
                 b'\\' => {
                     idx = (idx + 2).min(bytes.len());
+                }
+                b'#' if idx == 0
+                    || bytes[idx - 1].is_ascii_whitespace()
+                    || matches!(bytes[idx - 1], b';' | b'|' | b'&' | b'(' | b'\n') =>
+                {
+                    while idx < bytes.len() && bytes[idx] != b'\n' {
+                        idx += 1;
+                    }
                 }
                 b'`' => return true,
                 b'$' | b'<' | b'>' if idx + 1 < bytes.len() && bytes[idx + 1] == b'(' => {
@@ -375,13 +404,23 @@ pub(super) fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut paren_depth = 0usize;
     let mut idx = 0usize;
 
     while idx < bytes.len() {
         let ch = bytes[idx];
-        if in_single {
+        if in_ansi_single {
+            if ch == b'\\' {
+                idx = (idx + 2).min(bytes.len());
+                continue;
+            }
+            if ch == b'\'' {
+                in_ansi_single = false;
+            }
+            idx += 1;
+        } else if in_single {
             if ch == b'\'' {
                 in_single = false;
             }
@@ -405,8 +444,24 @@ pub(super) fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<
                     in_double = true;
                     idx += 1;
                 }
+                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' => {
+                    in_ansi_single = true;
+                    idx += 2;
+                }
+                b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'"' => {
+                    in_double = true;
+                    idx += 2;
+                }
                 b'\\' => {
                     idx = (idx + 2).min(bytes.len());
+                }
+                b'#' if idx == start
+                    || bytes[idx - 1].is_ascii_whitespace()
+                    || matches!(bytes[idx - 1], b';' | b'|' | b'&' | b'(' | b'\n') =>
+                {
+                    while idx < bytes.len() && bytes[idx] != b'\n' {
+                        idx += 1;
+                    }
                 }
                 b'(' => {
                     paren_depth += 1;
@@ -455,11 +510,23 @@ pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut found = Vec::new();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut idx = 0usize;
 
     while idx < bytes.len() {
         let ch = bytes[idx];
+        if in_ansi_single {
+            if ch == b'\\' {
+                idx = (idx + 2).min(bytes.len());
+                continue;
+            }
+            if ch == b'\'' {
+                in_ansi_single = false;
+            }
+            idx += 1;
+            continue;
+        }
         if in_single {
             if ch == b'\'' {
                 in_single = false;
@@ -469,6 +536,27 @@ pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
         }
         if ch == b'\\' {
             idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        if !in_double && ch == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+            in_ansi_single = true;
+            idx += 2;
+            continue;
+        }
+        if !in_double && ch == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'"' {
+            in_double = true;
+            idx += 2;
+            continue;
+        }
+        if !in_double
+            && ch == b'#'
+            && (idx == 0
+                || bytes[idx - 1].is_ascii_whitespace()
+                || matches!(bytes[idx - 1], b';' | b'|' | b'&' | b'(' | b'\n'))
+        {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
             continue;
         }
         if !in_double && ch == b'\'' {
@@ -522,10 +610,22 @@ fn find_closing_paren(bytes: &[u8], content_start: usize, depth: u8) -> Option<u
         return None;
     }
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
     let mut j = content_start;
     while j < bytes.len() {
         let b = bytes[j];
+        if in_ansi_single {
+            if b == b'\\' {
+                j = (j + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'\'' {
+                in_ansi_single = false;
+            }
+            j += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -559,6 +659,22 @@ fn find_closing_paren(bytes: &[u8], content_start: usize, depth: u8) -> Option<u
             b'"' => {
                 in_double = true;
                 j += 1;
+            }
+            b'$' if j + 1 < bytes.len() && bytes[j + 1] == b'\'' => {
+                in_ansi_single = true;
+                j += 2;
+            }
+            b'$' if j + 1 < bytes.len() && bytes[j + 1] == b'"' => {
+                in_double = true;
+                j += 2;
+            }
+            b'#' if j == content_start
+                || bytes[j - 1].is_ascii_whitespace()
+                || matches!(bytes[j - 1], b';' | b'|' | b'&' | b'(' | b'\n') =>
+            {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
             }
             b'`' => {
                 j = find_closing_backtick(bytes, j + 1).map_or(j + 1, |end| end + 1);
@@ -597,11 +713,22 @@ pub(super) fn loose_shell_words(segment: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
+    let mut in_ansi_single = false;
     let mut in_double = false;
-    let mut chars = segment.chars();
+    let mut chars = segment.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if in_single {
+        if in_ansi_single {
+            match ch {
+                '\'' => in_ansi_single = false,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                other => current.push(other),
+            }
+        } else if in_single {
             if ch == '\'' {
                 in_single = false;
             } else {
@@ -623,6 +750,21 @@ pub(super) fn loose_shell_words(segment: &str) -> Vec<String> {
                     if !current.is_empty() {
                         words.push(std::mem::take(&mut current));
                     }
+                }
+                '#' if current.is_empty() => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '$' if chars.peek() == Some(&'\'') => {
+                    let _ = chars.next();
+                    in_ansi_single = true;
+                }
+                '$' if chars.peek() == Some(&'"') => {
+                    let _ = chars.next();
+                    in_double = true;
                 }
                 '\'' => in_single = true,
                 '"' => in_double = true,
@@ -685,6 +827,12 @@ fn split_readonly_and_chain(cmd: &str) -> Option<Vec<&str>> {
                         return None;
                     }
                     idx += 2;
+                }
+                b'$' if idx + 1 < bytes.len() && matches!(bytes[idx + 1], b'\'' | b'"') => {
+                    return None;
+                }
+                b'#' if idx == seg_start || bytes[idx - 1].is_ascii_whitespace() => {
+                    return None;
                 }
                 b'&' => {
                     let is_stderr_to_stdout = idx >= 2
@@ -942,6 +1090,12 @@ pub(crate) fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
             continue;
         }
 
+        if ch == b'$' && idx + 1 < bytes.len() && matches!(bytes[idx + 1], b'\'' | b'"') {
+            return None;
+        }
+        if ch == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return None;
+        }
         if ch == b'>' || ch == b'&' {
             return None;
         }

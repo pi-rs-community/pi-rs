@@ -508,21 +508,31 @@ impl UnattendedPolicy {
                 // Step 6 high-risk guardrails). Effective even under `Plan` mode.
                 if let Some(ref sig) = self.signal_policy
                     && !sig.allow_read_only.is_empty()
-                    && !is_mutating_file_tool(tool)
-                    && !matches!(
-                        tool,
-                        "workspace_enter"
-                            | "schedule"
-                            | "outbox_send"
-                            | "wiki_note_save"
-                            | "codemode"
-                            | "spawn_agent"
-                            | "send_message"
-                            | "followup_task"
-                    )
-                    && match_allow_rules(&sig.allow_read_only, tool, canonical_args).is_some()
                 {
-                    return Decided(PolicyDecision::Allow);
+                    let canonical_tool = canonicalize_rule_tool_name(tool);
+                    let normalized_tool =
+                        canonical_tool.to_ascii_lowercase().replace(['_', '-'], "");
+                    let step6b_forbidden = is_mutating_file_tool(&canonical_tool)
+                        || matches!(
+                            normalized_tool.as_str(),
+                            "workspaceenter"
+                                | "schedule"
+                                | "outboxsend"
+                                | "wikinotesave"
+                                | "codemode"
+                                | "spawnagent"
+                                | "sendmessage"
+                                | "followuptask"
+                                | "checkpointsave"
+                                | "interruptagent"
+                                | "memory"
+                                | "powershell"
+                        );
+                    if !step6b_forbidden
+                        && match_allow_rules(&sig.allow_read_only, tool, canonical_args).is_some()
+                    {
+                        return Decided(PolicyDecision::Allow);
+                    }
                 }
 
                 // Step 7: Orthogonal mode fallback (+ optional RiskClassifier in Auto).
