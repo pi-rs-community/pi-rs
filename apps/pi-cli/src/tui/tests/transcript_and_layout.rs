@@ -16,11 +16,146 @@ fn polished_layout_renders_semantic_regions() {
     assert!(screen.contains(&format!("{expected_cwd} (main)")));
     assert!(screen.contains("$ cargo test -p pi-runtime"));
     assert!(screen.contains("Follow-up:"));
-    assert!(screen.contains("↳ alt+up to edit all queued messages"));
+    let expected_dequeue = if cfg!(target_os = "macos") {
+        "↳ Option+Up to edit all queued messages"
+    } else if cfg!(windows) {
+        "↳ Alt+Q to edit all queued messages"
+    } else {
+        "↳ Alt+Up to edit all queued messages"
+    };
+    assert!(
+        screen.contains(expected_dequeue),
+        "expected `{expected_dequeue}` in screen:\n{screen}"
+    );
     assert!(screen.contains("↑8.5k"));
     assert!(screen.contains("↓4.0k"));
     assert!(!screen.contains("You"));
     assert!(!screen.contains("Message"));
+}
+
+#[test]
+fn tui_hints_follow_platform_and_custom_keybindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let macos = keybindings::KeybindingPlatform {
+        is_macos: true,
+        is_windows: false,
+        is_wsl: false,
+    };
+    let linux = keybindings::KeybindingPlatform {
+        is_macos: false,
+        is_windows: false,
+        is_wsl: false,
+    };
+    let windows = keybindings::KeybindingPlatform {
+        is_macos: false,
+        is_windows: true,
+        is_wsl: false,
+    };
+
+    // 1. Startup expanded header adapts to macOS vs Windows and invalidates cache on keybinding swap.
+    let mut app = demo_app();
+    app.transcript.clear();
+    app.show_startup_header = true;
+    app.tools_expanded = true;
+    app.queue = QueueSnapshot::default();
+    app.keybindings = keybindings::KeybindingsManager::for_platform(macos);
+    let mac_header = render_app(&app, 96, 40);
+    assert!(
+        mac_header.contains("option+enter to queue follow-up"),
+        "{mac_header}"
+    );
+    assert!(
+        mac_header.contains("option+up to edit all queued messages"),
+        "{mac_header}"
+    );
+    assert!(
+        mac_header.contains("ctrl+v to paste files on macOS, images, or text"),
+        "{mac_header}"
+    );
+    assert!(mac_header.contains("drop files to attach"), "{mac_header}");
+    assert!(mac_header.contains("ctrl+z to suspend"), "{mac_header}");
+
+    app.keybindings = keybindings::KeybindingsManager::for_platform(windows);
+    let win_header = render_app(&app, 96, 40);
+    assert!(
+        win_header.contains("ctrl+q to queue follow-up"),
+        "{win_header}"
+    );
+    assert!(
+        win_header.contains("alt+q to edit all queued messages"),
+        "{win_header}"
+    );
+    assert!(
+        win_header.contains("ctrl+p/alt+p to cycle models"),
+        "{win_header}"
+    );
+    assert!(
+        win_header.contains("alt+v/ctrl+v to paste files on macOS, images, or text"),
+        "{win_header}"
+    );
+    assert!(!win_header.contains("to suspend"), "{win_header}");
+
+    // 2. Queued message hint, compacting cancel hint, jump-to-latest pill, and search overlay buttons follow keybindings.json.
+    std::fs::write(
+        dir.path().join("keybindings.json"),
+        r#"{
+            "app.message.dequeue": "ctrl+e",
+            "app.interrupt": "alt+x",
+            "tui.altScreen.bottom": "alt+b",
+            "tui.altScreen.searchPrevious": "alt+p",
+            "tui.altScreen.searchNext": "ctrl+n",
+            "app.models.save": "alt+s"
+        }"#,
+    )
+    .unwrap();
+    let custom_macos = keybindings::KeybindingsManager::load_for_platform(Some(dir.path()), macos);
+    let mut app = demo_app();
+    app.keybindings = custom_macos;
+    app.compacting = true;
+    let screen = render_app(&app, 100, 32);
+    assert!(
+        screen.contains("↳ Ctrl+E to edit all queued messages"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Compacting context... (option+x to cancel)"),
+        "{screen}"
+    );
+
+    // Jump-to-latest pill reflects custom alt+b -> Option+B on macOS.
+    app.compacting = false;
+    app.transcript = (0..25)
+        .map(|i| TranscriptItem::User(format!("Message {i}\nline 2\nline 3")))
+        .collect();
+    let _ = render_app(&app, 100, 24);
+    app.scroll_transcript_up(20);
+    let scrolled = render_app(&app, 100, 24);
+    assert!(
+        scrolled.contains("Jump to latest message · Option+B"),
+        "{scrolled}"
+    );
+
+    // Search overlay buttons render custom Option+P and Ctrl+N on macOS.
+    app.search.open();
+    let search_screen = render_app(&app, 100, 24);
+    assert!(
+        search_screen.contains("↑ Option+P · ↓ Ctrl+N"),
+        "{search_screen}"
+    );
+    app.search.close();
+
+    // 3. Scoped Models bottom hint renders option+↑↓ on macOS and alt+↑↓ on Linux.
+    app.scoped_models_picker =
+        settings_view::ScopedModelsPicker::from_models(&app.model_specs, None);
+    app.push_bottom_view(BottomPaneView::ScopedModels);
+    let mac_scoped = render_app(&app, 100, 24);
+    assert!(mac_scoped.contains("option+↑↓ reorder"), "{mac_scoped}");
+    assert!(mac_scoped.contains("option+s save"), "{mac_scoped}");
+
+    app.keybindings = keybindings::KeybindingsManager::for_platform(linux);
+    let linux_scoped = render_app(&app, 100, 24);
+    assert!(linux_scoped.contains("alt+↑↓ reorder"), "{linux_scoped}");
+    assert!(linux_scoped.contains("ctrl+s save"), "{linux_scoped}");
 }
 
 #[test]
@@ -1390,6 +1525,7 @@ fn interactive_shell_card_uses_dynamic_borders_without_background_and_read_docs_
         },
         false,
         "ctrl+o",
+        "escape",
         1,
         Some(40),
         0,

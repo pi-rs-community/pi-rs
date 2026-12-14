@@ -190,6 +190,7 @@ pub(crate) fn render_interactive_shell_card(
     state: &ShellState,
     expanded: bool,
     expand_key_hint: &str,
+    interrupt_key_hint: &str,
     output_pad: usize,
     max_width: Option<u16>,
     animation_frame: usize,
@@ -266,7 +267,10 @@ pub(crate) fn render_interactive_shell_card(
             lines.push(Line::from(vec![
                 Span::raw(pad.clone()),
                 Span::styled(format!("{spinner} "), border_style),
-                Span::styled("Running... (esc to cancel)", theme.fg(FgToken::Muted)),
+                Span::styled(
+                    format!("Running... ({interrupt_key_hint} to cancel)"),
+                    theme.fg(FgToken::Muted),
+                ),
             ]));
         }
         ShellState::Finished {

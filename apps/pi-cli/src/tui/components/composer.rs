@@ -344,6 +344,16 @@ impl ComposerInput {
         changed
     }
 
+    pub(in crate::tui) fn delete_to_line_end(&mut self) -> bool {
+        self.armed_paste = None;
+        let changed = self.editor.delete_line_by_end();
+        if changed {
+            self.mark_dirty();
+            self.prune_stale_pastes();
+        }
+        changed
+    }
+
     pub(in crate::tui) fn insert_str(&mut self, text: impl AsRef<str>) {
         let s = text.as_ref();
         if s.is_empty() {

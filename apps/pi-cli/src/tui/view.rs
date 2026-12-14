@@ -949,8 +949,15 @@ pub(in crate::tui) fn draw_transcript(
     }
 
     if scroll < max_scroll && content_area.width >= 10 && content_area.height > 0 {
-        let label = " ↓ Jump to latest message · Ctrl+End ";
-        let pill_text = truncate_end(label, usize::from(content_area.width));
+        let shortcut = app
+            .keybindings
+            .key_display(super::keybindings::AppAction::AltScreenBottom);
+        let label = if shortcut.is_empty() {
+            " ↓ Jump to latest message ".to_string()
+        } else {
+            format!(" ↓ Jump to latest message · {shortcut} ")
+        };
+        let pill_text = truncate_end(&label, usize::from(content_area.width));
         let pill_width =
             u16::try_from(UnicodeWidthStr::width(pill_text.as_str())).unwrap_or(content_area.width);
         let pill_x = content_area
@@ -972,7 +979,13 @@ pub(in crate::tui) fn draw_transcript(
     }
 
     if app.search.active {
-        search::draw_search_overlay(frame, content_area, &app.search, &active_theme);
+        search::draw_search_overlay(
+            frame,
+            content_area,
+            &app.search,
+            &app.keybindings,
+            &active_theme,
+        );
     }
 }
 
@@ -1028,7 +1041,7 @@ fn cached_startup_header_lines(
         quiet_startup: app.ui_settings.quiet_startup,
         tools_expanded: app.tools_expanded,
         quantize_256: app.quantize_256,
-        expand_key: app.expand_key_hint(),
+        keybindings_fingerprint: app.keybindings.fingerprint(),
         styles: [
             theme.fg(theme::FgToken::Dim),
             theme.fg(theme::FgToken::Muted),
@@ -1075,25 +1088,95 @@ fn startup_header_lines(app: &App, width: usize, theme: &theme::Theme) -> Vec<Li
 
         let mut header_lines: Vec<Line<'static>> = Vec::new();
         if expanded {
-            let expanded_hints: [(&str, &str); 17] = [
-                ("escape", "to interrupt"),
-                ("ctrl+c", "to clear"),
-                ("ctrl+c twice", "to exit"),
-                ("ctrl+d", "to exit (empty)"),
-                ("ctrl+z", "to suspend"),
-                ("ctrl+k", "to delete to end"),
-                ("shift+tab", "to cycle thinking level"),
-                ("ctrl+p/shift+ctrl+p", "to cycle models"),
-                ("ctrl+l", "to select model"),
-                (&expand_key, "to expand tools"),
-                ("ctrl+t", "to expand thinking"),
-                ("ctrl+g", "for external editor"),
-                ("/", "for commands"),
-                ("!", "to run bash"),
-                ("!!", "to run bash (no context)"),
-                ("alt+enter", "to queue follow-up"),
-                ("alt+up", "to edit all queued messages"),
-            ];
+            let kb = &app.keybindings;
+            let mut expanded_hints: Vec<(String, &'static str)> = Vec::new();
+            let push_action = |hints: &mut Vec<(String, &'static str)>,
+                               action: super::keybindings::AppAction,
+                               desc: &'static str| {
+                if let Some(key) = kb.all_keys_text(action) {
+                    hints.push((key, desc));
+                }
+            };
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::Interrupt,
+                "to interrupt",
+            );
+            if let Some(clear) = kb.first_key_text(super::keybindings::AppAction::Clear) {
+                expanded_hints.push((clear.clone(), "to clear"));
+                expanded_hints.push((format!("{clear} twice"), "to exit"));
+            }
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::Exit,
+                "to exit (empty)",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::Suspend,
+                "to suspend",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::EditorDeleteToLineEnd,
+                "to delete to end",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::ThinkingCycle,
+                "to cycle thinking level",
+            );
+            match (
+                kb.first_key_text(super::keybindings::AppAction::ModelCycleForward),
+                kb.first_key_text(super::keybindings::AppAction::ModelCycleBackward),
+            ) {
+                (Some(fwd), Some(bwd)) => {
+                    expanded_hints.push((format!("{fwd}/{bwd}"), "to cycle models"));
+                }
+                (Some(only), None) | (None, Some(only)) => {
+                    expanded_hints.push((only, "to cycle models"));
+                }
+                (None, None) => {}
+            }
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::ModelSelect,
+                "to select model",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::ToolsExpand,
+                "to expand tools",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::ThinkingToggle,
+                "to expand thinking",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::ExternalEditor,
+                "for external editor",
+            );
+            expanded_hints.push(("/".to_string(), "for commands"));
+            expanded_hints.push(("!".to_string(), "to run bash"));
+            expanded_hints.push(("!!".to_string(), "to run bash (no context)"));
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::FollowUp,
+                "to queue follow-up",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::Dequeue,
+                "to edit all queued messages",
+            );
+            push_action(
+                &mut expanded_hints,
+                super::keybindings::AppAction::PasteImage,
+                "to paste files on macOS, images, or text",
+            );
+            expanded_hints.push(("drop files".to_string(), "to attach"));
             if show_logo {
                 let [top_logo, bottom_logo] = pi_logo_spans(app.quantize_256);
                 let mut first = top_logo;
@@ -1102,14 +1185,12 @@ fn startup_header_lines(app: &App, width: usize, theme: &theme::Theme) -> Vec<Li
                 header_lines.push(Line::from(first));
 
                 let mut second = bottom_logo;
-                second.push(Span::raw(" "));
-                second.extend(key_hint_spans(
-                    expanded_hints[0].0,
-                    expanded_hints[0].1,
-                    theme,
-                ));
+                if let Some((first_key, first_desc)) = expanded_hints.first() {
+                    second.push(Span::raw(" "));
+                    second.extend(key_hint_spans(first_key, first_desc, theme));
+                }
                 header_lines.push(Line::from(second));
-                for (key, desc) in &expanded_hints[1..] {
+                for (key, desc) in expanded_hints.iter().skip(1) {
                     header_lines.push(Line::from(key_hint_spans(key, desc, theme)));
                 }
             } else {
@@ -1122,14 +1203,26 @@ fn startup_header_lines(app: &App, width: usize, theme: &theme::Theme) -> Vec<Li
                 }
             }
         } else {
+            let kb = &app.keybindings;
             let mut compact_hints = Vec::new();
-            let pairs = [
-                ("escape", "interrupt"),
-                ("ctrl+c/ctrl+d", "clear/exit"),
-                ("/", "commands"),
-                ("!", "bash"),
-                (expand_key.as_str(), "more"),
-            ];
+            let mut pairs: Vec<(String, &'static str)> = Vec::new();
+            if let Some(interrupt) = kb.first_key_text(super::keybindings::AppAction::Interrupt) {
+                pairs.push((interrupt, "interrupt"));
+            }
+            match (
+                kb.first_key_text(super::keybindings::AppAction::Clear),
+                kb.first_key_text(super::keybindings::AppAction::Exit),
+            ) {
+                (Some(clear), Some(exit)) => pairs.push((format!("{clear}/{exit}"), "clear/exit")),
+                (Some(clear), None) => pairs.push((clear, "clear")),
+                (None, Some(exit)) => pairs.push((exit, "exit")),
+                (None, None) => {}
+            }
+            pairs.push(("/".to_string(), "commands"));
+            pairs.push(("!".to_string(), "bash"));
+            if let Some(expand) = kb.first_key_text(super::keybindings::AppAction::ToolsExpand) {
+                pairs.push((expand, "more"));
+            }
             for (idx, (key, desc)) in pairs.iter().enumerate() {
                 if idx > 0 {
                     compact_hints.push(Span::styled(" · ", muted));
@@ -1604,10 +1697,15 @@ pub(in crate::tui) fn draw_context_panel(
             for text in &app.queue.follow_up {
                 queue_lines.push(Line::from(Span::styled(format!(" Follow-up: {text}"), dim)));
             }
-            queue_lines.push(Line::from(Span::styled(
-                " ↳ alt+up to edit all queued messages",
-                dim,
-            )));
+            let dequeue_hint = app
+                .keybindings
+                .key_display(super::keybindings::AppAction::Dequeue);
+            let dequeue_line = if dequeue_hint.is_empty() {
+                " ↳ edit all queued messages".to_string()
+            } else {
+                format!(" ↳ {dequeue_hint} to edit all queued messages")
+            };
+            queue_lines.push(Line::from(Span::styled(dequeue_line, dim)));
         }
         queue_lines
     } else {
@@ -1848,15 +1946,18 @@ fn build_editor_top_border(
     if w == 0 {
         return Line::default();
     }
+    let interrupt_hint = app.interrupt_key_hint();
     let active_status: Option<(Vec<String>, Style, Style)> = if app.compacting {
         Some((
-            vec!["Compacting context... (esc to cancel)".to_string()],
+            vec![format!(
+                "Compacting context... ({interrupt_hint} to cancel)"
+            )],
             border_style,
             border_style,
         ))
     } else if app.bash_line.is_some() {
         Some((
-            vec!["Shell running... (esc to cancel)".to_string()],
+            vec![format!("Shell running... ({interrupt_hint} to cancel)")],
             theme.fg(theme::FgToken::BashMode),
             theme.fg(theme::FgToken::Muted),
         ))
@@ -2277,6 +2378,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
             excluded_from_context,
             state,
         } => {
+            let interrupt_hint = app.interrupt_key_hint();
             let card = tool_renderers::render_interactive_shell_card(
                 command,
                 output,
@@ -2284,6 +2386,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 state,
                 app.item_expanded(index),
                 &expand_hint,
+                &interrupt_hint,
                 pad,
                 Some(width),
                 app.animation_frame,
@@ -3272,6 +3375,7 @@ pub(in crate::tui) fn transcript_item_lines(
                 state,
                 tools_expanded,
                 "ctrl+o",
+                "escape",
                 1,
                 None,
                 animation_frame,

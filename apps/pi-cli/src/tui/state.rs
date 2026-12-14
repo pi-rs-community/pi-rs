@@ -311,7 +311,7 @@ pub(in crate::tui) struct StartupHeaderCacheKey {
     pub(in crate::tui) quiet_startup: pi_settings::QuietStartupSetting,
     pub(in crate::tui) tools_expanded: bool,
     pub(in crate::tui) quantize_256: bool,
-    pub(in crate::tui) expand_key: String,
+    pub(in crate::tui) keybindings_fingerprint: u64,
     pub(in crate::tui) styles: [ratatui::style::Style; 7],
     pub(in crate::tui) registered_plugins: RegisteredPluginInventory,
 }
@@ -1293,6 +1293,10 @@ impl App {
     pub(crate) fn expand_key_hint(&self) -> String {
         self.keybindings
             .key_text(keybindings::AppAction::ToolsExpand)
+    }
+
+    pub(crate) fn interrupt_key_hint(&self) -> String {
+        self.keybindings.key_text(keybindings::AppAction::Interrupt)
     }
 
     pub(crate) fn item_expanded(&self, index: usize) -> bool {
