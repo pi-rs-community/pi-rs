@@ -1070,6 +1070,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         }
     }
 

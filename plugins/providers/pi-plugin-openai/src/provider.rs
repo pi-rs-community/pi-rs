@@ -289,6 +289,36 @@ impl Provider for OpenAiProvider {
     ) -> Result<ProviderStream, ProviderError> {
         self.inner.stream(request, context, signal).await
     }
+
+    fn supports_deferred(&self) -> bool {
+        self.inner.supports_deferred()
+    }
+
+    async fn fetch_deferred(
+        &self,
+        model: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.inner
+            .fetch_deferred(model, handle, headers, context, signal)
+            .await
+    }
+
+    async fn cancel_deferred(
+        &self,
+        model: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        self.inner
+            .cancel_deferred(model, handle, headers, context, signal)
+            .await
+    }
 }
 
 fn map_transport_error(error: TransportError) -> ProviderError {
@@ -476,6 +506,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let headers = provider.headers(&request, &pi_core::Environment::empty(), false);
 
@@ -525,6 +556,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = pi_core::AbortHandle::new();
 
@@ -581,6 +613,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = pi_core::AbortHandle::new();
 

@@ -340,6 +340,7 @@ mod tests {
                 service_tier: None,
                 thinking_display: None,
                 metadata_user_id: None,
+                deferred: false,
             };
             let (_, signal) = pi_core::AbortHandle::new();
             assert!(provider.stream(request, context, signal).await.is_err());

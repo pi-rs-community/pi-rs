@@ -820,6 +820,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
@@ -880,6 +881,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = AbortHandle::new();
         let mut stream = provider
@@ -944,6 +946,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = responses::azure_request_body(&req).unwrap();
         assert_eq!(body["tools"][0]["strict"], true);

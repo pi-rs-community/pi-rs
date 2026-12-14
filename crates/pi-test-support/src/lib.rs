@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
 use pi_core::{
-    AbortSignal, ContentMetadata, ModelId, PluginId, ProviderId, ResponseMetadata, StopReason,
-    StreamEvent, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, Usage,
+    AbortSignal, ContentMetadata, DeferredHandle, ModelId, ModelSpec, PluginId, ProviderId,
+    ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ToolCall, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec, Usage,
 };
 use pi_plugin::{
     Plugin, Provider, ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext,
@@ -58,16 +60,48 @@ impl RawValueExt for RawValue {
 #[derive(Debug, Clone)]
 pub enum ScriptedTurn {
     Text(String),
+    TextWithUsage(String, Usage),
     ToolCalls(Vec<ToolCall>),
+    ToolCallsWithUsage(Vec<ToolCall>, Usage),
+    Deferred {
+        handle_id: String,
+        poll_after_ms: Option<u64>,
+        expires_at: Option<i64>,
+    },
     Events(Vec<StreamEvent>),
     Error(String),
     WaitForAbort,
+}
+
+impl ScriptedTurn {
+    pub fn deferred(handle_id: impl Into<String>, poll_after_ms: Option<u64>) -> Self {
+        Self::Deferred {
+            handle_id: handle_id.into(),
+            poll_after_ms,
+            expires_at: None,
+        }
+    }
+
+    pub fn deferred_with_expiry(
+        handle_id: impl Into<String>,
+        poll_after_ms: Option<u64>,
+        expires_at: Option<i64>,
+    ) -> Self {
+        Self::Deferred {
+            handle_id: handle_id.into(),
+            poll_after_ms,
+            expires_at,
+        }
+    }
 }
 
 pub struct ScriptedProvider {
     id: ProviderId,
     model: ModelId,
     turns: tokio::sync::Mutex<VecDeque<ScriptedTurn>>,
+    deferred_polls: tokio::sync::Mutex<BTreeMap<String, VecDeque<ScriptedTurn>>>,
+    deferred_fetches: AtomicUsize,
+    cancelled_deferred: Mutex<Vec<String>>,
     requests: Mutex<Vec<ProviderRequest>>,
 }
 
@@ -81,8 +115,34 @@ impl ScriptedProvider {
             id,
             model,
             turns: tokio::sync::Mutex::new(turns.into_iter().collect()),
+            deferred_polls: tokio::sync::Mutex::new(BTreeMap::new()),
+            deferred_fetches: AtomicUsize::new(0),
+            cancelled_deferred: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_deferred_polls(
+        self,
+        handle_id: impl Into<String>,
+        polls: impl IntoIterator<Item = ScriptedTurn>,
+    ) -> Self {
+        self.deferred_polls
+            .try_lock()
+            .expect("uncontended ScriptedProvider builder")
+            .insert(handle_id.into(), polls.into_iter().collect());
+        self
+    }
+
+    pub fn deferred_fetch_count(&self) -> usize {
+        self.deferred_fetches.load(Ordering::SeqCst)
+    }
+
+    pub fn cancelled_deferred_handles(&self) -> Vec<String> {
+        self.cancelled_deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn requests(&self) -> Vec<ProviderRequest> {
@@ -94,6 +154,115 @@ impl ScriptedProvider {
 
     fn metadata(&self) -> ResponseMetadata {
         ResponseMetadata::new(self.id.clone(), self.model.clone(), "scripted", now_ms())
+    }
+
+    fn turn_to_stream(
+        &self,
+        turn: ScriptedTurn,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        let events = match turn {
+            ScriptedTurn::Text(text) => Self::text_events(self.metadata(), text, Usage::default()),
+            ScriptedTurn::TextWithUsage(text, usage) => {
+                Self::text_events(self.metadata(), text, usage)
+            }
+            ScriptedTurn::ToolCalls(calls) => {
+                Self::tool_call_events(self.metadata(), calls, Usage::default())
+            }
+            ScriptedTurn::ToolCallsWithUsage(calls, usage) => {
+                Self::tool_call_events(self.metadata(), calls, usage)
+            }
+            ScriptedTurn::Deferred {
+                handle_id,
+                poll_after_ms,
+                expires_at,
+            } => vec![
+                StreamEvent::Start {
+                    metadata: self.metadata(),
+                },
+                StreamEvent::Metadata {
+                    patch: ResponseMetadataPatch {
+                        deferred: Some(DeferredHandle {
+                            provider: self.id.clone(),
+                            model_id: self.model.clone(),
+                            api: "scripted".to_string(),
+                            id: handle_id,
+                            expires_at,
+                            poll_after_ms,
+                            data: None,
+                        }),
+                        ..Default::default()
+                    },
+                },
+                StreamEvent::Done {
+                    reason: StopReason::Deferred,
+                    usage: Usage::default(),
+                },
+            ],
+            ScriptedTurn::Events(events) => events,
+            ScriptedTurn::Error(message) => return Err(ProviderError::Failure(message)),
+            ScriptedTurn::WaitForAbort => {
+                return Ok(Box::pin(stream::once(async move {
+                    signal.wait().await;
+                    Err(ProviderError::Aborted)
+                })));
+            }
+        };
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+
+    fn text_events(metadata: ResponseMetadata, text: String, usage: Usage) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Start { metadata },
+            StreamEvent::TextStart { content_index: 0 },
+            StreamEvent::TextDelta {
+                content_index: 0,
+                delta: text,
+            },
+            StreamEvent::TextEnd {
+                content_index: 0,
+                text_signature: None,
+            },
+            StreamEvent::Done {
+                reason: StopReason::Stop,
+                usage,
+            },
+        ]
+    }
+
+    fn tool_call_events(
+        metadata: ResponseMetadata,
+        calls: Vec<ToolCall>,
+        usage: Usage,
+    ) -> Vec<StreamEvent> {
+        let mut events = vec![StreamEvent::Start { metadata }];
+        for (content_index, call) in calls.into_iter().enumerate() {
+            let namespace = call.namespace.clone();
+            events.push(StreamEvent::ToolCallStart {
+                content_index,
+                id: call.id,
+                name: call.name,
+            });
+            if namespace.is_some() {
+                events.push(StreamEvent::ContentMetadata {
+                    content_index,
+                    metadata: ContentMetadata::ToolCall { namespace },
+                });
+            }
+            events.push(StreamEvent::ToolCallDelta {
+                content_index,
+                arguments_delta: call.arguments.get().to_owned(),
+            });
+            events.push(StreamEvent::ToolCallEnd {
+                content_index,
+                thought_signature: call.thought_signature,
+            });
+        }
+        events.push(StreamEvent::Done {
+            reason: StopReason::ToolUse,
+            usage,
+        });
+        events
     }
 }
 
@@ -119,67 +288,56 @@ impl Provider for ScriptedProvider {
             .await
             .pop_front()
             .ok_or_else(|| ProviderError::Protocol("no scripted turn remains".to_string()))?;
-        let events = match turn {
-            ScriptedTurn::Text(text) => vec![
-                StreamEvent::Start {
-                    metadata: self.metadata(),
-                },
-                StreamEvent::TextStart { content_index: 0 },
-                StreamEvent::TextDelta {
-                    content_index: 0,
-                    delta: text,
-                },
-                StreamEvent::TextEnd {
-                    content_index: 0,
-                    text_signature: None,
-                },
-                StreamEvent::Done {
-                    reason: StopReason::Stop,
-                    usage: Usage::default(),
-                },
-            ],
-            ScriptedTurn::ToolCalls(calls) => {
-                let mut events = vec![StreamEvent::Start {
-                    metadata: self.metadata(),
-                }];
-                for (content_index, call) in calls.into_iter().enumerate() {
-                    let namespace = call.namespace.clone();
-                    events.push(StreamEvent::ToolCallStart {
-                        content_index,
-                        id: call.id,
-                        name: call.name,
-                    });
-                    if namespace.is_some() {
-                        events.push(StreamEvent::ContentMetadata {
-                            content_index,
-                            metadata: ContentMetadata::ToolCall { namespace },
-                        });
-                    }
-                    events.push(StreamEvent::ToolCallDelta {
-                        content_index,
-                        arguments_delta: call.arguments.get().to_owned(),
-                    });
-                    events.push(StreamEvent::ToolCallEnd {
-                        content_index,
-                        thought_signature: call.thought_signature,
-                    });
-                }
-                events.push(StreamEvent::Done {
-                    reason: StopReason::ToolUse,
-                    usage: Usage::default(),
-                });
-                events
-            }
-            ScriptedTurn::Events(events) => events,
-            ScriptedTurn::Error(message) => return Err(ProviderError::Failure(message)),
-            ScriptedTurn::WaitForAbort => {
-                return Ok(Box::pin(stream::once(async move {
-                    signal.wait().await;
-                    Err(ProviderError::Aborted)
-                })));
-            }
-        };
-        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        self.turn_to_stream(turn, signal)
+    }
+
+    fn supports_deferred(&self) -> bool {
+        true
+    }
+
+    async fn fetch_deferred(
+        &self,
+        _model: &ModelSpec,
+        handle: &DeferredHandle,
+        _headers: BTreeMap<String, String>,
+        _context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.deferred_fetches.fetch_add(1, Ordering::SeqCst);
+        let turn = self
+            .deferred_polls
+            .lock()
+            .await
+            .get_mut(&handle.id)
+            .and_then(VecDeque::pop_front)
+            .ok_or_else(|| {
+                ProviderError::Protocol(format!(
+                    "no scripted deferred poll turn remains for {}",
+                    handle.id
+                ))
+            })?;
+        self.turn_to_stream(turn, signal)
+    }
+
+    async fn cancel_deferred(
+        &self,
+        _model: &ModelSpec,
+        handle: &DeferredHandle,
+        _headers: BTreeMap<String, String>,
+        _context: ProviderCallContext,
+        _signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        self.cancelled_deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle.id.clone());
+        Ok(())
+    }
+}
+
+impl ScriptedProviderPlugin {
+    pub fn from_provider(provider: Arc<ScriptedProvider>) -> Self {
+        Self { provider }
     }
 }
 

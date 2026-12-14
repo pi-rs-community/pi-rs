@@ -1518,6 +1518,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
 
         let body = request_body_with_options(&request, CacheRetention::None, false).unwrap();
@@ -1665,6 +1666,7 @@ mod tests {
             service_tier: Some("priority".to_string()),
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request).unwrap();
         let call = body["input"]
@@ -1723,6 +1725,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&req).unwrap();
         assert!(body.get("reasoning").is_none());
@@ -1782,6 +1785,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&req).unwrap();
         assert!(body.get("tools").is_none());

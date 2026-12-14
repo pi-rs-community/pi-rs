@@ -811,6 +811,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         request.sampling_params.insert(
             "toolChoice".into(),
@@ -902,6 +903,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let (_, signal) = pi_core::AbortHandle::new();
         let context =

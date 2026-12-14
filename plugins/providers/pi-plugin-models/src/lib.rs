@@ -1145,6 +1145,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 pi_plugin::ProviderCallContext::without_plugins(
                     ProviderId::new("radius-dev"),

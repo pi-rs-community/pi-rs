@@ -1228,6 +1228,7 @@ impl PiRuntime {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 call_context,
                 signal.child(),

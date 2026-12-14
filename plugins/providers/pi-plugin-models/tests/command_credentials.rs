@@ -140,6 +140,7 @@ impl Fixture {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 ProviderCallContext::without_plugins("helper-gateway".into(), "test-model".into()),
                 signal,

@@ -59,6 +59,7 @@ pub use transport::{
     CONNECT_TIMEOUT_ENV, HttpBodyStream, HttpResponse, HttpTransport, REQUEST_TIMEOUT_ENV,
     ReqwestTransport, ReqwestTransportConfig, STREAM_IDLE_TIMEOUT_ENV, TransportError,
     TransportRetryOverride, collect_body_limited, ensure_default_tls_provider,
+    get_with_provider_hooks, get_with_provider_hooks_and_retry_override,
     post_json_with_provider_hooks, post_json_with_provider_hooks_and_retry_override,
     read_error_response,
 };

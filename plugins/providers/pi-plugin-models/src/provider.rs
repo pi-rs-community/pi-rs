@@ -547,12 +547,14 @@ impl Provider for ModelsJsonProvider {
                 || (fallback_supports_api
                     && self.configured.runtime_api_key.is_none()
                     && self.configured.api_key.is_none()));
+        let use_credential_source =
+            !will_delegate_to_fallback || self.configured.auth_header.unwrap_or(false);
         let resolved = self
             .resolve_request_config(
                 &request.model,
                 model,
                 model_override,
-                !will_delegate_to_fallback,
+                use_credential_source,
                 &signal,
             )
             .await?;
@@ -727,6 +729,196 @@ impl Provider for ModelsJsonProvider {
             )))?,
         };
         Ok(apply_cost(stream, cost))
+    }
+
+    fn supports_deferred(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.supports_deferred())
+            || self.configured.api.as_deref() == Some(OPENAI_RESPONSES_API)
+            || self
+                .configured
+                .models
+                .iter()
+                .any(|model| model.spec.api == OPENAI_RESPONSES_API)
+    }
+
+    async fn fetch_deferred(
+        &self,
+        model_spec: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        caller_headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        let model = self.model(&model_spec.id);
+        let model_override = self.model_override(&model_spec.id);
+        let api = model
+            .map(|model| model.spec.api.as_str())
+            .or(self.configured.api.as_deref())
+            .or(Some(model_spec.api.as_str()));
+        let cost = model
+            .map(|model| model.spec.cost.clone())
+            .or_else(|| Some(model_spec.cost.clone()));
+        let base_url = model
+            .and_then(|model| model.spec.base_url.as_deref())
+            .or(self.configured.base_url.as_deref())
+            .or(model_spec.base_url.as_deref());
+        let fallback_supports_api = api.is_some_and(|api| self.fallback_apis.contains(api));
+        let will_delegate_to_fallback = self.fallback.is_some()
+            && (base_url.is_none()
+                || (fallback_supports_api
+                    && self.configured.runtime_api_key.is_none()
+                    && self.configured.api_key.is_none()
+                    && self.credentials.is_none()));
+        let use_credential_source =
+            !will_delegate_to_fallback || self.configured.auth_header.unwrap_or(false);
+        let resolved = self
+            .resolve_request_config(
+                &model_spec.id,
+                model,
+                model_override,
+                use_credential_source,
+                &signal,
+            )
+            .await?;
+        let mut headers = resolved.headers;
+        for (name, value) in caller_headers {
+            insert_header(&mut headers, name, value);
+        }
+
+        if let Some(fallback) = &self.fallback
+            && (base_url.is_none() || (fallback_supports_api && resolved.api_key.is_none()))
+        {
+            if let Some(api_key) = &resolved.api_key {
+                insert_api_auth_header(&mut headers, api, api_key);
+            }
+            let stream = fallback
+                .fetch_deferred(model_spec, handle, headers, context, signal)
+                .await?;
+            return Ok(apply_cost(stream, cost));
+        }
+        if let Some(base_url) = base_url {
+            let api = api.ok_or_else(|| {
+                ProviderError::Failure(format!(
+                    "provider {} has no API route for model {}",
+                    self.configured.id, model_spec.id
+                ))
+            })?;
+            let stream = match api {
+                OPENAI_RESPONSES_API => {
+                    let config = resolved.api_key.map_or_else(
+                        || OpenAiCompatibleConfig::without_api_key(base_url),
+                        |api_key| OpenAiCompatibleConfig::new(base_url, api_key),
+                    );
+                    let provider = OpenAiResponsesCompatibleProvider::with_transport(
+                        config.provider_id(self.configured.id.clone()),
+                        Arc::clone(&self.transport),
+                    )?;
+                    provider
+                        .fetch_deferred(model_spec, handle, headers, context, signal)
+                        .await
+                }
+                _ => Err(ProviderError::Protocol(format!(
+                    "provider {} API {api:?} does not support deferred responses",
+                    self.configured.id
+                ))),
+            }?;
+            return Ok(apply_cost(stream, cost));
+        }
+        if let Some(api_key) = resolved.api_key {
+            insert_api_auth_header(&mut headers, api, &api_key);
+        }
+        let stream = match &self.fallback {
+            Some(fallback) => {
+                fallback
+                    .fetch_deferred(model_spec, handle, headers, context, signal)
+                    .await?
+            }
+            None => Err(ProviderError::Failure(format!(
+                "provider {} has no baseUrl or lower-layer provider for model {}",
+                self.configured.id, model_spec.id
+            )))?,
+        };
+        Ok(apply_cost(stream, cost))
+    }
+
+    async fn cancel_deferred(
+        &self,
+        model_spec: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        caller_headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        let model = self.model(&model_spec.id);
+        let model_override = self.model_override(&model_spec.id);
+        let api = model
+            .map(|model| model.spec.api.as_str())
+            .or(self.configured.api.as_deref())
+            .or(Some(model_spec.api.as_str()));
+        let base_url = model
+            .and_then(|model| model.spec.base_url.as_deref())
+            .or(self.configured.base_url.as_deref())
+            .or(model_spec.base_url.as_deref());
+        let fallback_supports_api = api.is_some_and(|api| self.fallback_apis.contains(api));
+        let will_delegate_to_fallback = self.fallback.is_some()
+            && (base_url.is_none()
+                || (fallback_supports_api
+                    && self.configured.runtime_api_key.is_none()
+                    && self.configured.api_key.is_none()
+                    && self.credentials.is_none()));
+        let use_credential_source =
+            !will_delegate_to_fallback || self.configured.auth_header.unwrap_or(false);
+        let resolved = self
+            .resolve_request_config(
+                &model_spec.id,
+                model,
+                model_override,
+                use_credential_source,
+                &signal,
+            )
+            .await?;
+        let mut headers = resolved.headers;
+        for (name, value) in caller_headers {
+            insert_header(&mut headers, name, value);
+        }
+
+        if let Some(fallback) = &self.fallback
+            && (base_url.is_none() || (fallback_supports_api && resolved.api_key.is_none()))
+        {
+            if let Some(api_key) = &resolved.api_key {
+                insert_api_auth_header(&mut headers, api, api_key);
+            }
+            return fallback
+                .cancel_deferred(model_spec, handle, headers, context, signal)
+                .await;
+        }
+        if let Some(base_url) = base_url {
+            if api == Some(OPENAI_RESPONSES_API) {
+                let config = resolved.api_key.map_or_else(
+                    || OpenAiCompatibleConfig::without_api_key(base_url),
+                    |api_key| OpenAiCompatibleConfig::new(base_url, api_key),
+                );
+                let provider = OpenAiResponsesCompatibleProvider::with_transport(
+                    config.provider_id(self.configured.id.clone()),
+                    Arc::clone(&self.transport),
+                )?;
+                return provider
+                    .cancel_deferred(model_spec, handle, headers, context, signal)
+                    .await;
+            }
+            return Ok(());
+        }
+        if let Some(api_key) = resolved.api_key {
+            insert_api_auth_header(&mut headers, api, &api_key);
+        }
+        if let Some(fallback) = &self.fallback {
+            return fallback
+                .cancel_deferred(model_spec, handle, headers, context, signal)
+                .await;
+        }
+        Ok(())
     }
 }
 
@@ -986,6 +1178,7 @@ mod tests {
                         service_tier: None,
                         thinking_display: None,
                         metadata_user_id: None,
+                        deferred: false,
                     },
                     ProviderCallContext::without_plugins("openai".into(), "custom-model".into()),
                     signal,
@@ -1071,6 +1264,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 call_context,
                 signal,
@@ -1160,6 +1354,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 call_context,
                 signal,
@@ -1252,6 +1447,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 call_context,
                 signal,
@@ -1338,6 +1534,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 ProviderCallContext::without_plugins(
                     ProviderId::new("my-google"),
@@ -1444,6 +1641,7 @@ mod tests {
                         service_tier: None,
                         thinking_display: None,
                         metadata_user_id: None,
+                        deferred: false,
                     },
                     ProviderCallContext::without_plugins(
                         ProviderId::new("custom"),
@@ -1539,6 +1737,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 ProviderCallContext::without_plugins(
                     ProviderId::new("priced"),
@@ -1636,6 +1835,7 @@ mod tests {
                     service_tier: None,
                     thinking_display: None,
                     metadata_user_id: None,
+                    deferred: false,
                 },
                 ProviderCallContext::without_plugins(
                     ProviderId::new("fixture"),
@@ -1649,5 +1849,192 @@ mod tests {
             captured.headers.get("Authorization").map(String::as_str),
             Some("Bearer chatgpt-access-token")
         );
+    }
+
+    #[tokio::test]
+    async fn routed_provider_delegates_fetch_and_cancel_deferred_with_fresh_command_credentials() {
+        use pi_core::{DeferredHandle, ResponseMetadata, StopReason, Usage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RotatingFallback {
+            seen_auth: Arc<Mutex<Vec<String>>>,
+            cancelled: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl Provider for RotatingFallback {
+            fn id(&self) -> ProviderId {
+                ProviderId::new("fallback-responses")
+            }
+            fn supports_deferred(&self) -> bool {
+                true
+            }
+            async fn fetch_deferred(
+                &self,
+                model: &pi_core::ModelSpec,
+                handle: &DeferredHandle,
+                headers: BTreeMap<String, String>,
+                _context: ProviderCallContext,
+                _signal: AbortSignal,
+            ) -> Result<ProviderStream, ProviderError> {
+                self.seen_auth
+                    .lock()
+                    .unwrap()
+                    .push(headers.get("Authorization").cloned().unwrap_or_default());
+                let meta =
+                    ResponseMetadata::new(model.provider.clone(), model.id.clone(), &model.api, 1);
+                let text = format!("redeemed:{}", handle.id);
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamEvent::Start { metadata: meta }),
+                    Ok(StreamEvent::TextStart { content_index: 0 }),
+                    Ok(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: text,
+                    }),
+                    Ok(StreamEvent::TextEnd {
+                        content_index: 0,
+                        text_signature: None,
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: StopReason::Stop,
+                        usage: Usage::default(),
+                    }),
+                ])))
+            }
+            async fn cancel_deferred(
+                &self,
+                _model: &pi_core::ModelSpec,
+                handle: &DeferredHandle,
+                headers: BTreeMap<String, String>,
+                _context: ProviderCallContext,
+                _signal: AbortSignal,
+            ) -> Result<(), ProviderError> {
+                self.seen_auth
+                    .lock()
+                    .unwrap()
+                    .push(headers.get("Authorization").cloned().unwrap_or_default());
+                self.cancelled.lock().unwrap().push(handle.id.clone());
+                Ok(())
+            }
+        }
+
+        struct RotatingCredentialSource(AtomicUsize);
+        #[async_trait]
+        impl pi_provider::CredentialSource for RotatingCredentialSource {
+            async fn check(
+                &self,
+                _signal: &AbortSignal,
+            ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+                Ok(Some(pi_provider::ProviderCredential {
+                    secret: "check-only".to_string(),
+                    kind: pi_provider::CredentialKind::OAuth,
+                    metadata: BTreeMap::new(),
+                }))
+            }
+            async fn resolve(
+                &self,
+                _signal: &AbortSignal,
+            ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Some(pi_provider::ProviderCredential {
+                    secret: format!("fresh-oauth-token-{n}"),
+                    kind: pi_provider::CredentialKind::OAuth,
+                    metadata: BTreeMap::new(),
+                }))
+            }
+        }
+
+        let seen_auth = Arc::new(Mutex::new(Vec::new()));
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let spec = pi_core::ModelSpec::new("custom-openai", "gpt-5", "GPT-5", OPENAI_RESPONSES_API);
+        let configured = PreparedProvider {
+            id: ProviderId::new("custom-openai"),
+            name: None,
+            api: Some(OPENAI_RESPONSES_API.to_string()),
+            oauth_radius: false,
+            base_url: None,
+            compat: None,
+            api_key: None,
+            runtime_api_key: None,
+            headers: BTreeMap::from([("X-Custom-Route".to_string(), "responses-bg".to_string())]),
+            auth_header: Some(true),
+            models: vec![PreparedModel {
+                kind: pi_core::ModelType::Chat,
+                output: vec![pi_core::ModelInput::Text],
+                id: ModelId::new("gpt-5"),
+                spec: spec.clone(),
+                headers: BTreeMap::new(),
+                catalog_headers: BTreeMap::new(),
+            }],
+            model_overrides: BTreeMap::new(),
+            replace_models: false,
+        };
+        let provider = ModelsJsonProvider::new(
+            configured,
+            Some(Arc::new(RotatingFallback {
+                seen_auth: Arc::clone(&seen_auth),
+                cancelled: Arc::clone(&cancelled),
+            })),
+            HashSet::from([OPENAI_RESPONSES_API.to_string()]),
+            Arc::new(ConfigValueResolver::default()),
+        )
+        .with_credentials(Some(crate::ModelCredentialSource {
+            source: Arc::new(RotatingCredentialSource(AtomicUsize::new(0))),
+            available: true,
+        }));
+
+        assert!(provider.supports_deferred());
+
+        let handle = DeferredHandle {
+            provider: ProviderId::new("custom-openai"),
+            model_id: ModelId::new("gpt-5"),
+            api: OPENAI_RESPONSES_API.to_string(),
+            id: "resp_bg_42".to_string(),
+            expires_at: None,
+            poll_after_ms: Some(1_000),
+            data: None,
+        };
+        let (_, signal) = AbortHandle::new();
+        let stream = provider
+            .fetch_deferred(
+                &spec,
+                &handle,
+                BTreeMap::new(),
+                ProviderCallContext::without_plugins(
+                    ProviderId::new("custom-openai"),
+                    ModelId::new("gpt-5"),
+                ),
+                signal.clone(),
+            )
+            .await
+            .unwrap();
+        let events: Vec<_> = stream.collect().await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(StreamEvent::TextDelta { delta, .. }) if delta == "redeemed:resp_bg_42"
+        )));
+
+        provider
+            .cancel_deferred(
+                &spec,
+                &handle,
+                BTreeMap::new(),
+                ProviderCallContext::without_plugins(
+                    ProviderId::new("custom-openai"),
+                    ModelId::new("gpt-5"),
+                ),
+                signal,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                "Bearer fresh-oauth-token-1".to_string(),
+                "Bearer fresh-oauth-token-2".to_string(),
+            ],
+            "each deferred poll/cancel must resolve a fresh request-time token"
+        );
+        assert_eq!(*cancelled.lock().unwrap(), vec!["resp_bg_42".to_string()]);
     }
 }

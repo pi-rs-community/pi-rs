@@ -88,6 +88,25 @@ impl CredentialProvider {
             cached: Mutex::new(None),
         }
     }
+
+    async fn resolve_provider(
+        &self,
+        signal: &AbortSignal,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
+        let credential = self.source.resolve(signal).await?;
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((previous, provider)) = &*cached
+            && previous == &credential
+        {
+            return Ok(Arc::clone(provider));
+        }
+        let provider = (self.factory)(credential.as_ref())?;
+        *cached = Some((credential, Arc::clone(&provider)));
+        Ok(provider)
+    }
 }
 
 #[async_trait]
@@ -122,31 +141,40 @@ impl Provider for CredentialProvider {
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ProviderStream, ProviderError> {
-        let credential = self.source.resolve(&signal).await?;
-        let provider = {
-            let mut cached = self
-                .cached
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((previous, provider)) = &*cached {
-                if previous == &credential {
-                    Some(Arc::clone(provider))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-            .map_or_else(
-                || {
-                    let provider = (self.factory)(credential.as_ref())?;
-                    *cached = Some((credential, Arc::clone(&provider)));
-                    Ok::<_, ProviderError>(provider)
-                },
-                Ok,
-            )?
-        };
+        let provider = self.resolve_provider(&signal).await?;
         provider.stream(request, context, signal).await
+    }
+
+    fn supports_deferred(&self) -> bool {
+        self.initial.supports_deferred()
+    }
+
+    async fn fetch_deferred(
+        &self,
+        model: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<ProviderStream, ProviderError> {
+        let provider = self.resolve_provider(&signal).await?;
+        provider
+            .fetch_deferred(model, handle, headers, context, signal)
+            .await
+    }
+
+    async fn cancel_deferred(
+        &self,
+        model: &pi_core::ModelSpec,
+        handle: &pi_core::DeferredHandle,
+        headers: BTreeMap<String, String>,
+        context: ProviderCallContext,
+        signal: AbortSignal,
+    ) -> Result<(), ProviderError> {
+        let provider = self.resolve_provider(&signal).await?;
+        provider
+            .cancel_deferred(model, handle, headers, context, signal)
+            .await
     }
 }
 
@@ -250,6 +278,7 @@ mod tests {
                 service_tier: None,
                 thinking_display: None,
                 metadata_user_id: None,
+                deferred: false,
             };
             let _ = provider
                 .stream(

@@ -1896,6 +1896,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let mut compat = compatibility(&request);
         compat.supports_strict_tools = true;
@@ -1972,6 +1973,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&request, AnthropicMode::ClaudeCode).unwrap();
         assert_eq!(
@@ -2000,6 +2002,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         for mode in [AnthropicMode::Standard, AnthropicMode::ClaudeCode] {
             assert!(
@@ -2034,6 +2037,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         // Anthropic's wire builder uses thinkingBudgetTokens || 1024, not max(1).
         for (ceiling, expected) in [(20_000, 16_384), (4_096, 3_072), (1_024, 1_024), (1, 1_024)] {
@@ -2164,6 +2168,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: Some("user-42".into()),
+            deferred: false,
         };
         let body = request_body(&req, AnthropicMode::Standard).unwrap();
         assert_eq!(body["metadata"]["user_id"], "user-42");
@@ -2220,6 +2225,7 @@ mod tests {
             service_tier: None,
             thinking_display: Some("omitted".into()),
             metadata_user_id: None,
+            deferred: false,
         };
         let body = request_body(&req, AnthropicMode::Standard).unwrap();
         assert_eq!(body["output_config"]["effort"], "low");
@@ -2379,6 +2385,7 @@ mod tests {
             service_tier: None,
             thinking_display: None,
             metadata_user_id: None,
+            deferred: false,
         };
         let built = build_request_with_env(&req, AnthropicMode::Standard, None, None).unwrap();
         assert!(built.native_tool_changes);
