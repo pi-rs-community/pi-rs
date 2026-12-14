@@ -164,7 +164,7 @@ fn terminal_copy_with(
 }
 
 #[cfg(target_os = "linux")]
-fn is_wsl_session() -> bool {
+pub(in crate::tui) fn is_wsl_session() -> bool {
     if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
         return true;
     }
@@ -175,7 +175,7 @@ fn is_wsl_session() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_wsl_session() -> bool {
+pub(in crate::tui) fn is_wsl_session() -> bool {
     false
 }
 

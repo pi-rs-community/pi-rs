@@ -424,6 +424,7 @@ Key bindings:
 | `Alt+Up`                      | Restore queued steering/follow-up messages back into the composer      |
 | `Ctrl+J` / `Shift+Enter`      | Insert a newline                                                       |
 | `Ctrl+G`                      | Edit the current composer draft in `$VISUAL` or `$EDITOR`              |
+| `Ctrl+K`                      | Delete from the cursor to the end of the line                          |
 | `Ctrl+V`                      | Paste a local clipboard image path or text                             |
 | `Ctrl+O`                      | Expand or collapse all tool, summary, and skill cards                  |
 | `Ctrl+T`                      | Show or hide assistant thinking blocks                                 |
@@ -459,7 +460,11 @@ and OSC 10/11/4 color probing (falling back cleanly to ANSI 16 when unprobed) an
 themes with live 250ms file hot-reload in `<agent-dir>/themes/*.json`, trusted
 `<cwd>/.pi/themes/*.json`, and `settings.json` `themes` (`vars`, token fallbacks, `okhsl(...)`,
 `oklch(...)`, `#hex`, and 256-color values). Custom shortcut overrides can be placed in
-`<agent-dir>/keybindings.json`.
+`<agent-dir>/keybindings.json`; legacy camelCase ids (`followUp`, `expandTools`, `dequeue`, ...) are
+accepted when the canonical `app.*` id is absent. Startup hints, `/hotkeys`, search and selector
+footers, and status lines all render the effective bindings, using macOS `Option` labels and
+Windows/WSL defaults (`Ctrl+Q` follow-up, `Alt+Q` dequeue, `Ctrl+F` search, no `Ctrl+Z` suspend on
+native Windows).
 
 Fullscreen mode (`tuiMode: "fullscreen"`) is the default, supports live switching to `regular` in
 `/settings`, replays the final styled transcript on exit (`fullscreenExitOutput: "transcript"`), and

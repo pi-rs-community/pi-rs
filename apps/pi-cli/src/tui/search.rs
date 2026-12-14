@@ -321,6 +321,7 @@ pub(in crate::tui) fn draw_search_overlay(
     frame: &mut ratatui::Frame<'_>,
     transcript_area: Rect,
     search: &TranscriptSearchState,
+    keybindings: &super::keybindings::KeybindingsManager,
     theme: &Theme,
 ) {
     if !search.active || transcript_area.height < 3 || transcript_area.width < 12 {
@@ -402,30 +403,36 @@ pub(in crate::tui) fn draw_search_overlay(
     mid_spans.push(Span::styled("│", border_style));
     let mid_line = Line::from(mid_spans);
 
-    // Row 2: bottom border with clickable ↑ Shift+Enter · ↓ Enter (narrow fallback: ↑ ↓)
-    let mut prev_label = "↑ Shift+Enter";
-    let mut next_label = "↓ Enter";
+    // Row 2: bottom border with clickable ↑ <prev> · ↓ <next> (narrow fallback: ↑ ↓)
+    let prev_key = keybindings
+        .first_key_display(super::keybindings::AppAction::AltScreenSearchPrevious)
+        .unwrap_or_else(|| "Unbound".to_string());
+    let next_key = keybindings
+        .first_key_display(super::keybindings::AppAction::AltScreenSearchNext)
+        .unwrap_or_else(|| "Unbound".to_string());
+    let mut prev_label = format!("↑ {prev_key}");
+    let mut next_label = format!("↓ {next_key}");
     let mut sep = " · ";
     let available_controls = inner_w.saturating_sub(3);
-    let mut controls_w = UnicodeWidthStr::width(prev_label)
+    let mut controls_w = UnicodeWidthStr::width(prev_label.as_str())
         + UnicodeWidthStr::width(sep)
-        + UnicodeWidthStr::width(next_label);
+        + UnicodeWidthStr::width(next_label.as_str());
     if controls_w > available_controls {
-        prev_label = "↑";
-        next_label = "↓";
+        prev_label = "↑".to_string();
+        next_label = "↓".to_string();
         sep = " ";
-        controls_w = UnicodeWidthStr::width(prev_label)
+        controls_w = UnicodeWidthStr::width(prev_label.as_str())
             + UnicodeWidthStr::width(sep)
-            + UnicodeWidthStr::width(next_label);
+            + UnicodeWidthStr::width(next_label.as_str());
     }
 
     let bottom_line = if controls_w <= available_controls {
         let right_rule = usize::from(inner_w > controls_w + 2);
         let left_rule = inner_w.saturating_sub(controls_w + 2 + right_rule);
         let prev_start = x + 1 + left_rule as u16 + 1;
-        let prev_end = prev_start + UnicodeWidthStr::width(prev_label) as u16;
+        let prev_end = prev_start + UnicodeWidthStr::width(prev_label.as_str()) as u16;
         let next_start = prev_end + UnicodeWidthStr::width(sep) as u16;
-        let next_end = next_start + UnicodeWidthStr::width(next_label) as u16;
+        let next_end = next_start + UnicodeWidthStr::width(next_label.as_str()) as u16;
         search.prev_btn_cols.set(Some((prev_start, prev_end)));
         search.next_btn_cols.set(Some((next_start, next_end)));
 

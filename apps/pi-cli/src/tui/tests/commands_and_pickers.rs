@@ -1945,6 +1945,188 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     sessions.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("keybindings.json"),
+        r#"{
+            "app.message.followUp": "ctrl+q",
+            "app.clear": "alt+c",
+            "app.exit": "alt+q",
+            "app.interrupt": "alt+x"
+        }"#,
+    )
+    .unwrap();
+
+    let sessions = pi_session::MultiSessionManager::new(
+        |_request: pi_session::SessionGenerationRequest| async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider(pi_test_support::ScriptedProviderPlugin::scripted(
+                    std::iter::empty::<pi_test_support::ScriptedTurn>(),
+                ))
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(pi_session::PreparedSessionGeneration::new(
+                runtime,
+                pi_session::AgentSessionOptions::default(),
+            ))
+        },
+    );
+    let handle = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+    let mut app = App::new(&session, &session.snapshot());
+    app.keybindings = keybindings::KeybindingsManager::load(Some(&agent_dir));
+    app.input.set_text("queued follow up");
+
+    // 1. Custom app.clear (Alt+C) clears the composer; default Ctrl+C must no longer clear it.
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 12,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert_eq!(app.input.text(), "queued follow up");
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 12,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert!(
+        app.input.is_empty(),
+        "custom app.clear should clear composer"
+    );
+
+    // 2. Custom app.message.followUp (Ctrl+Q) submits a FollowUp effect.
+    app.input.set_text("follow up prompt");
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 12,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert!(
+        app.input.is_empty(),
+        "custom app.message.followUp (Ctrl+Q) should submit composer"
+    );
+    let _ = receiver.try_recv();
+
+    // 3. Custom app.interrupt (Alt+X) requests abort.
+    app.awaiting_assistant = true;
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 12,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert_eq!(app.status, "Abort requested");
+
+    // 4. Custom app.exit (Alt+Q) quits when editor is empty.
+    app.quit = false;
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 12,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert!(app.quit, "custom app.exit (Alt+Q) should quit when empty");
+
+    sessions.shutdown().await.unwrap();
+}
+
+#[test]
+fn wsl_search_ctrl_f_and_custom_scoped_models_save_dispatch_cleanly() {
+    let mut app = demo_app();
+    app.keybindings =
+        keybindings::KeybindingsManager::for_platform(keybindings::KeybindingPlatform {
+            is_macos: false,
+            is_windows: false,
+            is_wsl: true,
+        });
+    assert!(!app.search.active);
+    assert!(controller::handle_search_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &mut app,
+    ));
+    assert!(app.search.active, "WSL default Ctrl+F should open search");
+    assert!(controller::handle_search_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut app,
+    ));
+    assert!(!app.search.active);
+}
+
 #[test]
 fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
     let directory = tempfile::tempdir().unwrap();

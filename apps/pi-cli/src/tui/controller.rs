@@ -100,10 +100,90 @@ pub(super) fn handle_key<C: ClipboardWriter>(
     ) {
         return;
     }
-    if handle_vertical_navigation(key.code, app) {
+    if handle_transcript_navigation(key, app, ui.transcript_viewport_height) {
         return;
     }
-    if handle_transcript_navigation(key, app, ui.transcript_viewport_height) {
+    if key.modifiers.is_empty() && handle_vertical_navigation(key.code, app) {
+        return;
+    }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::FollowUp)
+    {
+        submit_editor(
+            app,
+            session,
+            session_handle,
+            project_trust,
+            sender,
+            ui.clipboard,
+            EffectMode::FollowUp,
+        );
+        return;
+    }
+    if app.keybindings.matches(key, keybindings::AppAction::Clear) {
+        match ctrl_c_action(app) {
+            CtrlCAction::ClearComposer => {
+                app.input.clear();
+                app.dismissed_completion = None;
+                app.input_history.reset_navigation();
+                app.command_palette.get_mut().reset();
+            }
+            CtrlCAction::Interrupt => {
+                app.awaiting_assistant = false;
+                session.abort();
+                session.abort_shell();
+                app.status = "Interrupt requested".to_string();
+            }
+            CtrlCAction::Quit => app.quit = true,
+        }
+        return;
+    }
+    if app.keybindings.matches(key, keybindings::AppAction::Exit) && app.input.is_empty() {
+        app.quit = true;
+        return;
+    }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::Interrupt)
+    {
+        if completion_panel_visible(app) {
+            app.dismissed_completion = Some(app.input.text());
+            app.command_palette.get_mut().reset();
+        } else {
+            app.awaiting_assistant = false;
+            session.abort();
+            session.abort_shell();
+            if let Ok(queue) = session.clear_queue() {
+                let restored = queue
+                    .steering
+                    .into_iter()
+                    .chain(queue.follow_up)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !restored.is_empty() {
+                    let input = [restored, app.input.take_expanded_text()]
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    app.input.set_text(input);
+                }
+            }
+            app.command_palette.get_mut().reset();
+            app.status = "Abort requested".to_string();
+        }
+        return;
+    }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::EditorDeleteToLineEnd)
+    {
+        app.dismissed_completion = None;
+        app.input.delete_to_line_end();
+        app.input_history.reset_navigation();
+        app.command_palette.get_mut().reset();
+        ensure_resume_choices_if_needed(app);
         return;
     }
     if is_newline_key(key) {
@@ -113,42 +193,9 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         return;
     }
     match (key.code, key.modifiers) {
-        (KeyCode::Char('c'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            match ctrl_c_action(app) {
-                CtrlCAction::ClearComposer => {
-                    app.input.clear();
-                    app.dismissed_completion = None;
-                    app.input_history.reset_navigation();
-                    app.command_palette.get_mut().reset();
-                }
-                CtrlCAction::Interrupt => {
-                    app.awaiting_assistant = false;
-                    session.abort();
-                    session.abort_shell();
-                    app.status = "Interrupt requested".to_string();
-                }
-                CtrlCAction::Quit => app.quit = true,
-            }
-        }
-        (KeyCode::Char('d'), modifiers)
-            if modifiers.contains(KeyModifiers::CONTROL) && app.input.is_empty() =>
-        {
-            app.quit = true;
-        }
         (KeyCode::Tab, _) => {
             complete_selected_command(app);
             ensure_resume_choices_if_needed(app);
-        }
-        (KeyCode::Enter, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
-            submit_editor(
-                app,
-                session,
-                session_handle,
-                project_trust,
-                sender,
-                ui.clipboard,
-                EffectMode::FollowUp,
-            );
         }
         (KeyCode::Enter, _) => {
             if !completion_panel_visible(app) && app.input.ends_line_with_backslash_before_cursor()
@@ -172,29 +219,6 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         (KeyCode::Esc, _) if completion_panel_visible(app) => {
             app.dismissed_completion = Some(app.input.text());
             app.command_palette.get_mut().reset();
-        }
-        (KeyCode::Esc, _) => {
-            app.awaiting_assistant = false;
-            session.abort();
-            session.abort_shell();
-            if let Ok(queue) = session.clear_queue() {
-                let restored = queue
-                    .steering
-                    .into_iter()
-                    .chain(queue.follow_up)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if !restored.is_empty() {
-                    let input = [restored, app.input.take_expanded_text()]
-                        .into_iter()
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    app.input.set_text(input);
-                }
-            }
-            app.command_palette.get_mut().reset();
-            app.status = "Abort requested".to_string();
         }
         _ => {
             app.dismissed_completion = None;
@@ -224,6 +248,30 @@ pub(super) fn handle_transcript_navigation(
     let page_rows = usize::from(viewport_height)
         .saturating_sub(PAGE_SCROLL_OVERLAP)
         .max(1);
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::AltScreenBottom)
+    {
+        app.scroll_transcript_to_end();
+        app.scrollbar_interaction.mark_activity(Instant::now());
+        return true;
+    }
+    if app.fullscreen
+        && app
+            .keybindings
+            .matches(key, keybindings::AppAction::AltScreenPreviousPrompt)
+    {
+        jump_prompt_boundary(app, -1);
+        return true;
+    }
+    if app.fullscreen
+        && app
+            .keybindings
+            .matches(key, keybindings::AppAction::AltScreenNextPrompt)
+    {
+        jump_prompt_boundary(app, 1);
+        return true;
+    }
     match key.code {
         KeyCode::PageUp => {
             app.scroll_transcript_up(page_rows);
@@ -233,19 +281,6 @@ pub(super) fn handle_transcript_navigation(
         KeyCode::PageDown => {
             app.scroll_transcript_down(page_rows);
             app.scrollbar_interaction.mark_activity(Instant::now());
-            true
-        }
-        KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.scroll_transcript_to_end();
-            app.scrollbar_interaction.mark_activity(Instant::now());
-            true
-        }
-        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) && app.fullscreen => {
-            jump_prompt_boundary(app, -1);
-            true
-        }
-        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) && app.fullscreen => {
-            jump_prompt_boundary(app, 1);
             true
         }
         _ => false,
@@ -295,12 +330,6 @@ fn jump_prompt_boundary(app: &mut App, direction: i8) {
     app.scrollbar_interaction.mark_activity(Instant::now());
 }
 
-fn is_search_shortcut(key: KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('f' | 'F'))
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && (key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('F')))
-}
-
 pub(in crate::tui) fn reindex_transcript_search(app: &mut App) {
     let area = app.last_transcript_area.get();
     let width = if area.width > 0 { area.width } else { 80 };
@@ -328,7 +357,10 @@ fn scroll_transcript_to_row(app: &mut App, row: usize) {
 }
 
 pub(super) fn handle_search_key(key: KeyEvent, app: &mut App) -> bool {
-    if is_search_shortcut(key) {
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::AltScreenSearch)
+    {
         app.search.open();
         reindex_transcript_search(app);
         if let Some(row) = app.search.active_row() {
@@ -339,31 +371,37 @@ pub(super) fn handle_search_key(key: KeyEvent, app: &mut App) -> bool {
     if !app.search.active {
         return false;
     }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::AltScreenSearchClose)
+        || app.keybindings.matches(key, keybindings::AppAction::Clear)
+    {
+        app.search.close();
+        return true;
+    }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::AltScreenSearchPrevious)
+        || matches!(key.code, KeyCode::Up)
+    {
+        reindex_transcript_search(app);
+        if let Some(row) = app.search.step(-1) {
+            scroll_transcript_to_row(app, row);
+        }
+        return true;
+    }
+    if app
+        .keybindings
+        .matches(key, keybindings::AppAction::AltScreenSearchNext)
+        || matches!(key.code, KeyCode::Down)
+    {
+        reindex_transcript_search(app);
+        if let Some(row) = app.search.step(1) {
+            scroll_transcript_to_row(app, row);
+        }
+        return true;
+    }
     match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            app.search.close();
-        }
-        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
-            app.search.close();
-        }
-        (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => {
-            reindex_transcript_search(app);
-            if let Some(row) = app.search.step(-1) {
-                scroll_transcript_to_row(app, row);
-            }
-        }
-        (KeyCode::Up, _) => {
-            reindex_transcript_search(app);
-            if let Some(row) = app.search.step(-1) {
-                scroll_transcript_to_row(app, row);
-            }
-        }
-        (KeyCode::Enter, _) | (KeyCode::Down, _) => {
-            reindex_transcript_search(app);
-            if let Some(row) = app.search.step(1) {
-                scroll_transcript_to_row(app, row);
-            }
-        }
         (KeyCode::Backspace, _) => {
             app.search.query.pop();
             app.search.active_index = 0;
@@ -632,7 +670,30 @@ pub(super) fn execute_app_action(
             app.input = draft;
             true
         }
-        A::Interrupt | A::Clear | A::Exit | A::FollowUp | A::PasteImage => false,
+        A::Interrupt
+        | A::Clear
+        | A::Exit
+        | A::FollowUp
+        | A::PasteImage
+        | A::EditorDeleteToLineEnd
+        | A::AltScreenSearch
+        | A::AltScreenSearchNext
+        | A::AltScreenSearchPrevious
+        | A::AltScreenSearchClose
+        | A::AltScreenPreviousPrompt
+        | A::AltScreenNextPrompt
+        | A::AltScreenBottom
+        | A::ModelsSave
+        | A::ModelsEnableAll
+        | A::ModelsClearAll
+        | A::ModelsToggleProvider
+        | A::ModelsReorderUp
+        | A::ModelsReorderDown
+        | A::SessionToggleNamedFilter
+        | A::SessionTogglePath
+        | A::SessionToggleSort
+        | A::SessionRename
+        | A::SessionDelete => false,
     }
 }
 

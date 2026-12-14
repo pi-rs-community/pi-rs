@@ -2,6 +2,7 @@
 //!
 //! Ported from `legacy/pi/packages/coding-agent/src/modes/interactive/components/{dynamic-border,model-selector,session-selector,settings-selector,tree-selector,theme-selector,trust-selector,thinking-selector,scoped-models-selector}.ts`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -50,9 +51,9 @@ pub(in crate::tui) enum BottomPaneView {
     PluginOverlay,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct BottomPaneDescriptor {
-    pub(in crate::tui) title: &'static str,
+    pub(in crate::tui) title: Cow<'static, str>,
     pub(in crate::tui) subtitle: &'static str,
     pub(in crate::tui) empty_message: &'static str,
     pub(in crate::tui) item_count: usize,
@@ -62,73 +63,83 @@ impl BottomPaneView {
     pub(in crate::tui) fn descriptor(self, app: &App) -> BottomPaneDescriptor {
         match self {
             Self::Model => BottomPaneDescriptor {
-                title: "Select Model",
+                title: Cow::Borrowed("Select Model"),
                 subtitle: "Choose the model used for this session",
                 empty_message: "  No matching models",
                 item_count: filtered_models(app).len(),
             },
             Self::Thinking => BottomPaneDescriptor {
-                title: "Select Thinking Level",
+                title: Cow::Borrowed("Select Thinking Level"),
                 subtitle: "Choose reasoning depth for this session",
                 empty_message: "  No thinking levels available",
                 item_count: app.thinking_choices().len(),
             },
             Self::Resume => BottomPaneDescriptor {
-                title: "Resume Session",
+                title: Cow::Borrowed("Resume Session"),
                 subtitle: "Choose a previous session to continue",
                 empty_message: "  No matching sessions",
                 item_count: filtered_sessions(app).len(),
             },
             Self::Tree => BottomPaneDescriptor {
-                title: "Session Tree",
+                title: Cow::Borrowed("Session Tree"),
                 subtitle: "Navigate branches, filter, fold, or label entries",
                 empty_message: "  No matching entries",
                 item_count: flattened_tree_rows(app).len(),
             },
             Self::Fork => BottomPaneDescriptor {
-                title: "Fork from Message",
+                title: Cow::Borrowed("Fork from Message"),
                 subtitle: "Choose a user message to edit and continue from",
                 empty_message: "  No user messages to fork from",
                 item_count: filtered_forks(app).len(),
             },
             Self::Login => BottomPaneDescriptor {
-                title: "Select Provider to Login",
+                title: Cow::Borrowed("Select Provider to Login"),
                 subtitle: "API keys and OAuth providers",
                 empty_message: "  No login providers available",
                 item_count: filtered_login_providers(app).len(),
             },
             Self::Logout => BottomPaneDescriptor {
-                title: "Select Provider to Logout",
+                title: Cow::Borrowed("Select Provider to Logout"),
                 subtitle: "Only credentials stored in auth.json are removed",
                 empty_message: "  No stored credentials to remove",
                 item_count: filtered_logout_providers(app).len(),
             },
             Self::Settings => BottomPaneDescriptor {
-                title: "Settings",
+                title: Cow::Borrowed("Settings"),
                 subtitle: "Saved to settings.json",
                 empty_message: "  No matching settings",
                 item_count: filtered_setting_rows(app).len(),
             },
             Self::Theme => BottomPaneDescriptor {
-                title: "Select Theme",
+                title: Cow::Borrowed("Select Theme"),
                 subtitle: "Preview color schemes live; Enter saves, Esc reverts",
                 empty_message: "  No matching themes",
                 item_count: filtered_themes(app).len(),
             },
             Self::Hotkeys => BottomPaneDescriptor {
-                title: "Keyboard Shortcuts",
+                title: Cow::Borrowed("Keyboard Shortcuts"),
                 subtitle: "Customize via ~/.pi/agent/keybindings.json",
                 empty_message: "  No matching shortcuts",
                 item_count: filtered_hotkeys(app).len(),
             },
-            Self::ScopedModels => BottomPaneDescriptor {
-                title: "Scoped Models (Ctrl+P Cycling)",
-                subtitle: "Enable, disable, or reorder models",
-                empty_message: "  No matching models",
-                item_count: filtered_scoped_models(app).len(),
-            },
+            Self::ScopedModels => {
+                let cycle_key = app
+                    .keybindings
+                    .key_display(super::keybindings::AppAction::ModelCycleForward);
+                let title = if cycle_key.is_empty() {
+                    Cow::Borrowed("Scoped Models")
+                } else {
+                    Cow::Owned(format!("Scoped Models ({cycle_key} Cycling)"))
+                };
+                BottomPaneDescriptor {
+                    title,
+                    subtitle: "Enable, disable, or reorder models",
+                    empty_message: "  No matching models",
+                    item_count: filtered_scoped_models(app).len(),
+                }
+            }
             Self::Trust => BottomPaneDescriptor {
-                title: "Project trust",
+                title: Cow::Borrowed("Project trust"),
                 subtitle: "Control project .pi settings, extensions, and skills",
                 empty_message: "  No trust options",
                 item_count: app
@@ -137,13 +148,13 @@ impl BottomPaneView {
                     .map_or(0, |prompt| prompt.options.len()),
             },
             Self::LoginDialog => BottomPaneDescriptor {
-                title: "Login",
+                title: Cow::Borrowed("Login"),
                 subtitle: "Inline provider authentication",
                 empty_message: "",
                 item_count: 1,
             },
             Self::PluginOverlay => BottomPaneDescriptor {
-                title: "Plugin",
+                title: Cow::Borrowed("Plugin"),
                 subtitle: "",
                 empty_message: "",
                 item_count: 1,
@@ -646,7 +657,14 @@ pub(in crate::tui) fn activate_bottom_view_for_command(app: &mut App, input: &st
             let len = app.scoped_models_picker.items.len();
             app.push_bottom_view(BottomPaneView::ScopedModels);
             app.view_selection.get_mut().reconcile_len(len);
-            app.status = "Configure scoped models (Ctrl+S to save)".to_string();
+            let save_key = app
+                .keybindings
+                .key_display(super::keybindings::AppAction::ModelsSave);
+            app.status = if save_key.is_empty() {
+                "Configure scoped models".to_string()
+            } else {
+                format!("Configure scoped models ({save_key} to save)")
+            };
             true
         }
         "/login" => {
@@ -1034,14 +1052,12 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
     }
 
     // 4. View-specific hotkeys (before generic search input capture)
-    match (view, key.code, key.modifiers) {
-        (BottomPaneView::Model, KeyCode::Tab, _) => {
-            app.selector_state.model_scope_all = !app.selector_state.model_scope_all;
-            let count = filtered_models(app).len();
-            app.view_selection.get_mut().reconcile_len(count);
-            return true;
-        }
-        (BottomPaneView::Model, KeyCode::Char('s'), m) if m.contains(KeyModifiers::CONTROL) => {
+    match view {
+        BottomPaneView::Model
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsSave) =>
+        {
             let selected = app.view_selection.borrow().selected().unwrap_or_default();
             if let Some((_, model)) = filtered_models(app).get(selected) {
                 let provider = model.provider.to_string();
@@ -1054,30 +1070,39 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             }
             return true;
         }
-        (BottomPaneView::Resume, KeyCode::Tab, _) => {
-            app.selector_state.resume_all_folders = !app.selector_state.resume_all_folders;
-            app.refresh_session_choices(app.selector_state.resume_all_folders);
-            let count = filtered_sessions(app).len();
-            app.view_selection.get_mut().reconcile_len(count);
-            return true;
-        }
-        (BottomPaneView::Resume, KeyCode::Char('s'), m) if m.contains(KeyModifiers::CONTROL) => {
+        BottomPaneView::Resume
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::SessionToggleSort) =>
+        {
             app.selector_state.resume_sort = app.selector_state.resume_sort.next();
             let count = filtered_sessions(app).len();
             app.view_selection.get_mut().reconcile_len(count);
             return true;
         }
-        (BottomPaneView::Resume, KeyCode::Char('n'), m) if m.contains(KeyModifiers::CONTROL) => {
+        BottomPaneView::Resume
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::SessionToggleNamedFilter) =>
+        {
             app.selector_state.resume_named_only = !app.selector_state.resume_named_only;
             let count = filtered_sessions(app).len();
             app.view_selection.get_mut().reconcile_len(count);
             return true;
         }
-        (BottomPaneView::Resume, KeyCode::Char('p'), m) if m.contains(KeyModifiers::CONTROL) => {
+        BottomPaneView::Resume
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::SessionTogglePath) =>
+        {
             app.selector_state.resume_show_path = !app.selector_state.resume_show_path;
             return true;
         }
-        (BottomPaneView::Resume, KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
+        BottomPaneView::Resume
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::SessionRename) =>
+        {
             let selected = app.view_selection.borrow().selected().unwrap_or_default();
             if let Some(row) = filtered_sessions(app).get(selected) {
                 let path = row.choice.path.clone();
@@ -1086,7 +1111,11 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             }
             return true;
         }
-        (BottomPaneView::Resume, KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => {
+        BottomPaneView::Resume
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::SessionDelete) =>
+        {
             let selected = app.view_selection.borrow().selected().unwrap_or_default();
             if let Some(row) = filtered_sessions(app).get(selected) {
                 if row.choice.current {
@@ -1095,6 +1124,99 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                     app.selector_state.resume_confirm_delete = Some(row.choice.path.clone());
                 }
             }
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsReorderUp) =>
+        {
+            let selected = app.view_selection.borrow().selected().unwrap_or_default();
+            let orig_idx = filtered_scoped_models(app)
+                .get(selected)
+                .map(|(idx, _)| *idx);
+            if let Some(idx) = orig_idx
+                && app.scoped_models_picker.move_item(idx, -1).is_some()
+            {
+                app.view_selection.get_mut().previous();
+            }
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsReorderDown) =>
+        {
+            let selected = app.view_selection.borrow().selected().unwrap_or_default();
+            let orig_idx = filtered_scoped_models(app)
+                .get(selected)
+                .map(|(idx, _)| *idx);
+            if let Some(idx) = orig_idx
+                && app.scoped_models_picker.move_item(idx, 1).is_some()
+            {
+                app.view_selection.get_mut().next();
+            }
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsToggleProvider) =>
+        {
+            let selected = app.view_selection.borrow().selected().unwrap_or_default();
+            let orig_idx = filtered_scoped_models(app)
+                .get(selected)
+                .map(|(idx, _)| *idx);
+            if let Some(idx) = orig_idx {
+                app.scoped_models_picker.toggle_provider_at(idx);
+            }
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsEnableAll) =>
+        {
+            app.scoped_models_picker.set_all(true);
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsClearAll) =>
+        {
+            app.scoped_models_picker.set_all(false);
+            return true;
+        }
+        BottomPaneView::ScopedModels
+            if app
+                .keybindings
+                .matches(key, super::keybindings::AppAction::ModelsSave) =>
+        {
+            let selected_keys = app.scoped_models_picker.selected_keys();
+            app.ui_settings.enabled_models = selected_keys.clone();
+            app.scoped_models_picker.dirty = false;
+            app.persist_ui_setting(pi_settings::UiSettingUpdate::EnabledModels(selected_keys));
+            app.pop_bottom_view();
+            app.selector_state.reset_transient();
+            app.status = "Saved scoped models".to_string();
+            return true;
+        }
+        _ => {}
+    }
+
+    match (view, key.code, key.modifiers) {
+        (BottomPaneView::Model, KeyCode::Tab, _) => {
+            app.selector_state.model_scope_all = !app.selector_state.model_scope_all;
+            let count = filtered_models(app).len();
+            app.view_selection.get_mut().reconcile_len(count);
+            return true;
+        }
+        (BottomPaneView::Resume, KeyCode::Tab, _) => {
+            app.selector_state.resume_all_folders = !app.selector_state.resume_all_folders;
+            app.refresh_session_choices(app.selector_state.resume_all_folders);
+            let count = filtered_sessions(app).len();
+            app.view_selection.get_mut().reconcile_len(count);
             return true;
         }
         (BottomPaneView::Tree, KeyCode::Tab, _) => {
@@ -1171,66 +1293,6 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
         }
         (BottomPaneView::Tree, KeyCode::Right, _) => {
             app.selector_state.tree_h_scroll = app.selector_state.tree_h_scroll.saturating_add(4);
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Up, m) if m.contains(KeyModifiers::ALT) => {
-            let selected = app.view_selection.borrow().selected().unwrap_or_default();
-            let orig_idx = filtered_scoped_models(app)
-                .get(selected)
-                .map(|(idx, _)| *idx);
-            if let Some(idx) = orig_idx
-                && app.scoped_models_picker.move_item(idx, -1).is_some()
-            {
-                app.view_selection.get_mut().previous();
-            }
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Down, m) if m.contains(KeyModifiers::ALT) => {
-            let selected = app.view_selection.borrow().selected().unwrap_or_default();
-            let orig_idx = filtered_scoped_models(app)
-                .get(selected)
-                .map(|(idx, _)| *idx);
-            if let Some(idx) = orig_idx
-                && app.scoped_models_picker.move_item(idx, 1).is_some()
-            {
-                app.view_selection.get_mut().next();
-            }
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Char('p'), m)
-            if m.contains(KeyModifiers::CONTROL) =>
-        {
-            let selected = app.view_selection.borrow().selected().unwrap_or_default();
-            let orig_idx = filtered_scoped_models(app)
-                .get(selected)
-                .map(|(idx, _)| *idx);
-            if let Some(idx) = orig_idx {
-                app.scoped_models_picker.toggle_provider_at(idx);
-            }
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Char('a'), m)
-            if m.contains(KeyModifiers::CONTROL) =>
-        {
-            app.scoped_models_picker.set_all(true);
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Char('x'), m)
-            if m.contains(KeyModifiers::CONTROL) =>
-        {
-            app.scoped_models_picker.set_all(false);
-            return true;
-        }
-        (BottomPaneView::ScopedModels, KeyCode::Char('s'), m)
-            if m.contains(KeyModifiers::CONTROL) =>
-        {
-            let selected_keys = app.scoped_models_picker.selected_keys();
-            app.ui_settings.enabled_models = selected_keys.clone();
-            app.scoped_models_picker.dirty = false;
-            app.persist_ui_setting(pi_settings::UiSettingUpdate::EnabledModels(selected_keys));
-            app.pop_bottom_view();
-            app.selector_state.reset_transient();
-            app.status = "Saved scoped models".to_string();
             return true;
         }
         (BottomPaneView::ScopedModels, KeyCode::Char(' '), _)
@@ -1651,15 +1713,16 @@ fn render_model_selector(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'stat
             ]));
         }
     }
-    lines.push(key_hints_line(
-        &[
-            ("enter", "select"),
-            ("ctrl+s", "set default"),
-            ("tab", "scope"),
-            ("esc", "cancel"),
-        ],
-        theme,
-    ));
+    let save_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::ModelsSave);
+    let mut hints: Vec<(&str, &str)> = vec![("enter", "select")];
+    if let Some(key) = save_key.as_deref() {
+        hints.push((key, "set default"));
+    }
+    hints.push(("tab", "scope"));
+    hints.push(("esc", "cancel"));
+    lines.push(key_hints_line(&hints, theme));
     lines.push(border);
     lines
 }
@@ -1786,18 +1849,33 @@ fn render_resume_selector(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'sta
             lines.push(scroll_counter_line(selected, rows.len(), theme));
         }
     }
-    lines.push(key_hints_line(
-        &[
-            ("enter", "resume"),
-            ("tab", "scope"),
-            ("ctrl+s", "sort"),
-            ("ctrl+n", "named"),
-            ("ctrl+r", "rename"),
-            ("ctrl+d", "delete"),
-            ("esc", "cancel"),
-        ],
-        theme,
-    ));
+    let sort_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::SessionToggleSort);
+    let named_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::SessionToggleNamedFilter);
+    let rename_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::SessionRename);
+    let delete_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::SessionDelete);
+    let mut hints: Vec<(&str, &str)> = vec![("enter", "resume"), ("tab", "scope")];
+    if let Some(key) = sort_key.as_deref() {
+        hints.push((key, "sort"));
+    }
+    if let Some(key) = named_key.as_deref() {
+        hints.push((key, "named"));
+    }
+    if let Some(key) = rename_key.as_deref() {
+        hints.push((key, "rename"));
+    }
+    if let Some(key) = delete_key.as_deref() {
+        hints.push((key, "delete"));
+    }
+    hints.push(("esc", "cancel"));
+    lines.push(key_hints_line(&hints, theme));
     lines.push(border);
     lines
 }
@@ -2079,16 +2157,28 @@ fn render_scoped_models_selector(app: &App, area: Rect, theme: &Theme) -> Vec<Li
             lines.push(scroll_counter_line(selected, rows.len(), theme));
         }
     }
-    lines.push(key_hints_line(
-        &[
-            ("space", "toggle"),
-            ("ctrl+p", "provider"),
-            ("alt+↑↓", "reorder"),
-            ("ctrl+s", "save"),
-            ("esc", "cancel"),
-        ],
-        theme,
-    ));
+    let provider_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::ModelsToggleProvider);
+    let reorder_key = app.keybindings.compact_up_down_hint(
+        super::keybindings::AppAction::ModelsReorderUp,
+        super::keybindings::AppAction::ModelsReorderDown,
+    );
+    let save_key = app
+        .keybindings
+        .first_key_text(super::keybindings::AppAction::ModelsSave);
+    let mut hints: Vec<(&str, &str)> = vec![("space", "toggle")];
+    if let Some(key) = provider_key.as_deref() {
+        hints.push((key, "provider"));
+    }
+    if let Some(key) = reorder_key.as_deref() {
+        hints.push((key, "reorder"));
+    }
+    if let Some(key) = save_key.as_deref() {
+        hints.push((key, "save"));
+    }
+    hints.push(("esc", "cancel"));
+    lines.push(key_hints_line(&hints, theme));
     lines.push(border);
     lines
 }
