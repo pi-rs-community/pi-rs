@@ -2462,3 +2462,350 @@ async fn settings_permissions_rules_and_remember_rule_button_persist_to_settings
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_user_message_and_handles_circuit_breaker()
+ {
+    use pi_core::{Message, ToolReplay};
+    use pi_session::{
+        LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, SessionEntry,
+        StepKind,
+    };
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Turn 1: initial wake creates the persistent daemon session.
+    // Turn 2: crash-recovered `/continue` resumes after safe `read` replay without a duplicate user message!
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("Initial wake complete."),
+        ScriptedTurn::Reply("Recovered notes summary: alpha-beta-gamma"),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-crash-recovery");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let make_cfg = || {
+        let mut cfg = daemon_config(&repo_dir, &agent_dir);
+        cfg.discover_extensions = false;
+        cfg.load_mcp_config = false;
+        cfg.features = Features::none();
+        cfg
+    };
+
+    let runner1 = DaemonSessionRunner::new(make_cfg(), store.clone()).unwrap();
+    fs::write(runner1.home_dir().join("notes.txt"), "alpha-beta-gamma\n").unwrap();
+
+    // 1. Initial wake materializes the thread's `.jsonl` session.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Hello daemon".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("crash-wake-1"),
+            1_100,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(1_100, 4).unwrap().unwrap();
+    let outcome1 = runner1.execute_claim(claim1).await.unwrap();
+    let session_jsonl = outcome1.session_file.clone().unwrap();
+    runner1.shutdown().await.unwrap();
+    drop(runner1);
+
+    // 2. Simulate an in-flight claim that persisted `OperationStarted` + User + Assistant(`read`) +
+    //    `ToolStarted(Safe)` into the session `.jsonl` before the daemon process crashed!
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Read notes.txt and summarize".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("crash-wake-2"),
+            2_000,
+        )
+        .unwrap();
+    let _crashed_claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+
+    {
+        let handle = pi_session_jsonl::open_jsonl_handle(&session_jsonl).unwrap();
+        let leaf = handle.leaf_id();
+        let user_entry: SessionEntry = serde_json::from_value(json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "Read notes.txt and summarize"}],
+                "timestamp": 2_010
+            }
+        }))
+        .unwrap();
+        let user_msg = match &user_entry {
+            SessionEntry::Message(entry) => entry.message.clone(),
+            _ => unreachable!(),
+        };
+        let user_prov = ProvisionedEntry {
+            id: "u-crash-1".to_string(),
+            entry: Arc::new(user_entry),
+        };
+        handle
+            .append_record(NewLaneRecord {
+                id: "run-daemon-crash-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: leaf,
+                    intent: OperationIntent::Run {
+                        original_prompt: vec![user_msg],
+                        initial_messages: vec![user_prov.clone()],
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .unwrap();
+        handle.append_entry(user_prov, MAIN_LANE).unwrap();
+        handle
+            .append_record(NewLaneRecord {
+                id: "step-daemon-crash-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: "run-daemon-crash-1".to_string(),
+                    step: StepKind::Assistant,
+                    attempt: 1,
+                    result_entry_id: "a-crash-1".to_string(),
+                    compaction_reason: None,
+                }),
+            })
+            .unwrap();
+        let assistant_entry: SessionEntry = serde_json::from_value(json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": "call-notes-read",
+                    "name": "read",
+                    "arguments": {"path": "notes.txt"}
+                }],
+                "api": "openai-completions",
+                "provider": "mock-openai",
+                "model": "gpt-test",
+                "usage": {
+                    "input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15,
+                    "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}
+                },
+                "stopReason": "toolUse",
+                "timestamp": 2_013
+            }
+        }))
+        .unwrap();
+        handle
+            .append_entry(
+                ProvisionedEntry {
+                    id: "a-crash-1".to_string(),
+                    entry: Arc::new(assistant_entry),
+                },
+                MAIN_LANE,
+            )
+            .unwrap();
+        let raw_args =
+            Arc::from(serde_json::value::to_raw_value(&json!({"path": "notes.txt"})).unwrap());
+        handle
+            .append_record(NewLaneRecord {
+                id: "ts-daemon-crash-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::ToolStarted {
+                    run_id: "run-daemon-crash-1".to_string(),
+                    assistant_entry_id: "a-crash-1".to_string(),
+                    tool_index: 0,
+                    tool_call_id: "call-notes-read".to_string(),
+                    tool_name: "read".to_string(),
+                    effective_args: raw_args,
+                    replay: ToolReplay::Safe,
+                    result_entry_id: "tr-crash-1".to_string(),
+                }),
+            })
+            .unwrap();
+    }
+
+    // 3. Restart daemon: recover orphaned claims -> `recovered_from_crash == true` -> `execute_claim`
+    //    must resume the interrupted run WITHOUT duplicating `"Read notes.txt and summarize"`!
+    let recovered_count = inbox.recover_orphaned_claims(2_500).unwrap();
+    assert_eq!(recovered_count, 1);
+    let reclaimed = inbox.claim_next_ready(2_500, 4).unwrap().unwrap();
+    assert!(reclaimed.recovered_from_crash);
+
+    let runner2 = DaemonSessionRunner::new(make_cfg(), store.clone()).unwrap();
+    let outcome2 = runner2.execute_claim(reclaimed).await.unwrap();
+    assert_eq!(
+        outcome2.assistant_text.as_deref(),
+        Some("Recovered notes summary: alpha-beta-gamma")
+    );
+    runner2.shutdown().await.unwrap();
+    drop(runner2);
+
+    // Inspect `.jsonl` transcript: `"Read notes.txt and summarize"` must appear ONCE (not twice!)
+    // and the replayed `read` ToolResult must NOT be an interrupted error (`is_error == false`).
+    let doc = pi_session_jsonl::read_jsonl(&session_jsonl).unwrap();
+    let runtime_msgs = doc.context().unwrap().runtime_messages();
+    let matching_user_count = runtime_msgs
+        .iter()
+        .filter(|msg| match msg {
+            Message::User(u) => format!("{:?}", u.content).contains("Read notes.txt and summarize"),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        matching_user_count, 1,
+        "recovered_from_crash must NOT duplicate the initial user message: {runtime_msgs:#?}"
+    );
+    let read_tool_result = runtime_msgs
+        .iter()
+        .find_map(|msg| match msg {
+            Message::ToolResult(tr) if tr.tool_call_id.as_str() == "call-notes-read" => Some(tr),
+            _ => None,
+        })
+        .expect("replayed read tool result must be committed");
+    assert!(
+        !read_tool_result.is_error,
+        "Safe read tool should replay cleanly instead of being abandoned: {read_tool_result:#?}"
+    );
+    assert!(format!("{:?}", read_tool_result.content).contains("alpha-beta-gamma"));
+
+    // 4. Now simulate a poison-pill crash loop (`consecutive_recovery_attempts == 5` at `anchor_seq`):
+    //    even on a `SilentUnlessActionable` background wake, `execute_claim` must trip the circuit
+    //    breaker with 0 extra LLM requests, emit an actionable Outbox Urgent digest, and complete the claim.
+    let requests_before_cb = provider.captured_requests().len();
+    let outbox_before_cb = outbox.list_records().unwrap().len();
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Background poison task".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::SilentUnlessActionable,
+                },
+            )
+            .with_dedupe_key("crash-wake-3"),
+            3_000,
+        )
+        .unwrap();
+    let _crashed_cb_claim = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+
+    {
+        let handle = pi_session_jsonl::open_jsonl_handle(&session_jsonl).unwrap();
+        let leaf = handle.leaf_id();
+        let user_entry: SessionEntry = serde_json::from_value(json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "Background poison task"}],
+                "timestamp": 3_010
+            }
+        }))
+        .unwrap();
+        let user_msg = match &user_entry {
+            SessionEntry::Message(entry) => entry.message.clone(),
+            _ => unreachable!(),
+        };
+        let user_prov = ProvisionedEntry {
+            id: "u-cb-1".to_string(),
+            entry: Arc::new(user_entry),
+        };
+        handle
+            .append_record(NewLaneRecord {
+                id: "run-daemon-cb".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: leaf,
+                    intent: OperationIntent::Run {
+                        original_prompt: vec![user_msg],
+                        initial_messages: vec![user_prov.clone()],
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .unwrap();
+        let committed = handle.append_entry(user_prov, MAIN_LANE).unwrap();
+        let anchor_seq = committed.seq;
+        handle
+            .append_record(NewLaneRecord {
+                id: "step-daemon-cb".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: "run-daemon-cb".to_string(),
+                    step: StepKind::Assistant,
+                    attempt: 1,
+                    result_entry_id: "a-cb-1".to_string(),
+                    compaction_reason: None,
+                }),
+            })
+            .unwrap();
+        for attempt in 1..=5 {
+            handle
+                .record_recovery_attempt(MAIN_LANE, "run-daemon-cb", anchor_seq, attempt)
+                .unwrap();
+        }
+    }
+
+    assert_eq!(inbox.recover_orphaned_claims(3_500).unwrap(), 1);
+    let reclaimed_cb = inbox.claim_next_ready(3_500, 4).unwrap().unwrap();
+    assert!(reclaimed_cb.recovered_from_crash);
+
+    let runner3 = DaemonSessionRunner::new(make_cfg(), store).unwrap();
+    let _cb_outcome = runner3.execute_claim(reclaimed_cb).await.unwrap();
+    runner3.shutdown().await.unwrap();
+
+    assert_eq!(
+        provider.captured_requests().len(),
+        requests_before_cb,
+        "circuit-broken recovery must make zero provider requests"
+    );
+    let outbox_after_cb = outbox.list_records().unwrap();
+    assert!(
+        outbox_after_cb.len() > outbox_before_cb,
+        "circuit-broken recovery must emit an actionable Outbox failure digest even on SilentUnlessActionable wakes"
+    );
+    let latest_outbox = outbox_after_cb.last().unwrap();
+    assert_eq!(latest_outbox.level, OutboundLevel::Urgent);
+    assert!(
+        latest_outbox.body.contains("restart limit"),
+        "expected circuit-breaker digest mentioning restart limit, got: {}",
+        latest_outbox.body
+    );
+}

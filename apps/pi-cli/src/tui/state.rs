@@ -626,6 +626,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) input_history: InputHistory,
     pub(in crate::tui) status: String,
     pub(in crate::tui) queue: QueueSnapshot,
+    pub(in crate::tui) pending_recovery: Option<pi_session::PendingRecoverySummary>,
     pub(in crate::tui) command_specs: Vec<CommandSpec>,
     pub(in crate::tui) command_catalog: Vec<pi_plugin::CommandCatalogEntry>,
     pub(in crate::tui) command_completions: Vec<pi_plugin::CommandCompletions>,
@@ -864,6 +865,7 @@ impl App {
             input_history,
             status: status.to_string(),
             queue: snapshot.queue.clone(),
+            pending_recovery: snapshot.pending_recovery.clone(),
             command_specs: session.catalog().command_specs(),
             command_catalog: session.catalog().command_catalog(),
             command_completions: session.catalog().command_completions(),
@@ -1558,6 +1560,7 @@ impl App {
 
     pub(in crate::tui) fn sync_snapshot(&mut self, snapshot: &AgentSessionSnapshot) {
         self.queue = snapshot.queue.clone();
+        self.pending_recovery = snapshot.pending_recovery.clone();
         self.provider = snapshot.agent.provider_id.to_string();
         self.model = snapshot.agent.model_id.to_string();
         self.thinking = snapshot.agent.thinking_level.as_str().to_string();

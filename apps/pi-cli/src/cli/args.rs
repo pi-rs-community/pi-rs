@@ -67,6 +67,18 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) session: Option<PathBuf>,
 
+    /// Continue the most recent session for the current directory.
+    #[arg(
+        short = 'c',
+        long = "continue",
+        conflicts_with_all = ["session", "session_id", "acp"]
+    )]
+    pub(crate) continue_session: bool,
+
+    /// Opt in to replaying Safe in-flight tools and resuming an interrupted run on open.
+    #[arg(long, conflicts_with_all = ["acp", "no_session"])]
+    pub(crate) resume_run: bool,
+
     /// Keep this session in memory without writing conversation history.
     #[arg(long, conflicts_with = "acp")]
     pub(crate) no_session: bool,

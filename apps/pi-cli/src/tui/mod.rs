@@ -48,6 +48,22 @@ mod view;
 mod tests;
 
 pub(crate) use bench_harness::bench_support;
+
+pub(crate) fn most_recent_session_path(
+    probe_path: &Path,
+    cwd: &Path,
+    workspace_preset: Option<&str>,
+) -> Option<PathBuf> {
+    session_catalog::discover_session_choices_for_workspace(
+        probe_path,
+        cwd,
+        workspace_preset,
+        false,
+    )
+    .into_iter()
+    .next()
+    .map(|choice| choice.path)
+}
 use clipboard::{ClipboardWriter, SystemClipboard};
 use components::ComposerInput;
 use controller::{
@@ -106,10 +122,12 @@ pub(crate) fn render_standalone_tool_presentation(
     .lines
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     session_handle: PiSession,
     fullscreen: bool,
     initial_prompt: Option<SessionInput>,
+    resume_run: bool,
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
@@ -121,6 +139,7 @@ pub(crate) async fn run(
         &mut terminal,
         session_handle,
         initial_prompt,
+        resume_run,
         palette,
         project_trust,
         interactive_requests,
@@ -219,6 +238,7 @@ async fn run_loop(
     terminal: &mut TerminalSession,
     session_handle: PiSession,
     initial_prompt: Option<SessionInput>,
+    resume_run: bool,
     mut palette: UiPalette,
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
@@ -271,16 +291,61 @@ async fn run_loop(
     let (preview_sender, mut preview_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (paste_sender, mut paste_receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut paste_pending = false;
-    if let Some(prompt) = initial_prompt {
-        app.input_history.record(prompt.text());
+    if resume_run && app.pending_recovery.is_some() && initial_prompt.is_none() {
         spawn_effect(
             &mut app,
             Arc::clone(&session),
             session_handle.clone(),
-            prompt,
+            "/continue",
             EffectMode::Submit,
             effect_sender.clone(),
         );
+    } else if let Some(prompt) = initial_prompt {
+        app.input_history.record(prompt.text());
+        if resume_run && app.pending_recovery.is_some() {
+            app.awaiting_assistant = true;
+            app.working_started_at = Some(Instant::now());
+            app.status = "Resuming interrupted run...".to_string();
+            let epoch = app.epoch;
+            let session_for_task = Arc::clone(&session);
+            let handle_for_task = session_handle.clone();
+            let sender_for_task = effect_sender.clone();
+            tokio::spawn(async move {
+                let first = slash_commands::run_effect(
+                    &handle_for_task,
+                    &session_for_task,
+                    "/continue",
+                    EffectMode::Submit,
+                )
+                .await;
+                let status = match first {
+                    Ok(_) => {
+                        slash_commands::run_effect(
+                            &handle_for_task,
+                            &session_for_task,
+                            prompt,
+                            EffectMode::Submit,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = sender_for_task.send(slash_commands::EffectDone {
+                    epoch,
+                    status,
+                    refresh_transcript: false,
+                });
+            });
+        } else {
+            spawn_effect(
+                &mut app,
+                Arc::clone(&session),
+                session_handle.clone(),
+                prompt,
+                EffectMode::Submit,
+                effect_sender.clone(),
+            );
+        }
     }
     let mut events = if let Some(startup) = surface_requests.take_startup() {
         app.extension_surface = startup.surface;
@@ -1763,6 +1828,7 @@ fn tui_run_future_is_send() {
             session_handle,
             fullscreen,
             initial_prompt,
+            false,
             project_trust,
             interactive_requests,
             agent_dir,

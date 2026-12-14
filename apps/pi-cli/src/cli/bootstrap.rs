@@ -178,6 +178,34 @@ pub(crate) fn prepare_session_launch(
                 create_session_id = Some(id);
             }
         }
+    } else if cli.continue_session && !cli.no_session {
+        let probe_target = if session_dir_override.is_some_and(|path| !path.trim().is_empty()) {
+            let sessions_root = config
+                .session_path
+                .parent()
+                .map_or_else(|| config.agent_dir.join("sessions"), PathBuf::from);
+            JsonlSessionRepo::allocate_new_in_directory(&sessions_root, &config.cwd)
+                .map_err(|error| error.to_string())?
+        } else {
+            let repo = JsonlSessionRepo::new(config.agent_dir.join("sessions"));
+            if let Some(preset) = config.workspace_preset.as_deref() {
+                let bucket = pi_coding::workspace_session_directory_name(preset);
+                repo.allocate_new_in_bucket(&bucket, &config.cwd)
+            } else {
+                repo.allocate_new(&config.cwd)
+            }
+            .map_err(|error| error.to_string())?
+        };
+        if let Some(recent_path) = crate::tui::most_recent_session_path(
+            &probe_target.path,
+            &config.cwd,
+            config.workspace_preset.as_deref(),
+        ) {
+            config.session_path = recent_path;
+        } else {
+            config.session_path = probe_target.path;
+            create_session_id = Some(probe_target.id);
+        }
     } else if !cli.acp
         && !cli.no_session
         && cli.session.is_none()

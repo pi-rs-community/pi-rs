@@ -7,7 +7,8 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use pi::session::{
-    AgentSessionEvent, PromptOutcome, SessionInput, SessionObservation, SessionUpdate,
+    AgentSessionEvent, PromptOutcome, ReplayOptions, ResumeOutcome, SessionInput,
+    SessionObservation, SessionUpdate,
 };
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
 use pi_daemon_kernel::{
@@ -15,12 +16,14 @@ use pi_daemon_kernel::{
     DaemonDreamReport, DaemonDreamStatusReport, DaemonError, DaemonHandoffReport, DaemonLiveEvent,
     DaemonSessionHost, DaemonSessionSnapshot, DaemonSessionSummary, DaemonWikiRevisionSummary,
     DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome, InboxClaim,
-    LiveEventSink, MidRunPromptMode, OutboxTarget, RunOutboxContext, SessionLeaseRelease,
-    SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget, SignalReplyPolicy,
-    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
-    is_dream_thread, resume_prompt_for_approval_resolution,
+    LiveEventSink, MidRunPromptMode, OutboxEnqueueRequest, OutboxTarget, RunOutboxContext,
+    SessionLeaseRelease, SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget,
+    SignalReplyPolicy, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
+    effective_chain_depth_for_claim, is_dream_thread, resume_prompt_for_approval_resolution,
 };
-use pi_plugin::channel::{ControlAction, ControlReply, InboundEnvelope, InboundKind, ThreadKey};
+use pi_plugin::channel::{
+    ControlAction, ControlReply, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
+};
 use tokio::sync::oneshot;
 
 use super::guest_sandbox::{GuestTurnGuard, GuestTurnSnapshot, render_guest_user_prompt};
@@ -830,7 +833,33 @@ impl DaemonSessionRunner {
         } else {
             SessionInput::new(prompt_text).with_images(inbound_images)
         };
-        let mut prompt_result = cached.session.current().prompt(session_input).await;
+        let mut circuit_broken_recovery: Option<(String, u32)> = None;
+        let mut prompt_result = if claim.recovered_from_crash
+            && !has_approval_decision
+            && cached.session.current().pending_recovery().is_some()
+        {
+            match cached
+                .session
+                .current()
+                .resume_interrupted(ReplayOptions::default())
+                .await
+            {
+                Ok(ResumeOutcome::Completed(Some(agent_outcome))) => {
+                    Ok(PromptOutcome::Agent(agent_outcome))
+                }
+                Ok(ResumeOutcome::Completed(None)) => Ok(PromptOutcome::Handled),
+                Ok(ResumeOutcome::NothingToResume) => {
+                    cached.session.current().prompt(session_input).await
+                }
+                Ok(ResumeOutcome::CircuitBroken { run_id, attempts }) => {
+                    circuit_broken_recovery = Some((run_id, attempts));
+                    Ok(PromptOutcome::Handled)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            cached.session.current().prompt(session_input).await
+        };
 
         // Residual steer reconciliation: if a live `steer` arrived just as the final non-tool turn
         // finished (missing the active loop's steer drain), drain the stranded queue right here
@@ -954,11 +983,26 @@ impl DaemonSessionRunner {
             }
         }
 
-        let assistant_text = extract_assistant_text(&prompt_outcome, deferred_for_approval);
+        let mut assistant_text = extract_assistant_text(&prompt_outcome, deferred_for_approval);
         let finalize_now_ms = advance_claim_now_ms(now_ms);
         let effective_finalize_ctx = cached_state
             .effective_run_context()
             .unwrap_or_else(|| run_ctx.clone());
+        if let Some((broken_run_id, attempts)) = circuit_broken_recovery {
+            let digest = format!(
+                "⚠️ Interrupted background task (`{broken_run_id}`) exceeded the crash-recovery restart limit ({attempts} consecutive attempts) and was halted to prevent a crash loop. Send a new message to continue."
+            );
+            let _ = self.outbox.enqueue_for_run(
+                &effective_finalize_ctx,
+                OutboxEnqueueRequest::new(
+                    effective_finalize_ctx.target().clone(),
+                    OutboundLevel::Urgent,
+                    digest.clone(),
+                ),
+                finalize_now_ms,
+            )?;
+            assistant_text = Some(digest);
+        }
         let finalize_outcome = self.outbox.finalize_run_output(
             &effective_finalize_ctx,
             assistant_text.as_deref(),

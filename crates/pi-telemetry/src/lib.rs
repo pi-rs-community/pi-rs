@@ -245,10 +245,11 @@ pub struct OperationStartAttributes {
 }
 
 macro_rules! string_enum {
-    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
+    ($(#[$emeta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        $(#[$emeta])*
         pub enum $name {
-            $(#[serde(rename = $value)] $variant),+
+            $($(#[$vmeta])* #[serde(rename = $value)] $variant),+
         }
     };
 }
@@ -291,12 +292,7 @@ string_enum!(StepOutcome {
     Deferred => "deferred",
     Overflow => "overflow"
 });
-string_enum!(ToolReplay { Never => "never", Safe => "safe" });
-impl Default for ToolReplay {
-    fn default() -> Self {
-        Self::Never
-    }
-}
+string_enum!(#[derive(Default)] ToolReplay { #[default] Never => "never", Safe => "safe" });
 string_enum!(HookOutcome {
     Completed => "completed",
     Skipped => "skipped",

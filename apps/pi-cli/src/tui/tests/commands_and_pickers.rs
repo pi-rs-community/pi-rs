@@ -162,10 +162,10 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
                     .await
                     .unwrap();
             }
-            "print" => crate::modes::print::run_print(handle.clone(), input)
+            "print" => crate::modes::print::run_print(handle.clone(), Some(input), false)
                 .await
                 .unwrap(),
-            "json" => crate::modes::json::run_json(handle.clone(), input)
+            "json" => crate::modes::json::run_json(handle.clone(), Some(input), false)
                 .await
                 .unwrap(),
             _ => unreachable!(),
@@ -2540,4 +2540,260 @@ async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session
         notice.contains("coding auto-dream enabled"),
         "expected coding auto-dream enabled, got:\n{notice}"
     );
+}
+
+#[tokio::test]
+async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session() {
+    use pi_agent::AgentOptions;
+    use pi_core::{PluginId, ThinkingLevel, ToolReplay, ToolResult};
+    use pi_plugin::{
+        Plugin, ProviderPlugin, ProviderRegisterContext, RegisterContext, Tool, ToolContext,
+        ToolError, ToolSpec, ToolUpdateSink,
+    };
+    use pi_runtime::PiRuntime;
+    use pi_session::{
+        InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
+        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionStore, StepKind,
+    };
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. CLI `--continue --resume-run --print` parses cleanly, whereas `--continue --print` without
+    //    prompt or `--resume-run` refuses to auto-replay.
+    let parsed_resume = crate::cli::Cli::try_parse_pi_from(vec![
+        "--continue".to_string(),
+        "--resume-run".to_string(),
+        "--print".to_string(),
+    ])
+    .expect("--continue --resume-run --print should parse");
+    let resolved_resume = crate::modes::CliMode::resolve(&parsed_resume, None, true)
+        .expect("--continue --resume-run --print should resolve without prompt");
+    assert!(matches!(
+        resolved_resume,
+        crate::modes::CliMode::Print { .. }
+    ));
+
+    let parsed_plain =
+        crate::cli::Cli::try_parse_pi_from(vec!["--continue".to_string(), "--print".to_string()])
+            .expect("--continue --print should parse");
+    let plain_err = crate::modes::CliMode::resolve(&parsed_plain, None, true).unwrap_err();
+    assert!(plain_err.contains("requires a prompt"));
+
+    // 2. `/continue` appears in slash command autocomplete and `/help`.
+    let suggestions = command_suggestions("/cont", &[]);
+    assert!(
+        suggestions
+            .iter()
+            .any(|item| item.invocation == "/continue"),
+        "expected /continue in slash command suggestions, got: {suggestions:?}"
+    );
+    assert!(builtin_help_text(&[]).contains("/continue"));
+
+    // 3. TUI renders the pending-recovery banner above the composer and `/continue` resumes safely.
+    struct TuiSafeRead(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Tool for TuiSafeRead {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read".to_string(),
+                label: "Read".to_string(),
+                description: "Safe read".to_string(),
+                parameters: raw_json(json!({"type": "object"})),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: pi_core::ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+        fn replay_policy(&self) -> ToolReplay {
+            ToolReplay::Safe
+        }
+        async fn execute(
+            &self,
+            _ctx: ToolContext,
+            _id: ToolCallId,
+            _params: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("readme ok"))
+        }
+    }
+    struct TuiTools(Arc<AtomicUsize>);
+    #[pi_plugin::plugin]
+    impl Plugin for TuiTools {
+        fn id(&self) -> PluginId {
+            PluginId::new("tui-safe-tools")
+        }
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tool(Arc::new(TuiSafeRead(Arc::clone(&self.0))))?;
+            Ok(())
+        }
+    }
+    struct TuiModel;
+    #[pi_plugin::provider_plugin]
+    impl ProviderPlugin for TuiModel {
+        fn id(&self) -> PluginId {
+            PluginId::new("tui-model")
+        }
+        fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_model(ModelSpec::new("scripted", "m1", "M1", "scripted"))?;
+            Ok(())
+        }
+    }
+
+    let store = SessionStore::ephemeral(SessionHeader::new("tui-interrupted")).unwrap();
+    let user_entry: SessionEntry = serde_json::from_value(json!({
+        "type": "message",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "read README"}],
+            "timestamp": 100
+        }
+    }))
+    .unwrap();
+    let user_msg = match &user_entry {
+        SessionEntry::Message(entry) => entry.message.clone(),
+        _ => unreachable!(),
+    };
+    let user_prov = ProvisionedEntry {
+        id: "u1".to_string(),
+        entry: Arc::new(user_entry),
+    };
+    store
+        .append_record(NewLaneRecord {
+            id: "run-tui-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: vec![user_msg],
+                    initial_messages: vec![user_prov.clone()],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            }),
+        })
+        .unwrap();
+    store.append_entry(user_prov, MAIN_LANE).unwrap();
+    store
+        .append_record(NewLaneRecord {
+            id: "step-tui-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-tui-1".to_string(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "a1".to_string(),
+                compaction_reason: None,
+            }),
+        })
+        .unwrap();
+    let assistant_entry: SessionEntry = serde_json::from_value(json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-read-1",
+                "name": "read",
+                "arguments": {"path": "README.md"}
+            }],
+            "api": "scripted",
+            "provider": "scripted",
+            "model": "m1",
+            "usage": {
+                "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2,
+                "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}
+            },
+            "stopReason": "toolUse",
+            "timestamp": 103
+        }
+    }))
+    .unwrap();
+    store
+        .append_entry(
+            ProvisionedEntry {
+                id: "a1".to_string(),
+                entry: Arc::new(assistant_entry),
+            },
+            MAIN_LANE,
+        )
+        .unwrap();
+    store
+        .append_record(NewLaneRecord {
+            id: "ts-tui-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::ToolStarted {
+                run_id: "run-tui-1".to_string(),
+                assistant_entry_id: "a1".to_string(),
+                tool_index: 0,
+                tool_call_id: "call-read-1".to_string(),
+                tool_name: "read".to_string(),
+                effective_args: raw_json(json!({"path": "README.md"})),
+                replay: ToolReplay::Safe,
+                result_entry_id: "tr1".to_string(),
+            }),
+        })
+        .unwrap();
+
+    let read_runs = Arc::new(AtomicUsize::new(0));
+    let read_runs_for_factory = Arc::clone(&read_runs);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        move |_req: SessionGenerationRequest| {
+            let read_runs = Arc::clone(&read_runs_for_factory);
+            async move {
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "TUI continued cleanly".to_string(),
+                    )]))
+                    .provider(TuiModel)
+                    .plugin(TuiTools(read_runs))
+                    .agent_options(AgentOptions {
+                        provider_id: "scripted".into(),
+                        model_id: "m1".into(),
+                        thinking_level: ThinkingLevel::Off,
+                        active_tools: vec!["read".to_string()],
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default(),
+                ))
+            }
+        },
+    ));
+    let session_handle = manager
+        .open_session(
+            pi_session::SessionSource::Store(store),
+            OpenSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let session = session_handle.current();
+    let mut app = App::new(&session, &session.snapshot());
+    let screen = render_app(&app, 100, 24);
+    assert!(
+        screen.contains("/continue") && screen.contains("read"),
+        "expected pending-recovery banner above composer mentioning /continue and read, got:\n{screen}"
+    );
+    assert_eq!(read_runs.load(Ordering::SeqCst), 0);
+
+    let status = run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
+        .await
+        .expect("/continue should succeed");
+    assert!(!status.is_empty());
+    assert_eq!(read_runs.load(Ordering::SeqCst), 1);
+
+    app.sync_snapshot(&session.snapshot());
+    let screen_after = render_app(&app, 100, 24);
+    assert!(
+        !screen_after.contains("/continue to resume"),
+        "pending-recovery banner should clear after /continue completes:\n{screen_after}"
+    );
+    manager.shutdown().await.unwrap();
 }

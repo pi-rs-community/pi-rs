@@ -597,6 +597,20 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
             .get_entry("recovered-selection")
             .is_some()
     );
+    assert!(session.current().pending_recovery().is_some());
+    assert_eq!(
+        session
+            .current()
+            .history()
+            .find_open_operations(MAIN_LANE, None)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Reopening performs no provider work and commits the already-accepted write only once;
+    // explicit abandonment settles the open operation record.
+    assert!(domain.requests(1).is_empty());
+    assert!(session.current().abandon_interrupted().await.unwrap());
     assert!(
         session
             .current()
@@ -605,7 +619,5 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
             .unwrap()
             .is_empty()
     );
-    // Reopening performs no provider work and commits the already-accepted write only once.
-    assert!(domain.requests(1).is_empty());
     harness.sessions().shutdown().await.unwrap();
 }
