@@ -286,7 +286,7 @@ async fn builtin_coding_tools_declare_expected_replay_policy() {
         .unwrap();
     let tool_infos = session.current().catalog().tool_infos();
 
-    for safe_name in ["read", "grep", "find", "ls", "tool_search"] {
+    for safe_name in ["read", "grep", "find", "ls", "tool_search", "codemode"] {
         let info = tool_infos
             .iter()
             .find(|info| info.spec.name == safe_name)
@@ -298,14 +298,7 @@ async fn builtin_coding_tools_declare_expected_replay_policy() {
         );
     }
 
-    for never_name in [
-        "write",
-        "edit",
-        "hashline_edit",
-        "bash",
-        "powershell",
-        "codemode",
-    ] {
+    for never_name in ["write", "edit", "hashline_edit", "bash", "powershell"] {
         let info = tool_infos
             .iter()
             .find(|info| info.spec.name == never_name)
@@ -313,7 +306,7 @@ async fn builtin_coding_tools_declare_expected_replay_policy() {
         assert_eq!(
             info.replay,
             ToolReplay::Never,
-            "{never_name} must declare ToolReplay::Never in C1"
+            "{never_name} must declare ToolReplay::Never"
         );
     }
 

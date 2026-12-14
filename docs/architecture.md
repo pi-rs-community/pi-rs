@@ -3093,12 +3093,34 @@ sandbox outcomes, including after the prelude reports done. Serialized object/ar
 avoids a redundant host decode. Exact V8 diagnostic wording and lossless lone-surrogate transport
 are accepted non-goals; invalid `@options` JSON keeps the Rust parser's diagnostic suffix. These
 representation/diagnostic differences are explicit, not an engine-parity claim.
-Generic runtimes contain no codemode/MCP name policy.
+
+When running inside a persistent session (or with an injected `CodemodeReplayStore`), `CodemodeTool`
+declares `ToolReplay::Safe` and pairs deterministic QuickJS setup with a self-cleaning per-call
+scratch journal under `<session_dir>/.codemode-replay/<session_id>_<tool_call_id>.jsonl` (`0700`
+directory, `0600` file, symlink rejection, per-record `sync_data`, 7-day lazy GC, and
+`agent_settled` orphan cleanup). Before `lockdown()` freezes intrinsics, `prelude.js` deletes
+`WeakRef` and `FinalizationRegistry`, installs a Mulberry32 `Math.random` seeded from
+`(session_id, run_id, tool_call_id)`, and replaces `Date` and `performance.now()` with a monotonic
+virtual UTC clock (`getTimezoneOffset() === 0`, UTC-mapped local getters/setters/formatters) that
+advances only when host `settle()` deliveries supply `settled_at_ms`. On first run, `Header`
+freezes `codeSha256`, `sandbox_fingerprint`, `(seed, startedAtMs)`, `toolsSnapshot`,
+`namespacesSnapshot`, `globalsSnapshot`, and initial `storeSnapshot`; each nested call appends
+`Admitted(requestId, callKind, name, argsSha256, replay)` before host execution and
+`Settled(deliverySeq, requestId, issuedBeforeDelivery, nowMs, reply, callRecord, usage)` on
+delivery. During `resume_interrupted()`, settled prefix calls replay in exact `deliverySeq` order
+once `issued_count >= issuedBeforeDelivery` (preserving `Promise.all` out-of-order microtask
+interleaving and single-charge `ToolResult.usage` without re-invoking `ToolContext::record_usage`),
+in-flight `Admitted`-only calls re-run only when both recorded and live `ToolReplay` are `Safe`
+(never re-running `ToolReplay::Never` tools or billed `models.classify` / `models.generateImages`),
+and any header, argument, or early-exit mismatch fails closed with `ReplayDivergence` without
+committing `store()` writes. Settling the outer `CodemodeTool` removes the scratch file immediately,
+keeping the v4 session `.jsonl` free of nested scratch records. Generic runtimes contain no
+codemode/MCP name policy.
 
 ## Core contracts
 
-- `Provider`: accepts semantic chat, classifier or image requests plus a generation-local `ProviderCallContext`, invokes wire hooks when its final payload exists, and returns a chat event stream or typed classifier/image result. Unsupported operations have default errors.
-- `Tool`: publishes `ToolSpec` and executes validated JSON arguments with an `AbortSignal` and `ToolUpdateSink`.
+- `Provider`: accepts semantic chat, classifier or image requests plus a generation-local `ProviderCallContext`, invokes wire hooks when its final payload exists, and returns a chat event stream or typed classifier/image result. Optional `supports_deferred`, `fetch_deferred`, and `cancel_deferred` seams redeem or cancel durable `DeferredHandle` background responses (such as OpenAI Responses Background Mode `POST /v1/responses` with `"background": true, "store": true`, `GET /responses/{id}`, and `POST /responses/{id}/cancel`). Unsupported operations have default errors.
+- `Tool`: publishes `ToolSpec`, declares an opt-in `replay_policy() -> ToolReplay` (default `ToolReplay::Never`; `ToolReplay::Safe` on side-effect-free read/search tools and replay-journaled `codemode`), and executes validated JSON arguments with an `AbortSignal` and `ToolUpdateSink`.
 - `Plugin`: registers tools/commands and participates in input, lifecycle, context, and tool hooks; its required hook-interest value is macro- or manifest-derived rather than author-maintained.
 - `ProviderPlugin`: registers providers, routing overlays, and model metadata and may implement `before_provider_request` without implementing a provider.
 - `PluginDriver`: owns the unified plugin set, invokes Agent and Session hooks, and retains their diagnostics.
@@ -3570,6 +3592,35 @@ that genuinely consume multiple read-model collections. Startup recovery first q
 open-operation index and the record ledger. A settled session restores queue state and closes no
 operations without projecting a document; only an actually interrupted operation materializes the
 full tree/record view required by the reducer.
+
+Interrupted v4 operations use two-phase opt-in safe replay rather than eager mutation on open:
+- **Phase 1 (zero-I/O open):** `open_session` / `open_store` performs zero provider requests, zero
+  tool executions, and zero journal writes for an interrupted operation. Instead, it exposes an
+  immutable `PendingSessionRecovery` view (`ModelStep`, `DeferredPoll`, `ToolBatch`, `Compaction`,
+  or `BranchSummary`) across native `AgentSession`, TUIpending-recovery banners, and RPC
+  `get_state.pendingRecovery` (omitted when `None` for v3 wire conformance). `/reload` and `/quit`
+  preserve that pending state untouched.
+- **Abandon gate:** `abandon_interrupted()`—also invoked automatically before mutating session
+  operations (`prompt`, `deliver_message`, `run_next_queued`, `compact`, `checkout`,
+  `branch_with_summary`, `summarize_branch_and_checkout`, `fork`)—flushes accepted deferred writes,
+  persists interrupted error `ToolResult` entries for unresolved tool calls so no dangling
+  `toolCall` ever enters provider projections, absorbs uncommitted user inputs back into editable
+  queues, performs a best-effort 3-second remote `Provider::cancel_deferred` when an orphaned
+  `DeferredHandle` is present, and appends `OperationFinished { outcome: Aborted }`.
+- **Phase 2 (`resume_interrupted`):** Opted into explicitly via CLI `--continue --resume-run`, TUI
+  `/continue`, RPC `resume_interrupted`, or `pi-daemon` `recovered_from_crash` continuation. Live
+  runs record pre-provisioned `StepAttempt` and `ToolStarted` (`ToolIntentSink`) records before
+  provider/tool dispatch. On resume, already-persisted `ToolResult` entries are reused verbatim;
+  unresolved tool calls re-execute only when both `ToolStarted.replay` and the current generation's
+  `Tool::replay_policy()` are `ToolReplay::Safe` (re-checking current `tool_call` hooks strictly for
+  block/terminate policy while executing frozen `effective_args`), whereas `ToolReplay::Never`
+  in-flight tools never re-execute and receive an explicit interrupted error `ToolResult` before the
+  loop advances. `StopReason::Deferred` placeholders carry zero usage and redeem the persisted
+  `DeferredHandle` via `Provider::fetch_deferred` with clamped `[500ms, 30_000ms]` backoff,
+  `expires_at` fast-fail, transient poll retry without duplicate `POST` creation, abort cancellation,
+  and single-charge terminal `Usage`. Consecutive crash-resume attempts record zero-usage
+  `UsageAttribution::Adjustment` markers (`pi-rs.recoveryAttempt`) and trip a `CircuitBroken`
+  breaker at `restart_limit` (default 5) if progress does not advance.
 Newest-first branch queries traverse ancestors lazily and stop at the requested limit or bound.
 Cycle/missing-node checks still cover every visited ancestor. Filters may require a longer scan;
 oldest-first queries and complete context projection still traverse the full selected path.
@@ -4679,11 +4730,9 @@ Runtime fault isolation, transport resilience, and diagnostic observability are 
 
 ## Next milestones
 
-1. Add opt-in deferred redemption and safe-tool replay adapters without making session open perform
-   provider I/O or replay unknown side effects.
-2. Add publisher signatures, Git/OCI sources, update/rollback, and CAS garbage collection to the
+1. Add publisher signatures, Git/OCI sources, update/rollback, and CAS garbage collection to the
    native package manager.
-3. Continue current-Pi conformance at product seams with deterministic regressions before
+2. Continue current-Pi conformance at product seams with deterministic regressions before
    adding broader provider and terminal compatibility coverage.
 
 ## Desktop skill-file management

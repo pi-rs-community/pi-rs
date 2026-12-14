@@ -32,5 +32,6 @@ mod mcp_test_support;
 mod plugin_history_reload;
 mod reload_state;
 mod responses_history;
+mod safe_replay;
 mod tool_result_images;
 mod workspace_switching;

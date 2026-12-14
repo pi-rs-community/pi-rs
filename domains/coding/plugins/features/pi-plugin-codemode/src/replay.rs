@@ -482,7 +482,6 @@ pub(crate) enum JournalLoadOutcome {
 
 pub(crate) fn inspect_journal(
     log: &dyn CodemodeReplayLog,
-    expected_run_id: &str,
     expected_code_sha256: &str,
     expected_fingerprint: &str,
 ) -> JournalLoadOutcome {
@@ -500,10 +499,6 @@ pub(crate) fn inspect_journal(
             "ReplayDivergence: codemode replay journal is missing its leading header".into(),
         );
     };
-    if header.run_id != expected_run_id {
-        // Stale scratch file from a different run_id with a colliding tool_call_id: start fresh.
-        return JournalLoadOutcome::Fresh;
-    }
     if header.version != REPLAY_FORMAT_VERSION {
         return JournalLoadOutcome::Diverged(format!(
             "ReplayDivergence: unsupported codemode replay journal version {}",

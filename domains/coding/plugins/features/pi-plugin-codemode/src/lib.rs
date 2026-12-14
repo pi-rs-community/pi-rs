@@ -394,12 +394,7 @@ async fn run(
         let mut log = binding.store.open_or_create(&binding.key)?;
         let code_sha256 = replay::sha256_hex(source.code.as_bytes());
         let fingerprint = vm::sandbox_fingerprint(options.models);
-        match replay::inspect_journal(
-            log.as_ref(),
-            &binding.key.run_id,
-            &code_sha256,
-            &fingerprint,
-        ) {
+        match replay::inspect_journal(log.as_ref(), &code_sha256, &fingerprint) {
             replay::JournalLoadOutcome::Diverged(reason) => {
                 let _ = binding.store.remove(&binding.key);
                 return Ok(divergence_tool_result(started, &reason, &[]));
@@ -409,8 +404,8 @@ async fn run(
                     log.reset()?;
                 }
                 let seed = vm::seed_from_key(&format!(
-                    "{}:{}:{}",
-                    binding.key.session_id, binding.key.run_id, binding.key.tool_call_id
+                    "{}:{}",
+                    binding.key.session_id, binding.key.tool_call_id
                 ));
                 let started_at_ms = now_ms();
                 let (tools_snapshot, namespaces_snapshot) = vm_catalog.freeze();
