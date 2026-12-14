@@ -160,6 +160,7 @@ fn enforces_quickjs_heap_limit() {
         memory_limit: 8 * 1024 * 1024,
         models: false,
         deterministic: None,
+        globals_override: None,
     });
     assert!(result.error.is_some(), "heap allocation must fail");
 }
@@ -604,6 +605,7 @@ fn codemode_loadout_changes_actual_registered_declarations_without_mutating_the_
                         mode,
                         ..CodemodeOptions::default()
                     },
+                    replay_store: None,
                 }),
             )
             .unwrap();
@@ -720,6 +722,7 @@ async fn with_context_and_workers(
             models: false,
             docs_path: CodemodeOptions::default().docs_path,
             workers,
+            replay: None,
         },
     )
     .await
@@ -808,6 +811,7 @@ async fn plain_codemode_has_no_models_but_configured_feature_exposes_them() {
             models: true,
             ..CodemodeOptions::default()
         },
+        replay_store: None,
     }
     .execute(
         ToolContext::standalone(signal),
@@ -1229,6 +1233,7 @@ fn deterministic_vm_reproduces_random_and_utc_virtual_clock_across_timezones_and
                 seed,
                 started_at_ms,
             }),
+            globals_override: None,
         });
         host.join().unwrap();
         assert!(outcome.error.is_none(), "vm error: {:?}", outcome.error);
@@ -1311,4 +1316,740 @@ fn deterministic_vm_reproduces_random_and_utc_virtual_clock_across_timezones_and
         "expected setHours to act in UTC, got: {}",
         parsed["customIso"]
     );
+}
+
+mod codemode_replay_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use pi_core::{
+        AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierModelSpec,
+        ClassifierOptions, ClassifierResult, ModelCost, ModelId, ModelInput, ModelType, ProviderId,
+        RunId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
+    };
+    use pi_plugin::{
+        ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
+        PluginContextResult, SessionContextAccess, SessionEntryKind, SessionEntryView,
+        SessionSnapshot, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolUpdateSink,
+        UiContextAccess,
+    };
+    use serde_json::value::RawValue;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use super::{raw_value, text_of};
+    use crate::{
+        CodemodeOptions, CodemodeReplayKey, FileCodemodeReplayStore,
+        codemode_tool_with_replay_store, raw,
+    };
+
+    struct MockReplaySession {
+        session_id: String,
+        session_dir: PathBuf,
+        entries: Mutex<Vec<SessionEntryView>>,
+        classify_calls: AtomicUsize,
+    }
+
+    impl MockReplaySession {
+        fn new(session_id: &str, session_dir: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                session_id: session_id.into(),
+                session_dir,
+                entries: Mutex::new(Vec::new()),
+                classify_calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn push_store_entry(&self, key: &str, val: Value) {
+            let mut entries = self.entries.lock().unwrap();
+            let id = format!("e{}", entries.len() + 1);
+            let doc = json!({
+                "id": id,
+                "type": "custom",
+                "customType": "codemode-store",
+                "data": {
+                    "set": { key: val },
+                    "delete": []
+                }
+            });
+            let view =
+                SessionEntryView::new(id, None, 1, SessionEntryKind::Custom, raw(&doc)).unwrap();
+            entries.push(view);
+        }
+
+        fn build_context(
+            self: &Arc<Self>,
+            signal: AbortSignal,
+            run_id: &str,
+            tools: Vec<ToolInfo>,
+            executor: Arc<dyn NestedToolExecutor>,
+        ) -> ToolContext {
+            let trait_access: Arc<dyn pi_plugin::PluginContext> = self.clone();
+            let epoch = PluginContextEpoch::new(trait_access);
+            ToolContext::with_plugin_context(signal, epoch.context())
+                .with_run_id(RunId::new(run_id))
+                .with_nested_executor(tools, executor)
+        }
+    }
+
+    impl SessionContextAccess for MockReplaySession {
+        fn session_id(&self) -> PluginContextResult<String> {
+            Ok(self.session_id.clone())
+        }
+
+        fn session_dir(&self) -> PluginContextResult<PathBuf> {
+            Ok(self.session_dir.clone())
+        }
+
+        fn session_file(&self) -> PluginContextResult<Option<PathBuf>> {
+            Ok(Some(
+                self.session_dir.join(format!("{}.jsonl", self.session_id)),
+            ))
+        }
+
+        fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+            let entries = self.entries.lock().unwrap().clone();
+            let leaf = entries.last().map(|e| e.id().to_string());
+            Ok(SessionSnapshot::new(
+                self.session_id.clone(),
+                self.session_dir.clone(),
+                Some(self.session_dir.join(format!("{}.jsonl", self.session_id))),
+                None,
+                leaf,
+                entries.clone(),
+                entries,
+                BTreeMap::new(),
+                raw(&json!({"id": self.session_id})),
+            ))
+        }
+
+        fn append_entry(
+            &self,
+            custom_type: String,
+            data: Option<Arc<RawValue>>,
+        ) -> PluginContextResult<()> {
+            let mut entries = self.entries.lock().unwrap();
+            let id = format!("e{}", entries.len() + 1);
+            let data_val: Value = data
+                .map(|r| serde_json::from_str(r.get()).unwrap())
+                .unwrap_or(Value::Null);
+            let doc = json!({
+                "id": id,
+                "type": "custom",
+                "customType": custom_type,
+                "data": data_val,
+            });
+            let view =
+                SessionEntryView::new(id, None, 2, SessionEntryKind::Custom, raw(&doc)).unwrap();
+            entries.push(view);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl UiContextAccess for MockReplaySession {}
+
+    #[async_trait]
+    impl ModelsContextAccess for MockReplaySession {
+        fn models_of_type(
+            &self,
+            model_type: ModelType,
+            _provider: Option<&ProviderId>,
+        ) -> PluginContextResult<Vec<AnyModelSpec>> {
+            if model_type == ModelType::Classifier {
+                Ok(vec![AnyModelSpec::Classifier(ClassifierModelSpec {
+                    provider: ProviderId::new("fixture"),
+                    id: ModelId::new("clf-1"),
+                    name: "Classifier 1".into(),
+                    api: "fixture".into(),
+                    base_url: None,
+                    headers: Default::default(),
+                    input: vec![ModelInput::Text],
+                    input_limits: None,
+                    cost: ModelCost::default(),
+                    context_window: 8192,
+                    compat: None,
+                })])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn available_models_of_type(
+            &self,
+            model_type: ModelType,
+            provider: Option<&ProviderId>,
+        ) -> PluginContextResult<Vec<AnyModelSpec>> {
+            self.models_of_type(model_type, provider)
+        }
+
+        async fn classify_model(
+            &self,
+            provider: ProviderId,
+            model_id: ModelId,
+            _request: ClassifierContext,
+            _options: ClassifierOptions,
+            _signal: AbortSignal,
+        ) -> PluginContextResult<ClassifierResult> {
+            self.classify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::from_value(json!({
+                "api": "fixture",
+                "provider": provider,
+                "model": model_id,
+                "answers": {
+                    "ok": { "type": "bool", "probability": 0.9 }
+                },
+                "usage": {
+                    "input": 10,
+                    "output": 5,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 15,
+                    "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+                },
+                "stopReason": "stop",
+                "timestamp": 1
+            }))
+            .unwrap())
+        }
+    }
+
+    fn make_tool(name: &str, replay: ToolReplay) -> ToolInfo {
+        ToolInfo {
+            spec: ToolSpec {
+                name: name.into(),
+                label: name.into(),
+                description: format!("{name} tool"),
+                parameters: raw(&json!({"type":"object"})),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            },
+            discovery: ToolDiscovery::default(),
+            replay,
+        }
+    }
+
+    struct CrashableExecutor {
+        counts: Mutex<BTreeMap<String, usize>>,
+        crash_on_tool: Option<String>,
+        crash_armed: AtomicBool,
+        crashed_notify: Arc<Notify>,
+        slow_first_read_ms: u64,
+    }
+
+    impl CrashableExecutor {
+        fn new(crash_on_tool: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                counts: Mutex::new(BTreeMap::new()),
+                crash_on_tool: crash_on_tool.map(str::to_owned),
+                crash_armed: AtomicBool::new(crash_on_tool.is_some()),
+                crashed_notify: Arc::new(Notify::new()),
+                slow_first_read_ms: 0,
+            })
+        }
+
+        fn count(&self, name: &str) -> usize {
+            self.counts.lock().unwrap().get(name).copied().unwrap_or(0)
+        }
+    }
+
+    #[async_trait]
+    impl NestedToolExecutor for CrashableExecutor {
+        async fn execute(
+            &self,
+            name: &str,
+            arguments: Arc<RawValue>,
+            signal: AbortSignal,
+        ) -> Result<NestedToolResult, ToolError> {
+            let n = {
+                let mut counts = self.counts.lock().unwrap();
+                let entry = counts.entry(name.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let args: Value = serde_json::from_str(arguments.get()).unwrap_or(Value::Null);
+            if name == "read"
+                && self.slow_first_read_ms > 0
+                && args.get("value").and_then(Value::as_str) == Some("slow")
+            {
+                tokio::time::sleep(Duration::from_millis(self.slow_first_read_ms)).await;
+            }
+            if self.crash_on_tool.as_deref() == Some(name)
+                && self.crash_armed.swap(false, Ordering::SeqCst)
+            {
+                // Yield briefly so the host has flushed Admitted to disk, then notify crash harness.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.crashed_notify.notify_waiters();
+                signal.wait().await;
+                return Err(ToolError::Aborted);
+            }
+            let val = args
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("ok")
+                .to_string();
+            let mut result = ToolResult::text(format!("{name}:{val}#{n}"));
+            result.usage = Some(Usage {
+                output: 2,
+                total_tokens: 2,
+                ..Usage::default()
+            });
+            Ok(NestedToolResult {
+                call_id: ToolCallId::new(format!("nested/{name}/{n}")),
+                result,
+                structured_content: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_replay_replays_settled_writes_and_models_once_reruns_inflight_safe_and_cleans_scratch_file()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCodemodeReplayStore::new(dir.path()));
+        let session = MockReplaySession::new("sess-1", dir.path().to_path_buf());
+        session.push_store_entry("initial_key", json!("frozen-v1"));
+
+        let initial_tools = vec![
+            make_tool("read", ToolReplay::Safe),
+            make_tool("write", ToolReplay::Never),
+            make_tool("grep", ToolReplay::Safe),
+            make_tool("ls", ToolReplay::Safe),
+        ];
+        let executor = CrashableExecutor::new(Some("grep"));
+        let tool = codemode_tool_with_replay_store(
+            CodemodeOptions {
+                models: true,
+                ..CodemodeOptions::default()
+            },
+            store.clone(),
+        );
+        assert_eq!(tool.replay_policy(), ToolReplay::Safe);
+
+        let code = r#"
+            const names = ALL_TOOLS.map(t => t.name).join(",");
+            const found = (await searchTools("write")).map(t => t.name).join(",");
+            const initVal = load("initial_key");
+            const r = await tools.read({value: "cfg"});
+            const w = await tools.write({value: "mutated"});
+            const clf = (await models.getAvailableOfType("classifier"))[0];
+            const cls = await models.classify(clf, {
+                state: { input: "hi" },
+                questions: {
+                    ok: {
+                        type: "bool",
+                        instructions: "is ok?",
+                        criteria: { "true": "yes", "false": "no" }
+                    }
+                }
+            });
+            const g = await tools.grep({value: "needle"});
+            const l = await tools.ls({value: "dir"});
+            store("final_key", { names, found, initVal, r, w, prob: cls.answers.ok.probability, g, l });
+            return JSON.stringify(load("final_key"));
+        "#;
+
+        // Attempt 1: crashes mid-flight inside `tools.grep`.
+        let (abort1, signal1) = AbortHandle::new();
+        let ctx1 = session.build_context(signal1, "run-1", initial_tools.clone(), executor.clone());
+        let notify = executor.crashed_notify.clone();
+        tokio::select! {
+            _ = tool.execute(ctx1, ToolCallId::new("cm-1"), raw(&json!({"code": code})), ToolUpdateSink::channel().0) => {
+                panic!("expected crash before attempt 1 completed");
+            }
+            () = notify.notified() => {
+                // Drop the execute future abruptly without callingreplay_store.remove!
+                abort1.abort();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let key = CodemodeReplayKey {
+            session_id: "sess-1".into(),
+            run_id: "run-1".into(),
+            tool_call_id: "cm-1".into(),
+        };
+        let scratch_path = store.file_path(&key);
+        assert!(
+            scratch_path.exists(),
+            "scratch replay journal must exist after crash"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(store.replay_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&scratch_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        assert_eq!(executor.count("read"), 1);
+        assert_eq!(executor.count("write"), 1);
+        assert_eq!(session.classify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.count("grep"), 1);
+        assert_eq!(executor.count("ls"), 0);
+
+        // Simulate external MCP tool drift and external store drift between crash and resume!
+        session.push_store_entry("initial_key", json!("drifted-v2"));
+        let mut drifted_tools = initial_tools;
+        drifted_tools.push(make_tool("mcp_extra_tool", ToolReplay::Safe));
+
+        // Attempt 2 (resume_interrupted): replays read, write, and models.classify from journal,
+        // re-executes Safe in-flight grep, runs live ls, commits store(), and deletes scratch file!
+        let (_abort2, signal2) = AbortHandle::new();
+        let ctx2 = session.build_context(signal2, "run-1", drifted_tools, executor.clone());
+        let resumed = tool
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-1"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(!resumed.is_error, "{}", text_of(&resumed));
+        assert_eq!(executor.count("read"), 1, "settled read must not re-run");
+        assert_eq!(
+            executor.count("write"),
+            1,
+            "settled write must NEVER re-run"
+        );
+        assert_eq!(
+            session.classify_calls.load(Ordering::SeqCst),
+            1,
+            "settled models.classify must NEVER re-run"
+        );
+        assert_eq!(
+            executor.count("grep"),
+            2,
+            "in-flight Safe grep must re-run once"
+        );
+        assert_eq!(executor.count("ls"), 1, "post-crash live ls must run once");
+        assert!(
+            !scratch_path.exists(),
+            "scratch replay journal must be deleted on completion"
+        );
+
+        let rendered = text_of(&resumed);
+        let json_line = rendered
+            .lines()
+            .find(|l| l.starts_with('{'))
+            .expect("expected JSON return payload");
+        let payload: Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(payload["names"], "read,write,grep,ls");
+        assert_eq!(payload["initVal"], "frozen-v1");
+        assert_eq!(payload["w"], "write:mutated#1");
+        assert_eq!(payload["g"], "grep:needle#2");
+        assert_eq!(payload["l"], "ls:dir#1");
+
+        // Usage = read(2) + write(2) + classify(15) + grep(2) + ls(2) = 23 total_tokens (single charge!).
+        assert_eq!(resumed.usage.unwrap().total_tokens, 23);
+    }
+
+    #[tokio::test]
+    async fn codemode_replay_replays_out_of_order_promise_all_completions_in_exact_delivery_order()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCodemodeReplayStore::new(dir.path()));
+        let session = MockReplaySession::new("sess-2", dir.path().to_path_buf());
+        let tools = vec![
+            make_tool("read", ToolReplay::Safe),
+            make_tool("grep", ToolReplay::Safe),
+        ];
+        let mut exec_inner = CrashableExecutor {
+            counts: Mutex::new(BTreeMap::new()),
+            crash_on_tool: Some("grep".into()),
+            crash_armed: AtomicBool::new(true),
+            crashed_notify: Arc::new(Notify::new()),
+            slow_first_read_ms: 60,
+        };
+        let _ = &mut exec_inner;
+        let executor = Arc::new(exec_inner);
+        let tool = codemode_tool_with_replay_store(CodemodeOptions::default(), store.clone());
+
+        let code = r#"
+            const order = [];
+            const p1 = tools.read({value: "slow"}).then((v) => { order.push("1:" + v); return v; });
+            const p2 = tools.read({value: "fast"}).then((v) => { order.push("2:" + v); return v; });
+            await Promise.all([p1, p2]);
+            const joined = order.join("|");
+            const g = await tools.grep({value: joined});
+            return joined + "=>" + g;
+        "#;
+
+        let (abort1, signal1) = AbortHandle::new();
+        let ctx1 = session.build_context(signal1, "run-2", tools.clone(), executor.clone());
+        let notify = executor.crashed_notify.clone();
+        tokio::select! {
+            _ = tool.execute(ctx1, ToolCallId::new("cm-2"), raw(&json!({"code": code})), ToolUpdateSink::channel().0) => {
+                panic!("expected crash during grep");
+            }
+            () = notify.notified() => {
+                abort1.abort();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(executor.count("read"), 2);
+
+        let (_abort2, signal2) = AbortHandle::new();
+        let ctx2 = session.build_context(signal2, "run-2", tools, executor.clone());
+        let resumed = tool
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-2"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(!resumed.is_error, "{}", text_of(&resumed));
+        assert_eq!(
+            executor.count("read"),
+            2,
+            "neither Promise.all read may re-run"
+        );
+        assert_eq!(executor.count("grep"), 2);
+        let rendered = text_of(&resumed);
+        assert!(
+            rendered.contains("2:read:fast#2|1:read:slow#1=>grep:"),
+            "expected out-of-order completion sequence preserved, got: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_replay_inflight_unsafe_nested_tool_is_not_reexecuted_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCodemodeReplayStore::new(dir.path()));
+        let session = MockReplaySession::new("sess-3", dir.path().to_path_buf());
+        let tools = vec![
+            make_tool("write", ToolReplay::Never),
+            make_tool("bash", ToolReplay::Never),
+        ];
+        let executor = CrashableExecutor::new(Some("bash"));
+        let tool = codemode_tool_with_replay_store(CodemodeOptions::default(), store.clone());
+
+        let code = r#"
+            const w = await tools.write({value: "step1"});
+            try {
+                await tools.bash({value: "deploy"});
+                return "unexpected-success";
+            } catch (err) {
+                return w + "|caught:" + err.message;
+            }
+        "#;
+
+        let (abort1, signal1) = AbortHandle::new();
+        let ctx1 = session.build_context(signal1, "run-3", tools.clone(), executor.clone());
+        let notify = executor.crashed_notify.clone();
+        tokio::select! {
+            _ = tool.execute(ctx1, ToolCallId::new("cm-3"), raw(&json!({"code": code})), ToolUpdateSink::channel().0) => {
+                panic!("expected crash during bash");
+            }
+            () = notify.notified() => {
+                abort1.abort();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(executor.count("write"), 1);
+        assert_eq!(executor.count("bash"), 1);
+
+        let (_abort2, signal2) = AbortHandle::new();
+        let ctx2 = session.build_context(signal2, "run-3", tools, executor.clone());
+        let resumed = tool
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-3"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(!resumed.is_error, "{}", text_of(&resumed));
+        assert_eq!(executor.count("write"), 1);
+        assert_eq!(
+            executor.count("bash"),
+            1,
+            "in-flight Never tool (bash) must NEVER re-execute on replay"
+        );
+        let rendered = text_of(&resumed);
+        assert!(
+            rendered.contains("write:step1#1|caught:") && rendered.contains("interrupted"),
+            "expected interrupted rejection delivered to VM, got: {rendered}"
+        );
+        assert!(
+            !store
+                .file_path(&CodemodeReplayKey {
+                    session_id: "sess-3".into(),
+                    run_id: "run-3".into(),
+                    tool_call_id: "cm-3".into(),
+                })
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_replay_detects_argument_fingerprint_and_early_exit_divergence_without_new_host_calls()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCodemodeReplayStore::new(dir.path()));
+        let session = MockReplaySession::new("sess-4", dir.path().to_path_buf());
+        let tools = vec![
+            make_tool("read", ToolReplay::Safe),
+            make_tool("grep", ToolReplay::Safe),
+        ];
+        let tool = codemode_tool_with_replay_store(CodemodeOptions::default(), store.clone());
+
+        // Subcase A: Tampered Admitted argsSha256 triggers ReplayDivergence with 0 host calls.
+        let executor_a = CrashableExecutor::new(Some("grep"));
+        let code_a = r#"
+            await tools.read({value: "one"});
+            await tools.grep({value: "two"});
+        "#;
+        let (abort1, signal1) = AbortHandle::new();
+        let ctx1 = session.build_context(signal1, "run-4a", tools.clone(), executor_a.clone());
+        let notify = executor_a.crashed_notify.clone();
+        tokio::select! {
+            _ = tool.execute(ctx1, ToolCallId::new("cm-4a"), raw(&json!({"code": code_a})), ToolUpdateSink::channel().0) => unreachable!(),
+            () = notify.notified() => abort1.abort(),
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let key_a = CodemodeReplayKey {
+            session_id: "sess-4".into(),
+            run_id: "run-4a".into(),
+            tool_call_id: "cm-4a".into(),
+        };
+        let path_a = store.file_path(&key_a);
+        let original_journal = std::fs::read_to_string(&path_a).unwrap();
+        let tampered_args =
+            original_journal.replacen("\"argsSha256\":\"", "\"argsSha256\":\"0000", 1);
+        std::fs::write(&path_a, tampered_args).unwrap();
+
+        let fresh_exec_a = CrashableExecutor::new(None);
+        let (_abort2, signal2) = AbortHandle::new();
+        let ctx2 = session.build_context(signal2, "run-4a", tools.clone(), fresh_exec_a.clone());
+        let res_a = tool
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-4a"),
+                raw(&json!({"code": code_a})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(res_a.is_error);
+        assert!(
+            text_of(&res_a).contains("ReplayDivergence"),
+            "expected ReplayDivergence, got: {}",
+            text_of(&res_a)
+        );
+        assert_eq!(fresh_exec_a.count("read"), 0);
+        assert_eq!(fresh_exec_a.count("grep"), 0);
+        assert!(!path_a.exists());
+
+        // Subcase B: Tampered Header fingerprint triggers ReplayDivergence before VM runs.
+        let key_b = CodemodeReplayKey {
+            session_id: "sess-4".into(),
+            run_id: "run-4b".into(),
+            tool_call_id: "cm-4b".into(),
+        };
+        let path_b = store.file_path(&key_b);
+        std::fs::create_dir_all(store.replay_dir()).unwrap();
+        let tampered_fp = original_journal
+            .replacen("\"runId\":\"run-4a\"", "\"runId\":\"run-4b\"", 1)
+            .replacen("\"fingerprint\":\"", "\"fingerprint\":\"deadbeef", 1);
+        std::fs::write(&path_b, tampered_fp).unwrap();
+
+        let fresh_exec_b = CrashableExecutor::new(None);
+        let (_abort3, signal3) = AbortHandle::new();
+        let ctx3 = session.build_context(signal3, "run-4b", tools.clone(), fresh_exec_b.clone());
+        let res_b = tool
+            .execute(
+                ctx3,
+                ToolCallId::new("cm-4b"),
+                raw(&json!({"code": code_a})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(res_b.is_error);
+        assert!(text_of(&res_b).contains("ReplayDivergence"));
+        assert_eq!(fresh_exec_b.count("read"), 0);
+        assert!(!path_b.exists());
+
+        // Subcase C: Early script exit before consuming all recorded journal entries fails closed
+        // and does NOT persist store() writes!
+        let code_c = r#"
+            await tools.read({value: "one"});
+            store("poison", "must-not-commit");
+            return "early";
+        "#;
+        let key_c = CodemodeReplayKey {
+            session_id: "sess-4".into(),
+            run_id: "run-4c".into(),
+            tool_call_id: "cm-4c".into(),
+        };
+        let path_c = store.file_path(&key_c);
+        std::fs::create_dir_all(store.replay_dir()).unwrap();
+        // Replace codeSha256 and runId so Header passes, while the journal still requires a 2nd call (`grep`)!
+        let code_c_sha = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(code_c.as_bytes()))
+        };
+        let patched_c = {
+            let mut lines: Vec<Value> = original_journal
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            lines[0]["runId"] = json!("run-4c");
+            lines[0]["codeSha256"] = json!(code_c_sha);
+            lines
+                .into_iter()
+                .map(|v| serde_json::to_string(&v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        std::fs::write(&path_c, patched_c).unwrap();
+
+        let entries_before = session.entries.lock().unwrap().len();
+        let fresh_exec_c = CrashableExecutor::new(None);
+        let (_abort4, signal4) = AbortHandle::new();
+        let ctx4 = session.build_context(signal4, "run-4c", tools, fresh_exec_c.clone());
+        let res_c = tool
+            .execute(
+                ctx4,
+                ToolCallId::new("cm-4c"),
+                raw(&json!({"code": code_c})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(res_c.is_error);
+        assert!(
+            text_of(&res_c).contains("ReplayDivergence"),
+            "expected early-exit ReplayDivergence, got: {}",
+            text_of(&res_c)
+        );
+        assert_eq!(
+            session.entries.lock().unwrap().len(),
+            entries_before,
+            "diverged script must NOT commit store() writes"
+        );
+        assert!(!path_c.exists());
+        let _ = raw_value(res_c.details.as_ref().unwrap());
+    }
 }

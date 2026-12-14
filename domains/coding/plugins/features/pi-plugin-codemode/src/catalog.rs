@@ -1,8 +1,10 @@
-use pi_plugin::{ToolInfo, ToolNamespace};
+use pi_core::{ToolExecutionMode, ToolReplay, ToolSpec};
+use pi_plugin::{ToolDiscovery, ToolInfo, ToolNamespace};
 use pi_plugin_tool_search::{Bm25Ranker, ToolSearchDocument, create_tool_search_document};
 use serde_json::{Value, json};
 
 use crate::declarations::{identifier, sample};
+use crate::replay::{FrozenNamespaceSnapshot, FrozenToolSnapshot};
 
 pub(crate) struct Catalog {
     tools: Vec<ToolInfo>,
@@ -34,6 +36,100 @@ impl Catalog {
 
     pub fn contains(&self, name: &str) -> bool {
         self.tools.iter().any(|tool| tool.spec.name == name)
+    }
+
+    pub fn tool_replay(&self, name: &str) -> Option<ToolReplay> {
+        self.tools
+            .iter()
+            .find(|tool| tool.spec.name == name)
+            .map(|tool| tool.replay)
+    }
+
+    pub fn freeze(&self) -> (Vec<FrozenToolSnapshot>, Vec<FrozenNamespaceSnapshot>) {
+        let mut namespaces: Vec<FrozenNamespaceSnapshot> = Vec::new();
+        let mut tools = Vec::with_capacity(self.tools.len());
+        for tool in &self.tools {
+            let namespace_name = tool.discovery.namespace.as_ref().map(|ns| {
+                if !namespaces.iter().any(|existing| existing.name == ns.name) {
+                    namespaces.push(FrozenNamespaceSnapshot {
+                        name: ns.name.clone(),
+                        aliases: ns.aliases.clone(),
+                        description: ns.description.clone(),
+                        instructions: ns.instructions.clone(),
+                    });
+                }
+                ns.name.clone()
+            });
+            tools.push(FrozenToolSnapshot {
+                name: tool.spec.name.clone(),
+                label: tool.spec.label.clone(),
+                description: tool.spec.description.clone(),
+                parameters: tool.spec.parameters.get().to_owned(),
+                output_schema: tool
+                    .spec
+                    .output_schema
+                    .as_ref()
+                    .map(|raw| raw.get().to_owned()),
+                prompt_snippet: tool.spec.prompt_snippet.clone(),
+                prompt_guidelines: tool.spec.prompt_guidelines.clone(),
+                namespace_name,
+                replay: tool.replay,
+            });
+        }
+        (tools, namespaces)
+    }
+
+    pub fn from_frozen(
+        tools: &[FrozenToolSnapshot],
+        namespaces: &[FrozenNamespaceSnapshot],
+    ) -> Result<Self, String> {
+        let ns_by_name: std::collections::HashMap<&str, ToolNamespace> = namespaces
+            .iter()
+            .map(|ns| {
+                (
+                    ns.name.as_str(),
+                    ToolNamespace {
+                        name: ns.name.clone(),
+                        aliases: ns.aliases.clone(),
+                        description: ns.description.clone(),
+                        instructions: ns.instructions.clone(),
+                    },
+                )
+            })
+            .collect();
+        let mut reconstructed = Vec::with_capacity(tools.len());
+        for frozen in tools {
+            let discovery = ToolDiscovery {
+                namespace: frozen
+                    .namespace_name
+                    .as_deref()
+                    .and_then(|name| ns_by_name.get(name).cloned()),
+                ..Default::default()
+            };
+            let parameters = pi_core::json::parse_raw_value(frozen.parameters.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let output_schema = frozen
+                .output_schema
+                .as_ref()
+                .map(|s| pi_core::json::parse_raw_value(s.as_bytes()).map_err(|e| e.to_string()))
+                .transpose()?;
+            reconstructed.push(ToolInfo {
+                spec: ToolSpec {
+                    name: frozen.name.clone(),
+                    label: frozen.label.clone(),
+                    description: frozen.description.clone(),
+                    parameters,
+                    output_schema,
+                    constrained_sampling: None,
+                    execution_mode: ToolExecutionMode::Parallel,
+                    prompt_snippet: frozen.prompt_snippet.clone(),
+                    prompt_guidelines: frozen.prompt_guidelines.clone(),
+                },
+                discovery,
+                replay: frozen.replay,
+            });
+        }
+        Self::new(&reconstructed)
     }
 
     pub fn query(&self, kind: &str, args: &str) -> Result<String, String> {

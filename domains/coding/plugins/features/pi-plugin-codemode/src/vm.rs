@@ -98,6 +98,24 @@ pub(crate) struct VmInput {
     pub memory_limit: usize,
     pub models: bool,
     pub deterministic: Option<DeterministicVmConfig>,
+    pub globals_override: Option<Vec<Value>>,
+}
+
+pub(crate) fn default_globals(models_enabled: bool) -> Vec<Value> {
+    [
+        "searchTools",
+        "describeTool",
+        "describeNamespace",
+        "models.getModelsOfType",
+        "models.getAvailableOfType",
+        "models.getModelOfType",
+        "models.classify",
+        "models.generateImages",
+    ]
+    .into_iter()
+    .filter(|name| models_enabled || !name.starts_with("models."))
+    .map(|name| json!({"name":name,"spread":true}))
+    .collect()
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
@@ -324,20 +342,10 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
         let mut options = EvalOptions::default();
         options.filename = Some("codemode-prelude.js".into());
         let prelude: Function = ctx.eval_with_options(include_str!("prelude.js"), options)?;
-        let globals: Vec<_> = [
-            "searchTools",
-            "describeTool",
-            "describeNamespace",
-            "models.getModelsOfType",
-            "models.getAvailableOfType",
-            "models.getModelOfType",
-            "models.classify",
-            "models.generateImages",
-        ]
-        .into_iter()
-        .filter(|name| input.models || !name.starts_with("models."))
-        .map(|name| json!({"name":name,"spread":true}))
-        .collect();
+        let globals = input
+            .globals_override
+            .clone()
+            .unwrap_or_else(|| default_globals(input.models));
         let store: serde_json::Map<String, Value> = input
             .store
             .iter()
