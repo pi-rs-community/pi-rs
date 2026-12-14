@@ -906,6 +906,7 @@ fn signal_config_test_rule_evaluates_offline_without_state_mutation() {
                 body: "Build FAILED on mr/428".to_owned(),
                 sender_is_bot: true,
                 sender_ids: vec![],
+                guest_mention_bot: false,
             },
         )
         .expect("evaluate matching sample");
@@ -930,6 +931,7 @@ fn signal_config_test_rule_evaluates_offline_without_state_mutation() {
                 body: "Build FAILED on mr/428 CANCELLED".to_owned(),
                 sender_is_bot: true,
                 sender_ids: vec![],
+                guest_mention_bot: false,
             },
         )
         .expect("evaluate excluded sample");
@@ -1447,4 +1449,390 @@ fn legacy_signal_execution_policy_json_without_allow_read_only_deserializes_empt
     let policy: SignalExecutionPolicy =
         serde_json::from_value(legacy).expect("legacy SignalExecutionPolicy must deserialize");
     assert!(policy.allow_read_only.is_empty());
+}
+
+#[test]
+fn guest_facade_rule_parses_validates_preset_model_and_isolates_coalesce_key_per_thread() {
+    let raw = json!({
+        "schema": 1,
+        "presets": {
+            "fast-guest": {
+                "dispatch": "wake",
+                "ceiling": {
+                    "isolation": "guest",
+                    "permissionMode": "plan",
+                    "workspaceAccess": "none",
+                    "outputTarget": "sourceThread",
+                    "replyPolicy": "alwaysReport",
+                    "model": "ferry-anthropic/claude-deepseek-v4-1-flash"
+                },
+                "limits": {
+                    "cooldownSeconds": 5,
+                    "maxWakesPerDay": 40
+                }
+            }
+        },
+        "rules": [
+            {
+                "id": "yanggu-mention-me",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_yanggu",
+                    "label": "养蛊"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "keywordsAny": ["@Owner"]
+                },
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "readOnly",
+                    "outputTarget": "ownerDm",
+                    "model": "ferry-openai/ferry-gpt-6-1-sol"
+                }
+            },
+            {
+                "id": "yanggu-guest-chat",
+                "enabled": true,
+                "preset": "fast-guest",
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_yanggu",
+                    "label": "养蛊"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "guestMentionBot": true
+                },
+                "ceiling": {
+                    "escalateToRule": "yanggu-mention-me"
+                },
+                "playbook": {
+                    "file": "playbooks/guest-persona.md"
+                }
+            }
+        ]
+    });
+
+    let cfg = SignalConfig::from_json_str(&raw.to_string()).expect("valid guest + model config");
+    let guest_rule = cfg.rule("yanggu-guest-chat").expect("guest rule present");
+    assert!(guest_rule.matcher.guest_mention_bot);
+    assert_eq!(guest_rule.ceiling.isolation, SignalIsolation::Guest);
+    assert_eq!(
+        guest_rule.ceiling.model.as_deref(),
+        Some("ferry-anthropic/claude-deepseek-v4-1-flash")
+    );
+    assert_eq!(
+        guest_rule.ceiling.escalate_to_rule.as_deref(),
+        Some("yanggu-mention-me")
+    );
+
+    // Guest coalesce key defaults to per-thread isolation when keyRegex is omitted.
+    let mut env_a = observed_signal(
+        "feishu",
+        "oc_yanggu",
+        "ou_colleague_a",
+        false,
+        vec![],
+        None,
+        "你是什么成分",
+    );
+    env_a.thread = ThreadKey::thread("feishu", "oc_yanggu", "om_thread_a");
+    let mut env_b = observed_signal(
+        "feishu",
+        "oc_yanggu",
+        "ou_colleague_b",
+        false,
+        vec![],
+        None,
+        "帮我总结群聊",
+    );
+    env_b.thread = ThreadKey::thread("feishu", "oc_yanggu", "om_thread_b");
+    assert_eq!(
+        guest_rule.extract_coalesce_key(&env_a),
+        "signal:yanggu-guest-chat:om_thread_a"
+    );
+    assert_eq!(
+        guest_rule.extract_coalesce_key(&env_b),
+        "signal:yanggu-guest-chat:om_thread_b"
+    );
+
+    // Non-guest `find_first_matching_rule` MUST NOT match `guestMentionBot: true` rules.
+    assert!(cfg.find_first_matching_rule(&env_a).is_none());
+    // Origin-aware guest lookup matches `yanggu-guest-chat` and NOT standard rules.
+    let guest_matched = cfg
+        .find_first_matching_rule_with_origin(&env_a, true)
+        .expect("guest mention bot matches guest rule");
+    assert_eq!(guest_matched.id, "yanggu-guest-chat");
+
+    let exec_policy = guest_rule.build_execution_policy(
+        env_a.thread.clone(),
+        None,
+        guest_rule.extract_coalesce_key(&env_a),
+        Some("b1".to_owned()),
+    );
+    assert_eq!(exec_policy.isolation, SignalIsolation::Guest);
+    assert_eq!(
+        exec_policy.model.as_deref(),
+        Some("ferry-anthropic/claude-deepseek-v4-1-flash")
+    );
+    assert_eq!(
+        exec_policy.escalate_to_rule.as_deref(),
+        Some("yanggu-mention-me")
+    );
+}
+
+#[test]
+fn guest_facade_and_model_validation_fails_fast_on_unsafe_combinations() {
+    let base_owner_target = json!({
+        "id": "owner-triage",
+        "enabled": true,
+        "source": { "channel": "feishu", "conversationId": "oc_1" },
+        "match": { "keywordsAny": ["@Owner"] },
+        "dispatch": "wake",
+        "ceiling": { "permissionMode": "plan", "outputTarget": "ownerDm" }
+    });
+    let disabled_target = json!({
+        "id": "disabled-triage",
+        "enabled": false,
+        "source": { "channel": "feishu", "conversationId": "oc_1" },
+        "match": { "keywordsAny": ["@Owner"] },
+        "dispatch": "wake",
+        "ceiling": { "permissionMode": "plan", "outputTarget": "ownerDm" }
+    });
+    let source_thread_target = json!({
+        "id": "group-reply-target",
+        "enabled": true,
+        "source": { "channel": "feishu", "conversationId": "oc_1" },
+        "match": { "keywordsAny": ["@Owner"] },
+        "dispatch": "wake",
+        "ceiling": { "permissionMode": "plan", "outputTarget": "sourceThread" }
+    });
+    let forward_target = json!({
+        "id": "forward-target",
+        "enabled": true,
+        "source": { "channel": "feishu", "conversationId": "oc_1" },
+        "match": { "keywordsAny": ["FWD"] },
+        "dispatch": "forward"
+    });
+    let other_guest = json!({
+        "id": "other-guest",
+        "enabled": true,
+        "source": { "channel": "feishu", "conversationId": "oc_2" },
+        "match": { "guestMentionBot": true },
+        "dispatch": "wake",
+        "ceiling": { "isolation": "guest", "permissionMode": "plan", "workspaceAccess": "none" }
+    });
+
+    let bad_rules: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "guest with non-plan permissionMode",
+            json!({
+                "id": "bad-1",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "permissionMode": "default" }
+            }),
+        ),
+        (
+            "guest with readOnly workspaceAccess",
+            json!({
+                "id": "bad-2",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "permissionMode": "plan", "workspaceAccess": "readOnly" }
+            }),
+        ),
+        (
+            "guest with workspace set",
+            json!({
+                "id": "bad-3",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "permissionMode": "plan", "workspace": "repo-a" }
+            }),
+        ),
+        (
+            "guest with allowReadOnly",
+            json!({
+                "id": "bad-4",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "permissionMode": "plan", "allowReadOnly": ["Bash(lark-cli calendar +agenda *)"] }
+            }),
+        ),
+        (
+            "guest with dispatch forward",
+            json!({
+                "id": "bad-5",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "dispatch": "forward",
+                "ceiling": { "isolation": "guest" }
+            }),
+        ),
+        (
+            "guest with playbook.skill",
+            json!({
+                "id": "bad-6",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest" },
+                "playbook": { "skill": "argos" }
+            }),
+        ),
+        (
+            "guestMentionBot without isolation=guest",
+            json!({
+                "id": "bad-7",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "permissionMode": "plan" }
+            }),
+        ),
+        (
+            "guestMentionBot with senderKind=botOnly",
+            json!({
+                "id": "bad-8",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "senderKind": "botOnly", "guestMentionBot": true },
+                "ceiling": { "isolation": "guest" }
+            }),
+        ),
+        (
+            "escalateToRule on non-guest rule",
+            json!({
+                "id": "bad-9",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] },
+                "ceiling": { "escalateToRule": "owner-triage" }
+            }),
+        ),
+        (
+            "escalateToRule targeting missing rule",
+            json!({
+                "id": "bad-10",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "does-not-exist" }
+            }),
+        ),
+        (
+            "escalateToRule targeting self",
+            json!({
+                "id": "bad-11",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "bad-11" }
+            }),
+        ),
+        (
+            "escalateToRule targeting disabled rule",
+            json!({
+                "id": "bad-12",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "disabled-triage" }
+            }),
+        ),
+        (
+            "escalateToRule targeting guest rule",
+            json!({
+                "id": "bad-13",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "other-guest" }
+            }),
+        ),
+        (
+            "escalateToRule targeting sourceThread rule",
+            json!({
+                "id": "bad-14",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "group-reply-target" }
+            }),
+        ),
+        (
+            "escalateToRule targeting forward rule",
+            json!({
+                "id": "bad-15",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest", "escalateToRule": "forward-target" }
+            }),
+        ),
+        (
+            "invalid model missing slash",
+            json!({
+                "id": "bad-16",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] },
+                "ceiling": { "model": "gpt-6-2-sol" }
+            }),
+        ),
+        (
+            "invalid model empty provider",
+            json!({
+                "id": "bad-17",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] },
+                "ceiling": { "model": "/gpt-6-2-sol" }
+            }),
+        ),
+        (
+            "invalid model with whitespace",
+            json!({
+                "id": "bad-18",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "keywordsAny": ["P0"] },
+                "ceiling": { "model": "ferry-openai/gpt 6" }
+            }),
+        ),
+    ];
+
+    for (label, bad_rule) in bad_rules {
+        let cfg_json = json!({
+            "schema": 1,
+            "rules": [
+                base_owner_target.clone(),
+                disabled_target.clone(),
+                source_thread_target.clone(),
+                forward_target.clone(),
+                other_guest.clone(),
+                bad_rule
+            ]
+        });
+        let err = SignalConfig::from_json_str(&cfg_json.to_string()).unwrap_err();
+        assert!(
+            matches!(err, DaemonError::InvalidInput(_)),
+            "case `{label}` must fail with InvalidInput, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_signal_execution_policy_json_without_guest_or_model_fields_deserializes_defaults() {
+    let legacy = json!({
+        "ruleId": "legacy-v5-rule",
+        "sourceThread": {
+            "channelId": "feishu",
+            "conversationId": "oc_ops",
+            "threadId": "om_1"
+        },
+        "dispatch": "wake",
+        "forwardLevel": "digest",
+        "permissionMode": "plan",
+        "workspaceAccess": "readOnly",
+        "allowReadOnly": ["Bash(lark-cli calendar +agenda *)"],
+        "replyPolicy": "silentUnlessActionable",
+        "outputTarget": "ownerDm"
+    });
+    let policy: SignalExecutionPolicy =
+        serde_json::from_value(legacy).expect("legacy SignalExecutionPolicy must deserialize");
+    assert_eq!(policy.isolation, SignalIsolation::Standard);
+    assert_eq!(policy.model, None);
+    assert_eq!(policy.escalate_to_rule, None);
 }

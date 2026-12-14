@@ -26,6 +26,27 @@ pub enum SignalWorkspaceAccess {
     IsolatedWorktree,
 }
 
+/// Isolation tier for a [`SignalRule`] execution session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SignalIsolation {
+    /// Standard unattended signal wake (Owner read-only Wiki/workspace/allowReadOnly within ceiling).
+    #[default]
+    Standard,
+    /// Physically isolated, ephemeral zero-private Guest sandbox (no Owner persona/Wiki/local tools).
+    Guest,
+}
+
+impl SignalIsolation {
+    pub fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    pub fn is_guest(&self) -> bool {
+        matches!(self, Self::Guest)
+    }
+}
+
 /// Outbound delivery destination for forwarded cards and final signal wake reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +106,8 @@ pub struct SignalExecutionPolicy {
     pub source_thread: ThreadKey,
     pub dispatch: SignalDispatch,
     pub forward_level: OutboundLevel,
+    #[serde(default, skip_serializing_if = "SignalIsolation::is_standard")]
+    pub isolation: SignalIsolation,
     pub permission_mode: OwnerPermissionMode,
     pub workspace_access: SignalWorkspaceAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +118,10 @@ pub struct SignalExecutionPolicy {
     pub extra_ask: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_read_only: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_to_rule: Option<String>,
     pub reply_policy: SignalReplyPolicy,
     pub output_target: SignalOutputTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]

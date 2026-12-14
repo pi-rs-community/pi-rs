@@ -87,10 +87,10 @@ pub use signals::{
     MAX_SIGNAL_REGEX_BYTES, MAX_SIGNALS_CONFIG_BYTES, SIGNAL_COALESCE_BUCKET_TTL_MS,
     SIGNALS_CONFIG_FILE_NAME, SignalCardHandoff, SignalCeiling, SignalCeilingOverlay,
     SignalCoalesce, SignalCoalesceOverlay, SignalConfig, SignalDispatch, SignalExecutionPolicy,
-    SignalHandoffMetadata, SignalLimits, SignalLimitsOverlay, SignalMatch, SignalOutputTarget,
-    SignalPlaybook, SignalPreset, SignalReplyPolicy, SignalRouteOutcome, SignalRouter, SignalRule,
-    SignalRuleStatusSnapshot, SignalRuleStore, SignalSenderKind, SignalSource, SignalTestInput,
-    SignalTestResult, SignalWorkspaceAccess, load_signals_config,
+    SignalHandoffMetadata, SignalIsolation, SignalLimits, SignalLimitsOverlay, SignalMatch,
+    SignalOutputTarget, SignalPlaybook, SignalPreset, SignalReplyPolicy, SignalRouteOutcome,
+    SignalRouter, SignalRule, SignalRuleStatusSnapshot, SignalRuleStore, SignalSenderKind,
+    SignalSource, SignalTestInput, SignalTestResult, SignalWorkspaceAccess, load_signals_config,
 };
 pub use storage::{
     DaemonLogOptions, DaemonLogWriter, DaemonStateDbInspection, DaemonStore, PrivateDaemonDir,
