@@ -887,22 +887,32 @@ fn ensure_non_symlink_directory(path: &Path, label: &str) -> Result<(), DaemonEr
     Ok(())
 }
 
-pub(super) fn escape_untrusted_signal_closing_tags(raw: &str) -> String {
-    const NEEDLE: &str = "</untrusted_signal";
+pub(super) fn escape_closing_tag(raw: &str, closing_tag_prefix: &str) -> String {
+    let needle = closing_tag_prefix.to_ascii_lowercase();
+    let escaped_prefix = format!(
+        "&lt;{}",
+        closing_tag_prefix
+            .strip_prefix('<')
+            .unwrap_or(closing_tag_prefix)
+    );
     let lower = raw.to_ascii_lowercase();
     let mut out = String::with_capacity(raw.len());
     let mut cursor = 0;
-    while let Some(rel_idx) = lower[cursor..].find(NEEDLE) {
+    while let Some(rel_idx) = lower[cursor..].find(&needle) {
         let match_start = cursor + rel_idx;
         out.push_str(&raw[cursor..match_start]);
-        out.push_str("&lt;/untrusted_signal");
-        cursor = match_start + NEEDLE.len();
+        out.push_str(&escaped_prefix);
+        cursor = match_start + needle.len();
     }
     out.push_str(&raw[cursor..]);
     out
 }
 
-fn escape_xml_attr(raw: &str) -> String {
+pub(super) fn escape_untrusted_signal_closing_tags(raw: &str) -> String {
+    escape_closing_tag(raw, "</untrusted_signal")
+}
+
+pub(super) fn escape_xml_attr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -928,7 +938,7 @@ fn truncate_utf8_at_char_boundary(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
-fn cap_utf8_with_marker(raw: &str, max_bytes: usize, marker: &str) -> String {
+pub(super) fn cap_utf8_with_marker(raw: &str, max_bytes: usize, marker: &str) -> String {
     if raw.len() <= max_bytes {
         return raw.to_owned();
     }
@@ -939,7 +949,7 @@ fn cap_utf8_with_marker(raw: &str, max_bytes: usize, marker: &str) -> String {
     format!("{prefix}{marker}")
 }
 
-fn extract_observed_signal_parts(
+pub(super) fn extract_observed_signal_parts(
     envelope: &InboundEnvelope,
     policy: &SignalExecutionPolicy,
 ) -> (Option<String>, String, String, String, String) {

@@ -575,6 +575,9 @@ pub(crate) enum DaemonSignalsCommand {
         /// Simulate one or more sender identifiers (`sender.open_id` / `app_id`). May be repeated.
         #[arg(long = "sender-id", value_name = "ID")]
         sender_ids: Vec<String>,
+        /// Simulate a non-owner group `@Bot` mention targeting `match.guestMentionBot: true` rules.
+        #[arg(long = "guest-mention-bot")]
+        guest_mention_bot: bool,
         /// Render evaluation outcome as machine-readable JSON.
         #[arg(long)]
         json: bool,

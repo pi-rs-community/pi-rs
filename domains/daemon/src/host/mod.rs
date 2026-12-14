@@ -1,5 +1,6 @@
 mod control_panel;
 mod dreaming_runner;
+mod guest_sandbox;
 mod host_impl;
 mod persona;
 mod risk_classifier;
@@ -22,11 +23,12 @@ use std::time::{Duration, Instant};
 
 use pi::MultiSessionManager;
 use pi::session::{
-    OpenSessionOptions, PiSession, PluginContextBinding, SessionGenerationOverlay,
-    SessionRepository,
+    CreateSessionOptions, OpenSessionOptions, PiSession, PluginContextBinding,
+    SessionGenerationOverlay, SessionRepository,
 };
 use pi_coding::{
-    Config, ProductSessionFactory, ProjectTrustService, expand_tilde_path, jsonl_session_options,
+    Config, Features, ProductSessionFactory, ProjectTrustService, expand_tilde_path,
+    jsonl_session_options,
 };
 use pi_daemon_kernel::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
@@ -63,6 +65,10 @@ pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
 pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
+use guest_sandbox::{
+    CHANNEL_THREAD_CONTEXT_TOOL_NAME, ESCALATE_TO_OWNER_TOOL_NAME, GuestRunState,
+    GuestSessionPlugin,
+};
 use risk_classifier::DaemonLlmRiskClassifier;
 use wakeup_prompt::{DaemonLiveApprovalGatePlugin, DaemonSessionPlugin};
 use workspace_tool::{
@@ -113,15 +119,53 @@ struct PersistedThreadBinding {
 }
 
 #[derive(Clone)]
-pub(super) struct CachedDaemonSession {
+enum CachedSessionKind {
+    Standard {
+        state: Arc<DaemonSessionState>,
+        jsonl_path: PathBuf,
+    },
+    Guest {
+        state: Arc<GuestRunState>,
+    },
+}
+
+#[derive(Clone)]
+struct CachedDaemonSession {
     thread: ThreadKey,
     session: PiSession,
-    state: Arc<DaemonSessionState>,
-    jsonl_path: PathBuf,
+    kind: CachedSessionKind,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
     diagnostics_reported: Arc<AtomicBool>,
+    applied_signal_model: Option<String>,
+}
+
+impl CachedDaemonSession {
+    fn is_guest(&self) -> bool {
+        matches!(self.kind, CachedSessionKind::Guest { .. })
+    }
+
+    fn standard_state(&self) -> Option<&Arc<DaemonSessionState>> {
+        match &self.kind {
+            CachedSessionKind::Standard { state, .. } => Some(state),
+            CachedSessionKind::Guest { .. } => None,
+        }
+    }
+
+    fn standard_jsonl_path(&self) -> Option<&PathBuf> {
+        match &self.kind {
+            CachedSessionKind::Standard { jsonl_path, .. } => Some(jsonl_path),
+            CachedSessionKind::Guest { .. } => None,
+        }
+    }
+
+    fn guest_state(&self) -> Option<&Arc<GuestRunState>> {
+        match &self.kind {
+            CachedSessionKind::Guest { state } => Some(state),
+            CachedSessionKind::Standard { .. } => None,
+        }
+    }
 }
 
 /// Backward-compatible type alias preserved for callers migrating from `pi_coding::CodingDaemonSessionRunner`.
@@ -133,6 +177,7 @@ pub type CodingDaemonSessionRunner = DaemonSessionRunner;
 pub struct DaemonSessionRunner {
     base_config: Config,
     owner_config: Config,
+    guest_sandbox_dir: PathBuf,
     home_memory: DaemonHomeMemory,
     frozen_prefix: Arc<[String]>,
     home_dir: PathBuf,
@@ -147,6 +192,7 @@ pub struct DaemonSessionRunner {
     worktrees: ManagedWorktreeService,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     owner_manager: MultiSessionManager,
+    guest_manager: MultiSessionManager,
     idle_ttl: Duration,
     timer_ticker: Option<GlobalTimerTicker>,
     channel_driver: Option<Arc<ChannelPluginDriver>>,
@@ -210,6 +256,8 @@ impl DaemonSessionRunner {
         let home_dir = home_memory.home_dir().to_path_buf();
         let sessions_dir = daemon_root.join("sessions");
         ensure_private_dir(&sessions_dir).map_err(DaemonError::InsecurePath)?;
+        let guest_sandbox_dir = daemon_root.join("guest-sandbox");
+        ensure_private_dir(&guest_sandbox_dir).map_err(DaemonError::InsecurePath)?;
         let frozen_prefix: Arc<[String]> =
             persona::load_frozen_daemon_prefix(&config.agent_dir, &home_memory).into();
 
@@ -232,6 +280,26 @@ impl DaemonSessionRunner {
         owner_config.workspace = None;
         owner_config.workspace_preset = None;
         owner_config.additional_dirs.clear();
+
+        let mut guest_config = config.clone();
+        guest_config.cwd = guest_sandbox_dir.clone();
+        guest_config.features = Features::none();
+        guest_config.workspace = None;
+        guest_config.workspace_preset = None;
+        guest_config.additional_dirs.clear();
+        guest_config.native_plugins.clear();
+        guest_config.extensions.clear();
+        guest_config.discover_extensions = false;
+        guest_config.discover_skills = false;
+        guest_config.explicit_skill_paths.clear();
+        guest_config.discover_prompt_templates = false;
+        guest_config.explicit_prompt_paths.clear();
+        guest_config.load_workspace_config = false;
+        guest_config.load_mcp_config = false;
+        guest_config.selected_tools = Some(vec![
+            CHANNEL_THREAD_CONTEXT_TOOL_NAME.to_owned(),
+            ESCALATE_TO_OWNER_TOOL_NAME.to_owned(),
+        ]);
 
         let pairing = PairingService::new(store.clone());
         let inbox = DurableInbox::new(store.clone(), pairing.clone());
@@ -259,6 +327,12 @@ impl DaemonSessionRunner {
             Arc::clone(&budget_service),
             None,
             None,
+        );
+        let guest_manager = build_guest_manager(
+            guest_config,
+            project_trust.clone(),
+            settings.clone(),
+            Arc::clone(&budget_service),
         );
 
         let approvals = ApprovalService::new(store.clone(), outbox.clone()).with_rule_persister(
@@ -311,6 +385,7 @@ impl DaemonSessionRunner {
         Ok(Self {
             base_config: config,
             owner_config,
+            guest_sandbox_dir,
             home_memory,
             frozen_prefix,
             home_dir,
@@ -325,6 +400,7 @@ impl DaemonSessionRunner {
             worktrees,
             budget_service,
             owner_manager,
+            guest_manager,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
             timer_ticker: None,
             channel_driver: None,
@@ -778,15 +854,25 @@ impl DaemonSessionRunner {
             .values()
             .map(|entry| {
                 let current = entry.session.current();
+                let (session_file, active_cwd, active_workspace) = match &entry.kind {
+                    CachedSessionKind::Standard { state, jsonl_path } => (
+                        entry
+                            .session
+                            .session_file()
+                            .or_else(|| Some(jsonl_path.clone())),
+                        state.active_cwd(),
+                        state.active_workspace_name(),
+                    ),
+                    CachedSessionKind::Guest { .. } => {
+                        (None, self.guest_sandbox_dir.clone(), None)
+                    }
+                };
                 ActiveDaemonSessionInfo {
                     thread: entry.thread.clone(),
                     session_id: entry.session.id(),
-                    session_file: entry
-                        .session
-                        .session_file()
-                        .or_else(|| Some(entry.jsonl_path.clone())),
-                    active_cwd: entry.state.active_cwd(),
-                    active_workspace: entry.state.active_workspace_name(),
+                    session_file,
+                    active_cwd,
+                    active_workspace,
                     is_idle: current.is_idle(),
                     idle_for_ms: u64::try_from(
                         now.saturating_duration_since(entry.last_active_at)
@@ -798,6 +884,14 @@ impl DaemonSessionRunner {
             .collect();
         list.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         list
+    }
+
+    async fn close_cached_session(&self, entry: &CachedDaemonSession) {
+        if entry.is_guest() {
+            let _ = self.guest_manager.close_session(&entry.session).await;
+        } else {
+            let _ = self.owner_manager.close_session(&entry.session).await;
+        }
     }
 
     /// Closes and evicts idle sessions from memory whose idle time has reached `self.idle_ttl`,
@@ -825,7 +919,7 @@ impl DaemonSessionRunner {
 
         let mut evicted = 0;
         for entry in to_evict {
-            let _ = self.owner_manager.close_session(&entry.session).await;
+            self.close_cached_session(&entry).await;
             evicted += 1;
         }
         evicted
@@ -842,7 +936,7 @@ impl DaemonSessionRunner {
         let Some(entry) = removed else {
             return false;
         };
-        let _ = self.owner_manager.close_session(&entry.session).await;
+        self.close_cached_session(&entry).await;
         true
     }
 
@@ -905,11 +999,178 @@ impl DaemonSessionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.owner_manager
-            .shutdown()
+        let owner_res = self.owner_manager.shutdown().await;
+        let guest_res = self.guest_manager.shutdown().await;
+        owner_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        guest_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        Ok(())
+    }
+
+    async fn apply_signal_model_override(
+        &self,
+        session: &PiSession,
+        rule_id: &str,
+        model_spec: &str,
+    ) {
+        let trimmed = model_spec.trim();
+        let Some((provider, model_id)) = trimmed.split_once('/') else {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.signals",
+                &format!(
+                    "signal rule `{rule_id}` has malformed model `{trimmed}`; falling back to default model"
+                ),
+            );
+            return;
+        };
+        let catalog = pi_coding::load_offline_model_catalog(&self.base_config);
+        let exists_in_catalog = catalog
+            .entries
+            .iter()
+            .any(|entry| entry.provider == provider && entry.id == model_id);
+        if !exists_in_catalog {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.signals",
+                &format!(
+                    "signal rule `{rule_id}` model `{trimmed}` not found in offline model catalog; falling back to default model"
+                ),
+            );
+            return;
+        }
+        if let Err(err) = session
+            .current()
+            .set_model_with_hooks(provider.to_owned().into(), model_id.to_owned().into())
+            .await
+        {
+            self.log_event(
+                ChannelLogLevel::Warn,
+                "daemon.signals",
+                &format!(
+                    "signal rule `{rule_id}` model `{trimmed}` could not be applied ({err}); falling back to default model"
+                ),
+            );
+        }
+    }
+
+    async fn sync_cached_signal_model(
+        &self,
+        thread: &ThreadKey,
+        cached: &mut CachedDaemonSession,
+        sig_policy: Option<&SignalExecutionPolicy>,
+    ) {
+        let Some(policy) = sig_policy else {
+            return;
+        };
+        if cached.applied_signal_model == policy.model {
+            return;
+        }
+        if let Some(ref model_spec) = policy.model {
+            self.apply_signal_model_override(&cached.session, &policy.rule_id, model_spec)
+                .await;
+        } else if let Some(ref default_model) = self.base_config.model {
+            let _ = cached
+                .session
+                .current()
+                .set_model_with_hooks(
+                    self.base_config.provider.clone().into(),
+                    default_model.clone().into(),
+                )
+                .await;
+        }
+        cached.applied_signal_model = policy.model.clone();
+        if let Some(entry) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(thread)
+        {
+            entry.applied_signal_model = policy.model.clone();
+        }
+    }
+
+    async fn acquire_guest_session_for_thread(
+        &self,
+        thread: &ThreadKey,
+        policy: &SignalExecutionPolicy,
+        run_ctx: &RunOutboxContext,
+    ) -> Result<CachedDaemonSession, DaemonError> {
+        let stale_non_guest = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get_mut(thread) {
+                if existing.is_guest() {
+                    existing.last_active_at = Instant::now();
+                    return Ok(existing.clone());
+                }
+                guard.remove(thread)
+            } else {
+                None
+            }
+        };
+        if let Some(evicted) = stale_non_guest {
+            self.close_cached_session(&evicted).await;
+        }
+
+        let guest_state = Arc::new(GuestRunState::new(self.base_config.agent_dir.clone()));
+        let state_for_plugin = Arc::clone(&guest_state);
+        let channel_driver = self.channel_driver.clone();
+        let signal_router = self.signal_router.clone();
+        let outbox = self.outbox.clone();
+        let log_sink = self.log_sink.clone();
+        let allowed_tools = GuestSessionPlugin::allowed_tools_for_driver(channel_driver.is_some());
+
+        let overlay = SessionGenerationOverlay::new()
+            .with_execution_origin(SessionExecutionOrigin::Subagent)
+            .with_plugin(move || {
+                Arc::new(GuestSessionPlugin {
+                    state: Arc::clone(&state_for_plugin),
+                    channel_driver: channel_driver.clone(),
+                    signal_router: signal_router.clone(),
+                    outbox: outbox.clone(),
+                    log_sink: log_sink.clone(),
+                })
+            });
+
+        let create_opts = CreateSessionOptions::ephemeral()
+            .overlay(overlay)
+            .with_cwd(&self.guest_sandbox_dir)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let session = self
+            .guest_manager
+            .create_session(create_opts)
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-        Ok(())
+        session
+            .current()
+            .set_active_tools(allowed_tools)
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+
+        if let Some(ref model_spec) = policy.model {
+            self.apply_signal_model_override(&session, &policy.rule_id, model_spec)
+                .await;
+        }
+
+        let entry = CachedDaemonSession {
+            thread: thread.clone(),
+            session,
+            kind: CachedSessionKind::Guest { state: guest_state },
+            use_subagent_origin: true,
+            last_target: run_ctx.target().clone(),
+            last_active_at: Instant::now(),
+            diagnostics_reported: Arc::new(AtomicBool::new(false)),
+            applied_signal_model: policy.model.clone(),
+        };
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .entry(thread.clone())
+            .or_insert_with(|| entry.clone())
+            .clone())
     }
 
     async fn acquire_session_for_thread(
@@ -927,7 +1188,7 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.get_mut(thread) {
-                if existing.use_subagent_origin == use_subagent_origin {
+                if !existing.is_guest() && existing.use_subagent_origin == use_subagent_origin {
                     existing.last_active_at = Instant::now();
                     return Ok(existing.clone());
                 }
@@ -940,7 +1201,7 @@ impl DaemonSessionRunner {
             .as_ref()
             .map(|entry| Arc::clone(&entry.diagnostics_reported));
         if let Some(evicted) = stale_origin_entry {
-            let _ = self.owner_manager.close_session(&evicted.session).await;
+            self.close_cached_session(&evicted).await;
         }
 
         let jsonl_path = self.jsonl_path_for_thread(thread);
@@ -1005,6 +1266,12 @@ impl DaemonSessionRunner {
         {
             state.apply_persisted(&persisted);
         }
+        let initial_signal_model = initial_signal_policy
+            .as_ref()
+            .and_then(|sig| sig.model.clone());
+        let initial_signal_rule_id = initial_signal_policy
+            .as_ref()
+            .map(|sig| sig.rule_id.clone());
         state.set_signal_policy(initial_signal_policy);
         state.set_run_context(Some(run_ctx.clone()), chain_depth);
 
@@ -1032,6 +1299,7 @@ impl DaemonSessionRunner {
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
         };
 
+        let mut applied_signal_model = None;
         let pending_model = self
             .pending_model_overrides
             .lock()
@@ -1052,6 +1320,11 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(thread);
+        } else if let Some(ref model_spec) = initial_signal_model {
+            let rule_label = initial_signal_rule_id.as_deref().unwrap_or("signal");
+            self.apply_signal_model_override(&session, rule_label, model_spec)
+                .await;
+            applied_signal_model = Some(model_spec.clone());
         }
 
         let session_id = session.id();
@@ -1061,13 +1334,13 @@ impl DaemonSessionRunner {
         let entry = CachedDaemonSession {
             thread: thread.clone(),
             session,
-            state,
-            jsonl_path,
+            kind: CachedSessionKind::Standard { state, jsonl_path },
             use_subagent_origin,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
             diagnostics_reported: inherited_diagnostics_reported
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+            applied_signal_model,
         };
         let mut guard = self
             .cache
@@ -1153,8 +1426,9 @@ impl DaemonSessionRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(thread)
                 .cloned()
+                && let Some(state) = entry.standard_state()
             {
-                entry.state.reset_to_home(&self.home_dir);
+                state.reset_to_home(&self.home_dir);
             }
             return Ok(None);
         };
@@ -1181,10 +1455,9 @@ impl DaemonSessionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(thread)
             .cloned()
+            && let Some(state) = entry.standard_state()
         {
-            entry
-                .state
-                .apply_persisted_with_instructions(&persisted, instructions);
+            state.apply_persisted_with_instructions(&persisted, instructions);
         }
         Ok(Some(preset.name))
     }
@@ -1371,7 +1644,7 @@ impl DaemonSessionRunner {
         Ok(())
     }
 
-    pub(super) fn transfer_signal_handoff_to_dm_thread_inner(
+    fn transfer_signal_handoff_to_dm_thread_inner(
         &self,
         dm_thread: &ThreadKey,
         handoff: &SignalCardHandoff,
@@ -1389,16 +1662,14 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.get(old_thread) {
-                Some(entry) => (
+                Some(entry) if !entry.is_guest() => (
                     Some(entry.session.id()),
-                    Some(
-                        entry
-                            .session
-                            .session_file()
-                            .unwrap_or_else(|| entry.jsonl_path.clone()),
-                    ),
+                    entry
+                        .session
+                        .session_file()
+                        .or_else(|| entry.standard_jsonl_path().cloned()),
                 ),
-                None => (None, None),
+                _ => (None, None),
             }
         };
 
@@ -1491,12 +1762,14 @@ impl DaemonSessionRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let prev_dm = guard.remove(dm_thread);
             if let Some(mut entry) = guard.remove(old_thread) {
-                entry.thread = dm_thread.clone();
-                entry.state.set_signal_policy(None);
-                entry.state.set_background_wake(false);
-                entry.state.set_state_sidecar_path(Some(new_sidecar_path));
-                entry.last_active_at = Instant::now();
-                guard.insert(dm_thread.clone(), entry);
+                if let Some(state) = entry.standard_state().cloned() {
+                    entry.thread = dm_thread.clone();
+                    state.set_signal_policy(None);
+                    state.set_background_wake(false);
+                    state.set_state_sidecar_path(Some(new_sidecar_path));
+                    entry.last_active_at = Instant::now();
+                    guard.insert(dm_thread.clone(), entry);
+                }
             }
             prev_dm.filter(|entry| entry.session.id() != session_id)
         };
@@ -1558,6 +1831,17 @@ impl DaemonSessionRunner {
         thread: &ThreadKey,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         self.thread_turn_gate(thread).lock_owned().await
+    }
+
+    fn touch_cached_guest_session(&self, thread: &ThreadKey) {
+        if let Some(entry) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(thread)
+        {
+            entry.last_active_at = Instant::now();
+        }
     }
 
     fn touch_cached_session(&self, thread: &ThreadKey, session_id: &str, jsonl_path: &Path) {
@@ -1689,6 +1973,20 @@ fn build_generation_overlay_from_parts(
                 state: Arc::clone(&state_for_approval_gate),
             })
         })
+}
+
+fn build_guest_manager(
+    config: Config,
+    project_trust: ProjectTrustService,
+    settings: SettingsManager,
+    budget_service: Arc<pi_plugin_budget::BudgetService>,
+) -> MultiSessionManager {
+    let factory = ProductSessionFactory::new(config, project_trust, settings)
+        .with_daemon_native_only(true)
+        .with_budget_service(budget_service)
+        .with_budget_origin_override("daemon-guest")
+        .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
+    MultiSessionManager::new(factory)
 }
 
 fn build_manager(

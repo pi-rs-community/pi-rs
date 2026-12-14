@@ -5284,3 +5284,284 @@ async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_co
 
     engine.stop_and_join().await.expect("clean daemon stop");
 }
+
+#[tokio::test]
+async fn feishu_watch_group_guest_mention_replies_in_group_and_escalates_privately_to_owner_dm_e2e()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo-a");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let signals_json = json!({
+        "schema": 1,
+        "rules": [
+            {
+                "id": "yanggu-owner-triage",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_yanggu_e2e",
+                    "label": "养蛊"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "keywordsAny": ["__owner_only_kw__"]
+                },
+                "coalesce": { "windowSeconds": 0 },
+                "dispatch": "wake",
+                "ceiling": {
+                    "permissionMode": "plan",
+                    "workspaceAccess": "none",
+                    "replyPolicy": "alwaysReport",
+                    "outputTarget": "ownerDm"
+                }
+            },
+            {
+                "id": "yanggu-guest-chat",
+                "enabled": true,
+                "source": {
+                    "channel": "feishu",
+                    "conversationId": "oc_yanggu_e2e",
+                    "label": "养蛊"
+                },
+                "match": {
+                    "senderKind": "humanOnly",
+                    "guestMentionBot": true
+                },
+                "coalesce": { "windowSeconds": 0 },
+                "dispatch": "wake",
+                "ceiling": {
+                    "isolation": "guest",
+                    "permissionMode": "plan",
+                    "workspaceAccess": "none",
+                    "replyPolicy": "alwaysReport",
+                    "outputTarget": "sourceThread",
+                    "escalateToRule": "yanggu-owner-triage"
+                }
+            }
+        ]
+    });
+    write_private_signals_file(&agent_dir.join("signals.json"), &signals_json.to_string());
+
+    let openai = MockOpenAiServer::start(vec![
+        // 1. Colleague @Bot in group -> Guest calls escalate_to_owner
+        ScriptedTurn::ToolCalls(vec![(
+            "tc-guest-esc",
+            "escalate_to_owner",
+            json!({
+                "summary": "韩梅梅想约明天下午讨论方案",
+                "reason": "需要主人确认时间"
+            }),
+        )]),
+        // 2. Guest replies publicly in group thread
+        ScriptedTurn::Reply("收到啦韩梅梅，我帮你私下转告主人！"),
+        // 3. Escalated Owner DM triage runs privately
+        ScriptedTurn::Reply("私聊分诊：韩梅梅在养蛊群想约明天下午讨论方案。"),
+        // 4. Owner @Bot in the SAME group -> enters full interactive Owner session
+        ScriptedTurn::Reply("Owner interactive group reply confirmed."),
+    ])
+    .await;
+    write_daemon_fixture_files(&agent_dir, &openai.base_url, &repo_dir);
+
+    let feishu = MockFeishuServer::start("cli_feishu_guest_e2e", "sec_feishu_guest_e2e").await;
+    feishu.state.chat_members.lock().unwrap().insert(
+        "oc_yanggu_e2e".to_owned(),
+        vec![
+            ("ou_colleague_guest".to_owned(), "韩梅梅".to_owned()),
+            ("ou_owner_e2e".to_owned(), "俊光".to_owned()),
+        ],
+    );
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+    pairing
+        .bind_owner(
+            FEISHU_CHANNEL_ID,
+            "ou_owner_e2e",
+            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            true,
+            1_000,
+        )
+        .unwrap();
+
+    let sig_cfg = load_signals_config(&agent_dir).unwrap().unwrap();
+    let watch_groups = sig_cfg.watch_conversations_for_channel(FEISHU_CHANNEL_ID);
+    let signal_router = Arc::new(
+        SignalRouter::new(sig_cfg, inbox.clone(), outbox.clone())
+            .with_coalesce_window_override_ms(20),
+    );
+    let mut feishu_opts = build_feishu_options(&feishu, &agent_dir, FeishuCardMode::Patch, 0);
+    feishu_opts.watch_groups = watch_groups;
+
+    let prepare_ctx = PrepareContext::default();
+    let feishu_plugin = FeishuChannelPlugin::prepare(&prepare_ctx, feishu_opts)
+        .unwrap()
+        .unwrap();
+    let channel_driver = Arc::new(
+        ChannelPluginDriver::prepare(
+            &prepare_ctx,
+            vec![ChannelPluginFactory::pinned(Arc::new(feishu_plugin))],
+        )
+        .unwrap(),
+    );
+    let runner =
+        DaemonSessionRunner::new(build_coding_config(&repo_dir, &agent_dir), store.clone())
+            .unwrap()
+            .with_channel_driver(Arc::clone(&channel_driver))
+            .with_signal_router(Arc::clone(&signal_router));
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
+
+    let engine = DaemonEngine::bind_with_dir(
+        daemon_dir,
+        store,
+        channel_driver,
+        host,
+        None,
+        DaemonEngineOptions {
+            progress_throttle_interval: Duration::from_millis(25),
+            outbox_dispatch_interval: Duration::from_millis(25),
+            idle_check_interval: Duration::from_millis(30),
+            prepare_context: prepare_ctx,
+            signal_router: Some(Arc::clone(&signal_router)),
+            ..DaemonEngineOptions::default()
+        },
+    )
+    .unwrap()
+    .spawn();
+    let ipc = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    feishu
+        .wait_for_ws_connections(1, Duration::from_secs(5))
+        .await;
+
+    let bot_mention = vec![json!({
+        "key": "@_user_1",
+        "id": { "open_id": feishu.state.bot_open_id },
+        "name": "PiBot"
+    })];
+
+    // Step 1: Colleague @Bot in watch_group -> Guest replies in group + escalates privately to Owner DM!
+    let ack_colleague = feishu
+        .push_event(
+            "m_guest_at_bot",
+            group_text_event(
+                "ev_guest_at_bot",
+                "om_guest_at_bot",
+                "oc_yanggu_e2e",
+                "ou_colleague_guest",
+                "@_user_1 帮我问下俊光明天下昼有空讨论方案吗？",
+                bot_mention.clone(),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(ack_colleague.response_code, 200);
+
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_thread_reply_with_text("om_guest_at_bot", "收到啦韩梅梅")
+                && st.has_delivered_text("私聊分诊：韩梅梅在养蛊群想约明天下午讨论方案。")
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 2, Duration::from_secs(5)).await;
+
+    {
+        let sent = feishu.state.im_sent_messages.lock().unwrap();
+        assert!(
+            sent.iter().any(|m| m.reply_to.as_deref() == Some("om_guest_at_bot")
+                && m.content.contains("收到啦韩梅梅")),
+            "Guest reply must reply directly to colleague's message in group: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|m| m.receive_id.as_deref() == Some("oc_owner_dm")
+                && m.content.contains("私聊分诊：韩梅梅在养蛊群")),
+            "Escalated triage report must be delivered privately to Owner DM: {sent:?}"
+        );
+    }
+
+    // Step 2: Owner @Bot in SAME group still enters full interactive Owner session!
+    let ack_owner = feishu
+        .push_event(
+            "m_owner_at_bot",
+            group_text_event(
+                "ev_owner_at_bot",
+                "om_owner_at_bot",
+                "oc_yanggu_e2e",
+                "ou_owner_e2e",
+                "@_user_1 status check",
+                bot_mention,
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(ack_owner.response_code, 200);
+    feishu
+        .wait_for_rest(Duration::from_secs(10), |st| {
+            st.has_thread_reply_with_text(
+                "om_owner_at_bot",
+                "Owner interactive group reply confirmed.",
+            )
+        })
+        .await;
+    wait_until_inbox_idle(&ipc, 3, Duration::from_secs(5)).await;
+
+    // Step 3: Non-owner P2P DM stays silently dropped (0 additional LLM calls).
+    let reqs_before_stranger_p2p = openai.request_count();
+    let ack_p2p = feishu
+        .push_event(
+            "m_stranger_p2p",
+            p2p_text_event(
+                "ev_stranger_p2p",
+                "om_stranger_p2p",
+                "oc_stranger_dm",
+                "ou_colleague_guest",
+                "hello from stranger p2p",
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(ack_p2p.response_code, 200);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        openai.request_count(),
+        reqs_before_stranger_p2p,
+        "Non-owner P2P DM must remain silently dropped even when Guest group rule exists"
+    );
+
+    // Verify Guest request carried resolved display name "韩梅梅" and Guest tools only.
+    let captured = openai.captured_requests();
+    assert!(
+        captured[0].to_string().contains("韩梅梅"),
+        "Guest prompt must contain resolved Feishu member display name: {}",
+        captured[0]
+    );
+    let guest_tools: Vec<&str> = captured[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert_eq!(guest_tools.len(), 2);
+    assert!(guest_tools.contains(&"channel_thread_context"));
+    assert!(guest_tools.contains(&"escalate_to_owner"));
+
+    // Verify Owner's interactive request still has Owner tools (e.g. `read`).
+    let owner_tools: Vec<&str> = captured[3]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        owner_tools.contains(&"read") && owner_tools.contains(&"workspace_enter"),
+        "Owner @Bot in Guest-enabled group must retain full interactive Owner tools: {owner_tools:?}"
+    );
+
+    engine.stop_and_join().await.expect("clean daemon stop");
+}
