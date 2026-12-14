@@ -8,6 +8,9 @@ use super::AgentSession;
 use super::run::will_retry_after_agent_end;
 
 pub(super) fn attach(session: &AgentSession) {
+    session.runtime.agent().set_intent_sink(Some(
+        Arc::clone(&session.activity) as Arc<dyn pi_agent::ToolIntentSink>
+    ));
     let events = Arc::clone(&session.events);
     let agent = session.runtime.agent().downgrade();
     let activity = Arc::clone(&session.activity);

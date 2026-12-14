@@ -3083,3 +3083,382 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
     )));
     session.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_provisioned_entry_ids()
+ {
+    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec};
+    use pi_plugin::{
+        AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
+        ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
+    };
+    use std::sync::Mutex;
+
+    struct SafeInspectTool {
+        observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
+        shared_store: Arc<Mutex<Option<SessionStore>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SafeInspectTool {
+        fn replay_policy(&self) -> ToolReplay {
+            ToolReplay::Safe
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "safe_inspect".to_string(),
+                label: "Safe Inspect".to_string(),
+                description: "Read-only inspection".to_string(),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            tool_call_id: ToolCallId,
+            input: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            let store = self
+                .shared_store
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("store attached");
+            let records = store.find_records(&Default::default()).unwrap();
+            let started = records
+                .iter()
+                .find_map(|record| match record.record.as_ref() {
+                    LaneRecordEntry::ToolStarted {
+                        tool_call_id: id,
+                        effective_args,
+                        replay,
+                        result_entry_id,
+                        ..
+                    } if id == tool_call_id.as_str() => {
+                        assert!(
+                            store.get_entry(result_entry_id).is_none(),
+                            "ToolStarted must be durable before ToolResult entry commits"
+                        );
+                        Some((id.clone(), effective_args.get().to_string(), *replay))
+                    }
+                    _ => None,
+                })
+                .expect("ToolStarted record must already be persisted while Tool::execute runs");
+            self.observed_in_flight.lock().unwrap().push(started);
+            Ok(ToolResult::text(format!("inspected {}", input.get())))
+        }
+    }
+
+    struct PlainTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for PlainTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.to_string(),
+                label: self.0.to_string(),
+                description: self.0.to_string(),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _tool_call_id: ToolCallId,
+            _input: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::text(format!("ran {}", self.0)))
+        }
+    }
+
+    struct IntentProbePlugin {
+        observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
+        shared_store: Arc<Mutex<Option<SessionStore>>>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for IntentProbePlugin {
+        fn id(&self) -> pi_core::PluginId {
+            pi_core::PluginId::new("intent-probe")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_tool(Arc::new(SafeInspectTool {
+                observed_in_flight: Arc::clone(&self.observed_in_flight),
+                shared_store: Arc::clone(&self.shared_store),
+            }))?;
+            context.register_tool(Arc::new(PlainTool("blocked_tool")))?;
+            context.register_tool(Arc::new(PlainTool("never_mutate")))?;
+            Ok(())
+        }
+
+        async fn tool_call(
+            &self,
+            _context: AgentPluginContext,
+            event: ToolCallEvent,
+        ) -> Result<ToolCallPatch, PluginError> {
+            if event.tool_call.name == "safe_inspect" {
+                return Ok(ToolCallPatch {
+                    arguments: Some(
+                        pi_core::json::parse_raw_value(br#"{"path":"patched.txt"}"#).unwrap(),
+                    ),
+                    ..Default::default()
+                });
+            }
+            if event.tool_call.name == "blocked_tool" {
+                return Ok(ToolCallPatch {
+                    block: Some(ToolCallBlock {
+                        reason: "policy denied".to_string(),
+                        terminate: false,
+                    }),
+                    ..Default::default()
+                });
+            }
+            Ok(ToolCallPatch::default())
+        }
+    }
+
+    let observed_in_flight = Arc::new(Mutex::new(Vec::new()));
+    let shared_store = Arc::new(Mutex::new(None));
+    let provider_plugin = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::ToolCalls(vec![
+            ToolCall::new(
+                ToolCallId::new("call-safe"),
+                "safe_inspect",
+                pi_core::json::parse_raw_value(br#"{"path":"raw.txt"}"#).unwrap(),
+            ),
+            ToolCall::new(
+                ToolCallId::new("call-blocked"),
+                "blocked_tool",
+                pi_core::json::parse_raw_value(br#"{}"#).unwrap(),
+            ),
+            ToolCall::new(
+                ToolCallId::new("call-never"),
+                "never_mutate",
+                pi_core::json::parse_raw_value(br#"{"cmd":"echo"}"#).unwrap(),
+            ),
+        ]),
+        ScriptedTurn::Text("all settled".to_string()),
+        ScriptedTurn::Text("compacted summary".to_string()),
+        ScriptedTurn::Text("branch summary".to_string()),
+    ]);
+    let runtime = PiRuntime::builder()
+        .plugin(IntentProbePlugin {
+            observed_in_flight: Arc::clone(&observed_in_flight),
+            shared_store: Arc::clone(&shared_store),
+        })
+        .provider(provider_plugin)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            active_tools: vec![
+                "safe_inspect".to_string(),
+                "blocked_tool".to_string(),
+                "never_mutate".to_string(),
+            ],
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+
+    let session = AgentSession::create_ephemeral(
+        runtime,
+        AgentSessionOptions::default().compaction(CompactionSettings {
+            enabled: false,
+            keep_recent_tokens: 1,
+            ..CompactionSettings::default()
+        }),
+    )
+    .await
+    .unwrap();
+    *shared_store.lock().unwrap() = Some(session.store().clone());
+
+    session.prompt("run tools").await.unwrap();
+
+    assert_eq!(
+        observed_in_flight.lock().unwrap().as_slice(),
+        &[(
+            "call-safe".to_string(),
+            r#"{"path":"patched.txt"}"#.to_string(),
+            ToolReplay::Safe,
+        )]
+    );
+
+    let document = session.store().shared_document().unwrap();
+    let step_attempts: Vec<_> = document
+        .records
+        .iter()
+        .filter_map(|record| match record.record.as_ref() {
+            LaneRecordEntry::StepAttempt {
+                step,
+                attempt,
+                result_entry_id,
+                ..
+            } => Some((record.seq, *step, *attempt, result_entry_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(step_attempts.len(), 2, "expected 2 assistant StepAttempts");
+    for (step_seq, step, attempt, result_entry_id) in &step_attempts {
+        assert_eq!(*step, crate::StepKind::Assistant);
+        assert_eq!(*attempt, 1);
+        let assistant_entry = session
+            .store()
+            .get_entry(result_entry_id)
+            .expect("StepAttempt result_entry_id must commit as an entry");
+        assert!(
+            *step_seq < assistant_entry.seq,
+            "StepAttempt must precede its committed Assistant entry"
+        );
+    }
+
+    let tool_starts: Vec<_> = document
+        .records
+        .iter()
+        .filter_map(|record| match record.record.as_ref() {
+            LaneRecordEntry::ToolStarted {
+                tool_index,
+                tool_call_id,
+                tool_name,
+                effective_args,
+                result_entry_id,
+                replay,
+                ..
+            } => Some((
+                record.seq,
+                *tool_index,
+                tool_call_id.clone(),
+                tool_name.clone(),
+                effective_args.get().to_string(),
+                result_entry_id.clone(),
+                *replay,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_starts.len(),
+        2,
+        "blocked/Immediate tool calls must not emit ToolStarted"
+    );
+    assert_eq!(tool_starts[0].1, 0);
+    assert_eq!(tool_starts[0].2, "call-safe");
+    assert_eq!(tool_starts[0].4, r#"{"path":"patched.txt"}"#);
+    assert_eq!(tool_starts[0].6, ToolReplay::Safe);
+    assert_eq!(tool_starts[1].1, 2);
+    assert_eq!(tool_starts[1].2, "call-never");
+    assert_eq!(tool_starts[1].6, ToolReplay::Never);
+
+    for (start_seq, _, tool_call_id, _, _, result_entry_id, _) in &tool_starts {
+        let result_entry = session
+            .store()
+            .get_entry(result_entry_id)
+            .expect("ToolStarted result_entry_id must commit as a ToolResult entry");
+        assert!(
+            *start_seq < result_entry.seq,
+            "ToolStarted for {tool_call_id} must precede its committed ToolResult entry"
+        );
+    }
+
+    // Exercise standalone Compaction and Navigation BranchSummary step attempts too.
+    let first_user_id = document
+        .entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.entry.as_ref(),
+                SessionEntry::Message(m) if matches!(m.message.as_standard(), Some(Message::User(_)))
+            )
+        })
+        .expect("user entry exists")
+        .id
+        .clone();
+    session
+        .compact_with_result(Some("focus".to_string()))
+        .await
+        .unwrap();
+    session
+        .summarize_branch_and_checkout(&first_user_id, None, false, None)
+        .await
+        .unwrap();
+
+    let document = session.store().shared_document().unwrap();
+    assert!(
+        document.records.iter().any(|record| matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::StepAttempt {
+                step: crate::StepKind::Compaction,
+                result_entry_id,
+                ..
+            } if session.store().get_entry(result_entry_id).is_some()
+        )),
+        "standalone compaction must record StepAttempt matching committed CompactionEntry"
+    );
+    assert!(
+        document.records.iter().any(|record| matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::StepAttempt {
+                step: crate::StepKind::BranchSummary,
+                result_entry_id,
+                ..
+            } if session.store().get_entry(result_entry_id).is_some()
+        )),
+        "branch summarization must record StepAttempt matching committed BranchSummaryEntry"
+    );
+
+    // Verify validate_record_log passes at EVERY prefix cut point of the session mutation log!
+    let max_seq = session.store().sequence();
+    for cut_seq in 1..=max_seq {
+        let prefix_records: Vec<_> = document
+            .records
+            .iter()
+            .filter(|r| r.lane == MAIN_LANE && r.seq <= cut_seq)
+            .cloned()
+            .collect();
+        let prefix_entries: Vec<_> = document
+            .entries
+            .iter()
+            .filter(|e| e.seq <= cut_seq)
+            .cloned()
+            .collect();
+        let finished_ids: std::collections::HashSet<&str> = prefix_records
+            .iter()
+            .filter_map(|r| match r.record.as_ref() {
+                LaneRecordEntry::OperationFinished { run_id, .. } => Some(run_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let open_operations: Vec<_> = prefix_records
+            .iter()
+            .filter(|r| {
+                matches!(r.record.as_ref(), LaneRecordEntry::OperationStarted { .. })
+                    && !finished_ids.contains(r.id.as_str())
+            })
+            .cloned()
+            .collect();
+        crate::history::validate_record_log(&crate::RecordLogSlice {
+            lane: MAIN_LANE.to_string(),
+            open_operations,
+            records: prefix_records,
+            entries: prefix_entries,
+        })
+        .unwrap_or_else(|err| panic!("validate_record_log failed at cut_seq={cut_seq}: {err}"));
+    }
+
+    session.shutdown().await;
+}

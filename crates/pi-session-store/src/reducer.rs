@@ -1886,4 +1886,142 @@ mod tests {
             TerminalFailureSource::Step
         );
     }
+
+    #[test]
+    fn recovery_attempt_adjustment_markers_preserve_v4_stats_and_deferred_newest_own_and_reset_on_new_anchor()
+     {
+        let store = crate::SessionStore::ephemeral(crate::SessionHeader::new("crash-loop-test"))
+            .expect("create ephemeral store");
+        let started = store
+            .append_record(crate::NewLaneRecord {
+                id: "run-1".to_string(),
+                lane: crate::MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: None,
+                    intent: OperationIntent::Run {
+                        original_prompt: Vec::new(),
+                        initial_messages: Vec::new(),
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .unwrap();
+        store
+            .append_record(crate::NewLaneRecord {
+                id: "step-1".to_string(),
+                lane: crate::MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: "run-1".to_string(),
+                    step: StepKind::Assistant,
+                    attempt: 1,
+                    result_entry_id: "deferred-entry".to_string(),
+                    compaction_reason: None,
+                }),
+            })
+            .unwrap();
+
+        let Message::Assistant(deferred_arc) =
+            assistant_message(Vec::new(), StopReason::Deferred, true)
+        else {
+            unreachable!()
+        };
+        let mut deferred_msg = Arc::unwrap_or_clone(deferred_arc);
+        deferred_msg.usage = Usage {
+            input: 15,
+            output: 10,
+            total_tokens: 25,
+            cost: pi_core::UsageCost {
+                input: 0.5,
+                output: 0.75,
+                total: 1.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let deferred_record = store
+            .append_entry(
+                ProvisionedEntry {
+                    id: "deferred-entry".to_string(),
+                    entry: Arc::new(SessionEntry::message(
+                        AgentMessage::from_message(Message::assistant(deferred_msg)).unwrap(),
+                    )),
+                },
+                crate::MAIN_LANE,
+            )
+            .unwrap();
+
+        let anchor_seq = deferred_record.seq;
+        let stats_before = store.stats();
+        assert_eq!(
+            store
+                .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
+                .unwrap(),
+            0
+        );
+
+        store
+            .record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 1)
+            .unwrap();
+        store
+            .record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 2)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store.stats(),
+            stats_before,
+            "zero-usage recovery attempt markers must not alter token or cost stats"
+        );
+
+        let encoded = store.encode_jsonl().unwrap();
+        let decoded = crate::decode_jsonl_bytes(encoded.as_bytes().into()).unwrap();
+        let rehydrated = crate::SessionStore::from_decoded(decoded, 0.0, None).unwrap();
+        assert_eq!(
+            rehydrated
+                .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
+                .unwrap(),
+            2
+        );
+
+        let doc = rehydrated.shared_document().unwrap();
+        let branch = doc.branch().unwrap();
+        let own_entries = branch
+            .iter()
+            .filter(|entry| entry.seq > started.seq)
+            .map(|entry| (*entry).clone())
+            .collect::<Vec<_>>();
+        let (lane_state, _) = reduce_lane_operation(
+            &RecordLogSlice {
+                lane: crate::MAIN_LANE.to_string(),
+                open_operations: rehydrated
+                    .find_open_operations(crate::MAIN_LANE, None)
+                    .unwrap(),
+                records: doc.records.clone(),
+                entries: doc.entries.clone(),
+            },
+            rehydrated.leaf_id().as_deref(),
+            &own_entries,
+        )
+        .unwrap();
+        assert_eq!(
+            lane_state.operation.unwrap().deferred.unwrap().id,
+            "deferred-1",
+            "recovery attempt markers must not overwrite newest_own DeferredHandle"
+        );
+
+        let next_anchor_seq = anchor_seq + 100;
+        assert_eq!(
+            rehydrated
+                .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", next_anchor_seq)
+                .unwrap(),
+            0,
+            "advancing anchor_seq must reset consecutive recovery attempts to zero"
+        );
+    }
 }

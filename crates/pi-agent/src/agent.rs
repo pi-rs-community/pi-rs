@@ -376,6 +376,7 @@ struct AgentInner {
     effective_prompt_state: RwLock<Option<RunSystemPrompt>>,
     convert_to_llm: RwLock<ConvertToLlm>,
     composed_turn_control: RwLock<Option<Arc<dyn AgentTurnControl>>>,
+    intent_sink: RwLock<Option<Arc<dyn crate::ToolIntentSink>>>,
     config: AgentOptions,
 }
 
@@ -405,6 +406,14 @@ impl Agent {
             .session_id
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = session_id;
+    }
+
+    pub fn set_intent_sink(&self, sink: Option<Arc<dyn crate::ToolIntentSink>>) {
+        *self
+            .inner
+            .intent_sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -483,6 +492,7 @@ impl Agent {
                 effective_prompt_state: RwLock::new(None),
                 convert_to_llm: RwLock::new(options.convert_to_llm.clone()),
                 composed_turn_control: RwLock::new(None),
+                intent_sink: RwLock::new(None),
                 config: options,
             }),
         }
@@ -1227,6 +1237,12 @@ impl Agent {
             )),
         });
         let events = self.event_sink(run_id.clone(), Arc::clone(runtime.plugins()));
+        let intent_sink = self
+            .inner
+            .intent_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let services = AgentLoopServices {
             default_stream_fn: Some(runtime.default_stream_fn().clone()),
             generation: runtime.generation(),
@@ -1235,6 +1251,7 @@ impl Agent {
             provider_plugins: Arc::clone(runtime.provider_plugins()),
             queues: queue_adapter,
             turn_control,
+            intent_sink,
             telemetry: self.inner.config.telemetry.clone(),
             events: Arc::clone(&events),
         };

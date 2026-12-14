@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use pi_core::{
-    AbortSignal, AgentContext, AgentEvent, AssistantMessage, Message, RunId, ToolCall,
-    ToolExecutionMode, ToolResult, ToolResultMessage,
+    AbortSignal, AgentContext, AgentEvent, AssistantMessage, Message, RunId, ToolCall, ToolCallId,
+    ToolExecutionMode, ToolReplay, ToolResult, ToolResultMessage,
 };
 use pi_plugin::{
     FrozenRegistries, PluginDriver, Tool, ToolCallEvent, ToolContext, ToolResultEvent,
@@ -16,6 +16,25 @@ use crate::AgentEventSink;
 mod nested;
 
 use nested::{InvocationLifetime, InvocationNestedExecutor};
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutionIntent {
+    pub tool_index: usize,
+    pub tool_call_id: ToolCallId,
+    pub tool_name: String,
+    pub effective_args: Arc<serde_json::value::RawValue>,
+    pub replay: ToolReplay,
+}
+
+/// Optional durable-journal sink notified immediately before provider steps
+/// and executable top-level tool calls begin.
+pub trait ToolIntentSink: Send + Sync {
+    fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn record_tool_started(&self, intent: ToolExecutionIntent) -> Result<String, String>;
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
@@ -70,6 +89,7 @@ pub struct ToolScheduler {
     sequential_nested: bool,
     nested_catalog: Option<Arc<Vec<pi_plugin::ToolInfo>>>,
     nested_assistant: Option<Arc<AssistantMessage>>,
+    intent_sink: Option<Arc<dyn ToolIntentSink>>,
 }
 
 impl ToolScheduler {
@@ -90,7 +110,14 @@ impl ToolScheduler {
             sequential_nested: false,
             nested_catalog: None,
             nested_assistant: None,
+            intent_sink: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_intent_sink(mut self, intent_sink: Option<Arc<dyn ToolIntentSink>>) -> Self {
+        self.intent_sink = intent_sink;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,77 +595,112 @@ impl ToolScheduler {
                     args,
                     lifetime,
                 } => {
-                    let (updates, mut update_receiver) = ToolUpdateSink::channel();
-                    let started_at = Instant::now();
-                    let call_id = call.id.clone();
-                    let exec_args = args.clone();
-                    let tool_ref = &tool;
-                    let mut execution = Box::pin(pi_plugin::catch_async_unwind(move || {
-                        tool_ref.execute(context, call_id, exec_args, updates)
-                    }));
-                    let mut updates_open = true;
-                    let mut interrupted = false;
+                    if signal.is_aborted() {
+                        lifetime.close();
+                        let mut aborted_result = failed_tool_result("Operation aborted");
+                        aborted_result.usage = lifetime.settle().await;
+                        drop(lifetime);
+                        (
+                            source_index,
+                            call,
+                            args,
+                            aborted_result,
+                            true,
+                            true,
+                            Some(0),
+                        )
+                    } else if self.parent_call_id.is_none()
+                        && let Some(intent_sink) = &self.intent_sink
+                        && let Err(error) = intent_sink.record_tool_started(ToolExecutionIntent {
+                            tool_index: source_index,
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            effective_args: Arc::clone(&args),
+                            replay: tool.replay_policy(),
+                        })
+                    {
+                        lifetime.settle().await;
+                        return FinalizedToolCall {
+                            source_index,
+                            call,
+                            result: failed_tool_result(format!(
+                                "Failed to persist tool start intent: {error}"
+                            )),
+                            duration_ms: None,
+                        };
+                    } else {
+                        let (updates, mut update_receiver) = ToolUpdateSink::channel();
+                        let started_at = Instant::now();
+                        let call_id = call.id.clone();
+                        let exec_args = args.clone();
+                        let tool_ref = &tool;
+                        let mut execution = Box::pin(pi_plugin::catch_async_unwind(move || {
+                            tool_ref.execute(context, call_id, exec_args, updates)
+                        }));
+                        let mut updates_open = true;
+                        let mut interrupted = false;
 
-                    let mut result = loop {
-                        tokio::select! {
-                            biased;
-                            () = signal.wait() => {
-                                interrupted = true;
-                                break failed_tool_result("Operation aborted");
-                            }
-                            update = update_receiver.recv(), if updates_open => {
-                                if let Some(update) = update {
-                                    Self::emit_update(&events, signal, &call, update).await;
-                                } else {
-                                    // A tool may move/drop its sink before returning. A closed
-                                    // biased branch must not starve the execution future.
-                                    updates_open = false;
+                        let mut result = loop {
+                            tokio::select! {
+                                biased;
+                                () = signal.wait() => {
+                                    interrupted = true;
+                                    break failed_tool_result("Operation aborted");
+                                }
+                                update = update_receiver.recv(), if updates_open => {
+                                    if let Some(update) = update {
+                                        Self::emit_update(&events, signal, &call, update).await;
+                                    } else {
+                                        // A tool may move/drop its sink before returning. A closed
+                                        // biased branch must not starve the execution future.
+                                        updates_open = false;
+                                    }
+                                }
+                                executed = &mut execution => {
+                                    break match executed {
+                                        Ok(Ok(result)) => result,
+                                        Ok(Err(error)) => failed_tool_result(error.to_string()),
+                                        Err(panic_msg) => failed_tool_result(format!(
+                                            "Tool {} panicked: {panic_msg}",
+                                            call.name
+                                        )),
+                                    };
                                 }
                             }
-                            executed = &mut execution => {
-                                break match executed {
-                                    Ok(Ok(result)) => result,
-                                    Ok(Err(error)) => failed_tool_result(error.to_string()),
-                                    Err(panic_msg) => failed_tool_result(format!(
-                                        "Tool {} panicked: {panic_msg}",
-                                        call.name
-                                    )),
-                                };
-                            }
+                        };
+                        // Match Pi's rounded execution-only duration: preparation and result
+                        // hooks are outside it, as are updates drained after the tool settles.
+                        let duration_ms =
+                            u64::try_from((started_at.elapsed().as_nanos() + 500_000) / 1_000_000)
+                                .unwrap_or(u64::MAX);
+                        // A cancelled compositor may own futures awaiting nested
+                        // calls. Drop it first, then finish those tracked pipelines
+                        // before the parent's result hook and terminal end event.
+                        lifetime.close();
+                        drop(execution);
+                        let nested_usage = lifetime.settle().await;
+                        if interrupted {
+                            result.usage = nested_usage;
                         }
-                    };
-                    // Match Pi's rounded execution-only duration: preparation and result
-                    // hooks are outside it, as are updates drained after the tool settles.
-                    let duration_ms =
-                        u64::try_from((started_at.elapsed().as_nanos() + 500_000) / 1_000_000)
-                            .unwrap_or(u64::MAX);
-                    // A cancelled compositor may own futures awaiting nested
-                    // calls. Drop it first, then finish those tracked pipelines
-                    // before the parent's result hook and terminal end event.
-                    lifetime.close();
-                    drop(execution);
-                    let nested_usage = lifetime.settle().await;
-                    if interrupted {
-                        result.usage = nested_usage;
+                        // Dropping the execution future closes its update sink. Drain
+                        // updates accepted before settlement; sends after settlement fail
+                        // and are ignored by ToolUpdateSink.
+                        while let Ok(update) = update_receiver.try_recv() {
+                            Self::emit_update(&events, signal, &call, update).await;
+                        }
+                        // Retained contexts and unawaited nested calls lose their
+                        // capability as soon as the owning tool settles.
+                        drop(lifetime);
+                        (
+                            source_index,
+                            call,
+                            args,
+                            result,
+                            true,
+                            interrupted,
+                            Some(duration_ms),
+                        )
                     }
-                    // Dropping the execution future closes its update sink. Drain
-                    // updates accepted before settlement; sends after settlement fail
-                    // and are ignored by ToolUpdateSink.
-                    while let Ok(update) = update_receiver.try_recv() {
-                        Self::emit_update(&events, signal, &call, update).await;
-                    }
-                    // Retained contexts and unawaited nested calls lose their
-                    // capability as soon as the owning tool settles.
-                    drop(lifetime);
-                    (
-                        source_index,
-                        call,
-                        args,
-                        result,
-                        true,
-                        interrupted,
-                        Some(duration_ms),
-                    )
                 }
             };
 

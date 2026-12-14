@@ -583,6 +583,119 @@ impl SessionStore {
         self.append_shared_batch_records_with(entries, now_ms, || {})
     }
 
+    pub fn append_provisioned_batch_records(
+        &self,
+        entries: impl IntoIterator<Item = ProvisionedEntry>,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        let mut state = self.state();
+        let mut mutations = Vec::new();
+        let mut records = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut parent_id = state.require_lane(MAIN_LANE)?;
+        let mut next_sequence = state.next_sequence();
+        for provisioned in entries {
+            validate_provisioned_entry(&provisioned)?;
+            state.validate_unused_id(&provisioned.id)?;
+            if !seen_ids.insert(provisioned.id.clone()) {
+                return Err(HistoryError::AlreadyExists(provisioned.id));
+            }
+            let timestamp_ms = now_ms();
+            let entry = normalize_entry_for_commit(&provisioned.entry, timestamp_ms)?;
+            let id = provisioned.id;
+            let record = Arc::new(SessionRecord {
+                id: id.clone(),
+                seq: next_sequence,
+                parent_id,
+                timestamp_ms,
+                entry,
+                raw: None,
+            });
+            mutations.push(SessionMutation::Entry {
+                lane: Some(MAIN_LANE.to_string()),
+                record: Arc::clone(&record),
+            });
+            parent_id = Some(id);
+            next_sequence = next_sequence.saturating_add(1);
+            records.push(record);
+        }
+        self.commit_mutations(&mut state, mutations)?;
+        Ok(records)
+    }
+
+    pub fn record_recovery_attempt(
+        &self,
+        lane: &str,
+        run_id: &str,
+        anchor_seq: u64,
+        attempt: u32,
+    ) -> Result<SharedLaneRecord, HistoryError> {
+        let details = crate::raw_json::document(&serde_json::json!({
+            "piRs.recoveryAttempt": {
+                "anchorSeq": anchor_seq,
+                "attempt": attempt,
+            }
+        }))
+        .map_err(HistoryError::InvalidPayload)?;
+        self.append_record(NewLaneRecord {
+            id: next_unique_id("recovery-attempt"),
+            lane: lane.to_string(),
+            record: Arc::new(LaneRecordEntry::Usage(crate::UsageRecord {
+                usage: crate::SessionUsage::default(),
+                attribution: crate::UsageAttribution::Adjustment {
+                    run_id: Some(run_id.to_string()),
+                    entry_id: None,
+                    details: Some(details),
+                },
+            })),
+        })
+    }
+
+    pub fn consecutive_recovery_attempts(
+        &self,
+        lane: &str,
+        run_id: &str,
+        anchor_seq: u64,
+    ) -> Result<u32, HistoryError> {
+        let records = self.find_records(&RecordQuery {
+            lane: Some(lane.to_string()),
+            run_id: Some(run_id.to_string()),
+            record_type: Some(crate::LaneRecordType::Usage),
+            order: crate::EntryOrder::OldestFirst,
+            ..Default::default()
+        })?;
+        let mut count = 0_u32;
+        let mut max_attempt = 0_u32;
+        for record in records {
+            let LaneRecordEntry::Usage(usage) = record.record.as_ref() else {
+                continue;
+            };
+            let crate::UsageAttribution::Adjustment {
+                details: Some(details),
+                ..
+            } = &usage.attribution
+            else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(details.get()) else {
+                continue;
+            };
+            let Some(marker) = parsed.get("piRs.recoveryAttempt") else {
+                continue;
+            };
+            if marker.get("anchorSeq").and_then(Value::as_u64) == Some(anchor_seq) {
+                count = count.saturating_add(1);
+                if let Some(attempt) = marker
+                    .get("attempt")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    max_attempt = max_attempt.max(attempt);
+                }
+            }
+        }
+        Ok(max_attempt.max(count))
+    }
+
     fn append_shared_batch_records_with(
         &self,
         entries: impl IntoIterator<Item = SharedSessionEntry>,

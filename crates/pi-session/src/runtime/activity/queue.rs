@@ -53,6 +53,9 @@ impl SessionActivity {
             id: run_id.clone(),
             generation,
             pending: vec![item],
+            provisioned_assistant_entry_id: None,
+            last_assistant_entry_id: None,
+            provisioned_tool_results: Vec::new(),
         });
         self.phase.send_replace(ActivityPhase::Running);
         self.events.publish_queue(state.queue_snapshot());

@@ -146,6 +146,8 @@ impl AgentSession {
         if let Some(value) = before.label {
             preparation.label = Some(value);
         }
+        let mut standalone_operation_id: Option<String> = None;
+        let mut provisioned_summary_id: Option<String> = None;
         let summary = if let Some(summary) = before.summary {
             BranchSummaryEntry {
                 from_hook: None,
@@ -155,20 +157,123 @@ impl AgentSession {
                 usage: summary.usage,
             }
         } else {
-            self.generate_branch_summary(&preparation, signal.clone())
-                .await?
+            if self
+                .store
+                .find_open_operations(crate::MAIN_LANE, Some(1))?
+                .is_empty()
+            {
+                let op_id = crate::next_unique_id("navigation");
+                let summary_id = crate::next_unique_id("entry");
+                self.store.append_records_batch([
+                    crate::NewLaneRecord {
+                        id: op_id.clone(),
+                        lane: crate::MAIN_LANE.to_string(),
+                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
+                            source_leaf_id: previous_leaf.clone(),
+                            intent: crate::OperationIntent::Navigation {
+                                target_id: Some(leaf_id.to_string()),
+                                summarize: true,
+                                custom_instructions: preparation.custom_instructions.clone(),
+                                label: preparation.label.clone(),
+                                summary_entry_id: Some(summary_id.clone()),
+                            },
+                        }),
+                    },
+                    crate::NewLaneRecord {
+                        id: crate::next_unique_id("step"),
+                        lane: crate::MAIN_LANE.to_string(),
+                        record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
+                            run_id: op_id.clone(),
+                            step: crate::StepKind::BranchSummary,
+                            attempt: 1,
+                            result_entry_id: summary_id.clone(),
+                            compaction_reason: None,
+                        }),
+                    },
+                ])?;
+                standalone_operation_id = Some(op_id);
+                provisioned_summary_id = Some(summary_id);
+            }
+            match self
+                .generate_branch_summary(&preparation, signal.clone())
+                .await
+            {
+                Ok(summary) => summary,
+                Err(error) => {
+                    if let Some(op_id) = &standalone_operation_id {
+                        let (outcome, op_err) = if matches!(error, SessionError::Cancelled(_)) {
+                            (crate::OperationOutcome::Aborted, None)
+                        } else {
+                            (
+                                crate::OperationOutcome::Failed,
+                                Some(crate::OperationError {
+                                    code: "navigation_summary_failed".to_string(),
+                                    message: error.to_string(),
+                                }),
+                            )
+                        };
+                        let _ = self.store.append_record(crate::NewLaneRecord {
+                            id: crate::next_unique_id("navigation-finish"),
+                            lane: crate::MAIN_LANE.to_string(),
+                            record: std::sync::Arc::new(
+                                crate::LaneRecordEntry::OperationFinished {
+                                    run_id: op_id.clone(),
+                                    outcome,
+                                    error: op_err,
+                                },
+                            ),
+                        });
+                    }
+                    return Err(error);
+                }
+            }
         };
         if signal.is_aborted() {
+            if let Some(op_id) = &standalone_operation_id {
+                let _ = self.store.append_record(crate::NewLaneRecord {
+                    id: crate::next_unique_id("navigation-finish"),
+                    lane: crate::MAIN_LANE.to_string(),
+                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                        run_id: op_id.clone(),
+                        outcome: crate::OperationOutcome::Aborted,
+                        error: None,
+                    }),
+                });
+            }
             return Err(SessionError::Cancelled("session tree navigation"));
         }
-        self.commit_summary_branch(
-            Some(leaf_id),
-            previous_leaf,
-            summary,
-            preparation.label,
-            from_extension,
-        )
-        .await
+        let committed_id = self
+            .commit_summary_branch_with_id(
+                Some(leaf_id),
+                previous_leaf,
+                provisioned_summary_id,
+                summary,
+                preparation.label,
+                from_extension,
+            )
+            .await;
+        if let Some(op_id) = &standalone_operation_id {
+            let (outcome, op_err) = match &committed_id {
+                Ok(_) => (crate::OperationOutcome::Completed, None),
+                Err(error) => (
+                    crate::OperationOutcome::Failed,
+                    Some(crate::OperationError {
+                        code: "navigation_commit_failed".to_string(),
+                        message: error.to_string(),
+                    }),
+                ),
+            };
+            self.store.append_record(crate::NewLaneRecord {
+                id: crate::next_unique_id("navigation-finish"),
+                lane: crate::MAIN_LANE.to_string(),
+                record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                    run_id: op_id.clone(),
+                    outcome,
+                    error: op_err,
+                }),
+            })?;
+        }
+        committed_id
     }
 
     async fn generate_branch_summary(
@@ -277,6 +382,26 @@ impl AgentSession {
         &self,
         leaf_id: Option<&str>,
         previous_leaf: Option<String>,
+        summary: BranchSummaryEntry,
+        label: Option<String>,
+        from_extension: bool,
+    ) -> Result<String, SessionError> {
+        self.commit_summary_branch_with_id(
+            leaf_id,
+            previous_leaf,
+            None,
+            summary,
+            label,
+            from_extension,
+        )
+        .await
+    }
+
+    async fn commit_summary_branch_with_id(
+        &self,
+        leaf_id: Option<&str>,
+        previous_leaf: Option<String>,
+        summary_entry_id: Option<String>,
         mut summary: BranchSummaryEntry,
         label: Option<String>,
         from_extension: bool,
@@ -284,9 +409,15 @@ impl AgentSession {
         summary.from_id = previous_leaf.clone().unwrap_or_else(|| "root".to_string());
         summary.from_hook = Some(from_extension);
         let committed_summary = summary.clone();
-        let record = self
-            .context_updates
-            .branch(leaf_id, committed_summary, label)?;
+        let record = match summary_entry_id {
+            Some(id) => {
+                self.context_updates
+                    .branch_provisioned(leaf_id, id, committed_summary, label)?
+            }
+            None => self
+                .context_updates
+                .branch(leaf_id, committed_summary, label)?,
+        };
         self.finish_tree_change(previous_leaf, Some(summary), Some(from_extension))
             .await?;
         Ok(record.id.clone())

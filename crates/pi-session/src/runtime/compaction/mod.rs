@@ -418,6 +418,67 @@ impl AgentSession {
 
         let replacement = before.and_then(|result| result.compaction);
         let from_extension = replacement.is_some();
+        let mut standalone_operation_id: Option<String> = None;
+        let mut provisioned_result_id: Option<String> = None;
+        if replacement.is_none() {
+            if let Some(active_run_id) = self.activity.run_id() {
+                provisioned_result_id = Some(self.activity.record_step_attempt_for_run(
+                    &active_run_id,
+                    crate::StepKind::Compaction,
+                    Some(reason),
+                )?);
+            } else if reason == crate::CompactionReason::Manual
+                && self
+                    .store
+                    .find_open_operations(crate::MAIN_LANE, Some(1))?
+                    .is_empty()
+            {
+                let op_id = crate::next_unique_id("compaction");
+                let entry_id = crate::next_unique_id("entry");
+                self.store.append_records_batch([
+                    crate::NewLaneRecord {
+                        id: op_id.clone(),
+                        lane: crate::MAIN_LANE.to_string(),
+                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
+                            source_leaf_id: self.store.leaf_id(),
+                            intent: crate::OperationIntent::Compaction {
+                                custom_instructions: custom_instructions.clone(),
+                                result_entry_id: entry_id.clone(),
+                            },
+                        }),
+                    },
+                    crate::NewLaneRecord {
+                        id: crate::next_unique_id("step"),
+                        lane: crate::MAIN_LANE.to_string(),
+                        record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
+                            run_id: op_id.clone(),
+                            step: crate::StepKind::Compaction,
+                            attempt: 1,
+                            result_entry_id: entry_id.clone(),
+                            compaction_reason: Some(reason),
+                        }),
+                    },
+                ])?;
+                standalone_operation_id = Some(op_id);
+                provisioned_result_id = Some(entry_id);
+            }
+        }
+        let finish_standalone = |outcome: crate::OperationOutcome,
+                                 error: Option<crate::OperationError>|
+         -> Result<(), SessionError> {
+            if let Some(op_id) = &standalone_operation_id {
+                self.store.append_record(crate::NewLaneRecord {
+                    id: crate::next_unique_id("compaction-finish"),
+                    lane: crate::MAIN_LANE.to_string(),
+                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                        run_id: op_id.clone(),
+                        outcome,
+                        error,
+                    }),
+                })?;
+            }
+            Ok(())
+        };
         let generated = match replacement {
             Some(compaction) => Ok(compaction),
             None => generate_compaction(
@@ -442,6 +503,7 @@ impl AgentSession {
         };
         if signal.is_aborted() {
             let error = SessionError::Cancelled("session compaction");
+            let _ = finish_standalone(crate::OperationOutcome::Aborted, None);
             self.publish_compaction_failure(reason, &error, from_extension)
                 .await;
             return Err(error);
@@ -449,6 +511,18 @@ impl AgentSession {
         let mut compaction = match generated {
             Ok(compaction) => compaction,
             Err(error) => {
+                let outcome = if matches!(error, SessionError::Cancelled(_)) {
+                    (crate::OperationOutcome::Aborted, None)
+                } else {
+                    (
+                        crate::OperationOutcome::Failed,
+                        Some(crate::OperationError {
+                            code: "compaction_failed".to_string(),
+                            message: error.to_string(),
+                        }),
+                    )
+                };
+                let _ = finish_standalone(outcome.0, outcome.1);
                 self.publish_compaction_failure(reason, &error, from_extension)
                     .await;
                 return Err(error);
@@ -470,13 +544,17 @@ impl AgentSession {
             }
             CompactionActivation::Immediate => ContextActivation::Restore,
         };
-        let persisted = self.context_updates.append_from(
-            SessionEntry::Compaction(compaction),
+        let persisted = self.context_updates.append_provisioned_from(
+            crate::ProvisionedEntry {
+                id: provisioned_result_id.unwrap_or_else(|| crate::next_unique_id("entry")),
+                entry: std::sync::Arc::new(SessionEntry::Compaction(compaction)),
+            },
             activation,
             crate::EntryAppendOrigin::Compaction,
         );
         match persisted {
             Ok(committed) => {
+                finish_standalone(crate::OperationOutcome::Completed, None)?;
                 let record = committed.record;
                 let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
                     unreachable!()
