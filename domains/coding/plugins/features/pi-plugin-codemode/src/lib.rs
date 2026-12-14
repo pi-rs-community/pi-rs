@@ -297,6 +297,7 @@ async fn run(
         deadline,
         memory_limit: vm::MEMORY_LIMIT,
         models: options.models,
+        deterministic: None,
     };
     // QuickJS checks native-stack distance itself, so run it on a dedicated, explicitly bounded
     // OS stack rather than inheriting Tokio's platform/runtime-dependent blocking-thread stack.
@@ -340,7 +341,11 @@ async fn run(
                         .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|error| error.to_string()))
                         .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()));
                     let result = capture_reply_result(request.id, result);
-                    let _ = replies_tx.send(Reply { id: request.id, result });
+                    let _ = replies_tx.send(Reply {
+                        id: request.id,
+                        result,
+                        settled_at_ms: None,
+                    });
                     continue;
                 }
                 let model_request = request.model_operation.map(|operation| ModelRequest::prepare(&context, operation, &request.arguments, &options.docs_path));
@@ -398,7 +403,11 @@ async fn run(
                 }
                 publish(&updates, &calls);
                 let result = capture_reply_result(request_id, result);
-                let _ = replies_tx.send(Reply { id: request_id, result });
+                let _ = replies_tx.send(Reply {
+                    id: request_id,
+                    result,
+                    settled_at_ms: None,
+                });
             }
             finished = &mut worker => break finished.unwrap_or_else(|error| Outcome { error: Some(format!("Script sandbox failed: Script worker failed: {error}")), writes: None }),
         }

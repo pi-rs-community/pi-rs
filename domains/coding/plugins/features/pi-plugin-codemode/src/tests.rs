@@ -159,6 +159,7 @@ fn enforces_quickjs_heap_limit() {
         deadline: Some(Instant::now() + Duration::from_secs(2)),
         memory_limit: 8 * 1024 * 1024,
         models: false,
+        deterministic: None,
     });
     assert!(result.error.is_some(), "heap allocation must fail");
 }
@@ -1131,4 +1132,183 @@ async fn passes_interior_nul_bytes_across_nested_tool_calls() {
         .unwrap();
     assert!(!result.is_error, "{}", text_of(&result));
     assert!(text_of(&result).contains("a\0b"), "{}", text_of(&result));
+}
+
+#[test]
+fn deterministic_vm_reproduces_random_and_utc_virtual_clock_across_timezones_and_hides_weakref() {
+    const CHILD_ENV: &str = "PI_CODEMODE_TZ_PROBE";
+
+    fn run_probe(seed: u32, started_at_ms: i64) -> String {
+        let (_abort, signal) = AbortHandle::new();
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (replies_tx, replies_rx) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Output::default()));
+        let read_info = ToolInfo {
+            spec: ToolSpec {
+                name: "read".into(),
+                label: "read".into(),
+                description: "read file".into(),
+                parameters: super::raw(&json!({"type":"object"})),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: vec![],
+            },
+            discovery: ToolDiscovery::default(),
+            replay: pi_core::ToolReplay::Safe,
+        };
+        let catalog = Arc::new(Catalog::new(&[read_info]).unwrap());
+        let code = r#"
+            const weakTypes = [typeof WeakRef, typeof FinalizationRegistry];
+            const r = [Math.random(), Math.random(), Math.random()];
+            const d0 = new Date();
+            const before = {
+                now: Date.now(),
+                iso: d0.toISOString(),
+                tzOffset: d0.getTimezoneOffset(),
+                hours: d0.getHours(),
+                utcHours: d0.getUTCHours(),
+                fullYear: d0.getFullYear(),
+                month: d0.getMonth(),
+                date: d0.getDate(),
+                day: d0.getDay(),
+                str: d0.toString(),
+                dateStr: d0.toDateString(),
+                timeStr: d0.toTimeString(),
+                perf0: typeof performance === "object" ? performance.now() : -1,
+                instanceCheck: d0 instanceof Date,
+            };
+            await tools.read({});
+            const after1 = {
+                now: Date.now(),
+                perf1: typeof performance === "object" ? performance.now() : -1,
+            };
+            await tools.read({});
+            const after2 = {
+                now: Date.now(),
+                perf2: typeof performance === "object" ? performance.now() : -1,
+            };
+            const custom = new Date(1700000000000);
+            custom.setHours(5, 6, 7, 8);
+            text(JSON.stringify({ weakTypes, r, before, after1, after2, customIso: custom.toISOString() }));
+        "#;
+        let host = std::thread::spawn(move || {
+            // First reply advances virtual clock by +450ms; second reply attempts a backwards timestamp
+            // and verifies monotonic clamping (`Math.max(virtualNowMs, settledAtMs)`).
+            let req1: vm::Request = requests_rx.blocking_recv().expect("first read request");
+            replies_tx
+                .send(Reply {
+                    id: req1.id,
+                    result: super::capture_reply_result(req1.id, Ok(Some("\"ok1\"".into()))),
+                    settled_at_ms: Some(started_at_ms + 450),
+                })
+                .unwrap();
+            let req2: vm::Request = requests_rx.blocking_recv().expect("second read request");
+            replies_tx
+                .send(Reply {
+                    id: req2.id,
+                    result: super::capture_reply_result(req2.id, Ok(Some("\"ok2\"".into()))),
+                    settled_at_ms: Some(started_at_ms + 100),
+                })
+                .unwrap();
+        });
+        let outcome = vm::execute(VmInput {
+            source: Source::parse(code).unwrap(),
+            catalog,
+            store: Default::default(),
+            signal: signal.clone(),
+            parent_signal: signal,
+            output: output.clone(),
+            requests: requests_tx,
+            replies: replies_rx,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+            memory_limit: vm::MEMORY_LIMIT,
+            models: false,
+            deterministic: Some(vm::DeterministicVmConfig {
+                seed,
+                started_at_ms,
+            }),
+        });
+        host.join().unwrap();
+        assert!(outcome.error.is_none(), "vm error: {:?}", outcome.error);
+        let (blocks, _) = output.lock().unwrap().content(None, 0, 100_000, 0.1);
+        let rendered = blocks
+            .into_iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        rendered
+            .lines()
+            .find(|line| line.starts_with('{'))
+            .unwrap_or_else(|| panic!("missing JSON probe output in: {rendered}"))
+            .to_string()
+    }
+
+    if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
+        // 2026-12-14T23:30:00.000Z crosses calendar date boundaries between Asia/Shanghai (+08) and America/New_York (-05)!
+        let out = run_probe(0xCAFE_BABE, 1_797_291_000_000);
+        println!("PROBE_JSON={out}");
+        return;
+    }
+
+    let fp_no_models = vm::sandbox_fingerprint(false);
+    let fp_models = vm::sandbox_fingerprint(true);
+    assert_eq!(fp_no_models.len(), 64);
+    assert_ne!(fp_no_models, fp_models);
+    assert_eq!(fp_no_models, vm::sandbox_fingerprint(false));
+
+    let mut outputs = Vec::new();
+    for tz in ["Asia/Shanghai", "America/New_York"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::deterministic_vm_reproduces_random_and_utc_virtual_clock_across_timezones_and_hides_weakref",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "tz={tz} failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let stdout = String::from_utf8(child.stdout).unwrap();
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("PROBE_JSON="))
+            .expect("missing PROBE_JSON line");
+        outputs.push(line.to_string());
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "script observation diverged across timezones"
+    );
+
+    let parsed: Value = serde_json::from_str(&outputs[0]).unwrap();
+    assert_eq!(parsed["weakTypes"], json!(["undefined", "undefined"]));
+    assert_eq!(parsed["before"]["now"], 1_797_291_000_000_i64);
+    assert_eq!(parsed["before"]["tzOffset"], 0);
+    assert_eq!(parsed["before"]["hours"], parsed["before"]["utcHours"]);
+    assert_eq!(parsed["before"]["instanceCheck"], true);
+    assert_eq!(parsed["before"]["perf0"], 0);
+    assert_eq!(parsed["after1"]["now"], 1_797_291_000_450_i64);
+    assert_eq!(parsed["after1"]["perf1"], 450);
+    // Monotonic clamping: second reply had +100ms (< +450ms), so virtualNowMs stayed at +450ms.
+    assert_eq!(parsed["after2"]["now"], 1_797_291_000_450_i64);
+    assert_eq!(parsed["after2"]["perf2"], 450);
+    assert!(
+        parsed["customIso"]
+            .as_str()
+            .unwrap()
+            .ends_with("T05:06:07.008Z"),
+        "expected setHours to act in UTC, got: {}",
+        parsed["customIso"]
+    );
 }

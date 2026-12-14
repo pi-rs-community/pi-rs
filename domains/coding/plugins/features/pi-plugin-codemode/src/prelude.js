@@ -1,7 +1,202 @@
 // Script-observable prelude aligned with legacy/pi 800bd82733d8ef7bbface0d9dc687b9bb857af19 (packages/codemode).
 // Native transport and VM lifetime are owned by vm.rs; no Node/WASM host code runs here.
-(function (bridge, toolsJson, globalsJson, storeJson) {
+(function (bridge, toolsJson, globalsJson, storeJson, deterministicJson) {
 	"use strict";
+
+	delete globalThis.WeakRef;
+	delete globalThis.FinalizationRegistry;
+
+	const det = deterministicJson === undefined ? null : JSON.parse(deterministicJson);
+	let virtualNowMs = det !== null ? det.startedAtMs : 0;
+	if (det !== null) {
+		let seedState = det.seed >>> 0;
+		Math.random = function random() {
+			seedState = (seedState + 0x6d2b79f5) >>> 0;
+			let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+
+		const NativeDate = Date;
+		const nativeProto = NativeDate.prototype;
+		const getUTCFullYear = nativeProto.getUTCFullYear;
+		const getUTCMonth = nativeProto.getUTCMonth;
+		const getUTCDate = nativeProto.getUTCDate;
+		const getUTCDay = nativeProto.getUTCDay;
+		const getUTCHours = nativeProto.getUTCHours;
+		const getUTCMinutes = nativeProto.getUTCMinutes;
+		const getUTCSeconds = nativeProto.getUTCSeconds;
+		const getUTCMilliseconds = nativeProto.getUTCMilliseconds;
+		const setUTCFullYear = nativeProto.setUTCFullYear;
+		const setUTCMonth = nativeProto.setUTCMonth;
+		const setUTCDate = nativeProto.setUTCDate;
+		const setUTCHours = nativeProto.setUTCHours;
+		const setUTCMinutes = nativeProto.setUTCMinutes;
+		const setUTCSeconds = nativeProto.setUTCSeconds;
+		const setUTCMilliseconds = nativeProto.setUTCMilliseconds;
+		const getTime = nativeProto.getTime;
+		const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+		const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+		const pad2 = (n) => (n < 10 ? "0" + n : String(n));
+		const pad4 = (y) => {
+			const sign = y < 0 ? "-" : "";
+			const abs = Math.abs(y);
+			if (abs < 10) return sign + "000" + abs;
+			if (abs < 100) return sign + "00" + abs;
+			if (abs < 1000) return sign + "0" + abs;
+			return sign + String(abs);
+		};
+		function formatUtcDateString(d) {
+			const t = getTime.call(d);
+			if (Number.isNaN(t)) return "Invalid Date";
+			return (
+				DAYS[getUTCDay.call(d)] +
+				" " +
+				MONTHS[getUTCMonth.call(d)] +
+				" " +
+				pad2(getUTCDate.call(d)) +
+				" " +
+				pad4(getUTCFullYear.call(d))
+			);
+		}
+		function formatUtcTimeString(d) {
+			const t = getTime.call(d);
+			if (Number.isNaN(t)) return "Invalid Date";
+			return (
+				pad2(getUTCHours.call(d)) +
+				":" +
+				pad2(getUTCMinutes.call(d)) +
+				":" +
+				pad2(getUTCSeconds.call(d)) +
+				" GMT+0000 (UTC)"
+			);
+		}
+		function formatUtcFullString(d) {
+			const t = getTime.call(d);
+			if (Number.isNaN(t)) return "Invalid Date";
+			return formatUtcDateString(d) + " " + formatUtcTimeString(d);
+		}
+		function DeterministicDate(...args) {
+			if (!new.target) {
+				return formatUtcFullString(new NativeDate(virtualNowMs));
+			}
+			if (args.length === 0) {
+				return Reflect.construct(NativeDate, [virtualNowMs], new.target);
+			}
+			if (args.length === 1) {
+				return Reflect.construct(NativeDate, [args[0]], new.target);
+			}
+			const utcMs = NativeDate.UTC(...args);
+			return Reflect.construct(NativeDate, [utcMs], new.target);
+		}
+		Object.setPrototypeOf(DeterministicDate, NativeDate);
+		DeterministicDate.prototype = nativeProto;
+		Object.defineProperty(nativeProto, "constructor", {
+			value: DeterministicDate,
+			writable: true,
+			enumerable: false,
+			configurable: true,
+		});
+		DeterministicDate.now = function now() {
+			return virtualNowMs;
+		};
+		DeterministicDate.parse = NativeDate.parse;
+		DeterministicDate.UTC = NativeDate.UTC;
+		Object.defineProperties(nativeProto, {
+			getTimezoneOffset: {
+				value: function getTimezoneOffset() {
+					return Number.isNaN(getTime.call(this)) ? NaN : 0;
+				},
+				writable: true,
+				configurable: true,
+			},
+			getFullYear: { value: getUTCFullYear, writable: true, configurable: true },
+			getYear: {
+				value: function getYear() {
+					return getUTCFullYear.call(this) - 1900;
+				},
+				writable: true,
+				configurable: true,
+			},
+			getMonth: { value: getUTCMonth, writable: true, configurable: true },
+			getDate: { value: getUTCDate, writable: true, configurable: true },
+			getDay: { value: getUTCDay, writable: true, configurable: true },
+			getHours: { value: getUTCHours, writable: true, configurable: true },
+			getMinutes: { value: getUTCMinutes, writable: true, configurable: true },
+			getSeconds: { value: getUTCSeconds, writable: true, configurable: true },
+			getMilliseconds: { value: getUTCMilliseconds, writable: true, configurable: true },
+			setFullYear: { value: setUTCFullYear, writable: true, configurable: true },
+			setYear: {
+				value: function setYear(y) {
+					const n = Number(y);
+					return setUTCFullYear.call(this, !Number.isNaN(n) && n >= 0 && n <= 99 ? 1900 + Math.trunc(n) : n);
+				},
+				writable: true,
+				configurable: true,
+			},
+			setMonth: { value: setUTCMonth, writable: true, configurable: true },
+			setDate: { value: setUTCDate, writable: true, configurable: true },
+			setHours: { value: setUTCHours, writable: true, configurable: true },
+			setMinutes: { value: setUTCMinutes, writable: true, configurable: true },
+			setSeconds: { value: setUTCSeconds, writable: true, configurable: true },
+			setMilliseconds: { value: setUTCMilliseconds, writable: true, configurable: true },
+			toString: {
+				value: function toString() {
+					return formatUtcFullString(this);
+				},
+				writable: true,
+				configurable: true,
+			},
+			toDateString: {
+				value: function toDateString() {
+					return formatUtcDateString(this);
+				},
+				writable: true,
+				configurable: true,
+			},
+			toTimeString: {
+				value: function toTimeString() {
+					return formatUtcTimeString(this);
+				},
+				writable: true,
+				configurable: true,
+			},
+			toLocaleString: {
+				value: function toLocaleString() {
+					return this.toISOString();
+				},
+				writable: true,
+				configurable: true,
+			},
+			toLocaleDateString: {
+				value: function toLocaleDateString() {
+					return formatUtcDateString(this);
+				},
+				writable: true,
+				configurable: true,
+			},
+			toLocaleTimeString: {
+				value: function toLocaleTimeString() {
+					return formatUtcTimeString(this);
+				},
+				writable: true,
+				configurable: true,
+			},
+		});
+		globalThis.Date = DeterministicDate;
+		const startedAtMs = det.startedAtMs;
+		Object.defineProperty(globalThis, "performance", {
+			value: {
+				timeOrigin: startedAtMs,
+				now() {
+					return virtualNowMs - startedAtMs;
+				},
+			},
+			writable: true,
+			enumerable: false,
+			configurable: true,
+		});
+	}
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
 	// reachable from instances (iterator and generator prototypes, %TypedArray%).
@@ -413,7 +608,12 @@
 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
 
 	return {
-		settle(id, ok, payload, propertiesJson) {
+		settle(id, ok, payload, propertiesJson, settledAtMs) {
+			if (det !== null && typeof settledAtMs === "number" && Number.isFinite(settledAtMs)) {
+				if (settledAtMs > virtualNowMs) {
+					virtualNowMs = settledAtMs;
+				}
+			}
 			const entry = pending.get(id);
 			if (!entry) return;
 			pending.delete(id);
