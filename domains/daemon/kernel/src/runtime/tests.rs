@@ -2691,7 +2691,10 @@ mod engine_tests {
                 );
                 guest_claims += 1;
             } else {
-                assert_eq!(claim.thread, ThreadKey::thread("feishu", "oc_team_chat", "om_owner_1"));
+                assert_eq!(
+                    claim.thread,
+                    ThreadKey::thread("feishu", "oc_team_chat", "om_owner_1")
+                );
                 owner_claims += 1;
             }
             inbox.complete_claim(&claim.claim_id, 3_000).unwrap();

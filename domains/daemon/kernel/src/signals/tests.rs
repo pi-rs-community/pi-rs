@@ -1908,7 +1908,10 @@ fn guest_bot_mention_route_is_non_spoofable_and_dispatch_escalated_rule_respects
         .route_guest_bot_mention(spoofed, t0)
         .expect("route guest bot mention");
     assert_eq!(guest_res.matched_rule_id.as_deref(), Some("team-guest"));
-    assert!(matches!(guest_res.admit_outcome, AdmitOutcome::Queued { .. }));
+    assert!(matches!(
+        guest_res.admit_outcome,
+        AdmitOutcome::Queued { .. }
+    ));
 
     // 3. `dispatch_escalated_rule` bypasses keyword matching on target `owner-triage`,
     //    queues into OwnerDm, and enforces target's daily cap / cooldown on 2nd call.
@@ -1926,7 +1929,10 @@ fn guest_bot_mention_route_is_non_spoofable_and_dispatch_escalated_rule_respects
         .dispatch_escalated_rule("owner-triage", esc_1, t0 + 1_000)
         .expect("first escalation");
     assert_eq!(esc_res_1.matched_rule_id.as_deref(), Some("owner-triage"));
-    assert!(matches!(esc_res_1.admit_outcome, AdmitOutcome::Queued { .. }));
+    assert!(matches!(
+        esc_res_1.admit_outcome,
+        AdmitOutcome::Queued { .. }
+    ));
 
     // Second escalation within cooldown/cap is dropped so Guest cannot exhaust Owner quota.
     let mut esc_2 = observed_signal(

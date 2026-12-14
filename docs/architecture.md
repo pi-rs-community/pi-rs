@@ -5211,9 +5211,42 @@ idle session RAM between discrete wakes:
      in `signal_card_handoffs`; the Owner's first quote-reply in DM atomically executes
      **Transfer & Detach**—migrating session/`.workspace.json`/worktree ownership to the DM
      quoted thread in interactive Owner mode while rotating `coalesce_bucket_id` so subsequent
-     group signals stay isolated.
+     group signals stay isolated. Optional per-rule/preset `ceiling.model` (`<provider>/<model_id>`)
+     switches signal sessions against the offline model catalog with graceful fallback to the
+     default model (manual `/model` overrides keep precedence).
+  8. **Zero-Private Ephemeral Guest Facade (`ceiling.isolation: "guest"`, `match.guestMentionBot: true`,
+     `guest_sandbox.rs`):** Opt-in per-group non-Owner `@Bot` responses run inside a physically
+     isolated, ephemeral Guest sandbox without bumping `CHANNEL_PLUGIN_ABI_VERSION` (v5) or SQLite
+     `SCHEMA_VERSION` (v5). Config loading fails fast unless `isolation: "guest"` pairs with
+     `dispatch: wake`, `permissionMode: plan`, `workspaceAccess: none`, `workspace: None`,
+     `allowReadOnly: []`, and `playbook.skill: None` (and `guestMentionBot: true` requires
+     `isolation: "guest"` and forbids `senderKind: botOnly`; optional `ceiling.escalateToRule` must
+     target an enabled, non-self `Standard` + `Wake` + `OwnerDm` rule). External `ObservedSignal`
+     payloads can never spoof `guestMentionBot: true`: only `NotifyingInboxSink` after
+     `PairingService` classifies a group `InboundKind::Prompt` as `NotOwner` (in both `Batch` and
+     `Steer` modes, excluding 6-digit pairing codes and P2P DMs) calls
+     `SignalRouter::route_guest_bot_mention`, while `pi-plugin-feishu` enriches human `@Bot`
+     `ChannelPrincipal.display_name` via `ChatMemberNameCache`. `DaemonSessionRunner` executes
+     Guest claims on a dedicated stripped `guest_manager` (`Features::none()`, zero extensions,
+     MCP, skills, prompt templates, or workspace config, empty `0700` `daemon/guest-sandbox` cwd,
+     `CreateSessionOptions::ephemeral()` writing zero `.jsonl`/`.thread.json`/`.workspace.json`
+     files and hidden from `list_sessions` and Dreaming Wiki). `GuestSessionPlugin` replaces the
+     entire system prompt via `RunSystemPrompt::without_section_updates().with_text(...)` (zero
+     `USER.md`/`SOUL.md`/`instructions.md`/Wiki/Outbox/`SYSTEM.md` leaks; optional bounded public
+     `playbook.file`/`playbook.instructions` only), activates only `["channel_thread_context",
+     "escalate_to_owner"]` (with `channel_thread_context` locked to `source_thread`), and
+     hard-blocks all other tool calls in `tool_call`. `escalate_to_owner` enforces a 1-per-turn
+     atomic cap, never returns Owner data or target rule IDs, invokes
+     `SignalRouter::dispatch_escalated_rule` when `escalateToRule` is configured (respecting
+     target pause/cooldown/daily cap), and gracefully falls back to a 0-Token `OwnerDm` card when
+     unconfigured or when the target rule is unavailable.
 - **Strict single-owner admission:** Every channel message from an unpaired or non-owner principal
-  is dropped silently at `DurableInbox` admission (0 LLM tokens, 0 sessions, 0 pending approvals).
+  is dropped silently at `DurableInbox` admission by default (0 LLM tokens, 0 sessions, 0 pending
+  approvals); P2P strangers, control commands, and unconfigured groups remain strictly blocked,
+  while explicitly whitelisted groups with `match.guestMentionBot: true` + `ceiling.isolation:
+  "guest"` route non-owner `@Bot` prompts solely into the zero-private ephemeral Guest sandbox
+  (Owner `@Bot` in the same group retains full interactive Owner routing, and 6-digit pairing codes
+  continue to pair).
 - **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 5):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/signals/{source}`
   alongside backward-compatible `POST /v1/inbox/{source}`, first-party `pi-plugin-feishu`, and

@@ -330,14 +330,7 @@ impl SignalRule {
         title: Option<&str>,
         body: &str,
     ) -> Result<(), &'static str> {
-        self.match_parts_with_origin(
-            sender_is_bot,
-            sender_ext_id,
-            sender_ids,
-            title,
-            body,
-            false,
-        )
+        self.match_parts_with_origin(sender_is_bot, sender_ext_id, sender_ids, title, body, false)
     }
 
     pub fn match_parts_with_origin(
@@ -353,7 +346,9 @@ impl SignalRule {
             return Err("rule requires non-owner group @bot mention (`guestMentionBot: true`)");
         }
         if !self.matcher.guest_mention_bot && is_guest_bot_mention {
-            return Err("non-owner group @bot mention only matches rules with `guestMentionBot: true`");
+            return Err(
+                "non-owner group @bot mention only matches rules with `guestMentionBot: true`",
+            );
         }
         match self.matcher.sender_kind {
             SignalSenderKind::BotOnly if !sender_is_bot => {
@@ -803,8 +798,10 @@ fn validate_preset(name: &str, mut preset: SignalPreset) -> Result<SignalPreset,
             &ceiling.allow_read_only,
             &format!("preset `{name}` allowReadOnly"),
         )?;
-        ceiling.model =
-            validate_signal_model(ceiling.model.take(), &format!("preset `{name}` ceiling.model"))?;
+        ceiling.model = validate_signal_model(
+            ceiling.model.take(),
+            &format!("preset `{name}` ceiling.model"),
+        )?;
         ceiling.escalate_to_rule = normalize_optional_non_empty(
             ceiling.escalate_to_rule.take(),
             &format!("preset `{name}` ceiling.escalateToRule"),
@@ -1125,10 +1122,7 @@ fn build_validated_rule(
     })
 }
 
-fn validate_signal_model(
-    raw: Option<String>,
-    field: &str,
-) -> Result<Option<String>, DaemonError> {
+fn validate_signal_model(raw: Option<String>, field: &str) -> Result<Option<String>, DaemonError> {
     let Some(value) = raw else {
         return Ok(None);
     };

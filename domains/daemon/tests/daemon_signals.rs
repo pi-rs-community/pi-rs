@@ -3124,7 +3124,10 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
         "Owner private soul SENTINEL_OWNER_SOUL_MD_9183",
     );
     write_private_file(
-        &agent_dir.join("daemon").join("home").join("instructions.md"),
+        &agent_dir
+            .join("daemon")
+            .join("home")
+            .join("instructions.md"),
         "Owner private instructions SENTINEL_OWNER_INSTRUCTIONS_9184",
     );
     let wiki_dir = agent_dir.join("memory").join("wiki-store");
@@ -3483,7 +3486,11 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
             new_deliveries[0].reply_to_message_id.as_deref(),
             Some("om_guest_root_1")
         );
-        assert!(new_deliveries[0].body.contains("我已经帮你把问题转告给主人啦"));
+        assert!(
+            new_deliveries[0]
+                .body
+                .contains("我已经帮你把问题转告给主人啦")
+        );
     }
 
     // Escalated `owner-triage` rule should now be queued in inbox!
@@ -3511,14 +3518,18 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
     );
     let triage_req_str = reqs_after_triage[2].to_string();
     assert!(
-        triage_req_str.contains("李雷") && triage_req_str.contains("Li Lei asks when Q4 review starts"),
+        triage_req_str.contains("李雷")
+            && triage_req_str.contains("Li Lei asks when Q4 review starts"),
         "Escalated owner-triage prompt must carry sender display name and summary: {triage_req_str}"
     );
     {
         let deliveries = channel.deliveries();
         let last = deliveries.last().unwrap();
         assert_eq!(last.target, owner_dm);
-        assert!(last.body.contains("Owner triage: Q4 review is Thursday 3pm."));
+        assert!(
+            last.body
+                .contains("Owner triage: Q4 review is Thursday 3pm.")
+        );
     }
 
     // Scenario B: Pause `owner-triage` -> escalate_to_owner falls back to 0-Token Owner DM card!
@@ -3555,10 +3566,7 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
         "paused escalateToRule must not enqueue a triage wake"
     );
     let before_b_dispatch = channel.deliveries().len();
-    dispatcher
-        .dispatch_due(&driver, t0 + 10_200)
-        .await
-        .unwrap();
+    dispatcher.dispatch_due(&driver, t0 + 10_200).await.unwrap();
     {
         let deliveries = channel.deliveries();
         let batch = &deliveries[before_b_dispatch..];
@@ -3600,10 +3608,7 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
     let claim_3 = inbox.claim_next_ready(t0 + 20_000, 4).unwrap().unwrap();
     runner.execute_claim(claim_3).await.unwrap();
     let before_c_dispatch = channel.deliveries().len();
-    dispatcher
-        .dispatch_due(&driver, t0 + 20_200)
-        .await
-        .unwrap();
+    dispatcher.dispatch_due(&driver, t0 + 20_200).await.unwrap();
 
     let all_reqs = provider.captured_requests();
     assert_eq!(
@@ -3620,8 +3625,9 @@ async fn guest_sandbox_blocks_private_context_and_local_tools_writes_zero_jsonl_
             "Guest rule without escalateToRule must enqueue 0-Token OwnerDm card: {batch:?}"
         );
         assert!(
-            batch.iter().any(|d| d.target == fallback_group
-                && d.body.contains("已直接发卡片通知主人")),
+            batch
+                .iter()
+                .any(|d| d.target == fallback_group && d.body.contains("已直接发卡片通知主人")),
             "Fallback group Guest reply must reach source thread: {batch:?}"
         );
     }
