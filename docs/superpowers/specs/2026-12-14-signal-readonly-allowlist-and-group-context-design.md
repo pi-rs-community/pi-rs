@@ -1,8 +1,8 @@
 # Signal 规则级只读白名单与飞书群聊上下文/发信人姓名增强设计
 
-日期：2026-12-14  
-状态：Approved（用户已确认方案 A 细化设计）  
-前置基线：构建在 Project B（[2026-12-12-proactive-signal-router-design.md](2026-12-12-proactive-signal-router-design.md)，Channel ABI v5、SQLite `state.db` v5、`SignalRouter` 与飞书纯 WS `watch_groups`）之上。  
+日期：2026-12-14
+状态：Approved（用户已确认方案 A 细化设计）
+前置基线：构建在 Project B（[2026-12-12-proactive-signal-router-design.md](2026-12-12-proactive-signal-router-design.md)，Channel ABI v5、SQLite `state.db` v5、`SignalRouter` 与飞书纯 WS `watch_groups`）之上。
 兼容性分类：`pi-rs` 原生 Always-On 守护进程与飞书触点插件增量增强（`NATIVE_PLUGIN_ABI_VERSION = 45`、`CHANNEL_PLUGIN_ABI_VERSION = 5`、SQLite `SCHEMA_VERSION = 5`、`crates/pi-*`、`domains/coding` 与 Pi v4 `.jsonl` 保持零改动）。
 
 ---
