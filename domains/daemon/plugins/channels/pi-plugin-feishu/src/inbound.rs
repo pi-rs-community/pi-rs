@@ -34,30 +34,66 @@ const EMPTY_REVISE_TOAST: &str = "请填写修改意见后再提交";
 const INVALID_CARD_TOAST: &str = "卡片回调数据无效，请刷新重试";
 const ADMIT_FAILED_TOAST: &str = "操作提交失败，请稍后重试";
 
+const GUEST_SIGNAL_RECEIPT_PREFIX: &str = "guest-signal:";
+
 #[derive(Default)]
 struct ActiveThreadSet {
-    set: HashSet<ThreadKey>,
+    owners: HashMap<ThreadKey, Option<String>>,
     order: VecDeque<ThreadKey>,
+    guest_only: HashSet<ThreadKey>,
+    guest_order: VecDeque<ThreadKey>,
 }
 
 impl ActiveThreadSet {
-    fn insert(&mut self, thread: ThreadKey) {
-        if self.set.contains(&thread) {
+    fn insert_owner(&mut self, thread: ThreadKey, owner_sender_id: Option<String>) {
+        if owner_sender_id.is_none() && self.guest_only.contains(&thread) {
+            return;
+        }
+        if owner_sender_id.is_some() {
+            self.guest_only.remove(&thread);
+        }
+        if let Some(existing) = self.owners.get_mut(&thread) {
+            if owner_sender_id.is_some() {
+                *existing = owner_sender_id;
+            }
             return;
         }
         while self.order.len() >= MAX_ACTIVE_BOT_THREADS {
             if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
+                self.owners.remove(&evicted);
             } else {
                 break;
             }
         }
-        self.set.insert(thread.clone());
+        self.owners.insert(thread.clone(), owner_sender_id);
         self.order.push_back(thread);
     }
 
+    fn mark_guest_thread(&mut self, thread: ThreadKey) {
+        if self.owners.contains_key(&thread) || self.guest_only.contains(&thread) {
+            return;
+        }
+        while self.guest_order.len() >= MAX_ACTIVE_BOT_THREADS {
+            if let Some(evicted) = self.guest_order.pop_front() {
+                self.guest_only.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.guest_only.insert(thread.clone());
+        self.guest_order.push_back(thread);
+    }
+
     fn contains(&self, thread: &ThreadKey) -> bool {
-        self.set.contains(thread)
+        self.owners.contains_key(thread)
+    }
+
+    fn matches_follow_up(&self, thread: &ThreadKey, sender_open_id: &str) -> bool {
+        match self.owners.get(thread) {
+            Some(Some(owner_id)) => owner_id == sender_open_id,
+            Some(None) => true,
+            None => false,
+        }
     }
 }
 
@@ -128,16 +164,30 @@ impl FeishuInboundRouter {
 
     /// Marks `thread` as a thread in which the bot has actively participated, permitting
     /// mention-less follow-ups when `FeishuOptions::follow_up_without_mention` is enabled.
+    /// Guest-only threads are never promoted by outbound delivery.
     pub(crate) fn record_active_bot_thread(&self, thread: &ThreadKey) {
-        record_active_thread_in_set(&self.shared.active_bot_threads, thread);
+        record_active_thread_in_set(&self.shared.active_bot_threads, thread, None);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_active_bot_thread(&self, thread: &ThreadKey) -> bool {
         self.shared
             .active_bot_threads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(thread)
+    }
+
+    pub(crate) fn is_active_bot_thread_for_sender(
+        &self,
+        thread: &ThreadKey,
+        sender_open_id: &str,
+    ) -> bool {
+        self.shared
+            .active_bot_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .matches_follow_up(thread, sender_open_id)
     }
 
     /// Processes a reassembled Feishu `pbbp2` data frame (`type = "event" | "card"`) within the
@@ -263,7 +313,10 @@ impl FeishuInboundRouter {
                 .is_some_and(|id| mentions_include_open_id(&message.mentions, id));
             let is_follow_up = self.shared.options.follow_up_without_mention
                 && root_id.is_some()
-                && self.is_active_bot_thread(&thread);
+                && identity
+                    .open_id
+                    .as_deref()
+                    .is_some_and(|sender| self.is_active_bot_thread_for_sender(&thread, sender));
 
             if !identity.is_bot
                 && (mentioned_bot || is_follow_up)
@@ -380,7 +433,7 @@ impl FeishuInboundRouter {
                     (thread, bot_id, true)
                 } else if self.shared.options.follow_up_without_mention
                     && root_id.is_some()
-                    && self.is_active_bot_thread(&thread)
+                    && self.is_active_bot_thread_for_sender(&thread, &sender_open_id)
                 {
                     (thread, bot_id, false)
                 } else {
@@ -1033,22 +1086,31 @@ async fn admit_and_record_active(
     record_active_thread: bool,
 ) {
     let thread_for_record = record_active_thread.then(|| envelope.thread.clone());
+    let sender_id = envelope.sender.external_user_id.clone();
     if let Ok(receipt) = runtime.admit(envelope).await
         && !receipt.ignored
         && let Some(thread) = thread_for_record
     {
-        record_active_thread_in_set(active_threads, &thread);
+        if receipt.receipt_id.starts_with(GUEST_SIGNAL_RECEIPT_PREFIX) {
+            active_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .mark_guest_thread(thread);
+        } else {
+            record_active_thread_in_set(active_threads, &thread, Some(sender_id));
+        }
     }
 }
 
 fn record_active_thread_in_set(
     active_threads: &Arc<StdMutex<ActiveThreadSet>>,
     thread: &ThreadKey,
+    owner_sender_id: Option<String>,
 ) {
     active_threads
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(thread.clone());
+        .insert_owner(thread.clone(), owner_sender_id);
 }
 
 fn assemble_envelope(
@@ -4278,5 +4340,193 @@ mod tests {
         assert_eq!(bot_batch.len(), 1);
         assert!(matches!(bot_batch[0].kind, InboundKind::Prompt { .. }));
         assert_eq!(bot_batch[0].sender.display_name.as_deref(), Some("爱丽丝"));
+    }
+
+    #[tokio::test]
+    async fn watch_group_followup_without_mention_never_hijacks_guest_or_non_owner_replies_from_observed_signal()
+     {
+        struct OwnerVsGuestInbox {
+            owner_id: &'static str,
+            envelopes: Mutex<Vec<InboundEnvelope>>,
+        }
+
+        impl InboxSink for OwnerVsGuestInbox {
+            fn admit<'life0, 'async_trait>(
+                &'life0 self,
+                envelope: InboundEnvelope,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<InboxReceipt, InboxAdmitError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let is_owner = envelope.sender.external_user_id == self.owner_id;
+                    let is_prompt = matches!(envelope.kind, InboundKind::Prompt { .. });
+                    self.envelopes.lock().await.push(envelope);
+                    if is_prompt && !is_owner {
+                        Ok(InboxReceipt::accepted("guest-signal:r-guest-1"))
+                    } else {
+                        Ok(InboxReceipt::accepted("owner-r-1"))
+                    }
+                })
+            }
+        }
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({ "code": 0, "tenant_access_token": "tok_fu", "expire": 7200 }))
+                }),
+            )
+            .route(
+                "/open-apis/bot/v3/info",
+                get(|| async { Json(json!({ "code": 0, "bot": { "open_id": BOT_OPEN_ID } })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempTestDir::new("watch-group-followup-guest-isolation");
+        let options = FeishuOptions {
+            domain: format!("http://{addr}"),
+            app_id: "cli_pi_self".to_owned(),
+            app_secret: Some("sec_fu_test".to_owned()),
+            attachment_dir: Some(tmp.path().join("attachments")),
+            watch_groups: vec!["oc_watch_fu".to_owned()],
+            follow_up_without_mention: true,
+            ..FeishuOptions::default()
+        };
+        let auth = FeishuAuthClient::from_options(&options).unwrap();
+        let store = FeishuAttachmentStore::from_options(&options);
+        let router = FeishuInboundRouter::new(options, auth, store);
+        let inbox = Arc::new(OwnerVsGuestInbox {
+            owner_id: "ou_owner",
+            envelopes: Mutex::new(Vec::new()),
+        });
+        let runtime = ChannelRuntimeContext::new(inbox.clone());
+
+        let bot_mentions = json!([{
+            "key": "@_user_1",
+            "id": { "open_id": BOT_OPEN_ID },
+            "name": "Bot"
+        }]);
+
+        // 1. Colleague Alice @Bot starts thread `om_guest_root` -> Guest receipt must NOT activate
+        //    follow-up tracking, even after outbound delivery calls `record_active_bot_thread`.
+        let ev_guest_at = make_raw_sender_message_event(
+            "ev_fu_1",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_fu",
+            "group",
+            "om_guest_root",
+            None,
+            "text",
+            json!({ "text": "@_user_1 hi guest" }),
+            bot_mentions.clone(),
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_guest_at, &runtime)
+            .await;
+        let guest_thread = ThreadKey::thread("feishu", "oc_watch_fu", "om_guest_root");
+        router.record_active_bot_thread(&guest_thread);
+        assert!(
+            !router.is_active_bot_thread(&guest_thread),
+            "guest-signal thread must NOT be promoted into active_bot_threads"
+        );
+
+        // 2. Alice replies in `om_guest_root` WITHOUT @Bot (`@Owner check this`) -> must route as
+        //    `ObservedSignal`, NOT `Prompt`!
+        let ev_guest_reply = make_raw_sender_message_event(
+            "ev_fu_2",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_alice" } }),
+            "oc_watch_fu",
+            "group",
+            "om_guest_reply",
+            Some("om_guest_root"),
+            "text",
+            json!({ "text": "@Owner please check this" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_guest_reply, &runtime)
+            .await;
+
+        // 3. Owner @Bot starts thread `om_owner_root` -> activates follow-up for Owner ONLY.
+        let ev_owner_at = make_raw_sender_message_event(
+            "ev_fu_3",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_owner" } }),
+            "oc_watch_fu",
+            "group",
+            "om_owner_root",
+            None,
+            "text",
+            json!({ "text": "@_user_1 owner start" }),
+            bot_mentions,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_owner_at, &runtime)
+            .await;
+
+        // 3a. Owner replies in `om_owner_root` WITHOUT @Bot -> admitted as interactive `Prompt`.
+        let ev_owner_fu = make_raw_sender_message_event(
+            "ev_fu_4",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_owner" } }),
+            "oc_watch_fu",
+            "group",
+            "om_owner_reply",
+            Some("om_owner_root"),
+            "text",
+            json!({ "text": "owner follow up without mention" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_owner_fu, &runtime)
+            .await;
+
+        // 3b. Colleague Bob replies in Owner's `om_owner_root` WITHOUT @Bot -> must fall through
+        //     to `ObservedSignal` (never hijacked into Guest `Prompt`)!
+        let ev_bob_in_owner_thread = make_raw_sender_message_event(
+            "ev_fu_5",
+            json!({ "sender_type": "user", "sender_id": { "open_id": "ou_bob" } }),
+            "oc_watch_fu",
+            "group",
+            "om_bob_reply",
+            Some("om_owner_root"),
+            "text",
+            json!({ "text": "@Owner bob chiming in" }),
+            Value::Null,
+        );
+        router
+            .handle_ws_data_frame(MESSAGE_TYPE_EVENT, &ev_bob_in_owner_thread, &runtime)
+            .await;
+
+        let captured = inbox.envelopes.lock().await.clone();
+        assert_eq!(captured.len(), 5);
+        assert!(matches!(captured[0].kind, InboundKind::Prompt { .. }));
+        assert!(
+            matches!(captured[1].kind, InboundKind::ObservedSignal { .. }),
+            "colleague unmentioned reply in Guest thread must stay ObservedSignal: {:?}",
+            captured[1].kind
+        );
+        assert!(matches!(captured[2].kind, InboundKind::Prompt { .. }));
+        assert!(
+            matches!(captured[3].kind, InboundKind::Prompt { .. }),
+            "Owner unmentioned follow-up in Owner thread must stay Prompt: {:?}",
+            captured[3].kind
+        );
+        assert!(
+            matches!(captured[4].kind, InboundKind::ObservedSignal { .. }),
+            "colleague unmentioned reply in Owner active thread must stay ObservedSignal: {:?}",
+            captured[4].kind
+        );
     }
 }

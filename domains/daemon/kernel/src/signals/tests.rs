@@ -1791,7 +1791,72 @@ fn guest_facade_and_model_validation_fails_fast_on_unsafe_combinations() {
                 "ceiling": { "model": "ferry-openai/gpt 6" }
             }),
         ),
+        (
+            "guest rejects explicit silentUnlessActionable",
+            json!({
+                "id": "bad-19",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": {
+                    "isolation": "guest",
+                    "replyPolicy": "silentUnlessActionable"
+                }
+            }),
+        ),
+        (
+            "guest rejects explicit ownerDm outputTarget",
+            json!({
+                "id": "bad-20",
+                "source": { "channel": "feishu", "conversationId": "oc_1" },
+                "match": { "guestMentionBot": true },
+                "ceiling": {
+                    "isolation": "guest",
+                    "outputTarget": "ownerDm"
+                }
+            }),
+        ),
     ];
+
+    // Minimal Guest rule omitting replyPolicy & outputTarget must default to AlwaysReport + SourceThread,
+    // and `test_rule` must report the per-thread coalesce bucket pattern.
+    let minimal_guest = SignalConfig::from_json_str(
+        &json!({
+            "schema": 1,
+            "rules": [{
+                "id": "minimal-guest",
+                "source": { "channel": "feishu", "conversationId": "oc_min" },
+                "match": { "guestMentionBot": true },
+                "ceiling": { "isolation": "guest" }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("minimal guest rule must parse with safe defaults");
+    assert_eq!(
+        minimal_guest.rules[0].ceiling.reply_policy,
+        SignalReplyPolicy::AlwaysReport
+    );
+    assert_eq!(
+        minimal_guest.rules[0].ceiling.output_target,
+        SignalOutputTarget::SourceThread
+    );
+    let tested = minimal_guest
+        .test_rule(
+            "minimal-guest",
+            &SignalTestInput {
+                title: None,
+                body: "hello".to_owned(),
+                sender_is_bot: false,
+                sender_ids: Vec::new(),
+                guest_mention_bot: true,
+            },
+        )
+        .expect("test minimal guest");
+    assert!(tested.matched);
+    assert_eq!(
+        tested.coalesce_key.as_deref(),
+        Some("signal:minimal-guest:<thread_id>")
+    );
 
     for (label, bad_rule) in bad_rules {
         let cfg_json = json!({

@@ -546,7 +546,9 @@ impl GenerationComponents<'_> {
             });
 
         let mut resources = ResourceLoaderOptions::new(&config.cwd, &config.agent_dir);
-        resources.project_trusted = project_trusted;
+        resources.project_trusted = project_trusted && config.discover_prompt_resources;
+        resources.load_context_files = config.discover_prompt_resources;
+        resources.discover_prompt_files = config.discover_prompt_resources;
 
         let active_tools = initial_configured_tools(config, settings, features, memory_flags);
 

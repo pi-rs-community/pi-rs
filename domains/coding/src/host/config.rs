@@ -31,8 +31,14 @@ pub struct Config {
     pub requested_provider: Option<String>,
     pub trust_override: Option<bool>,
     pub native_plugins: Vec<PathBuf>,
+    /// Whether to automatically discover native `cdylib` plugins under `<agent_dir>/plugins` and
+    /// trusted `<cwd>/.pi/plugins` (disable for isolated sandboxes such as daemon Guest sessions).
+    pub discover_native_plugins: bool,
     pub extensions: Vec<String>,
     pub discover_extensions: bool,
+    /// Whether to discover `SYSTEM.md`, `APPEND_SYSTEM.md`, and `AGENTS.md`/`CLAUDE.md` prompt
+    /// resources from `<agent_dir>` / `<cwd>` (disable for isolated zero-private sandboxes).
+    pub discover_prompt_resources: bool,
     /// CLI-level ceiling that keeps every registered tool inactive for this run.
     pub disable_tools: bool,
     pub selected_tools: Option<Vec<String>>,
@@ -89,8 +95,10 @@ impl Config {
             requested_provider: None,
             trust_override: None,
             native_plugins: Vec::new(),
+            discover_native_plugins: true,
             extensions: Vec::new(),
             discover_extensions: true,
+            discover_prompt_resources: true,
             disable_tools: false,
             selected_tools: None,
             offline: false,

@@ -624,13 +624,16 @@ impl SignalConfig {
                 &sample.body,
                 sample.guest_mention_bot,
             ) {
-                Ok(()) => (
-                    true,
-                    None,
-                    Some(
-                        rule.extract_coalesce_key_from_parts(sample.title.as_deref(), &sample.body),
-                    ),
-                ),
+                Ok(()) => {
+                    let key = if rule.ceiling.isolation.is_guest()
+                        && rule.coalesce.key_regex.is_none()
+                    {
+                        format!("signal:{}:<thread_id>", rule.id)
+                    } else {
+                        rule.extract_coalesce_key_from_parts(sample.title.as_deref(), &sample.body)
+                    };
+                    (true, None, Some(key))
+                }
                 Err(reason) => (false, Some(reason.to_owned()), None),
             }
         };
@@ -903,14 +906,22 @@ fn build_validated_rule(
     )?;
     let escalate_to_rule =
         rule_escalate_to.or_else(|| preset_ceiling.and_then(|c| c.escalate_to_rule.clone()));
-    let reply_policy = rule_ceiling
+    let explicit_reply_policy = rule_ceiling
         .and_then(|c| c.reply_policy)
-        .or_else(|| preset_ceiling.and_then(|c| c.reply_policy))
-        .unwrap_or(defaults.reply_policy);
-    let output_target = rule_ceiling
+        .or_else(|| preset_ceiling.and_then(|c| c.reply_policy));
+    let explicit_output_target = rule_ceiling
         .and_then(|c| c.output_target)
-        .or_else(|| preset_ceiling.and_then(|c| c.output_target))
-        .unwrap_or(defaults.output_target);
+        .or_else(|| preset_ceiling.and_then(|c| c.output_target));
+    let reply_policy = explicit_reply_policy.unwrap_or(if isolation.is_guest() {
+        SignalReplyPolicy::AlwaysReport
+    } else {
+        defaults.reply_policy
+    });
+    let output_target = explicit_output_target.unwrap_or(if isolation.is_guest() {
+        SignalOutputTarget::SourceThread
+    } else {
+        defaults.output_target
+    });
 
     let preset_deny = preset_ceiling
         .map(|c| c.extra_deny.as_slice())
@@ -1058,6 +1069,16 @@ fn build_validated_rule(
         if !allow_read_only.is_empty() {
             return Err(DaemonError::InvalidInput(format!(
                 "signal rule `{id}` with `ceiling.isolation: \"guest\"` forbids `ceiling.allowReadOnly`"
+            )));
+        }
+        if reply_policy != SignalReplyPolicy::AlwaysReport {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` requires `ceiling.replyPolicy: \"alwaysReport\"` (guest sandbox disables `outbox_send`)"
+            )));
+        }
+        if output_target != SignalOutputTarget::SourceThread {
+            return Err(DaemonError::InvalidInput(format!(
+                "signal rule `{id}` with `ceiling.isolation: \"guest\"` requires `ceiling.outputTarget: \"sourceThread\"`"
             )));
         }
         if playbook

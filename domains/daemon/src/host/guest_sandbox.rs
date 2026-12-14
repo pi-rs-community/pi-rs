@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -23,7 +22,6 @@ use serde_json::{json, value::RawValue};
 use super::wakeup_prompt::{
     MAX_UNTRUSTED_SIGNAL_BATCH_BYTES, MAX_UNTRUSTED_SIGNAL_ITEM_BYTES, cap_utf8_with_marker,
     escape_closing_tag, escape_xml_attr, extract_observed_signal_parts,
-    load_validated_signal_playbook,
 };
 
 pub(super) const GUEST_SESSION_PLUGIN_ID: &str = "pi-coding-daemon-guest-sandbox";
@@ -52,6 +50,7 @@ pub(super) struct GuestTurnSnapshot {
     pub sender_external_id: String,
     pub message_excerpt: String,
     pub source_message_id: Option<String>,
+    pub playbook_content: Option<String>,
     pub now_ms: i64,
 }
 
@@ -60,6 +59,7 @@ impl GuestTurnSnapshot {
         policy: &SignalExecutionPolicy,
         envelopes: &[InboundEnvelope],
         now_ms: i64,
+        playbook_content: Option<String>,
     ) -> Self {
         let primary = envelopes.last();
         let (sender_display, sender_external_id, source_message_id) = match primary {
@@ -108,21 +108,20 @@ impl GuestTurnSnapshot {
             sender_external_id,
             message_excerpt,
             source_message_id,
+            playbook_content,
             now_ms,
         }
     }
 }
 
 pub(super) struct GuestRunState {
-    pub agent_dir: PathBuf,
     turn: RwLock<Option<GuestTurnSnapshot>>,
     escalated_this_turn: AtomicBool,
 }
 
 impl GuestRunState {
-    pub(super) fn new(agent_dir: PathBuf) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            agent_dir,
             turn: RwLock::new(None),
             escalated_this_turn: AtomicBool::new(false),
         }
@@ -521,21 +520,22 @@ impl GuestSessionPlugin {
         tools
     }
 
-    fn build_system_prompt(&self) -> Result<String, PluginError> {
+    fn build_system_prompt(&self) -> String {
         let mut sections = vec![GUEST_BASE_SYSTEM_PROMPT.to_owned()];
-        if let Some(snapshot) = self.state.snapshot()
-            && let Some(ref pb) = snapshot.policy.playbook
-        {
+        if let Some(snapshot) = self.state.snapshot() {
             let mut pb_parts = Vec::new();
-            if let Some(ref file) = pb.file {
-                let content = load_validated_signal_playbook(&self.state.agent_dir, file)
-                    .map_err(|err| PluginError::Failure(err.to_string()))?;
+            if let Some(ref content) = snapshot.playbook_content {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
                     pb_parts.push(trimmed.to_owned());
                 }
             }
-            if let Some(ref instructions) = pb.instructions {
+            if let Some(instructions) = snapshot
+                .policy
+                .playbook
+                .as_ref()
+                .and_then(|pb| pb.instructions.as_deref())
+            {
                 let trimmed = instructions.trim();
                 if !trimmed.is_empty() {
                     pb_parts.push(trimmed.to_owned());
@@ -548,7 +548,7 @@ impl GuestSessionPlugin {
                 ));
             }
         }
-        Ok(sections.join("\n\n"))
+        sections.join("\n\n")
     }
 }
 
@@ -579,7 +579,7 @@ impl Plugin for GuestSessionPlugin {
         _context: AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
-        let guest_prompt = self.build_system_prompt()?;
+        let guest_prompt = self.build_system_prompt();
         if let Some(state) = &event.prompt_state {
             return Ok(BeforeAgentStartPatch {
                 prompt_state: Some(

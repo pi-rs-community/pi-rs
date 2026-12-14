@@ -400,17 +400,22 @@ impl SessionGenerationFactory for ProductSessionFactory {
 
         let memory =
             prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?;
-        let package_reconciliations = if config.offline {
+        let package_reconciliations = if config.offline || !config.discover_native_plugins {
             Vec::new()
         } else {
             prepare_native_packages(&config.cwd, &config.agent_dir, project_trusted).await?
         };
-        let mut native_options = NativePluginLoaderOptions::new(&config.cwd, &config.agent_dir);
-        native_options.project_trusted = project_trusted;
-        native_options.explicit_paths = config.native_plugins.clone();
-        let native_plugins = NativePluginLoader::new(native_options)
-            .discover()
-            .map_err(|error| SessionError::Runtime(error.to_string()))?;
+        let native_plugins = if config.discover_native_plugins || !config.native_plugins.is_empty()
+        {
+            let mut native_options = NativePluginLoaderOptions::new(&config.cwd, &config.agent_dir);
+            native_options.project_trusted = project_trusted && config.discover_native_plugins;
+            native_options.explicit_paths = config.native_plugins.clone();
+            NativePluginLoader::new(native_options)
+                .discover()
+                .map_err(|error| SessionError::Runtime(error.to_string()))?
+        } else {
+            pi_plugin_manager::NativePlugins::default()
+        };
         let configured_native_plugins =
             configured_native_plugin_ids(&package_reconciliations, &native_plugins);
 

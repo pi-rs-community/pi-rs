@@ -824,6 +824,7 @@ impl DaemonSessionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(thread);
+            self.mark_thread_manual_model_override(thread, true);
             self.log_event(
                 ChannelLogLevel::Info,
                 "daemon.control",
@@ -1138,7 +1139,9 @@ impl DaemonSessionRunner {
             .cloned()
         {
             return (
-                entry.standard_state().and_then(|s| s.active_workspace_name()),
+                entry
+                    .standard_state()
+                    .and_then(|s| s.active_workspace_name()),
                 false,
             );
         }

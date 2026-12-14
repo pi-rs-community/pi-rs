@@ -27,6 +27,12 @@ pub(crate) struct ResourceLoaderOptions {
     pub system_prompt: Option<String>,
     pub append_system_prompts: Option<Vec<String>>,
     pub load_context_files: bool,
+    #[serde(default = "default_discover_prompt_files")]
+    pub discover_prompt_files: bool,
+}
+
+fn default_discover_prompt_files() -> bool {
+    true
 }
 
 impl ResourceLoaderOptions {
@@ -38,6 +44,7 @@ impl ResourceLoaderOptions {
             system_prompt: None,
             append_system_prompts: None,
             load_context_files: true,
+            discover_prompt_files: true,
         }
     }
 }
@@ -62,13 +69,19 @@ pub(crate) fn load_resources(options: &ResourceLoaderOptions) -> LoadedResources
     let cwd = absolute(&options.cwd);
     let agent_dir = absolute(&options.agent_dir);
     let mut diagnostics = Vec::new();
-    let discovered = discover_prompt(&cwd, &agent_dir, options.project_trusted, "SYSTEM.md");
+    let discovered = options
+        .discover_prompt_files
+        .then(|| discover_prompt(&cwd, &agent_dir, options.project_trusted, "SYSTEM.md"))
+        .flatten();
     let discovered = discovered.as_ref().map(|path| path.to_string_lossy());
     let system_prompt = load_prompt_source(
         options.system_prompt.as_deref().or(discovered.as_deref()),
         &mut diagnostics,
     );
     let append_sources = options.append_system_prompts.clone().unwrap_or_else(|| {
+        if !options.discover_prompt_files {
+            return Vec::new();
+        }
         discover_prompt(
             &cwd,
             &agent_dir,
