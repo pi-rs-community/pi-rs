@@ -220,7 +220,7 @@ impl AgentSession {
                 continue;
             }
             self.ensure_open()?;
-            self.abandon_interrupted_locked()?;
+            self.abandon_interrupted_locked().await?;
             break operation;
         };
         let (prepared, run_id) = match submission {
@@ -780,10 +780,10 @@ pub(super) fn will_retry_after_agent_end(
         Message::Assistant(message) => Some(
             message.stop_reason == StopReason::Error
                 && !super::compaction::is_context_overflow_error(message)
-                && message
-                    .error_message
-                    .as_deref()
-                    .is_some_and(pi_plugin::is_retryable_provider_error_message),
+                && message.error_message.as_deref().is_some_and(|err| {
+                    !err.starts_with("Deferred poll exhausted retries")
+                        && pi_plugin::is_retryable_provider_error_message(err)
+                }),
         ),
         _ => None,
     }) == Some(true)
@@ -808,5 +808,6 @@ pub(super) fn is_retryable_assistant_outcome(outcome: &AgentLoopOutcome) -> bool
     let Some(error) = message.error_message.as_deref() else {
         return false;
     };
-    pi_plugin::is_retryable_provider_error_message(error)
+    !error.starts_with("Deferred poll exhausted retries")
+        && pi_plugin::is_retryable_provider_error_message(error)
 }

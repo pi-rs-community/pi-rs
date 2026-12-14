@@ -334,6 +334,7 @@ pub async fn run_agent_loop(
         signal,
         Some(tools),
         None,
+        None,
     )
     .await
 }
@@ -361,6 +362,7 @@ pub async fn run_agent_loop_continue(
         config,
         services,
         signal,
+        None,
         None,
         None,
     )
@@ -391,6 +393,35 @@ pub async fn run_agent_loop_recover_tools(
         signal,
         None,
         Some((assistant, plans)),
+        None,
+    )
+    .await
+}
+
+pub async fn run_agent_loop_recover_deferred(
+    run_id: RunId,
+    handle: pi_core::DeferredHandle,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    services: AgentLoopServices,
+    signal: AbortSignal,
+) -> Result<AgentLoopOutcome, AgentLoopError> {
+    let events = Arc::clone(&services.events);
+    if context.messages.is_empty() {
+        return Err(AgentLoopError::EmptyContext);
+    }
+    emit(&events, AgentEvent::AgentStart, &signal).await?;
+    emit(&events, AgentEvent::TurnStart, &signal).await?;
+    run_loop(
+        run_id,
+        context,
+        Vec::new(),
+        config,
+        services,
+        signal,
+        None,
+        None,
+        Some(handle),
     )
     .await
 }
@@ -405,6 +436,7 @@ async fn run_loop(
     signal: AbortSignal,
     mut initial_tools: Option<PreparedToolLoadout>,
     mut initial_tool_recovery: Option<(AssistantMessage, Vec<ToolCallRecoveryPlan>)>,
+    mut initial_deferred_recovery: Option<pi_core::DeferredHandle>,
 ) -> Result<AgentLoopOutcome, AgentLoopError> {
     let AgentLoopServices {
         default_stream_fn,
@@ -552,92 +584,125 @@ async fn run_loop(
                 continue;
             }
 
-            let tools = match initial_tools.take() {
-                Some(tools) => tools,
-                None => registries
-                    .prepare_tool_loadout(&context.active_tools)
-                    .map_err(|error| AgentLoopError::ProviderNotFound(error.to_string()))?,
-            };
-            if let Some(prompt) = &config.prompt_state {
-                let prompt = prompt
-                    .with_active_tools(&context.active_tools)
-                    .map_err(AgentLoopError::Event)?;
-                Arc::make_mut(&mut context).system_prompt = prompt.text().to_string();
-                if let Some(update) = prompt.section_update(&context.messages, now_ms()) {
-                    pending.insert(0, Message::System(update));
-                }
-                config.prompt_state = Some(prompt);
-            }
-            crate::tool_declarations::declare_tool_changes(
-                &context.messages,
-                &mut pending,
-                &tools.declarations,
-                now_ms(),
-            );
-            for message in std::mem::take(&mut pending) {
-                emit(
-                    &events,
-                    AgentEvent::MessageStart {
-                        message: message.clone(),
-                    },
-                    &signal,
-                )
-                .await?;
-                let message = emit_message_end(&events, &signal, message).await?;
-                Arc::make_mut(&mut context).messages.push(message.clone());
-                Arc::make_mut(&mut new_messages).push(message);
-            }
-
-            // Pi enters the turn even when cancellation raced with queue
-            // polling: already-drained steering is committed before the
-            // aborted assistant closes the turn. Avoid returning early here,
-            // otherwise those messages disappear from the observable run.
-            if signal.is_aborted() {
-                // No provider request has begun. Settle this local response with
-                // the current turn's catalog identity and requested thinking level,
-                // not the previous assistant's model or an RPC-only decoration.
-                let stamp = AssistantResponseStamp::new(config.thinking_level);
-                let mut assistant = provider_failure_message(
+            let assistant = if let Some(deferred_handle) = initial_deferred_recovery.take() {
+                poll_deferred_until_settled(
+                    &run_id,
+                    deferred_handle,
+                    true,
+                    Arc::make_mut(&mut context),
                     &config,
-                    "This operation was aborted".to_string(),
-                    StopReason::Aborted,
-                );
-                if let Some(model) = registries.model(&config.provider_id, &config.model_id) {
-                    assistant.api.clone_from(&model.api);
+                    &response_services,
+                    intent_sink.as_deref(),
+                    signal.clone(),
+                )
+                .await?
+            } else {
+                let tools = match initial_tools.take() {
+                    Some(tools) => tools,
+                    None => registries
+                        .prepare_tool_loadout(&context.active_tools)
+                        .map_err(|error| AgentLoopError::ProviderNotFound(error.to_string()))?,
+                };
+                if let Some(prompt) = &config.prompt_state {
+                    let prompt = prompt
+                        .with_active_tools(&context.active_tools)
+                        .map_err(AgentLoopError::Event)?;
+                    Arc::make_mut(&mut context).system_prompt = prompt.text().to_string();
+                    if let Some(update) = prompt.section_update(&context.messages, now_ms()) {
+                        pending.insert(0, Message::System(update));
+                    }
+                    config.prompt_state = Some(prompt);
                 }
-                let assistant =
-                    emit_message_pair(&events, &signal, &assistant, Some(&stamp)).await?;
-                Arc::make_mut(&mut context)
-                    .messages
-                    .push(Message::assistant(assistant.clone()));
-                Arc::make_mut(&mut new_messages).push(Message::assistant(assistant.clone()));
-                emit(
-                    &events,
-                    AgentEvent::TurnEnd {
-                        message: assistant.into(),
-                        tool_results: Vec::new(),
-                    },
-                    &signal,
+                crate::tool_declarations::declare_tool_changes(
+                    &context.messages,
+                    &mut pending,
+                    &tools.declarations,
+                    now_ms(),
+                );
+                for message in std::mem::take(&mut pending) {
+                    emit(
+                        &events,
+                        AgentEvent::MessageStart {
+                            message: message.clone(),
+                        },
+                        &signal,
+                    )
+                    .await?;
+                    let message = emit_message_end(&events, &signal, message).await?;
+                    Arc::make_mut(&mut context).messages.push(message.clone());
+                    Arc::make_mut(&mut new_messages).push(message);
+                }
+
+                // Pi enters the turn even when cancellation raced with queue
+                // polling: already-drained steering is committed before the
+                // aborted assistant closes the turn. Avoid returning early here,
+                // otherwise those messages disappear from the observable run.
+                if signal.is_aborted() {
+                    // No provider request has begun. Settle this local response with
+                    // the current turn's catalog identity and requested thinking level,
+                    // not the previous assistant's model or an RPC-only decoration.
+                    let stamp = AssistantResponseStamp::new(config.thinking_level);
+                    let mut assistant = provider_failure_message(
+                        &config,
+                        "This operation was aborted".to_string(),
+                        StopReason::Aborted,
+                    );
+                    if let Some(model) = registries.model(&config.provider_id, &config.model_id) {
+                        assistant.api.clone_from(&model.api);
+                    }
+                    let assistant =
+                        emit_message_pair(&events, &signal, &assistant, Some(&stamp)).await?;
+                    Arc::make_mut(&mut context)
+                        .messages
+                        .push(Message::assistant(assistant.clone()));
+                    Arc::make_mut(&mut new_messages).push(Message::assistant(assistant.clone()));
+                    emit(
+                        &events,
+                        AgentEvent::TurnEnd {
+                            message: assistant.into(),
+                            tool_results: Vec::new(),
+                        },
+                        &signal,
+                    )
+                    .await?;
+                    stop = AgentLoopStop::Aborted;
+                    break 'run;
+                }
+
+                if let Some(intent_sink) = &intent_sink {
+                    intent_sink
+                        .record_assistant_step_attempt()
+                        .map_err(AgentLoopError::Event)?;
+                }
+                let mut assistant = stream_assistant_response(
+                    &run_id,
+                    Arc::make_mut(&mut context),
+                    &config,
+                    &response_services,
+                    signal.clone(),
+                    tools,
                 )
                 .await?;
-                stop = AgentLoopStop::Aborted;
-                break 'run;
-            }
-
-            if let Some(intent_sink) = &intent_sink {
-                intent_sink
-                    .record_assistant_step_attempt()
-                    .map_err(AgentLoopError::Event)?;
-            }
-            let assistant = stream_assistant_response(
-                &run_id,
-                Arc::make_mut(&mut context),
-                &config,
-                &response_services,
-                signal.clone(),
-                tools,
-            )
-            .await?;
+                if assistant.stop_reason == StopReason::Deferred {
+                    pop_trailing_deferred_assistant(Arc::make_mut(&mut context));
+                    let handle = assistant
+                        .deferred
+                        .clone()
+                        .expect("validated DeferredHandle on StopReason::Deferred");
+                    assistant = poll_deferred_until_settled(
+                        &run_id,
+                        handle,
+                        false,
+                        Arc::make_mut(&mut context),
+                        &config,
+                        &response_services,
+                        intent_sink.as_deref(),
+                        signal.clone(),
+                    )
+                    .await?;
+                }
+                assistant
+            };
             Arc::make_mut(&mut new_messages).push(Message::assistant(assistant.clone()));
 
             if matches!(
@@ -965,13 +1030,32 @@ async fn stream_assistant_response(
     let stream = match stream_result {
         Ok(AssistantResponse::Stream(stream)) => stream,
         Ok(AssistantResponse::Complete(mut message)) => {
-            if let Some(cost) = &model_cost
+            if message.stop_reason == StopReason::Deferred {
+                if message.deferred.is_none() {
+                    let mut failed = provider_failure_message(
+                        config,
+                        "provider protocol error: StopReason::Deferred missing DeferredHandle"
+                            .to_string(),
+                        StopReason::Error,
+                    );
+                    failed.api = api.clone();
+                    let failed = emit_message_pair(&events, &signal, &failed, Some(&stamp)).await?;
+                    context.messages.push(Message::assistant(failed.clone()));
+                    let elapsed_ms =
+                        u64::try_from(request_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    finish_ai_request(&telemetry_span, &failed, 1, Some(elapsed_ms));
+                    return Ok(failed);
+                }
+                message.usage = Usage::default();
+            } else if let Some(cost) = &model_cost
                 && message.usage.cost.total_from_provider != Some(true)
             {
                 message.usage.cost = cost.calculate(&message.usage);
             }
             let message = emit_message_pair(&events, &signal, &message, Some(&stamp)).await?;
-            context.messages.push(Message::assistant(message.clone()));
+            if message.stop_reason != StopReason::Deferred {
+                context.messages.push(Message::assistant(message.clone()));
+            }
             let elapsed_ms =
                 u64::try_from(request_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             finish_ai_request(&telemetry_span, &message, 1, Some(elapsed_ms));
@@ -1088,7 +1172,7 @@ async fn stream_assistant_response(
         }
     }
 
-    let final_message = match response.assembler.finish() {
+    let mut final_message = match response.assembler.finish() {
         Ok(message) => message,
         Err(error) => {
             let message = response
@@ -1106,6 +1190,25 @@ async fn stream_assistant_response(
             return Ok(message);
         }
     };
+    if final_message.stop_reason == StopReason::Deferred {
+        if final_message.deferred.is_none() {
+            let message = response.assembler.failure_message(
+                StopReason::Error,
+                "provider protocol error: StopReason::Deferred missing DeferredHandle",
+            );
+            let message =
+                commit_failed_assistant(context, &events, &signal, message, started, &stamp)
+                    .await?;
+            finish_ai_request(
+                &telemetry_span,
+                &message,
+                response.chunk_count,
+                response.time_to_first_chunk_ms,
+            );
+            return Ok(message);
+        }
+        final_message.usage = Usage::default();
+    }
     if started {
         replace_last_assistant(context, final_message.clone());
     } else {
@@ -1129,7 +1232,11 @@ async fn stream_assistant_response(
         )
         .await?,
     )?;
-    replace_last_assistant(context, final_message.clone());
+    if final_message.stop_reason == StopReason::Deferred {
+        pop_trailing_deferred_assistant(context);
+    } else {
+        replace_last_assistant(context, final_message.clone());
+    }
     finish_ai_request(
         &telemetry_span,
         &final_message,
@@ -1137,6 +1244,496 @@ async fn stream_assistant_response(
         response.time_to_first_chunk_ms,
     );
     Ok(final_message)
+}
+
+fn pop_trailing_deferred_assistant(context: &mut AgentContext) {
+    if matches!(
+        context.messages.last(),
+        Some(Message::Assistant(assistant)) if assistant.stop_reason == StopReason::Deferred
+    ) {
+        context.messages.pop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_deferred_until_settled(
+    _run_id: &RunId,
+    initial_handle: pi_core::DeferredHandle,
+    skip_initial_delay: bool,
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    services: &AssistantResponseServices,
+    intent_sink: Option<&dyn ToolIntentSink>,
+    signal: AbortSignal,
+) -> Result<AssistantMessage, AgentLoopError> {
+    const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
+    const MIN_POLL_INTERVAL_MS: u64 = 500;
+    const MAX_POLL_INTERVAL_MS: u64 = 30_000;
+    const BACKOFF_CEILING_MS: u64 = 15_000;
+    const MAX_TRANSIENT_POLL_RETRIES: u32 = 3;
+
+    let Some(provider) = services.registries.provider(&initial_handle.provider) else {
+        return Err(AgentLoopError::ProviderNotFound(
+            initial_handle.provider.to_string(),
+        ));
+    };
+    let catalog_model_spec = services
+        .registries
+        .model(&initial_handle.provider, &initial_handle.model_id)
+        .cloned();
+    let model_cost = catalog_model_spec.as_ref().map(|model| model.cost.clone());
+    let model_spec =
+        catalog_model_spec.unwrap_or_else(|| fallback_deferred_model_spec(&initial_handle));
+    let api = initial_handle.api.clone();
+
+    let mut current_handle = initial_handle;
+    let mut base_delay_ms = current_handle
+        .poll_after_ms
+        .unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+        .clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+    let mut next_delay_ms = if skip_initial_delay { 0 } else { base_delay_ms };
+    let mut transient_retries = 0_u32;
+
+    loop {
+        if current_handle
+            .expires_at
+            .is_some_and(|expires_at| now_ms() >= expires_at)
+        {
+            let failed = deferred_failure_message(
+                &current_handle,
+                &api,
+                format!(
+                    "Deferred response {} expired before completion",
+                    current_handle.id
+                ),
+                StopReason::Error,
+            );
+            return commit_settled_deferred(
+                failed,
+                context,
+                config,
+                services,
+                intent_sink,
+                &model_cost,
+                &signal,
+            )
+            .await;
+        }
+
+        if signal.is_aborted() {
+            cancel_deferred_best_effort(provider.as_ref(), &model_spec, &current_handle, services)
+                .await;
+            let aborted = deferred_failure_message(
+                &current_handle,
+                &api,
+                "Request aborted".to_string(),
+                StopReason::Aborted,
+            );
+            return commit_settled_deferred(
+                aborted,
+                context,
+                config,
+                services,
+                intent_sink,
+                &model_cost,
+                &signal,
+            )
+            .await;
+        }
+
+        if next_delay_ms > 0 {
+            tokio::select! {
+                biased;
+                () = signal.wait() => {
+                    cancel_deferred_best_effort(provider.as_ref(), &model_spec, &current_handle, services).await;
+                    let aborted = deferred_failure_message(
+                        &current_handle,
+                        &api,
+                        "Request aborted".to_string(),
+                        StopReason::Aborted,
+                    );
+                    return commit_settled_deferred(
+                        aborted,
+                        context,
+                        config,
+                        services,
+                        intent_sink,
+                        &model_cost,
+                        &signal,
+                    )
+                    .await;
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(next_delay_ms)) => {}
+            }
+        }
+
+        if current_handle
+            .expires_at
+            .is_some_and(|expires_at| now_ms() >= expires_at)
+        {
+            let failed = deferred_failure_message(
+                &current_handle,
+                &api,
+                format!(
+                    "Deferred response {} expired before completion",
+                    current_handle.id
+                ),
+                StopReason::Error,
+            );
+            return commit_settled_deferred(
+                failed,
+                context,
+                config,
+                services,
+                intent_sink,
+                &model_cost,
+                &signal,
+            )
+            .await;
+        }
+
+        let call_context = ProviderCallContext::new(
+            services.generation,
+            current_handle.provider.clone(),
+            current_handle.model_id.clone(),
+            Arc::clone(&services.provider_plugins),
+        );
+        let telemetry_span = services
+            .telemetry
+            .start_span::<AiRequestSpan>(AiRequestStart {
+                operation: AiOperation::Stream,
+                provider: current_handle.provider.to_string(),
+                model: current_handle.model_id.to_string(),
+                api: api.clone(),
+                streaming: false,
+                deferred: Some(true),
+            });
+        let poll_started = std::time::Instant::now();
+        let poll_result = tokio::select! {
+            biased;
+            () = signal.wait() => {
+                cancel_deferred_best_effort(provider.as_ref(), &model_spec, &current_handle, services).await;
+                let aborted = deferred_failure_message(
+                    &current_handle,
+                    &api,
+                    "Request aborted".to_string(),
+                    StopReason::Aborted,
+                );
+                finish_ai_request(&telemetry_span, &aborted, 0, None);
+                return commit_settled_deferred(
+                    aborted,
+                    context,
+                    config,
+                    services,
+                    intent_sink,
+                    &model_cost,
+                    &signal,
+                )
+                .await;
+            }
+            res = fetch_deferred_message(
+                provider.as_ref(),
+                &model_spec,
+                &current_handle,
+                call_context,
+                &model_cost,
+                signal.child(),
+            ) => res,
+        };
+        let elapsed_ms = u64::try_from(poll_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        match poll_result {
+            Err(pi_plugin::ProviderError::Aborted) => {
+                cancel_deferred_best_effort(
+                    provider.as_ref(),
+                    &model_spec,
+                    &current_handle,
+                    services,
+                )
+                .await;
+                let aborted = deferred_failure_message(
+                    &current_handle,
+                    &api,
+                    "Request aborted".to_string(),
+                    StopReason::Aborted,
+                );
+                finish_ai_request(&telemetry_span, &aborted, 0, Some(elapsed_ms));
+                return commit_settled_deferred(
+                    aborted,
+                    context,
+                    config,
+                    services,
+                    intent_sink,
+                    &model_cost,
+                    &signal,
+                )
+                .await;
+            }
+            Err(error) => {
+                if signal.is_aborted() {
+                    cancel_deferred_best_effort(
+                        provider.as_ref(),
+                        &model_spec,
+                        &current_handle,
+                        services,
+                    )
+                    .await;
+                    let aborted = deferred_failure_message(
+                        &current_handle,
+                        &api,
+                        "Request aborted".to_string(),
+                        StopReason::Aborted,
+                    );
+                    finish_ai_request(&telemetry_span, &aborted, 0, Some(elapsed_ms));
+                    return commit_settled_deferred(
+                        aborted,
+                        context,
+                        config,
+                        services,
+                        intent_sink,
+                        &model_cost,
+                        &signal,
+                    )
+                    .await;
+                }
+                let err_text = error.to_string();
+                if transient_retries < MAX_TRANSIENT_POLL_RETRIES
+                    && pi_plugin::is_retryable_provider_error_message(&err_text)
+                {
+                    transient_retries = transient_retries.saturating_add(1);
+                    let failed_probe = deferred_failure_message(
+                        &current_handle,
+                        &api,
+                        err_text,
+                        StopReason::Error,
+                    );
+                    finish_ai_request(&telemetry_span, &failed_probe, 0, Some(elapsed_ms));
+                    next_delay_ms = 1_000_u64
+                        .saturating_mul(1_u64 << (transient_retries - 1))
+                        .clamp(MIN_POLL_INTERVAL_MS, BACKOFF_CEILING_MS);
+                    continue;
+                }
+                let final_err = if transient_retries > 0 {
+                    format!("Deferred poll exhausted retries ({transient_retries}): {err_text}")
+                } else {
+                    err_text
+                };
+                let failed =
+                    deferred_failure_message(&current_handle, &api, final_err, StopReason::Error);
+                finish_ai_request(&telemetry_span, &failed, 0, Some(elapsed_ms));
+                return commit_settled_deferred(
+                    failed,
+                    context,
+                    config,
+                    services,
+                    intent_sink,
+                    &model_cost,
+                    &signal,
+                )
+                .await;
+            }
+            Ok(polled) if polled.stop_reason == StopReason::Deferred => {
+                transient_retries = 0;
+                finish_ai_request(&telemetry_span, &polled, 0, Some(elapsed_ms));
+                if let Some(updated) = polled.deferred {
+                    let changed_interval = updated.poll_after_ms.is_some()
+                        && updated.poll_after_ms != current_handle.poll_after_ms;
+                    if let Some(ms) = updated.poll_after_ms {
+                        current_handle.poll_after_ms = Some(ms);
+                        base_delay_ms = ms.clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+                    }
+                    if updated.expires_at.is_some() {
+                        current_handle.expires_at = updated.expires_at;
+                    }
+                    if updated.data.is_some() {
+                        current_handle.data = updated.data;
+                    }
+                    if changed_interval || next_delay_ms == 0 {
+                        next_delay_ms = base_delay_ms;
+                    } else {
+                        let ceiling = BACKOFF_CEILING_MS.max(base_delay_ms);
+                        next_delay_ms = (next_delay_ms.saturating_mul(3) / 2)
+                            .clamp(MIN_POLL_INTERVAL_MS, ceiling);
+                    }
+                } else if next_delay_ms == 0 {
+                    next_delay_ms = base_delay_ms;
+                } else {
+                    let ceiling = BACKOFF_CEILING_MS.max(base_delay_ms);
+                    next_delay_ms =
+                        (next_delay_ms.saturating_mul(3) / 2).clamp(MIN_POLL_INTERVAL_MS, ceiling);
+                }
+            }
+            Ok(mut polled) => {
+                if polled.stop_reason == StopReason::Error {
+                    let err_text = polled
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("Unknown error")
+                        .to_string();
+                    if transient_retries < MAX_TRANSIENT_POLL_RETRIES
+                        && pi_plugin::is_retryable_provider_error_message(&err_text)
+                    {
+                        transient_retries = transient_retries.saturating_add(1);
+                        finish_ai_request(&telemetry_span, &polled, 0, Some(elapsed_ms));
+                        next_delay_ms = 1_000_u64
+                            .saturating_mul(1_u64 << (transient_retries - 1))
+                            .clamp(MIN_POLL_INTERVAL_MS, BACKOFF_CEILING_MS);
+                        continue;
+                    }
+                    if transient_retries > 0 {
+                        polled.error_message = Some(format!(
+                            "Deferred poll exhausted retries ({transient_retries}): {err_text}"
+                        ));
+                    }
+                }
+                polled.deferred = None;
+                finish_ai_request(&telemetry_span, &polled, 1, Some(elapsed_ms));
+                return commit_settled_deferred(
+                    polled,
+                    context,
+                    config,
+                    services,
+                    intent_sink,
+                    &model_cost,
+                    &signal,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn fetch_deferred_message(
+    provider: &dyn pi_plugin::Provider,
+    model_spec: &pi_core::ModelSpec,
+    handle: &pi_core::DeferredHandle,
+    call_context: ProviderCallContext,
+    model_cost: &Option<pi_core::ModelCost>,
+    signal: AbortSignal,
+) -> Result<AssistantMessage, pi_plugin::ProviderError> {
+    use futures::StreamExt;
+    let mut stream = provider
+        .fetch_deferred(
+            model_spec,
+            handle,
+            Default::default(),
+            call_context,
+            signal.child(),
+        )
+        .await?;
+    let mut assembler = crate::StreamAssembler::new();
+    while let Some(item) = stream.next().await {
+        let mut event = item?;
+        if let (Some(cost), pi_core::StreamEvent::Done { usage, .. }) = (model_cost, &mut event)
+            && usage.cost.total_from_provider != Some(true)
+        {
+            usage.cost = cost.calculate(usage);
+        }
+        assembler
+            .push(event)
+            .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))?;
+    }
+    assembler
+        .finish()
+        .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))
+}
+
+fn fallback_deferred_model_spec(handle: &pi_core::DeferredHandle) -> pi_core::ModelSpec {
+    pi_core::ModelSpec {
+        provider: handle.provider.clone(),
+        id: handle.model_id.clone(),
+        name: handle.model_id.to_string(),
+        api: handle.api.clone(),
+        base_url: None,
+        reasoning: false,
+        input: Vec::new(),
+        input_limits: None,
+        prompt_cache: None,
+        cost: Default::default(),
+        context_window: 0,
+        max_tokens: 0,
+        thinking_level_map: Default::default(),
+        sampling_params: Default::default(),
+        sampling_params_by_thinking_level: None,
+        compat: None,
+    }
+}
+
+async fn cancel_deferred_best_effort(
+    provider: &dyn pi_plugin::Provider,
+    model_spec: &pi_core::ModelSpec,
+    handle: &pi_core::DeferredHandle,
+    services: &AssistantResponseServices,
+) {
+    let (_cancel_abort, cancel_signal) = pi_core::AbortHandle::new();
+    let call_context = ProviderCallContext::new(
+        services.generation,
+        handle.provider.clone(),
+        handle.model_id.clone(),
+        Arc::clone(&services.provider_plugins),
+    );
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        provider.cancel_deferred(
+            model_spec,
+            handle,
+            Default::default(),
+            call_context,
+            cancel_signal,
+        ),
+    )
+    .await;
+}
+
+async fn commit_settled_deferred(
+    mut message: AssistantMessage,
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    services: &AssistantResponseServices,
+    intent_sink: Option<&dyn ToolIntentSink>,
+    model_cost: &Option<pi_core::ModelCost>,
+    signal: &AbortSignal,
+) -> Result<AssistantMessage, AgentLoopError> {
+    if let Some(sink) = intent_sink {
+        sink.record_assistant_step_attempt()
+            .map_err(AgentLoopError::Event)?;
+    }
+    if let Some(cost) = model_cost
+        && message.usage.cost.total_from_provider != Some(true)
+    {
+        message.usage.cost = cost.calculate(&message.usage);
+    }
+    let stamp = AssistantResponseStamp::new(config.thinking_level);
+    let message = emit_message_pair(&services.events, signal, &message, Some(&stamp)).await?;
+    context.messages.push(Message::assistant(message.clone()));
+    Ok(message)
+}
+
+fn deferred_failure_message(
+    handle: &pi_core::DeferredHandle,
+    api: &str,
+    error: String,
+    reason: StopReason,
+) -> AssistantMessage {
+    AssistantMessage {
+        duration_ms: None,
+        thinking_level: None,
+        content: Vec::new(),
+        api: api.to_string(),
+        provider: handle.provider.clone(),
+        model: handle.model_id.clone(),
+        provider_thinking_level: None,
+        response_model: None,
+        response_id: Some(handle.id.clone()),
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: reason,
+        error_message: Some(error),
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: now_ms(),
+    }
 }
 
 fn filter_blocked_images(mut message: Message, block_images: bool) -> Message {

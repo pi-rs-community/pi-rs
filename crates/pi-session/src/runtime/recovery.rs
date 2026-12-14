@@ -356,10 +356,10 @@ impl AgentSession {
     pub async fn abandon_interrupted(&self) -> Result<bool, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()
+        self.abandon_interrupted_locked().await
     }
 
-    pub(crate) fn abandon_interrupted_locked(&self) -> Result<bool, SessionError> {
+    pub(crate) async fn abandon_interrupted_locked(&self) -> Result<bool, SessionError> {
         let has_pending = self
             .pending_recovery
             .lock()
@@ -382,6 +382,10 @@ impl AgentSession {
             self.clear_pending_recovery();
             return Ok(false);
         };
+
+        if let Some(handle) = &op.deferred {
+            self.runtime.cancel_deferred_best_effort(handle).await;
+        }
 
         self.persist_unresolved_tool_errors(&op, |name, started| {
             if started {
@@ -708,10 +712,11 @@ impl AgentSession {
         self.activity
             .resume_existing_run(&op, self.runtime.generation(), self.runtime.agent())?;
 
-        let recorded: Result<AgentLoopOutcome, SessionError> = if op.deferred.is_some() {
-            Err(SessionError::Runtime(
-                "deferred response redemption requires provider deferred support".to_string(),
-            ))
+        let recorded: Result<AgentLoopOutcome, SessionError> = if let Some(handle) = op.deferred {
+            self.runtime
+                .resume_deferred_activity(handle)
+                .await
+                .map_err(SessionError::from)
         } else if let Some(tool_batch) = &op.tool_batch
             && tool_batch.unresolved
         {

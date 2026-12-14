@@ -158,7 +158,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()?;
+        self.abandon_interrupted_locked().await?;
         let reason = crate::CompactionReason::Manual;
         let branch_entries = self.store.branch_entries()?;
         let (provider, model) = self.runtime.agent().model_selection();
@@ -307,7 +307,7 @@ impl AgentSession {
         self.abort_and_wait().await;
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()?;
+        self.abandon_interrupted_locked().await?;
         self.run_compaction_locked(
             crate::CompactionReason::Manual,
             false,

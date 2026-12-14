@@ -28,7 +28,7 @@ impl AgentSession {
     pub async fn checkout(&self, leaf_id: Option<&str>) -> Result<SessionContext, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()?;
+        self.abandon_interrupted_locked().await?;
         let document = self.store.shared_document()?;
         let context = self
             .store
@@ -70,7 +70,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()?;
+        self.abandon_interrupted_locked().await?;
         let document = self.store.shared_document()?;
         self.store
             .context_at_with_options(leaf_id, self.context_updates.options())?;
@@ -115,7 +115,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         let _operation = self.activity.begin(ActivityPhase::Summarizing).await;
         self.ensure_open()?;
-        self.abandon_interrupted_locked()?;
+        self.abandon_interrupted_locked().await?;
         self.summarize_branch_inner_locked(
             leaf_id,
             custom_instructions,
