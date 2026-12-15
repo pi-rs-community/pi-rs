@@ -1,6 +1,6 @@
 use pi_plugin::ProviderError;
 use pi_runtime::RuntimeError;
-use pi_session::{MultiSessionManagerError, SessionError};
+use pi_session::{SessionError, SessionManagerError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PiError {
@@ -15,7 +15,7 @@ pub enum PiError {
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
-    SessionManager(#[from] MultiSessionManagerError),
+    SessionManager(#[from] SessionManagerError),
     #[error("{0}")]
     Configuration(String),
 }

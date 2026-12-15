@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
@@ -9,8 +9,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionOptions, CreateSessionOptions, MultiSessionManager, PiSession,
-    PreparedSessionGeneration, SessionGenerationRequest,
+    CreateSessionOptions, PreparedSessionGeneration, Session, SessionGenerationRequest,
+    SessionManager, SessionOptions,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -28,12 +28,11 @@ fn connection(capacity: usize) -> (RpcConnection, DuplexStream, BufReader<Duplex
     )
 }
 
-fn export_html(_: &AgentSession, _: Option<&str>) -> Result<PathBuf, String> {
+fn export_html(_: &Session, _: Option<&str>) -> Result<PathBuf, String> {
     Err("not used".into())
 }
 
 struct StartupBurst {
-    session: Arc<Mutex<Weak<AgentSession>>>,
     count: usize,
     shutdown: Option<Arc<Notify>>,
 }
@@ -44,30 +43,30 @@ impl Plugin for StartupBurst {
     }
     async fn session_start(
         &self,
-        _: &SessionPluginContext,
+        context: &SessionPluginContext,
         _: &SessionStartEvent,
     ) -> Result<(), PluginError> {
-        let session = self.session.lock().unwrap().upgrade().unwrap();
         for i in 0..self.count {
-            session.notify_plugin(format!("startup:{i}"), NoticeLevel::Info);
+            context
+                .ui
+                .notify(NoticeLevel::Info, format!("startup:{i}"))?;
         }
         Ok(())
     }
     async fn session_shutdown(
         &self,
-        _: &SessionPluginContext,
+        context: &SessionPluginContext,
         _: &SessionShutdownEvent,
     ) -> Result<(), PluginError> {
         if let Some(queued) = &self.shutdown {
-            let session = self.session.lock().unwrap().upgrade().unwrap();
-            session.notify_plugin("shutdown-tail".into(), NoticeLevel::Info);
+            context.ui.notify(NoticeLevel::Info, "shutdown-tail")?;
             queued.notify_one();
         }
         Ok(())
     }
 }
 
-async fn managed(bridge: Arc<RpcUiBridge>, burst: usize) -> (MultiSessionManager, PiSession) {
+async fn managed(bridge: Arc<RpcUiBridge>, burst: usize) -> (SessionManager, Session) {
     managed_with_turns(bridge, burst, vec![], None).await
 }
 
@@ -76,17 +75,20 @@ async fn managed_with_turns(
     burst: usize,
     turns: Vec<ScriptedTurn>,
     shutdown: Option<Arc<Notify>>,
-) -> (MultiSessionManager, PiSession) {
-    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+) -> (SessionManager, Session) {
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = bridge.clone();
         let turns = turns.clone();
         let shutdown = shutdown.clone();
         async move {
-            let owner = Arc::new(Mutex::new(Weak::<AgentSession>::new()));
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_plugin::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
             let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
                 .provider(ScriptedProviderPlugin::scripted(turns))
                 .plugin(StartupBurst {
-                    session: owner.clone(),
                     count: burst,
                     shutdown,
                 })
@@ -96,14 +98,13 @@ async fn managed_with_turns(
                     ..Default::default()
                 })
                 .build()?;
-            let mut options = AgentSessionOptions::default();
+            let mut options = SessionOptions::default();
             options.retry.enabled = false;
-            Ok(
-                PreparedSessionGeneration::new(runtime, options).bind_session(move |session| {
-                    *owner.lock().unwrap() = Arc::downgrade(&session);
-                    bridge.bind_session(&session);
-                }),
-            )
+            Ok(PreparedSessionGeneration::new(runtime, options)
+                .bind_plugin_context(context)
+                .bind_generation(move |generation| {
+                    bridge.bind_generation(&generation);
+                }))
         }
     });
     let options = CreateSessionOptions::ephemeral();
@@ -139,15 +140,18 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
     }
     let (connection, _input, mut output) = connection(4096);
     let bridge = connection.ui_bridge();
-    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = bridge.clone();
         async move {
-            let owner = Arc::new(Mutex::new(Weak::<AgentSession>::new()));
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_plugin::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
             let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
                 .provider(ScriptedProviderPlugin::scripted([]))
                 .plugin(Failing)
                 .plugin(StartupBurst {
-                    session: owner.clone(),
                     count: 1,
                     shutdown: None,
                 })
@@ -158,10 +162,10 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
                 })
                 .build()?;
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
-                        *owner.lock().unwrap() = Arc::downgrade(&session);
-                        bridge.bind_session(&session);
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(context)
+                    .bind_generation(move |generation| {
+                        bridge.bind_generation(&generation);
                     }),
             )
         }
@@ -176,7 +180,7 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
     assert_eq!(error["event"], "session_start");
     assert_eq!(error["error"], "fixture failure");
     assert_eq!(record(&mut output).await["message"], "startup:0");
-    let diagnostics = session.current().catalog().plugin_diagnostics();
+    let diagnostics = session.catalog().plugin_diagnostics();
     assert_eq!(
         diagnostics
             .iter()
@@ -202,7 +206,7 @@ async fn prompt_preflight_response_precedes_agent_events_and_is_not_repeated_on_
         let (connection, mut input, mut output) = connection(1);
         let (manager, session) =
             managed_with_turns(connection.ui_bridge(), 0, vec![turn], None).await;
-        let mut native = session.current().subscribe();
+        let mut native = session.subscribe_run();
         let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
         input
             .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
@@ -333,9 +337,12 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
         None,
     )
     .await;
-    let current = session.current();
-    let mut native = current.subscribe();
-    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    let mut native = session.subscribe_run();
+    let running = tokio::spawn(crate::rpc::run_connection(
+        session.clone(),
+        export_html,
+        connection,
+    ));
     input
         .write_all(b"{\"id\":\"first\",\"type\":\"prompt\",\"message\":\"first\"}\n")
         .await
@@ -363,7 +370,7 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
         }
     }
     assert_eq!(queue_updates, 1);
-    let original_id = current.snapshot().queue.items[0].entry_id.clone();
+    let original_id = session.snapshot().queue.items[0].entry_id.clone();
     input
         .write_all(b"{\"id\":\"abort\",\"type\":\"abort\"}\n")
         .await
@@ -385,7 +392,7 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
             break;
         }
     }
-    let parked_id = current.snapshot().queue.items[0].entry_id.clone();
+    let parked_id = session.snapshot().queue.items[0].entry_id.clone();
     assert_ne!(parked_id, original_id);
     let mut retimed = Vec::new();
     while let Ok(event) = native.events.try_recv() {
@@ -398,7 +405,7 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
             retimed.push(items);
         }
     }
-    assert_eq!(retimed, [current.snapshot().queue.items]);
+    assert_eq!(retimed, [session.snapshot().queue.items]);
     input
         .write_all(b"{\"id\":\"resume\",\"type\":\"prompt\",\"message\":\"resume\"}\n")
         .await
@@ -433,7 +440,7 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
     }
     assert_eq!(answers, [json!("answer"), json!("queued answer")]);
     assert_eq!(queue_updates, 2);
-    assert!(current.snapshot().queue.items.is_empty());
+    assert!(session.snapshot().queue.items.is_empty());
     input.shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)
         .await
@@ -534,7 +541,7 @@ async fn replacement_tail(cancel: bool) {
     let (manager, session) =
         managed_with_turns(connection.ui_bridge(), 1, vec![], Some(queued.clone())).await;
     assert_eq!(record(&mut output).await["message"], "startup:0");
-    let old = session.current();
+    let old = session.current_generation();
     let (entered, entering) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
     // RPC was registered first. This observer freezes a legal concurrent
@@ -544,7 +551,7 @@ async fn replacement_tail(cancel: bool) {
         release: Mutex::new(released),
     });
     let _guard = old.observe_events(gate.clone());
-    let publishing = old.clone();
+    let publishing = session.clone();
     let producer =
         std::thread::spawn(move || publishing.notify_plugin("held".into(), NoticeLevel::Info));
     entering.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -744,7 +751,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
     let replacement_started = replaced.clone();
     let scripted = Arc::new(ScriptedProviderPlugin::scripted([]));
     let provider = scripted.provider();
-    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = factory_bridge.clone();
         let answer = answer.clone();
         let starts = starts.clone();
@@ -773,18 +780,18 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
                 })
                 .build()?;
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
-                        context.bind_generation_session(session.clone());
-                        bridge.bind_session(&session);
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(context)
+                    .bind_generation(move |generation| {
+                        bridge.bind_generation(&generation);
                     }),
             )
         }
     });
     let options = CreateSessionOptions::ephemeral();
     let session = manager.create_session(options).await.unwrap();
-    let old = session.current();
-    let mut native = old.subscribe();
+    let old = session.current_generation();
+    let mut native = session.subscribe_run();
     // A real generation-scoped dialog is inside the actual writer. Its frame
     // cannot finish; no complete output record is read until after retirement.
     let mut first = [0u8; 1];
@@ -793,7 +800,11 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
         .unwrap()
         .unwrap();
     assert_eq!(bridge.state.lock().unwrap().pending.len(), 1);
-    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    let running = tokio::spawn(crate::rpc::run_connection(
+        session.clone(),
+        export_html,
+        connection,
+    ));
     input
         .write_all(b"{\"id\":\"work\",\"type\":\"prompt\",\"message\":\"hello\"}\n")
         .await
@@ -809,7 +820,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
         provider.requests().is_empty(),
         "agent must still await actual writer acknowledgement"
     );
-    assert!(!old.is_idle());
+    assert!(!session.is_idle());
     assert_eq!(bridge.state.lock().unwrap().pending.len(), 1);
     assert!(answers.try_recv().is_err());
     input
@@ -895,12 +906,12 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
         })
         .build()
         .unwrap();
-    let options = AgentSessionOptions::default();
-    let session = AgentSession::create_ephemeral(runtime, options)
-        .await
-        .unwrap();
-    connection.ui_bridge().bind_session(&session);
-    let mut native = session.subscribe();
+    let options = SessionOptions::default();
+    let session = Session::ephemeral(runtime, options).await.unwrap();
+    connection
+        .ui_bridge()
+        .bind_generation(&session.current_generation());
+    let mut native = session.subscribe_run();
     let active = session.clone();
     let running = tokio::spawn(async move { active.prompt("hello").await });
     let first = tokio::time::timeout(Duration::from_secs(5), native.events.recv())
@@ -921,5 +932,5 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
         .unwrap();
     assert!(session.is_idle());
     drop(connection);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }

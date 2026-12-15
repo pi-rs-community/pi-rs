@@ -110,27 +110,27 @@ async fn programmable_harness_routes_pure_data_configs_without_disk_or_env_conce
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    session.current().prompt("Confirm ORD-99").await.unwrap();
+    session.prompt("Confirm ORD-99").await.unwrap();
 
     assert_eq!(
         captured_auth.lock().await.as_deref(),
         Some("Bearer sk-programmatic-tenant-secret")
     );
-    let assistant_text = session
-        .current()
-        .snapshot()
-        .agent
-        .messages
-        .iter()
-        .find_map(|message| match message {
-            Message::Assistant(assistant) => {
-                assistant.content.iter().find_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text.text.clone()),
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
+    let assistant_text =
+        session
+            .snapshot()
+            .agent
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.content.iter().find_map(|block| match block {
+                        ContentBlock::Text(text) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
     assert_eq!(assistant_text.as_deref(), Some("Order ORD-99 confirmed."));
 
     harness.sessions().shutdown().await.unwrap();

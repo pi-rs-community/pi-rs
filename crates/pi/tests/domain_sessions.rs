@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi::{
-    AgentHarness, AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository,
+    AgentHarness, CreateSessionOptions, InMemorySessionRepository, SessionOptions,
     SessionRepository,
 };
 use pi_core::{
@@ -70,7 +70,7 @@ impl Fixture {
                 providers.lock().unwrap().push(plugin.provider());
                 plugin
             })
-            .session_options(AgentSessionOptions::default().retry(AutoRetrySettings {
+            .session_options(SessionOptions::default().retry(AutoRetrySettings {
                 enabled: false,
                 ..AutoRetrySettings::default()
             }))
@@ -204,21 +204,20 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
         )
         .await
         .unwrap();
-    let id = session.current().history().id().to_owned();
-    assert!(!session.current().history().is_materialized());
+    let id = session.history().id().to_owned();
+    assert!(!session.history().is_materialized());
     assert!(fixture.repo.open(session_key).is_err());
     assert!(
         session
-            .current()
             .execute_shell("printf unexpected", Default::default())
             .await
             .unwrap_err()
             .to_string()
             .contains("shell execution is not configured")
     );
-    assert!(!session.current().history().is_materialized());
-    session.current().prompt("Where is ORD-42?").await.unwrap();
-    assert!(session.current().history().is_materialized());
+    assert!(!session.history().is_materialized());
+    session.prompt("Where is ORD-42?").await.unwrap();
+    assert!(session.history().is_materialized());
     assert!(fixture.repo.open(session_key).is_ok());
     let requests = fixture.provider(0).requests();
     assert_eq!(requests.len(), 2);
@@ -230,14 +229,8 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     assert!(requests[1].messages.iter().any(|message| {
         matches!(message, Message::ToolResult(result) if !result.is_error && text(&result.content).contains("shipped"))
     }));
-    assert!(
-        session
-            .current()
-            .catalog()
-            .resource_diagnostics()
-            .is_empty()
-    );
-    assert!(session.current().catalog().command_specs().is_empty());
+    assert!(session.catalog().resource_diagnostics().is_empty());
+    assert!(session.catalog().command_specs().is_empty());
     assert_eq!(fixture.lookups.lock().unwrap()[0].session_id, id);
     assert_eq!(
         fixture.lookups.lock().unwrap()[0].domain.as_ref(),
@@ -251,21 +244,16 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
         .open_session(session_key, Default::default())
         .await
         .unwrap();
-    assert_eq!(resumed.current().history().id(), id);
+    assert_eq!(resumed.history().id(), id);
     assert_eq!(
         resumed
-            .current()
             .catalog()
             .env()
             .metadata::<OrderDomain>(ORDER_DOMAIN_KEY)
             .unwrap(),
         Some(domain)
     );
-    resumed
-        .current()
-        .prompt("Check the order again.")
-        .await
-        .unwrap();
+    resumed.prompt("Check the order again.").await.unwrap();
     let requests = fixture.provider(1).requests();
     assert!(requests[0].messages.iter().any(|message| {
         matches!(message, Message::Assistant(assistant) if text(&assistant.content).contains("has shipped"))
@@ -291,30 +279,27 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
         )
         .await
         .unwrap();
-    session.current().prompt("Where is ORD-42?").await.unwrap();
+    session.prompt("Where is ORD-42?").await.unwrap();
     session
-        .current()
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("custom-model"))
+        .await
         .unwrap();
-    let previous = session.current();
+    let previous = session.current_generation();
     session.reload().await.unwrap();
-    assert!(!Arc::ptr_eq(&previous, &session.current()));
+    assert!(!previous.ptr_eq(&session.current_generation()));
     assert_eq!(fixture.instances.load(Ordering::SeqCst), 2);
-    assert_eq!(session.current().history().id(), previous.history().id());
+    assert_eq!(session.history().id(), previous.history().id());
     assert_eq!(
         session
-            .current()
             .catalog()
             .env()
             .metadata::<OrderDomain>(ORDER_DOMAIN_KEY)
             .unwrap(),
         Some(domain.clone())
     );
-    assert_eq!(
-        session.current().snapshot().agent.model_id.as_str(),
-        "custom-model"
-    );
-    session.current().prompt("Look it up again.").await.unwrap();
+    assert_eq!(session.snapshot().agent.model_id.as_str(), "custom-model");
+    session.prompt("Look it up again.").await.unwrap();
     assert_eq!(
         fixture.provider(1).requests()[0].model.as_str(),
         "custom-model"
@@ -326,7 +311,7 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
     );
 
     fixture.fail.store(true, Ordering::SeqCst);
-    let previous = session.current();
+    let previous = session.current_generation();
     let saved = previous.history().encode_jsonl().unwrap();
     assert!(
         session
@@ -336,9 +321,9 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
             .to_string()
             .contains("order service configuration")
     );
-    assert!(Arc::ptr_eq(&previous, &session.current()));
+    assert!(previous.ptr_eq(&session.current_generation()));
     assert_eq!(previous.history().encode_jsonl().unwrap(), saved);
-    session.current().prompt("Continue.").await.unwrap();
+    session.prompt("Continue.").await.unwrap();
     assert_eq!(fixture.provider(1).requests().len(), 3);
     harness.sessions().shutdown().await.unwrap();
 }
@@ -359,11 +344,11 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
         )
         .await
         .unwrap();
-    let id = first.current().history().id().to_owned();
+    let id = first.history().id().to_owned();
     first.reload().await.unwrap();
-    assert!(!first.current().history().is_materialized());
+    assert!(!first.history().is_materialized());
     assert!(fixture.repo.open("first").is_err());
-    assert_eq!(first.current().history().id(), id);
+    assert_eq!(first.history().id(), id);
     let second = harness
         .sessions()
         .create_session(
@@ -373,11 +358,11 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
         )
         .await
         .unwrap();
-    first.current().prompt("Check my order.").await.unwrap();
-    second.current().prompt("Check my order.").await.unwrap();
+    first.prompt("Check my order.").await.unwrap();
+    second.prompt("Check my order.").await.unwrap();
     let lookups = fixture.lookups.lock().unwrap().clone();
     assert_eq!(lookups[0].session_id, id);
-    assert_eq!(lookups[1].session_id, second.current().history().id());
+    assert_eq!(lookups[1].session_id, second.history().id());
     assert_ne!(lookups[0].session_id, lookups[1].session_id);
     assert_ne!(lookups[0].domain, lookups[1].domain);
     harness.sessions().shutdown().await.unwrap();
@@ -421,18 +406,16 @@ async fn explicit_tool_selection_and_later_changes_survive_reload() {
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    assert!(session.current().snapshot().agent.active_tools.is_empty());
+    assert!(session.snapshot().agent.active_tools.is_empty());
     session.reload().await.unwrap();
-    assert!(session.current().snapshot().agent.active_tools.is_empty());
+    assert!(session.snapshot().agent.active_tools.is_empty());
     session
-        .current()
+        .config()
         .set_active_tools(["lookup_order"])
+        .await
         .unwrap();
     session.reload().await.unwrap();
-    assert_eq!(
-        session.current().snapshot().agent.active_tools,
-        ["lookup_order"]
-    );
+    assert_eq!(session.snapshot().agent.active_tools, ["lookup_order"]);
     harness.sessions().shutdown().await.unwrap();
 }
 
@@ -443,7 +426,7 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
     let recorded = Arc::clone(&providers);
     let harness = AgentHarness::builder(ModelSelection::new("scripted", "fallback"), PROMPT)
         .session_repository(repo.clone())
-        .session_options(AgentSessionOptions::default().initial_model(
+        .session_options(SessionOptions::default().initial_model(
             pi_session::InitialModelRequest::default().requested("scripted", "requested"),
         ))
         .provider_factory(move || {
@@ -459,22 +442,20 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
         ))
         .await
         .unwrap();
-    assert_eq!(
-        session.current().snapshot().agent.model_id.as_str(),
-        "requested"
-    );
-    assert!(!session.current().history().is_materialized());
+    assert_eq!(session.snapshot().agent.model_id.as_str(), "requested");
+    assert!(!session.history().is_materialized());
     assert!(repo.open("requested").is_err());
-    session.current().prompt("first turn").await.unwrap();
+    session.prompt("first turn").await.unwrap();
     assert_eq!(
         providers.lock().unwrap()[0].requests()[0].model.as_str(),
         "requested"
     );
     session
-        .current()
+        .config()
         .set_model("scripted".into(), "live".into())
+        .await
         .unwrap();
     session.reload().await.unwrap();
-    assert_eq!(session.current().snapshot().agent.model_id.as_str(), "live");
+    assert_eq!(session.snapshot().agent.model_id.as_str(), "live");
     harness.sessions().shutdown().await.unwrap();
 }

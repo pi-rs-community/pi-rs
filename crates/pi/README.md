@@ -52,7 +52,7 @@ println!("{}", reply.text());
 
 ## Explicit Domain-Neutral Embedding (`AgentHarness`)
 
-For applications that assemble custom `Plugin` and `ProviderPlugin` generation factories directly (or compile `pi` with `default-features = false` for zero bundled plugin dependencies), `AgentHarness` and `AgentHarnessBuilder` expose the shared `MultiSessionManager` and `SystemPrompt` lifecycle:
+For applications that assemble custom `Plugin` and `ProviderPlugin` generation factories directly (or compile `pi` with `default-features = false` for zero bundled plugin dependencies), `AgentHarness` and `AgentHarnessBuilder` expose the shared `SessionManager` and `SystemPrompt` lifecycle:
 
 ```rust
 use pi::{

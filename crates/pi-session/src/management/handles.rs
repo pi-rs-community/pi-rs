@@ -127,6 +127,13 @@ impl<'a> SessionConfig<'a> {
         self.session.current().set_name(name).await
     }
 
+    /// Commits the session name and publishes the updated snapshot immediately
+    /// without waiting for an active run or for `session_info_changed` plugin
+    /// observers, matching Pi's RPC and extension non-blocking rename semantics.
+    pub async fn set_name_detached(&self, name: Option<String>) -> Result<(), SessionError> {
+        self.session.current().set_session_name(name)
+    }
+
     pub async fn update_setting(&self, setting: SessionSetting) -> Result<(), SessionError> {
         self.session.current().update_setting(setting)
     }

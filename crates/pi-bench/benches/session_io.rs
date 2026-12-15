@@ -12,9 +12,9 @@ use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEndEvent};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    ActiveToolsEntry, AgentMessage, AgentSession, AgentSessionOptions, BranchQuery,
-    CompactionSettings, EntryQuery, ForkOptions, ForkPosition, ModelChangeEntry, QueueKind,
-    SessionEntry, SessionHeader, SessionMutation, SessionRecord, SessionStore, ThinkingLevelEntry,
+    ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
+    ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,
+    SessionMutation, SessionOptions, SessionRecord, SessionStore, ThinkingLevelEntry,
 };
 use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -164,23 +164,28 @@ fn main() -> BenchResult {
             || {
                 let fixture = RuntimeFixture::new(&executor, &seed, true)?;
                 for index in 0..count {
-                    fixture
-                        .session()?
-                        .enqueue_message(message(index), QueueKind::NextRun)?;
+                    executor.block_on(
+                        fixture
+                            .session()?
+                            .queue()
+                            .enqueue_message(message(index), QueueKind::NextRun),
+                    )?;
                 }
                 Ok(fixture)
             },
-            |fixture| -> BenchResult<_> { Ok(fixture.session()?.clear_queue()?) },
+            |fixture| -> BenchResult<_> {
+                Ok(executor.block_on(fixture.session()?.queue().clear())?)
+            },
             |fixture, cleared| {
                 assert_eq!(cleared.follow_up.len(), count);
                 assert!(fixture.session()?.snapshot().queue.follow_up.is_empty());
-                let restored = executor.block_on(AgentSession::open_store(
+                let restored = executor.block_on(Session::open_standalone(
                     runtime(fixture.storage.directory.path())?,
                     pi_session_jsonl::open_jsonl_handle(&fixture.storage.path)?,
                     options(),
                 ))?;
                 assert!(restored.snapshot().queue.follow_up.is_empty());
-                executor.block_on(restored.shutdown());
+                executor.block_on(restored.close())?;
                 Ok(())
             },
         )?);
@@ -324,7 +329,7 @@ struct StoreFixture {
 
 struct RuntimeFixture<'a> {
     executor: &'a tokio::runtime::Runtime,
-    session: Option<Arc<AgentSession>>,
+    session: Option<Session>,
     runtime: Option<PiRuntime>,
     storage: StoreFixture,
 }
@@ -347,7 +352,7 @@ impl<'a> RuntimeFixture<'a> {
 
     fn open(&mut self) -> BenchResult {
         if let Some(runtime) = self.runtime.take() {
-            self.session = Some(self.executor.block_on(AgentSession::open_store(
+            self.session = Some(self.executor.block_on(Session::open_standalone(
                 runtime,
                 pi_session_jsonl::open_jsonl_handle(&self.storage.path)?,
                 options(),
@@ -356,9 +361,9 @@ impl<'a> RuntimeFixture<'a> {
         Ok(())
     }
 
-    fn session(&self) -> BenchResult<&AgentSession> {
+    fn session(&self) -> BenchResult<&Session> {
         self.session
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| "session not opened".into())
     }
 }
@@ -366,13 +371,13 @@ impl<'a> RuntimeFixture<'a> {
 impl Drop for RuntimeFixture<'_> {
     fn drop(&mut self) {
         if let Some(session) = &self.session {
-            self.executor.block_on(session.shutdown());
+            let _ = self.executor.block_on(session.close());
         }
     }
 }
 
-fn options() -> AgentSessionOptions {
-    AgentSessionOptions::default().compaction(CompactionSettings {
+fn options() -> SessionOptions {
+    SessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..Default::default()
     })

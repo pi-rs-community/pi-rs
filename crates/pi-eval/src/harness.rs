@@ -8,7 +8,9 @@ use pi_core::{ContentBlock, Message, PluginId, StopReason, Usage};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
-use pi_session::{MultiSessionManager, PromptOutcome, SessionGenerationOverlay};
+use pi_session::{
+    PromptOutcome, Session, SessionGenerationOverlay, SessionManager, SessionManagerError,
+};
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -40,7 +42,7 @@ pub type EvalPromptTransform = Arc<dyn Fn(&str) -> Result<String, String> + Send
 /// The runner creates its session and shuts the manager down after execution,
 /// including when session creation, observation, or artifact persistence fails.
 pub struct PreparedEvalTarget {
-    pub manager: MultiSessionManager,
+    pub manager: SessionManager,
     pub provider: String,
     pub model: String,
     pub template_bindings: BTreeMap<String, String>,
@@ -49,7 +51,7 @@ pub struct PreparedEvalTarget {
 
 impl PreparedEvalTarget {
     pub fn new(
-        manager: MultiSessionManager,
+        manager: SessionManager,
         provider: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
@@ -246,12 +248,12 @@ impl EvalRunner {
                         if let Some(plugin) = &max_turns_plugin {
                             plugin.reset_turns();
                         }
-                        let current = session.current();
+                        let target_session = session.clone();
                         let name = name.clone();
                         let arguments = arguments.clone();
                         run_future_submission(
                             &session,
-                            async move { current.invoke_command(&name, &arguments).await },
+                            async move { target_session.invoke_command(&name, &arguments).await },
                             case.limits.step_timeout,
                             &cleanup.operation,
                         )
@@ -279,9 +281,8 @@ impl EvalRunner {
                 errors.push(error);
             }
 
-            let current = session.current();
-            let state = current.snapshot().agent;
-            let model_has_pricing = current
+            let state = session.snapshot().agent;
+            let model_has_pricing = session
                 .catalog()
                 .model(&state.provider_id, &state.model_id)
                 .is_some_and(|model| {
@@ -350,7 +351,7 @@ impl EvalRunner {
                 .collect::<Vec<_>>();
             let passed = execution_outcome == EvalExecutionOutcome::Completed
                 && grades.iter().all(|grade| !grade.required || grade.passed);
-            let session_jsonl = current.history().encode_jsonl().ok();
+            let session_jsonl = session.history().encode_jsonl().ok();
             Ok((
                 EvalRun {
                     schema_version: EVAL_RUN_SCHEMA_VERSION,
@@ -458,15 +459,15 @@ impl std::fmt::Display for StepError {
 }
 
 async fn run_submission(
-    session: &pi_session::PiSession,
+    session: &Session,
     prompt: String,
     timeout: std::time::Duration,
     operation: &OperationSlot,
 ) -> Result<(), StepError> {
-    let current = session.current();
+    let target_session = session.clone();
     run_future_submission(
         session,
-        async move { current.prompt(prompt).await },
+        async move { target_session.prompt(prompt).await },
         timeout,
         operation,
     )
@@ -474,7 +475,7 @@ async fn run_submission(
 }
 
 async fn run_future_submission<F>(
-    session: &pi_session::PiSession,
+    session: &Session,
     future: F,
     step_timeout: std::time::Duration,
     operation: &OperationSlot,
@@ -497,10 +498,7 @@ where
 // the caller. Dropping the caller only closes the signal; cleanup itself remains
 // owned until the same shutdown future has completed.
 type OperationSlot = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
-type CleanupResult = (
-    tempfile::TempDir,
-    Result<(), pi_session::MultiSessionManagerError>,
-);
+type CleanupResult = (tempfile::TempDir, Result<(), SessionManagerError>);
 
 struct RunCleanup {
     operation: OperationSlot,
@@ -509,7 +507,7 @@ struct RunCleanup {
 }
 
 impl RunCleanup {
-    fn new(manager: MultiSessionManager, temporary: tempfile::TempDir) -> Self {
+    fn new(manager: SessionManager, temporary: tempfile::TempDir) -> Self {
         let operation = OperationSlot::default();
         let pending = Arc::clone(&operation);
         let (finish, finished) = tokio::sync::oneshot::channel();
@@ -544,7 +542,7 @@ impl RunCleanup {
 }
 
 async fn run_operation<F, T, E>(
-    session: &pi_session::PiSession,
+    session: &Session,
     future: F,
     step_timeout: std::time::Duration,
     operation: &OperationSlot,

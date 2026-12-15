@@ -17,7 +17,7 @@ use pi_plugin::{
     Plugin, RegisterContext, SessionPluginContext, SessionShutdownEvent, Tool, ToolContext,
     ToolError, ToolUpdateSink,
 };
-use pi_session::MultiSessionManager;
+use pi_session::SessionManager;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
@@ -249,14 +249,14 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
     assert_eq!(persisted, run);
 }
 
-async fn assert_manager_closed(manager: &MultiSessionManager) {
+async fn assert_manager_closed(manager: &SessionManager) {
     assert!(manager.sessions().is_empty());
     let result = manager
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await;
     assert!(matches!(
         result,
-        Err(pi_session::MultiSessionManagerError::Closed)
+        Err(pi_session::SessionManagerError::Closed)
     ));
 }
 
