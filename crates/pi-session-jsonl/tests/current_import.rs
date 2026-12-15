@@ -2,42 +2,53 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use pi_session_jsonl::{StagedSessionImport, create_jsonl, read_jsonl, stage_session_import};
-use pi_session_store::{AgentMessage, HistoryError, SessionHeader};
+use pi_session_jsonl::{JsonlSessionRepo, create_jsonl_journal, read_jsonl, stage_session_import};
+use pi_session_store::{
+    AgentMessage, HistoryError, SessionHeader, SessionRepository, SessionState, StagedJournal,
+};
 use serde_json::{Value, json};
 
 fn custom_message(value: Value) -> AgentMessage {
     AgentMessage::custom(Arc::from(serde_json::value::to_raw_value(&value).unwrap())).unwrap()
 }
 
-fn create_current_session(path: &Path, _cwd: &Path) {
-    let store = create_jsonl(path, SessionHeader::new("native-session")).unwrap();
-    store
-        .append_message(custom_message(json!({
+async fn create_current_session(path: &Path, _cwd: &Path) {
+    let state = SessionState::new();
+    let (_id, batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "native",
             "timestamp": 1,
             "unknownMessage": {"preserve": true}
         })))
         .unwrap();
+    create_jsonl_journal(
+        path,
+        SessionHeader::new("native-session"),
+        batch.mutations(),
+    )
+    .await
+    .unwrap();
 }
 
-#[test]
-fn staging_api_returns_history_error() {
+#[tokio::test]
+async fn staging_api_returns_history_error() {
     let directory = tempfile::tempdir().unwrap();
     let result = stage_session_import(
         &directory.path().join("missing.jsonl"),
         &directory.path().join("destination.jsonl"),
-    );
+    )
+    .await;
 
     assert_eq!(
         std::any::type_name_of_val(&result),
-        std::any::type_name::<Result<StagedSessionImport, HistoryError>>()
+        std::any::type_name::<Result<StagedJournal, HistoryError>>()
     );
+    assert!(result.is_err());
 }
 
-#[test]
-fn staging_rejects_pre_v4_session_files() {
+#[tokio::test]
+async fn staging_rejects_pre_v4_session_files() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("v3.jsonl");
     let destination = directory.path().join("staged.jsonl");
@@ -47,48 +58,52 @@ fn staging_rejects_pre_v4_session_files() {
     )
     .unwrap();
 
-    assert!(stage_session_import(&source, &destination).is_err());
+    assert!(stage_session_import(&source, &destination).await.is_err());
     assert!(!destination.exists());
 }
 
-#[test]
-fn stages_v4_as_an_exact_validated_copy() {
+#[tokio::test]
+async fn stages_v4_as_an_exact_validated_copy() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("native.jsonl");
     let destination = directory.path().join("native-copy.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
     let original = fs::read(&source).unwrap();
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
 
-    assert_eq!(staged.path(), destination);
+    assert_eq!(staged.location().file_path(), Some(destination.as_path()));
     assert_eq!(fs::read(&destination).unwrap(), original);
-    assert_eq!(staged.store().load().unwrap().entries.len(), 1);
-    staged.commit();
+    let state = SessionState::from_loaded(staged.loaded()).unwrap();
+    assert_eq!(state.document(&staged.loaded().header).entries.len(), 1);
+    let _opened = staged.commit();
     assert_eq!(fs::read(&destination).unwrap(), original);
     assert_eq!(fs::read(&source).unwrap(), original);
 }
 
-#[test]
-fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
+#[tokio::test]
+async fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("native-no-newline.jsonl");
     let destination = directory.path().join("native-no-newline-copy.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
     let mut original = fs::read(&source).unwrap();
     assert_eq!(original.pop(), Some(b'\n'));
     fs::write(&source, &original).unwrap();
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
     assert_eq!(fs::read(&destination).unwrap(), original);
-    staged
-        .store()
-        .append_message(custom_message(json!({
+    let (mut opened, guard) = staged.into_parts();
+    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (_id, batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "continued",
             "timestamp": 2
         })))
         .unwrap();
+    opened.journal.append(batch.mutations()).await.unwrap();
+    state.apply(batch);
 
     let repaired = fs::read(&destination).unwrap();
     let mut expected_prefix = original.clone();
@@ -96,30 +111,33 @@ fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
     assert!(repaired.starts_with(&expected_prefix));
     assert_eq!(read_jsonl(&destination).unwrap().entries.len(), 2);
     assert_eq!(fs::read(&source).unwrap(), original);
-    staged.commit();
+    guard.commit();
 }
 
-#[test]
-fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
+#[tokio::test]
+async fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("native-torn-tail.jsonl");
     let destination = directory.path().join("native-torn-tail-copy.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
     let valid_prefix = fs::read(&source).unwrap();
     let mut original = valid_prefix.clone();
     original.extend_from_slice(b"{\"kind\":\"entry\"");
     fs::write(&source, &original).unwrap();
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
     assert_eq!(fs::read(&destination).unwrap(), original);
-    staged
-        .store()
-        .append_message(custom_message(json!({
+    let (mut opened, guard) = staged.into_parts();
+    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (_id, batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "continued",
             "timestamp": 2
         })))
         .unwrap();
+    opened.journal.append(batch.mutations()).await.unwrap();
+    state.apply(batch);
 
     let repaired = fs::read(&destination).unwrap();
     assert!(repaired.starts_with(&valid_prefix));
@@ -131,22 +149,22 @@ fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
     }
     assert_eq!(read_jsonl(&destination).unwrap().entries.len(), 2);
     assert_eq!(fs::read(&source).unwrap(), original);
-    staged.commit();
+    guard.commit();
 }
 
 #[cfg(unix)]
-#[test]
-fn dangling_destination_is_never_followed_or_removed() {
+#[tokio::test]
+async fn dangling_destination_is_never_followed_or_removed() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.jsonl");
     let external = directory.path().join("external-owner.jsonl");
     let destination = directory.path().join("destination.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
     symlink(&external, &destination).unwrap();
 
-    assert!(stage_session_import(&source, &destination).is_err());
+    assert!(stage_session_import(&source, &destination).await.is_err());
     assert!(
         fs::symlink_metadata(&destination)
             .unwrap()
@@ -156,27 +174,30 @@ fn dangling_destination_is_never_followed_or_removed() {
     assert!(!external.exists());
 }
 
-#[test]
-fn stage_uses_destination_permissions_instead_of_readonly_source_permissions() {
+#[tokio::test]
+async fn stage_uses_destination_permissions_instead_of_readonly_source_permissions() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("readonly-native.jsonl");
     let destination = directory.path().join("writable-stage.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
     let mut permissions = fs::metadata(&source).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&source, permissions).unwrap();
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
     assert!(!fs::metadata(&destination).unwrap().permissions().readonly());
-    staged
-        .store()
-        .append_message(custom_message(json!({
+    let (mut opened, guard) = staged.into_parts();
+    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (_id, batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "continued",
             "timestamp": 2
         })))
         .unwrap();
-    staged.commit();
+    opened.journal.append(batch.mutations()).await.unwrap();
+    state.apply(batch);
+    guard.commit();
 
     #[cfg(unix)]
     {
@@ -191,14 +212,14 @@ fn stage_uses_destination_permissions_instead_of_readonly_source_permissions() {
     }
 }
 
-#[test]
-fn rollback_does_not_delete_a_replacement_at_the_staged_path() {
+#[tokio::test]
+async fn rollback_does_not_delete_a_replacement_at_the_staged_path() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.jsonl");
     let destination = directory.path().join("staged.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
     fs::remove_file(&destination).unwrap();
     fs::write(&destination, b"external replacement\n").unwrap();
     drop(staged);
@@ -206,15 +227,15 @@ fn rollback_does_not_delete_a_replacement_at_the_staged_path() {
     assert_eq!(fs::read(&destination).unwrap(), b"external replacement\n");
 }
 
-#[test]
-fn staged_publication_rejects_path_replacement_and_preserves_the_replacement() {
+#[tokio::test]
+async fn staged_publication_rejects_path_replacement_and_preserves_the_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.jsonl");
     let destination = directory.path().join("staged.jsonl");
     let replacement = b"external replacement\n";
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
 
-    let staged = stage_session_import(&source, &destination).unwrap();
+    let staged = stage_session_import(&source, &destination).await.unwrap();
     fs::remove_file(&destination).unwrap();
     fs::write(&destination, replacement).unwrap();
 
@@ -223,50 +244,62 @@ fn staged_publication_rejects_path_replacement_and_preserves_the_replacement() {
     assert_eq!(fs::read(&destination).unwrap(), replacement);
 }
 
-#[test]
-fn rollback_retires_the_shared_writer_before_removing_the_stage() {
+#[tokio::test]
+async fn rollback_retires_the_shared_writer_before_removing_the_stage() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.jsonl");
     let destination = directory.path().join("staged.jsonl");
     let preserved_inode = directory.path().join("preserved-stage.jsonl");
-    create_current_session(&source, directory.path());
+    create_current_session(&source, directory.path()).await;
 
-    let staged = stage_session_import(&source, &destination).unwrap();
-    let retained_store = staged.store().clone();
-    retained_store
-        .append_message(custom_message(json!({
+    let staged = stage_session_import(&source, &destination).await.unwrap();
+    let (mut opened, guard) = staged.into_parts();
+    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (_id, first_batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "open the shared writer",
             "timestamp": 3
         })))
         .unwrap();
+    opened
+        .journal
+        .append(first_batch.mutations())
+        .await
+        .unwrap();
+    state.apply(first_batch);
     fs::hard_link(&destination, &preserved_inode).unwrap();
 
-    drop(staged);
+    drop(guard);
 
     assert!(!destination.exists());
     fs::rename(&preserved_inode, &destination).unwrap();
-    let error = retained_store
-        .append_message(custom_message(json!({
+    let (_id, second_batch) = state
+        .prepare_append_message(custom_message(json!({
             "role": "user",
             "content": "must never reopen a rolled-back journal",
             "timestamp": 4
         })))
+        .unwrap();
+    let error = opened
+        .journal
+        .append(second_batch.mutations())
+        .await
         .unwrap_err();
     assert!(
         matches!(&error, HistoryError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
     );
 }
 
-#[test]
-fn failed_or_refused_staging_is_failure_clean() {
+#[tokio::test]
+async fn failed_or_refused_staging_is_failure_clean() {
     let directory = tempfile::tempdir().unwrap();
     let valid = directory.path().join("valid.jsonl");
-    create_current_session(&valid, directory.path());
+    create_current_session(&valid, directory.path()).await;
 
     let existing = directory.path().join("existing.jsonl");
     fs::write(&existing, b"external owner\n").unwrap();
-    assert!(stage_session_import(&valid, &existing).is_err());
+    assert!(stage_session_import(&valid, &existing).await.is_err());
     assert_eq!(fs::read(&existing).unwrap(), b"external owner\n");
 
     let malformed = directory.path().join("malformed.jsonl");
@@ -276,6 +309,54 @@ fn failed_or_refused_staging_is_failure_clean() {
     )
     .unwrap();
     let malformed_destination = directory.path().join("malformed-copy.jsonl");
-    assert!(stage_session_import(&malformed, &malformed_destination).is_err());
+    assert!(
+        stage_session_import(&malformed, &malformed_destination)
+            .await
+            .is_err()
+    );
     assert!(!malformed_destination.exists());
+}
+
+#[tokio::test]
+async fn jsonl_import_rollback_removes_only_created_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
+    let source = directory.path().join("source.jsonl");
+    create_current_session(&source, directory.path()).await;
+    let source_bytes = fs::read(&source).unwrap();
+
+    // Dropping an uncommitted staged import removes the newly created staged file
+    // while leaving the source intact.
+    let staged = repo.import(&source.to_string_lossy()).await.unwrap();
+    let created_path = staged.location().file_path().unwrap().to_path_buf();
+    assert!(created_path.exists());
+    assert!(staged.validate_publication().is_ok());
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+    drop(staged);
+    assert!(!created_path.exists());
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert!(repo.list().await.unwrap().is_empty());
+
+    // If an external writer replaces the staged path before drop, rollback must
+    // reject publication and preserve the external replacement untouched.
+    let replaced_stage = repo.import(&source.to_string_lossy()).await.unwrap();
+    let replaced_path = replaced_stage.location().file_path().unwrap().to_path_buf();
+    let replacement = b"external owner replacement\n";
+    fs::remove_file(&replaced_path).unwrap();
+    fs::write(&replaced_path, replacement).unwrap();
+    assert!(replaced_stage.validate_publication().is_err());
+    drop(replaced_stage);
+    assert_eq!(fs::read(&replaced_path).unwrap(), replacement);
+
+    // Committing disarms rollback so the imported file stays on disk.
+    let committed_stage = repo.import(&source.to_string_lossy()).await.unwrap();
+    let committed_path = committed_stage
+        .location()
+        .file_path()
+        .unwrap()
+        .to_path_buf();
+    let opened = committed_stage.commit();
+    assert_eq!(opened.loaded.header.id, "native-session");
+    drop(opened);
+    assert_eq!(fs::read(&committed_path).unwrap(), source_bytes);
 }
