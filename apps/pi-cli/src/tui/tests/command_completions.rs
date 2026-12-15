@@ -25,11 +25,11 @@ fn items(version: usize) -> Vec<UiCompletion> {
 #[test]
 fn registered_arguments_use_the_generic_selector_without_executing_a_command() {
     let mut app = demo_app();
-    app.command_completions = vec![CommandCompletions {
+    app.session.command_completions = vec![CommandCompletions {
         name: "inventory".into(),
         items: items(1),
     }];
-    app.input.set_text("/inventory v");
+    app.composer.input.set_text("/inventory v");
     assert!(completion_panel_visible(&app));
     assert_eq!(
         suggestions_for_app(&app)
@@ -41,16 +41,16 @@ fn registered_arguments_use_the_generic_selector_without_executing_a_command() {
     move_command_selection(&mut app, 1);
     assert!(complete_selected_command(&mut app));
     assert_eq!(
-        app.input.text(),
+        app.composer.input.text(),
         "/inventory visit ",
         "Tab preserves the continuation space"
     );
-    app.input.set_text("/inventory view i");
+    app.composer.input.set_text("/inventory view i");
     assert!(
         complete_selected_command_for_enter(&mut app),
         "first Enter only selects metadata"
     );
-    assert_eq!(app.input.text(), "/inventory view item-1");
+    assert_eq!(app.composer.input.text(), "/inventory view item-1");
     assert!(
         !complete_selected_command_for_enter(&mut app),
         "the completed invocation is submitted only on the next Enter"
@@ -58,18 +58,18 @@ fn registered_arguments_use_the_generic_selector_without_executing_a_command() {
     let screen = render_app(&app, 90, 20);
     assert!(screen.contains("generation-owned item"));
     assert!(screen.contains("item-1"));
-    app.dismissed_completion = Some(app.input.text());
+    app.composer.dismissed_completion = Some(app.composer.input.text());
     assert!(!completion_panel_visible(&app));
     assert!(suggestions_for_app(&app).is_empty());
-    app.input.set_text("/inventory view ");
+    app.composer.input.set_text("/inventory view ");
     assert!(
         completion_panel_visible(&app),
         "editing after Escape restores suggestions"
     );
-    app.input.set_text("/inventory view item-1 extra");
+    app.composer.input.set_text("/inventory view item-1 extra");
     assert!(suggestions_for_app(&app).is_empty());
     assert!(!completion_panel_visible(&app));
-    app.input.set_text("/inventory-other v");
+    app.composer.input.set_text("/inventory-other v");
     assert!(
         suggestions_for_app(&app).is_empty(),
         "command names match exactly"
@@ -153,7 +153,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
         .unwrap();
     let first = handle.current();
     let mut old = App::new(&first, &first.snapshot());
-    old.input.set_text("/inventory view ");
+    old.composer.input.set_text("/inventory view ");
     assert_eq!(
         suggestions_for_app(&old)[0].invocation,
         "/inventory view item-1"
@@ -163,13 +163,16 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     assert!(handle.reload().await.is_err());
     assert!(Arc::ptr_eq(&first, &handle.current()));
     let retained = App::new(&handle.current(), &handle.current().snapshot());
-    assert_eq!(retained.command_completions, old.command_completions);
+    assert_eq!(
+        retained.session.command_completions,
+        old.session.command_completions
+    );
     fail.store(false, Ordering::SeqCst);
     handle.reload().await.unwrap();
     let next = handle.current();
     assert!(!Arc::ptr_eq(&first, &next));
     let mut refreshed = App::new(&next, &next.snapshot());
-    refreshed.input.set_text("/inventory view ");
+    refreshed.composer.input.set_text("/inventory view ");
     assert_eq!(
         suggestions_for_app(&refreshed)[0].invocation,
         "/inventory view item-2"
@@ -233,8 +236,8 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
         .unwrap();
 
     let mut app = App::new(&session.current(), &session.current().snapshot());
-    assert_eq!(app.cwd, ws_a.display().to_string());
-    app.input.set_text("/workspace b");
+    assert_eq!(app.session.cwd, ws_a.display().to_string());
+    app.composer.input.set_text("/workspace b");
     let suggestions = suggestions_for_app(&app);
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].invocation, "/workspace beta");
@@ -253,8 +256,8 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
             status_override: None,
         },
     );
-    assert_eq!(app.cwd, ws_b.display().to_string());
-    app.input.set_text("/workspace switch a");
+    assert_eq!(app.session.cwd, ws_b.display().to_string());
+    app.composer.input.set_text("/workspace switch a");
     let switched = suggestions_for_app(&app);
     assert_eq!(switched.len(), 1);
     assert_eq!(switched[0].invocation, "/workspace switch alpha");

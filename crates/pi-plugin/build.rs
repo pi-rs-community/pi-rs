@@ -15,6 +15,9 @@ fn main() {
     for variable in [
         "RUSTC",
         "TARGET",
+        "PROFILE",
+        "OPT_LEVEL",
+        "DEBUG",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_CFG_PANIC",
         "CARGO_CFG_TARGET_FEATURE",
@@ -41,6 +44,9 @@ fn main() {
     hash.field("rustc", rustc_version.as_bytes());
     for variable in [
         "TARGET",
+        "PROFILE",
+        "OPT_LEVEL",
+        "DEBUG",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_CFG_PANIC",
         "CARGO_CFG_TARGET_FEATURE",
@@ -85,12 +91,16 @@ fn main() {
     );
 
     if std::env::var_os("CARGO_FEATURE_RATATUI").is_some() {
+        const RATATUI_ABI_STR: &str = "3";
         let mut ratatui_hash = Fnv1a64::new();
-        ratatui_hash.field("ratatui-abi", b"2");
+        ratatui_hash.field("ratatui-abi", RATATUI_ABI_STR.as_bytes());
         ratatui_hash.field("sdk-version", env!("CARGO_PKG_VERSION").as_bytes());
         ratatui_hash.field("rustc", rustc_version.as_bytes());
         for variable in [
             "TARGET",
+            "PROFILE",
+            "OPT_LEVEL",
+            "DEBUG",
             "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_CFG_PANIC",
             "CARGO_CFG_TARGET_FEATURE",
@@ -138,8 +148,10 @@ fn main() {
             "cargo:rustc-env=PI_PLUGIN_RATATUI_FINGERPRINT={:016x}",
             ratatui_hash.finish()
         );
+        println!("cargo:rustc-env=PI_PLUGIN_RATATUI_ABI_EXPECTED={RATATUI_ABI_STR}");
     } else {
         println!("cargo:rustc-env=PI_PLUGIN_RATATUI_FINGERPRINT=");
+        println!("cargo:rustc-env=PI_PLUGIN_RATATUI_ABI_EXPECTED=");
     }
 }
 

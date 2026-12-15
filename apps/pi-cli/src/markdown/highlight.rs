@@ -1269,6 +1269,57 @@ fn diff_line(line: &str) -> Vec<Token> {
     }]
 }
 
+/// Renders syntax-highlighted Ratatui lines for `source` using `lang`, shared by both the
+/// Markdown code-block renderer and `CliTuiHost::highlight_code`.
+pub(crate) fn render_highlighted_lines(
+    lang: Option<&str>,
+    source: &str,
+    indent: &str,
+    highlighted_base: ratatui::style::Style,
+    plain_base: ratatui::style::Style,
+    style_for: impl Fn(TokenClass) -> ratatui::style::Style,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::{Line, Span};
+
+    let parsed_lang = lang.and_then(lang_for_tag);
+    let token_rows = parsed_lang.map(|resolved| tokenize(resolved, source));
+    source
+        .split('\n')
+        .enumerate()
+        .map(|(line_index, text)| {
+            let mut spans = Vec::new();
+            if !indent.is_empty() {
+                spans.push(Span::raw(indent.to_string()));
+            }
+            if let Some(rows) = token_rows.as_ref() {
+                let tokens = rows.get(line_index).map(Vec::as_slice).unwrap_or_default();
+                let mut cursor = 0usize;
+                for token in tokens {
+                    if token.range.start > cursor && token.range.start <= text.len() {
+                        spans.push(Span::styled(
+                            text[cursor..token.range.start].to_owned(),
+                            highlighted_base,
+                        ));
+                    }
+                    if token.range.end <= text.len() && token.range.start <= token.range.end {
+                        spans.push(Span::styled(
+                            text[token.range.clone()].to_owned(),
+                            style_for(token.class),
+                        ));
+                        cursor = token.range.end;
+                    }
+                }
+                if cursor < text.len() || spans.len() <= usize::from(!indent.is_empty()) {
+                    spans.push(Span::styled(text[cursor..].to_owned(), highlighted_base));
+                }
+            } else {
+                spans.push(Span::styled(text.to_owned(), plain_base));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,9 @@ pub enum WikiMemoryError {
     #[error("wiki resource not found: {0}")]
     NotFound(String),
 
+    #[error("another Dreaming run is already in progress for this Wiki store")]
+    AlreadyRunning,
+
     #[error("wiki I/O error: {0}")]
     Io(#[from] std::io::Error),
 

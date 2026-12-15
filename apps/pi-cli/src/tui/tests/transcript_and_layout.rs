@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn polished_layout_renders_semantic_regions() {
     let mut app = demo_app();
-    app.cwd = "/workspace/pi-rs".to_string();
-    let expected_cwd = compact_path(&app.cwd);
+    app.session.cwd = "/workspace/pi-rs".to_string();
+    let expected_cwd = compact_path(&app.session.cwd);
     let screen = render_app(&app, 100, 32);
     if std::env::var_os("PI_PRINT_TUI_TEST").is_some() {
         println!("{screen}");
@@ -54,11 +54,11 @@ fn tui_hints_follow_platform_and_custom_keybindings() {
 
     // 1. Startup expanded header adapts to macOS vs Windows and invalidates cache on keybinding swap.
     let mut app = demo_app();
-    app.transcript.clear();
-    app.show_startup_header = true;
-    app.tools_expanded = true;
-    app.queue = QueueSnapshot::default();
-    app.keybindings = keybindings::KeybindingsManager::for_platform(macos);
+    app.transcript.items.clear();
+    app.transcript.show_startup_header = true;
+    app.transcript.tools_expanded = true;
+    app.session.queue = QueueSnapshot::default();
+    app.host.keybindings = keybindings::KeybindingsManager::for_platform(macos);
     let mac_header = render_app(&app, 96, 40);
     assert!(
         mac_header.contains("option+enter to queue follow-up"),
@@ -75,7 +75,7 @@ fn tui_hints_follow_platform_and_custom_keybindings() {
     assert!(mac_header.contains("drop files to attach"), "{mac_header}");
     assert!(mac_header.contains("ctrl+z to suspend"), "{mac_header}");
 
-    app.keybindings = keybindings::KeybindingsManager::for_platform(windows);
+    app.host.keybindings = keybindings::KeybindingsManager::for_platform(windows);
     let win_header = render_app(&app, 96, 40);
     assert!(
         win_header.contains("ctrl+q to queue follow-up"),
@@ -110,8 +110,8 @@ fn tui_hints_follow_platform_and_custom_keybindings() {
     .unwrap();
     let custom_macos = keybindings::KeybindingsManager::load_for_platform(Some(dir.path()), macos);
     let mut app = demo_app();
-    app.keybindings = custom_macos;
-    app.compacting = true;
+    app.host.keybindings = custom_macos;
+    app.session.compacting = true;
     let screen = render_app(&app, 100, 32);
     assert!(
         screen.contains("↳ Ctrl+E to edit all queued messages"),
@@ -123,8 +123,8 @@ fn tui_hints_follow_platform_and_custom_keybindings() {
     );
 
     // Jump-to-latest pill reflects custom alt+b -> Option+B on macOS.
-    app.compacting = false;
-    app.transcript = (0..25)
+    app.session.compacting = false;
+    app.transcript.items = (0..25)
         .map(|i| TranscriptItem::User(format!("Message {i}\nline 2\nline 3")))
         .collect();
     let _ = render_app(&app, 100, 24);
@@ -136,23 +136,23 @@ fn tui_hints_follow_platform_and_custom_keybindings() {
     );
 
     // Search overlay buttons render custom Option+P and Ctrl+N on macOS.
-    app.search.open();
+    app.viewport.search.open();
     let search_screen = render_app(&app, 100, 24);
     assert!(
         search_screen.contains("↑ Option+P · ↓ Ctrl+N"),
         "{search_screen}"
     );
-    app.search.close();
+    app.viewport.search.close();
 
     // 3. Scoped Models bottom hint renders option+↑↓ on macOS and alt+↑↓ on Linux.
-    app.scoped_models_picker =
-        settings_view::ScopedModelsPicker::from_models(&app.model_specs, None);
+    app.modal.scoped_models_picker =
+        settings_view::ScopedModelsPicker::from_models(&app.session.model_specs, None);
     app.push_bottom_view(BottomPaneView::ScopedModels);
     let mac_scoped = render_app(&app, 100, 24);
     assert!(mac_scoped.contains("option+↑↓ reorder"), "{mac_scoped}");
     assert!(mac_scoped.contains("option+s save"), "{mac_scoped}");
 
-    app.keybindings = keybindings::KeybindingsManager::for_platform(linux);
+    app.host.keybindings = keybindings::KeybindingsManager::for_platform(linux);
     let linux_scoped = render_app(&app, 100, 24);
     assert!(linux_scoped.contains("alt+↑↓ reorder"), "{linux_scoped}");
     assert!(linux_scoped.contains("ctrl+s save"), "{linux_scoped}");
@@ -227,11 +227,11 @@ fn ctrl_o_toggles_all_tool_output_and_reports_the_state() {
     let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
 
     assert!(handle_tool_output_key(key, &mut app));
-    assert!(app.tools_expanded);
+    assert!(app.transcript.tools_expanded);
     assert_eq!(app.status, "Tool output: expanded");
 
     assert!(handle_tool_output_key(key, &mut app));
-    assert!(!app.tools_expanded);
+    assert!(!app.transcript.tools_expanded);
     assert_eq!(app.status, "Tool output: collapsed");
 }
 
@@ -529,8 +529,8 @@ fn working_status_renders_pi_braille_spinner_and_working_label() {
 #[test]
 fn working_animation_reuses_the_finalized_markdown_layout() {
     let mut app = demo_app();
-    app.awaiting_assistant = true;
-    app.working_started_at = Some(Instant::now());
+    app.transcript.awaiting_assistant = true;
+    app.transcript.working_started_at = Some(Instant::now());
     let first = cached_transcript_layout(&app, 100, 2, TerminalAppearance::Dark);
 
     app.advance_animation();
@@ -542,9 +542,9 @@ fn working_animation_reuses_the_finalized_markdown_layout() {
 #[test]
 fn local_working_status_renders_in_composer_border_without_transcript_duplication() {
     let mut app = demo_app();
-    app.transcript.clear();
+    app.transcript.items.clear();
     app.status = "Working...".to_string();
-    app.working_started_at = Instant::now().checked_sub(Duration::from_secs(5));
+    app.transcript.working_started_at = Instant::now().checked_sub(Duration::from_secs(5));
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -569,7 +569,7 @@ fn local_working_status_renders_in_composer_border_without_transcript_duplicatio
 #[test]
 fn tool_execution_keeps_the_agent_working_indicator_active() {
     let mut app = demo_app();
-    app.transcript.clear();
+    app.transcript.items.clear();
     app.apply_agent_event(AgentEvent::AgentStart);
     app.apply_agent_event(AgentEvent::ToolExecutionStart {
         tool_call_id: ToolCallId::new("call-web-search"),
@@ -595,15 +595,17 @@ fn tool_execution_keeps_the_agent_working_indicator_active() {
 #[test]
 fn provider_stream_replaces_the_local_working_placeholder_without_duplication() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: String::new(),
-        segments: Vec::new(),
-        streaming: true,
-        error: None,
-    }];
-    app.streaming_assistant = Some(0);
-    app.awaiting_assistant = true;
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: String::new(),
+            segments: Vec::new(),
+            streaming: true,
+            error: None,
+        }]);
+    app.transcript.streaming_assistant = Some(0);
+    app.transcript.awaiting_assistant = true;
     app.status = "Working...".to_string();
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -632,7 +634,7 @@ fn legacy_skill_message_without_display_metadata_is_not_rewritten_by_the_tui() {
     );
     let message = Message::User(pi_core::UserMessage::text(expanded, 0));
     let mut live = demo_app();
-    live.transcript.clear();
+    live.transcript.items.clear();
 
     live.apply_session_event(AgentSessionEvent::Agent(Box::new(
         AgentEvent::MessageStart {
@@ -640,7 +642,7 @@ fn legacy_skill_message_without_display_metadata_is_not_rewritten_by_the_tui() {
         },
     )));
     assert_eq!(
-        live.transcript,
+        live.transcript.items,
         vec![TranscriptItem::User(expanded.to_string())]
     );
 
@@ -652,7 +654,7 @@ fn legacy_skill_message_without_display_metadata_is_not_rewritten_by_the_tui() {
 #[test]
 fn extension_notice_is_visible_in_the_transcript() {
     let mut app = demo_app();
-    app.transcript.clear();
+    app.transcript.items.clear();
 
     app.apply_session_event(AgentSessionEvent::PluginNotice {
         message: "/todos requires interactive mode".to_string(),
@@ -660,7 +662,7 @@ fn extension_notice_is_visible_in_the_transcript() {
     });
 
     assert_eq!(
-        app.transcript,
+        app.transcript.items,
         vec![TranscriptItem::Notice(
             "/todos requires interactive mode".to_string()
         )]
@@ -691,7 +693,7 @@ fn transformed_user_message_displays_the_original_command_after_resume() {
 #[test]
 fn provider_error_message_is_rendered_in_the_transcript() {
     let mut app = demo_app();
-    app.transcript.clear();
+    app.transcript.items.clear();
     let failure = pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -782,7 +784,7 @@ fn resumed_transcript_cannot_emit_terminal_control_sequences() {
             },
         },
     ] {
-        app.transcript = vec![item];
+        app.transcript.items.replace_all(vec![item]);
         let mut output = Vec::new();
         {
             let backend = CrosstermBackend::new(&mut output);
@@ -806,13 +808,15 @@ fn transcript_uses_a_blank_bottom_row_instead_of_a_separator_line() {
     let backend = TestBackend::new(40, 4);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "answer".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "answer".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
 
     terminal
@@ -831,7 +835,7 @@ fn user_and_assistant_leave_one_blank_row_before_the_composer() {
     let backend = TestBackend::new(40, 6);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::User("question".to_string()),
         TranscriptItem::Assistant {
             thinking: String::new(),
@@ -840,7 +844,7 @@ fn user_and_assistant_leave_one_blank_row_before_the_composer() {
             streaming: false,
             error: None,
         },
-    ];
+    ]);
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
 
     terminal
@@ -863,7 +867,7 @@ fn transcript_surfaces_keep_one_external_blank_row_between_items_and_composer() 
     let backend = TestBackend::new(40, 10);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::User("first request".to_string()),
         TranscriptItem::Assistant {
             thinking: String::new(),
@@ -873,7 +877,7 @@ fn transcript_surfaces_keep_one_external_blank_row_between_items_and_composer() 
             error: None,
         },
         TranscriptItem::User("second request".to_string()),
-    ];
+    ]);
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
 
     terminal
@@ -895,9 +899,11 @@ fn transcript_surfaces_keep_one_external_blank_row_between_items_and_composer() 
 #[test]
 fn dark_mode_styles_submitted_and_active_composers_without_a_separator() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::User("dark request".to_string())];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::User("dark request".to_string())]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -928,13 +934,15 @@ fn assistant_code_block_uses_transparent_background_with_fences() {
     let backend = TestBackend::new(40, 6);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "```rust\nfn main() {}\n```".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "```rust\nfn main() {}\n```".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
 
     terminal
@@ -952,9 +960,11 @@ fn assistant_code_block_uses_transparent_background_with_fences() {
 #[test]
 fn submitted_prompt_keeps_a_full_width_composer_surface_in_place() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::User("submitted prompt".to_string())];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::User("submitted prompt".to_string())]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
@@ -980,7 +990,7 @@ fn submitted_prompt_keeps_a_full_width_composer_surface_in_place() {
 #[test]
 fn user_and_assistant_transcript_messages_align_at_output_padding() {
     let mut app = demo_app();
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::User("aligned **request**".to_string()),
         TranscriptItem::Assistant {
             thinking: String::new(),
@@ -989,9 +999,9 @@ fn user_and_assistant_transcript_messages_align_at_output_padding() {
             streaming: false,
             error: None,
         },
-    ];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    ]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
@@ -1008,20 +1018,22 @@ fn user_and_assistant_transcript_messages_align_at_output_padding() {
 #[test]
 fn assistant_interleaved_thinking_and_stop_reasons_match_legacy_pi() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: "step 1\nstep 2".to_string(),
-        text: "final answer".to_string(),
-        segments: vec![
-            AssistantSegment::Thinking("inspect **alpha**".to_string()),
-            AssistantSegment::Text("intermediate note".to_string()),
-            AssistantSegment::Thinking("check `beta`".to_string()),
-            AssistantSegment::Text("final answer".to_string()),
-        ],
-        streaming: false,
-        error: Some("Response was truncated before completion.".to_string()),
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: "step 1\nstep 2".to_string(),
+            text: "final answer".to_string(),
+            segments: vec![
+                AssistantSegment::Thinking("inspect **alpha**".to_string()),
+                AssistantSegment::Text("intermediate note".to_string()),
+                AssistantSegment::Thinking("check `beta`".to_string()),
+                AssistantSegment::Text("final answer".to_string()),
+            ],
+            streaming: false,
+            error: Some("Response was truncated before completion.".to_string()),
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let expanded = render_app(&app, 80, 16);
     let p1 = expanded.find("inspect alpha").expect("first thinking");
@@ -1033,13 +1045,13 @@ fn assistant_interleaved_thinking_and_stop_reasons_match_legacy_pi() {
         .expect("stop reason error");
     assert!(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5);
 
-    app.hide_thinking_block = true;
-    app.ui_settings.hidden_thinking_label = "Custom thinking...".to_string();
+    app.transcript.hide_thinking_block = true;
+    app.host.ui_settings.hidden_thinking_label = "Custom thinking...".to_string();
     let custom_hidden = render_app(&app, 80, 16);
     assert!(custom_hidden.contains("Custom thinking..."));
     assert!(!custom_hidden.contains("inspect alpha"));
 
-    app.ui_settings.hidden_thinking_label = String::new();
+    app.host.ui_settings.hidden_thinking_label = String::new();
     let omitted_hidden = render_app(&app, 80, 16);
     assert!(!omitted_hidden.contains("Thinking..."));
     assert!(!omitted_hidden.contains("Custom thinking..."));
@@ -1103,9 +1115,9 @@ fn colorfgbg_uses_the_last_ansi_slot_as_background() {
 #[test]
 fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
     let mut app = demo_app();
-    app.transcript.clear();
-    app.show_startup_header = true;
-    app.registered_plugins = RegisteredPluginInventory {
+    app.transcript.items.clear();
+    app.transcript.show_startup_header = true;
+    app.session.registered_plugins = RegisteredPluginInventory {
         context_files: vec![pi_session::StartupResourceEntry {
             scope: "project".to_string(),
             source: None,
@@ -1128,8 +1140,8 @@ fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
         rust_plugins: vec!["frontend-check".to_string(), "release-audit".to_string()],
         diagnostics: Vec::new(),
     };
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let screen = render_app(&app, 80, 32);
     if std::env::var_os("PI_PRINT_TUI_TEST").is_some() {
@@ -1152,14 +1164,14 @@ fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
     assert!(screen.contains("frontend-check, release-audit"));
 
     // Ctrl+O expands the keybinding cheat sheet and scope-grouped resource paths.
-    app.tools_expanded = true;
+    app.transcript.tools_expanded = true;
     let expanded = render_app(&app, 80, 50);
     assert!(expanded.contains("to cycle thinking level"));
     assert!(expanded.contains("project"));
     assert!(expanded.contains("/repo/.pi/skills/review/SKILL.md"));
 
     // quietStartup: true hides header and resource sections.
-    app.ui_settings.quiet_startup = pi_settings::QuietStartupSetting::All;
+    app.host.ui_settings.quiet_startup = pi_settings::QuietStartupSetting::All;
     let quiet = render_app(&app, 80, 32);
     assert!(!quiet.contains("[Skills]"));
     assert!(!quiet.contains("escape interrupt"));
@@ -1168,9 +1180,9 @@ fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
 #[test]
 fn startup_skill_warning_shows_active_and_skipped_paths() {
     let mut app = demo_app();
-    app.transcript.clear();
-    app.show_startup_header = true;
-    app.registered_plugins = RegisteredPluginInventory {
+    app.transcript.items.clear();
+    app.transcript.show_startup_header = true;
+    app.session.registered_plugins = RegisteredPluginInventory {
         diagnostics: vec![
             pi_session::StartupResourceDiagnostic {
                 category: "Skill warnings".to_string(),
@@ -1193,8 +1205,8 @@ fn startup_skill_warning_shows_active_and_skipped_paths() {
         ],
         ..RegisteredPluginInventory::default()
     };
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let screen = render_app(&app, 120, 40);
     assert_eq!(screen.matches("[Skill warnings]").count(), 1, "{screen}");
@@ -1241,11 +1253,11 @@ fn registered_plugin_inventory_uses_resolved_js_identities_and_configured_native
 #[test]
 fn startup_card_wraps_registration_lists_without_clipping_entries() {
     let mut app = demo_app();
-    app.transcript.clear();
-    app.show_startup_header = true;
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
-    app.registered_plugins = RegisteredPluginInventory {
+    app.transcript.items.clear();
+    app.transcript.show_startup_header = true;
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
+    app.session.registered_plugins = RegisteredPluginInventory {
         js_extensions: vec![
             "clipboard.ts".to_string(),
             "session-tools".to_string(),
@@ -1263,10 +1275,11 @@ fn startup_card_wraps_registration_lists_without_clipping_entries() {
     let screen = render_app(&app, 60, 28);
 
     for registration in app
+        .session
         .registered_plugins
         .js_extensions
         .iter()
-        .chain(&app.registered_plugins.rust_plugins)
+        .chain(&app.session.registered_plugins.rust_plugins)
     {
         assert!(
             screen.contains(registration),
@@ -1280,8 +1293,8 @@ fn startup_card_wraps_registration_lists_without_clipping_entries() {
 #[test]
 fn startup_header_remains_visible_after_the_first_exchange() {
     let mut app = demo_app();
-    app.show_startup_header = true;
-    app.transcript = vec![
+    app.transcript.show_startup_header = true;
+    app.transcript.items.replace_all(vec![
         TranscriptItem::User("hi".to_string()),
         TranscriptItem::Assistant {
             thinking: String::new(),
@@ -1290,9 +1303,9 @@ fn startup_header_remains_visible_after_the_first_exchange() {
             streaming: false,
             error: None,
         },
-    ];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    ]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let screen = render_app(&app, 80, 30);
 
@@ -1305,25 +1318,27 @@ fn startup_header_remains_visible_after_the_first_exchange() {
 #[test]
 fn fullscreen_pins_dock_to_bottom_while_regular_mode_follows_short_transcript() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "Short answer".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "Short answer".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let root = Rect::new(0, 0, 80, 30);
 
     // Fullscreen mode pins the footer/composer dock to the bottom edge.
-    app.fullscreen = true;
+    app.viewport.fullscreen = true;
     let fs_areas = ui_areas(root, &app);
     assert_eq!(fs_areas.composer.y, fs_areas.transcript.bottom());
     assert_eq!(fs_areas.footer.bottom(), root.bottom());
 
     // Regular mode flows top-down directly below the short transcript.
-    app.fullscreen = false;
+    app.viewport.fullscreen = false;
     let regular_areas = ui_areas(root, &app);
     assert_eq!(regular_areas.composer.y, regular_areas.transcript.bottom());
     assert!(regular_areas.footer.bottom() < root.bottom());
@@ -1338,10 +1353,10 @@ fn fullscreen_pins_dock_to_bottom_while_regular_mode_follows_short_transcript() 
 #[test]
 fn scroll_redraw_stays_within_the_30_fps_frame_budget() {
     let mut app = demo_app();
-    app.show_startup_header = true;
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
-    app.transcript = (0..240)
+    app.transcript.show_startup_header = true;
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
+    app.transcript.items = (0..240)
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!(
@@ -1377,7 +1392,7 @@ fn scroll_redraw_stays_within_the_30_fps_frame_budget() {
 #[test]
 fn narrow_layout_stays_renderable() {
     let mut app = demo_app();
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     let screen = render_app(&app, 38, 12);
     assert!(screen.contains("/new"));
     assert!(!screen.contains("↑↓ select"));
@@ -1386,7 +1401,7 @@ fn narrow_layout_stays_renderable() {
 #[test]
 fn completion_panel_sits_directly_below_the_composer() {
     let mut app = demo_app();
-    app.input.set_text("/skill:");
+    app.composer.input.set_text("/skill:");
 
     let areas = ui_areas(Rect::new(0, 0, 80, 20), &app);
 
@@ -1398,14 +1413,14 @@ fn completion_panel_sits_directly_below_the_composer() {
 #[test]
 fn completion_panel_leaves_blank_spacer_row_above_footer_and_two_space_description_gap() {
     let mut app = demo_app();
-    app.queue = QueueSnapshot::default();
+    app.session.queue = QueueSnapshot::default();
     // Idle: no extra gap between composer and footer.
     let idle = ui_areas(Rect::new(0, 0, 100, 24), &app);
     assert!(idle.context.is_empty());
     assert_eq!(idle.footer.y, idle.composer.bottom());
 
     // Single matching command: 1 suggestion row + 1 blank spacer row right above the footer.
-    app.input.set_text("/new");
+    app.composer.input.set_text("/new");
     let areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
     assert_eq!(areas.context.height, 2);
     assert_eq!(areas.footer.y, areas.context.bottom());
@@ -1433,7 +1448,7 @@ fn completion_panel_leaves_blank_spacer_row_above_footer_and_two_space_descripti
     );
 
     // Overflow list (`/`) also keeps the final row above footer blank.
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     let overflow_areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
     assert!(overflow_areas.context.height >= 2);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
@@ -1450,7 +1465,7 @@ fn completion_panel_leaves_blank_spacer_row_above_footer_and_two_space_descripti
 #[test]
 fn completion_labels_align_with_the_composer_text_column() {
     let mut app = demo_app();
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     let areas = ui_areas(Rect::new(0, 0, 80, 20), &app);
     let backend = TestBackend::new(80, 20);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -1473,16 +1488,16 @@ fn completion_labels_align_with_the_composer_text_column() {
 #[test]
 fn dismissed_completion_hides_dropdown_while_keeping_footer_visible() {
     let mut app = demo_app();
-    app.input.set_text("/");
-    app.queue = QueueSnapshot::default();
-    app.dismissed_completion = Some("/".to_string());
+    app.composer.input.set_text("/");
+    app.session.queue = QueueSnapshot::default();
+    app.composer.dismissed_completion = Some("/".to_string());
 
     let dismissed = ui_areas(Rect::new(0, 0, 80, 20), &app);
     assert!(dismissed.context.is_empty());
     assert!(!dismissed.footer.is_empty());
     assert!(suggestions_for_app(&app).is_empty());
 
-    app.input.set_text("/m");
+    app.composer.input.set_text("/m");
     let reopened = ui_areas(Rect::new(0, 0, 80, 20), &app);
     assert!(!reopened.context.is_empty());
     // Match legacy/pi: footer stays visible beneath the autocomplete dropdown.
@@ -1493,16 +1508,16 @@ fn dismissed_completion_hides_dropdown_while_keeping_footer_visible() {
 fn extension_statuses_render_in_footer_row_three_without_replacing_rows_one_and_two() {
     use pi_plugin::{UiNode, UiRegion, UiRegionPlacement};
     let mut app = demo_app();
-    app.queue = QueueSnapshot::default();
-    app.extension_surface.push_region(UiRegion {
+    app.session.queue = QueueSnapshot::default();
+    app.host.extension_surface.push_region(UiRegion {
         id: "_statuses".to_string(),
         placement: UiRegionPlacement::Footer,
         root: UiNode::text("statuses", "ext-alpha ext-beta"),
         overlay: None,
     });
-    assert!(!app.extension_surface.has_custom_footer());
+    assert!(!app.host.extension_surface.has_custom_footer());
     assert_eq!(
-        app.extension_surface.extension_statuses(),
+        app.host.extension_surface.extension_statuses(),
         vec![("_statuses".to_string(), "ext-alpha ext-beta".to_string())]
     );
     let screen = render_app(&app, 100, 16);
@@ -1602,24 +1617,26 @@ fn extension_widgets_preserve_composer_completion_and_transcript_layout() {
         UiRegionPlacement::AboveEditor,
         UiRegionPlacement::BelowEditor,
     ] {
-        app.extension_surface.push_region(UiRegion {
+        app.host.extension_surface.push_region(UiRegion {
             id: format!("{placement:?}"),
             placement,
             root: UiNode::text("widget", "widget"),
             overlay: None,
         });
     }
-    app.input.insert_str("/model");
+    app.composer.input.insert_str("/model");
     let areas = ui_areas(Rect::new(0, 0, 80, 30), &app);
     assert!(areas.transcript.bottom() <= areas.above_editor.y);
     assert!(areas.above_editor.bottom() <= areas.context.y);
     assert!(areas.context.bottom() <= areas.composer.y);
     assert!(areas.composer.bottom() <= areas.below_editor.y);
     app.push_bottom_view(BottomPaneView::Model);
-    assert_eq!(
-        ui_areas(Rect::new(0, 0, 80, 30), &app).above_editor.height,
-        0
-    );
+    let modal_areas = ui_areas(Rect::new(0, 0, 80, 30), &app);
+    // Unified layout keeps Header and AboveEditor visible while replacing the editor slot
+    // with the BottomPaneView and hiding BelowEditor/completion panels.
+    assert_eq!(modal_areas.above_editor.height, 1);
+    assert_eq!(modal_areas.below_editor.height, 0);
+    assert!(modal_areas.above_editor.bottom() <= modal_areas.composer.y);
 }
 
 #[tokio::test]
@@ -1696,29 +1713,35 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     .await
     .unwrap();
     let mut app = App::new(&session, &session.snapshot());
-    assert!(app.session_choices.is_empty());
+    assert!(app.session.session_choices.is_empty());
 
     assert!(activate_bottom_view_for_command(&mut app, "/resume"));
-    assert_eq!(app.session_choices.len(), 1);
-    assert_eq!(app.session_choices[0].name.as_deref(), Some("Final name"));
-    assert_eq!(app.session_choices[0].first_message, "First user message");
-    assert_eq!(app.session_choices[0].message_count, 2);
+    assert_eq!(app.session.session_choices.len(), 1);
+    assert_eq!(
+        app.session.session_choices[0].name.as_deref(),
+        Some("Final name")
+    );
+    assert_eq!(
+        app.session.session_choices[0].first_message,
+        "First user message"
+    );
+    assert_eq!(app.session.session_choices[0].message_count, 2);
 }
 
 #[test]
 fn incremental_layout_cache_reuses_light_appearance_and_preserves_render_output() {
     let mut app = demo_app();
     let palette = UiPalette::from_background(Some(RgbColor::new(247, 247, 249)));
-    app.appearance.set(palette.terminal_appearance);
+    app.viewport.appearance.set(palette.terminal_appearance);
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
     let areas = ui_areas(Rect::new(0, 0, 100, 30), &app);
     assert!(!areas.transcript.is_empty());
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    assert_eq!(app.transcript_layout_cache.borrow().entries.len(), 1);
+    assert_eq!(app.caches.transcript_layout.borrow().entries.len(), 1);
 
-    let before = Arc::clone(&app.transcript_layout_cache.borrow().entries[0].layout);
-    app.transcript.push(TranscriptItem::Assistant {
+    let before = Arc::clone(&app.caches.transcript_layout.borrow().entries[0].layout);
+    app.transcript.items.push(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "```rust\nlet x = 1;\n```".to_string(),
         segments: Vec::new(),
@@ -1726,7 +1749,7 @@ fn incremental_layout_cache_reuses_light_appearance_and_preserves_render_output(
         error: None,
     });
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    let cache = app.transcript_layout_cache.borrow();
+    let cache = app.caches.transcript_layout.borrow();
     assert_eq!(cache.entries.len(), 1);
     assert!(Arc::ptr_eq(
         &cache.entries[0].layout.blocks[0].lines,
@@ -1792,10 +1815,11 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
     std::fs::write(&target, "fn main() {\n    let count = 1;\n}\n").unwrap();
 
     let mut app = demo_app();
-    app.cwd = dir.path().to_string_lossy().into_owned();
-    app.transcript.clear();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
+    app.transcript.items.clear();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let edit_id = ToolCallId::new("call-edit-live");
     let edit_args = raw_json(serde_json::json!({
@@ -1812,7 +1836,7 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
     )));
 
     // Live preview diff appears immediately before ToolExecutionEnd, even when collapsed.
-    assert!(!app.tools_expanded);
+    assert!(!app.transcript.tools_expanded);
     let live_screen = render_app(&app, 90, 16);
     assert!(live_screen.contains("edit main.rs"), "{live_screen}");
     assert!(
@@ -1914,10 +1938,11 @@ async fn async_edit_previews_compute_off_thread_and_reject_stale_epochs_or_args(
     std::fs::write(&target, "pub fn port() -> u16 {\n    8080\n}\n").unwrap();
 
     let mut app = demo_app();
-    app.epoch = 7;
-    app.async_edit_previews = true;
-    app.cwd = dir.path().to_string_lossy().into_owned();
-    app.transcript.clear();
+    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.session.epoch = 7;
+    app.transcript.async_edit_previews = true;
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
+    app.transcript.items.clear();
 
     let call_id = ToolCallId::new("call-async-edit");
     app.apply_session_event(AgentSessionEvent::Agent(Box::new(
@@ -1932,8 +1957,8 @@ async fn async_edit_previews_compute_off_thread_and_reject_stale_epochs_or_args(
         },
     )));
 
-    assert_eq!(app.pending_edit_preview_jobs.len(), 1);
-    let active_args_key = app.pending_edit_preview_jobs[0].args_key.clone();
+    assert_eq!(app.transcript.pending_edit_preview_jobs.len(), 1);
+    let active_args_key = app.transcript.pending_edit_preview_jobs[0].args_key.clone();
 
     // Stale epoch and mismatched args_key completions are ignored.
     app.update(AppMessage::EditPreviewCompleted(EditPreviewDone {
@@ -1949,7 +1974,8 @@ async fn async_edit_previews_compute_off_thread_and_reject_stale_epochs_or_args(
         preview: Some(Ok("-2     8080\n+2     1111".to_string())),
     }));
     assert!(
-        app.tool_edit_previews
+        app.transcript
+            .tool_edit_previews
             .get(&call_id)
             .and_then(|entry| entry.preview.as_ref())
             .is_none()
@@ -1995,9 +2021,9 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
     );
 
     let mut live = demo_app();
-    live.transcript.clear();
-    live.input.clear();
-    live.queue = QueueSnapshot::default();
+    live.transcript.items.clear();
+    live.composer.input.clear();
+    live.session.queue = QueueSnapshot::default();
     live.apply_session_event(AgentSessionEvent::Agent(Box::new(
         AgentEvent::MessageStart {
             message: Message::User(pi_core::UserMessage::text(
@@ -2017,7 +2043,7 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
             raw: None,
         }),
     });
-    assert_eq!(live.transcript, restored);
+    assert_eq!(live.transcript.items, restored);
 
     let collapsed = render_app(&live, 90, 16);
     assert!(collapsed.contains("[skill] code-review"), "{collapsed}");
@@ -2038,7 +2064,7 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
 #[test]
 fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
     let mut app = demo_app();
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::User("Check alpha one".to_string()),
         TranscriptItem::Assistant {
             text: "Found Alpha two and ALPHA three".to_string(),
@@ -2047,7 +2073,7 @@ fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
             streaming: false,
             error: None,
         },
-    ];
+    ]);
     // Render once to populate `last_transcript_area`.
     let _ = render_app(&app, 100, 24);
     assert!(controller::handle_search_key(
@@ -2057,7 +2083,7 @@ fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
         ),
         &mut app,
     ));
-    assert!(app.search.active);
+    assert!(app.viewport.search.active);
     let empty_overlay = render_app(&app, 100, 24);
     assert!(
         empty_overlay.contains("Find in transcript"),
@@ -2074,7 +2100,7 @@ fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
             &mut app,
         ));
     }
-    assert_eq!(app.search.matches.len(), 3);
+    assert_eq!(app.viewport.search.matches.len(), 3);
     let matched_screen = render_app(&app, 100, 24);
     assert!(matched_screen.contains("1/3"), "{matched_screen}");
 
@@ -2082,18 +2108,18 @@ fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
     ));
-    assert_eq!(app.search.active_index, 1);
+    assert_eq!(app.viewport.search.active_index, 1);
     assert!(controller::handle_search_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut app,
     ));
-    assert!(!app.search.active);
+    assert!(!app.viewport.search.active);
 }
 
 #[test]
 fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
     let mut app = demo_app();
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::Assistant {
             text: "Inline $\\alpha^2 + \\beta_0$ and block:\n\n$$\\frac{a+b}{c}$$\n\n```mermaid\nflowchart LR\nA[Build] --> B[Test]\n```".to_string(),
             thinking: "```mermaid\nflowchart LR\nX[Hidden] --> Y[Nope]\n```".to_string(),
@@ -2115,10 +2141,10 @@ fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
             })),
             state: ToolState::Succeeded,
         },
-    ];
+    ]);
 
     // With mermaid_mode == Off, Mermaid stays as raw fenced code; LaTeX still renders!
-    app.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Off;
+    app.host.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Off;
     let off_screen = render_app(&app, 100, 32);
     assert!(off_screen.contains("α² + β₀"), "{off_screen}");
     assert!(off_screen.contains("───"), "{off_screen}");
@@ -2126,15 +2152,15 @@ fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
     assert!(off_screen.contains("[image: image/png]"), "{off_screen}");
 
     // With mermaid_mode == Final, assistant Mermaid renders box-drawing while thinking stays raw.
-    app.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Final;
-    app.overrides_revision = app.overrides_revision.wrapping_add(1);
+    app.host.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Final;
+    app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
     let on_screen = render_app(&app, 100, 32);
     assert!(on_screen.contains("Build"), "{on_screen}");
     assert!(on_screen.contains("▶"), "{on_screen}");
     assert!(on_screen.contains("Test"), "{on_screen}");
 
     // Inline LoginDialog mounts in editor region while keeping transcript and footer visible.
-    app.login_dialog = Some(super::login_dialog::LoginDialogState::new(
+    app.modal.login_dialog = Some(super::login_dialog::LoginDialogState::new(
         "anthropic".to_string(),
         None,
     ));
@@ -2153,9 +2179,9 @@ fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
 #[test]
 fn scroll_up_clamps_to_max_scroll_after_draw_so_scroll_down_responds_immediately() {
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
-    app.transcript = (0..40)
+    app.transcript.show_startup_header = false;
+    app.viewport.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.transcript.items = (0..40)
         .map(|i| TranscriptItem::User(format!("Turn {i}: line content")))
         .collect();
 
@@ -2227,13 +2253,15 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
 
     // 1. Pre-wrapped single block (fast visible-slice path: wrapped_row_starts == None).
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
     let body = (0..600)
         .map(|i| format!("row-{i:04}-payload"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.transcript = vec![TranscriptItem::User(body)];
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::User(body)]);
 
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
@@ -2309,7 +2337,7 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
             pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
-    app.tui_registry = Arc::new(builder.freeze());
+    app.host.tui_registry = Arc::new(builder.freeze());
     app.scroll_transcript_to_end();
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
@@ -2394,7 +2422,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
                         action_id: "nested_fold_row".to_string(),
                         payload: format!("{idx}\noutput"),
                         cursor: TuiCursor::Pointer,
-                        hover_band: TuiHoverBand::FullLine,
+                        hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine),
                     };
                     *block = RenderedBlock::from_view(
                         Some(idx),
@@ -2483,10 +2511,10 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
         .unwrap();
 
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
-    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
-    app.tui_registry = Arc::new(builder.freeze());
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.viewport.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.host.tui_registry = Arc::new(builder.freeze());
 
     let mut items: Vec<TranscriptItem> = (0..40)
         .map(|i| TranscriptItem::User(format!("history-turn-{i:02}")))
@@ -2507,7 +2535,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
         streaming: false,
         error: None,
     });
-    app.transcript = items;
+    app.transcript.items.replace_all(items);
 
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
@@ -2608,13 +2636,14 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
     // Case B: codemode in the middle of a conversation (30 newer turns below it) -> exact row preserved!
     for i in 0..30 {
         app.transcript
+            .items
             .push(TranscriptItem::User(format!("later-turn-{i:02}")));
     }
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.ui_settings.fullscreen_scrollbar,
+        app.host.ui_settings.fullscreen_scrollbar,
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -2714,10 +2743,10 @@ fn manual_scroll_stays_anchored_when_new_lines_append_at_bottom() {
         |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
 
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
-    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
-    app.transcript = (0..30)
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.viewport.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.transcript.items = (0..30)
         .map(|i| TranscriptItem::User(format!("msg-{i:02}")))
         .collect();
 
@@ -2728,7 +2757,9 @@ fn manual_scroll_stays_anchored_when_new_lines_append_at_bottom() {
     // 1. At bottom (following end): appending a new message auto-follows.
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     assert!(app.is_transcript_following_end());
-    app.transcript.push(TranscriptItem::User("msg-30".into()));
+    app.transcript
+        .items
+        .push(TranscriptItem::User("msg-30".into()));
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     assert!(dump(completed.buffer).contains("msg-30"));
 
@@ -2754,6 +2785,7 @@ fn manual_scroll_stays_anchored_when_new_lines_append_at_bottom() {
     // 3. Append 10 new messages while scrolled up: viewport stays anchored to the exact same rows!
     for i in 31..41 {
         app.transcript
+            .items
             .push(TranscriptItem::User(format!("msg-{i:02}")));
     }
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
@@ -2770,8 +2802,8 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
         |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
 
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
     let long_output = (0..100)
         .map(|i| format!("bash-out-{i:03}"))
         .collect::<Vec<_>>()
@@ -2791,7 +2823,7 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
     for i in 0..25 {
         items.push(TranscriptItem::User(format!("after-{i:02}")));
     }
-    app.transcript = items;
+    app.transcript.items.replace_all(items);
     app.toggle_item_expansion(20); // start expanded
 
     let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
@@ -2799,10 +2831,10 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
 
     // Scroll into the middle of the expanded bash card (past its block.start).
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.ui_settings.fullscreen_scrollbar,
+        app.host.ui_settings.fullscreen_scrollbar,
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,

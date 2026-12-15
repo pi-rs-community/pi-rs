@@ -39,15 +39,15 @@ fn test_offline_pi_memory_status_history_apply_discard_rollback_without_daemon()
     fs::create_dir_all(&agent_dir).unwrap();
     fs::create_dir_all(&cwd).unwrap();
 
-    // 0. Default (no `memory.json`, no `settings.json`): `terminalProvider` defaults to `"wiki"`,
-    //    while `terminalFeatureEnabled` and `terminalEnabled` reflect `features.memory == false`.
+    // 0. Default (no `memory.json`, no `settings.json`): `provider` defaults to `"wiki"`,
+    //    while `featureEnabled` and `enabled` reflect `features.memory == false`.
     let default_status =
         parse_stdout_json(&run_pi(&cwd, &agent_dir, &["memory", "status", "--json"]));
-    assert_eq!(default_status["terminalProvider"], "wiki");
-    assert_eq!(default_status["terminalFeatureEnabled"], false);
-    assert_eq!(default_status["terminalEnabled"], false);
+    assert_eq!(default_status["provider"], "wiki");
+    assert_eq!(default_status["featureEnabled"], false);
+    assert_eq!(default_status["enabled"], false);
 
-    // Enabling `features.memory: true` activates terminal Wiki memory without `memory.json`.
+    // Enabling `features.memory: true` activates Wiki memory without `memory.json`.
     fs::write(
         agent_dir.join("settings.json"),
         json!({ "features": { "memory": true } }).to_string(),
@@ -55,9 +55,9 @@ fn test_offline_pi_memory_status_history_apply_discard_rollback_without_daemon()
     .unwrap();
     let enabled_status =
         parse_stdout_json(&run_pi(&cwd, &agent_dir, &["memory", "status", "--json"]));
-    assert_eq!(enabled_status["terminalProvider"], "wiki");
-    assert_eq!(enabled_status["terminalFeatureEnabled"], true);
-    assert_eq!(enabled_status["terminalEnabled"], true);
+    assert_eq!(enabled_status["provider"], "wiki");
+    assert_eq!(enabled_status["featureEnabled"], true);
+    assert_eq!(enabled_status["enabled"], true);
 
     fs::write(
         agent_dir.join("memory.json"),
@@ -133,10 +133,13 @@ fn test_offline_pi_memory_status_history_apply_discard_rollback_without_daemon()
     )
     .unwrap();
 
-    // 1. `pi memory status --json` (no running daemon)
+    // 1. `pi memory status --json` operates strictly locally with no daemon IPC coupling.
     let status_json = parse_stdout_json(&run_pi(&cwd, &agent_dir, &["memory", "status", "--json"]));
-    assert_eq!(status_json["terminalProvider"], "wiki");
-    assert_eq!(status_json["daemonOnline"], false);
+    assert_eq!(status_json["provider"], "wiki");
+    assert!(
+        status_json.get("daemonOnline").is_none(),
+        "`pi memory status` must remain decoupled from daemon IPC"
+    );
     assert!(status_json["currentRevision"].is_null());
     assert_eq!(status_json["pendingReviewRunId"], "dream-cli-1");
 

@@ -18,7 +18,7 @@ mod test_support;
 
 pub use auth::{check_auth, modify_credentials, read_credentials, read_stored_credential};
 pub use dreaming::{
-    CodingDreamSessionHost, DreamWarningSink, run_coding_auto_dream_with_lease,
+    CodingDreamHostFactory, CodingDreamSessionHost, DreamWarningSink, build_coding_dream_service,
     run_coding_wiki_dream,
 };
 pub use generation::ProductSessionFactory;

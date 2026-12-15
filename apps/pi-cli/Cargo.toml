@@ -69,8 +69,6 @@ termina = "0.3.3"
 tempfile = "3.21.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "signal", "net"] }
-tui-realm-stdlib = "4.1.0"
-tuirealm = { version = "4.1.0", default-features = false }
 pulldown-cmark = "0.13"
 url = "2"
 unicode-width = "0.2"

@@ -15,8 +15,7 @@
 
 mod command;
 mod config;
-#[cfg(feature = "ratatui")]
-mod context_breakdown;
+pub mod context_breakdown;
 pub mod probes;
 pub mod runtime_state;
 mod store;
@@ -39,7 +38,11 @@ use pi_plugin::{
 pub const STARLINE_PLUGIN_ID: &str = "starline";
 
 pub use config::{
-    StarlineConfig, StarlineConfigPatch, StarlineIconMode, StarlineProbesConfig, StarlineSegment,
+    PillClickAction, StarlineConfig, StarlineConfigPatch, StarlineIconMode, StarlineProbesConfig,
+    StarlineSegment,
+};
+pub use context_breakdown::{
+    ContextBucket, ContextBucketId, ContextPartId, ContextSpaceId, StarlineContextBreakdown,
 };
 pub use runtime_state::{StarlineSessionSnapshot, TpsSample};
 pub use store::{
@@ -50,7 +53,7 @@ pub use store::{
 /// Built-in generation-reloadable plugin delivering native Starline pills, popovers, and `/starline`.
 #[derive(Clone)]
 pub struct StarlinePlugin {
-    config: StarlineConfig,
+    initial_config: Arc<StarlineConfig>,
     store: Option<Arc<dyn StarlineSettingsStore>>,
     runtime_state: Arc<runtime_state::StarlineRuntimeState>,
     #[cfg(feature = "ratatui")]
@@ -85,14 +88,14 @@ impl StarlinePlugin {
         config: StarlineConfig,
         store: Option<Arc<dyn StarlineSettingsStore>>,
     ) -> Self {
-        let runtime_state = Arc::new(runtime_state::StarlineRuntimeState::new());
+        let initial_config = Arc::new(config);
+        let runtime_state = Arc::new(runtime_state::StarlineRuntimeState::new(Arc::clone(
+            &initial_config,
+        )));
         #[cfg(feature = "ratatui")]
-        let ui_state = Arc::new(tui::state::StarlineUiState::new(
-            config.clone(),
-            Arc::clone(&runtime_state),
-        ));
+        let ui_state = Arc::new(tui::state::StarlineUiState::new(Arc::clone(&runtime_state)));
         Self {
-            config,
+            initial_config,
             store,
             runtime_state,
             #[cfg(feature = "ratatui")]
@@ -100,23 +103,22 @@ impl StarlinePlugin {
         }
     }
 
+    /// Initial immutable configuration captured when this plugin generation was constructed.
     pub fn config(&self) -> &StarlineConfig {
-        &self.config
+        &self.initial_config
     }
 
     pub fn session_snapshot(&self) -> StarlineSessionSnapshot {
-        self.runtime_state.snapshot()
+        (*self.runtime_state.snapshot()).clone()
     }
 
-    fn active_config(&self) -> StarlineConfig {
-        #[cfg(feature = "ratatui")]
-        {
-            self.ui_state.config()
-        }
-        #[cfg(not(feature = "ratatui"))]
-        {
-            self.config.clone()
-        }
+    /// Latest per-module context breakdown (available in both headless and Ratatui builds).
+    pub fn context_breakdown(&self) -> Option<Arc<StarlineContextBreakdown>> {
+        self.runtime_state.context_breakdown()
+    }
+
+    fn active_config(&self) -> Arc<StarlineConfig> {
+        self.runtime_state.config()
     }
 
     pub(crate) fn probes_allowed(&self, origin: Option<SessionExecutionOrigin>) -> bool {
@@ -174,26 +176,15 @@ impl Plugin for StarlinePlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        #[cfg(feature = "ratatui")]
-        {
-            context.register_command_with_completions(
-                Arc::new(command::StarlineCommand::new(
-                    Arc::clone(&self.ui_state),
-                    self.store.clone(),
-                )),
-                command::starline_completions(),
-            )?;
-        }
-        #[cfg(not(feature = "ratatui"))]
-        {
-            context.register_command_with_completions(
-                Arc::new(command::StarlineCommand::new(
-                    self.config.clone(),
-                    self.store.clone(),
-                )),
-                command::starline_completions(),
-            )?;
-        }
+        context.register_command_with_completions(
+            Arc::new(command::StarlineCommand::new(
+                Arc::clone(&self.runtime_state),
+                #[cfg(feature = "ratatui")]
+                Arc::clone(&self.ui_state),
+                self.store.clone(),
+            )),
+            command::starline_completions(),
+        )?;
         Ok(())
     }
 

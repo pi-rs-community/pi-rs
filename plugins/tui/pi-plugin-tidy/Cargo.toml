@@ -25,6 +25,7 @@ async-trait.workspace = true
 chrono = "0.4.42"
 pi-core.workspace = true
 pi-plugin.workspace = true
+pi-tui-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -65,6 +65,71 @@ pub enum ThemeToken {
 }
 
 impl ThemeToken {
+    pub const ALL: &'static [Self] = &[
+        Self::Accent,
+        Self::Border,
+        Self::BorderAccent,
+        Self::BorderMuted,
+        Self::Success,
+        Self::Error,
+        Self::Warning,
+        Self::Muted,
+        Self::Dim,
+        Self::Text,
+        Self::ThinkingText,
+        Self::ScrollbarTrack,
+        Self::ScrollbarThumb,
+        Self::SearchMatchText,
+        Self::UserMessageText,
+        Self::CustomMessageText,
+        Self::CustomMessageLabel,
+        Self::ToolTitle,
+        Self::ToolOutput,
+        Self::MdHeading,
+        Self::MdLink,
+        Self::MdLinkUrl,
+        Self::MdCode,
+        Self::MdCodeBlock,
+        Self::MdCodeBlockBorder,
+        Self::MdQuote,
+        Self::MdQuoteBorder,
+        Self::MdHr,
+        Self::MdListBullet,
+        Self::ToolDiffAdded,
+        Self::ToolDiffRemoved,
+        Self::ToolDiffContext,
+        Self::SyntaxComment,
+        Self::SyntaxKeyword,
+        Self::SyntaxFunction,
+        Self::SyntaxVariable,
+        Self::SyntaxString,
+        Self::SyntaxNumber,
+        Self::SyntaxType,
+        Self::SyntaxOperator,
+        Self::SyntaxPunctuation,
+        Self::ThinkingOff,
+        Self::ThinkingMinimal,
+        Self::ThinkingLow,
+        Self::ThinkingMedium,
+        Self::ThinkingHigh,
+        Self::ThinkingXhigh,
+        Self::ThinkingMax,
+        Self::BashMode,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::ScrollbarTrack => Some(Self::Muted),
+            Self::ScrollbarThumb | Self::SearchMatchText => Some(Self::Text),
+            Self::ThinkingMax => Some(Self::ThinkingXhigh),
+            _ => None,
+        }
+    }
+
     /// Parses a camelCase Pi theme JSON token key.
     pub fn from_key(key: &str) -> Option<Self> {
         Some(match key {
@@ -189,6 +254,27 @@ pub enum ThemeBgToken {
 }
 
 impl ThemeBgToken {
+    pub const ALL: &'static [Self] = &[
+        Self::SelectedBg,
+        Self::SearchMatchBg,
+        Self::UserMessageBg,
+        Self::CustomMessageBg,
+        Self::ToolPendingBg,
+        Self::ToolSuccessBg,
+        Self::ToolErrorBg,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::SearchMatchBg => Some(Self::SelectedBg),
+            _ => None,
+        }
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         Some(match key {
             "selectedBg" => Self::SelectedBg,

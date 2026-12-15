@@ -227,7 +227,6 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         is_running: false,
         animation_frame: 0,
         now_ms: 0,
-        hovered_spot: None,
         activities: &activities,
         density: PresentationDensity::Compact,
         icon_set: PresentationIconSet::Unicode,
@@ -237,7 +236,6 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         code_block_indent: "  ",
         hyperlinks: false,
         show_images: false,
-        cwd: ".",
         env: &env_store,
     };
     let mut header_buf = Buffer::empty(Rect::new(0, 0, 40, 1));
@@ -270,24 +268,25 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         .recv()
         .await
         .expect("native cdylib should launch TuiOverlay");
+    let overlay_area = Rect::new(0, 0, 60, 1);
     assert_eq!(overlay.title(), "native-ratatui demo");
     assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+'))),
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+')), overlay_area),
         ErasedOverlayUpdate::Handled
     );
     assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+'))),
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+')), overlay_area),
         ErasedOverlayUpdate::Handled
     );
-    let mut overlay_buf = Buffer::empty(Rect::new(0, 0, 60, 1));
-    overlay.render(Rect::new(0, 0, 60, 1), &mut overlay_buf, &host);
+    let mut overlay_buf = Buffer::empty(overlay_area);
+    overlay.render(overlay_area, &mut overlay_buf, &host);
     let overlay_row: String = (0..60).map(|x| overlay_buf[(x, 0)].symbol()).collect();
     assert!(
         overlay_row.contains("Counter: 2"),
         "expected overlay buffer text across cdylib boundary, got: {overlay_row:?}"
     );
     assert!(matches!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter)),
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), overlay_area),
         ErasedOverlayUpdate::Closed { .. }
     ));
 

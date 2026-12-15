@@ -1161,36 +1161,8 @@ pub(crate) fn render_display_math(
     Some(lines)
 }
 
-/// Display-math LaTeX environments recognized by TS `pi-tidy` (`messages/latex-environments.ts`).
-pub(crate) const DISPLAY_MATH_ENVIRONMENTS: &[&str] = &[
-    "equation",
-    "equation*",
-    "align",
-    "align*",
-    "aligned",
-    "gather",
-    "gather*",
-    "multline",
-    "multline*",
-    "flalign",
-    "flalign*",
-    "alignat",
-    "alignat*",
-    "eqnarray",
-    "eqnarray*",
-    "split",
-    "cases",
-    "dcases",
-    "rcases",
-    "pmatrix",
-    "bmatrix",
-    "Bmatrix",
-    "vmatrix",
-    "Vmatrix",
-    "matrix",
-    "smallmatrix",
-    "array",
-];
+/// Display-math LaTeX environments shared from `pi_plugin::ratatui::chrome`.
+pub(crate) use pi_plugin::ratatui::chrome::DISPLAY_MATH_ENVIRONMENTS;
 
 #[derive(Debug, Clone)]
 struct MathSpan {

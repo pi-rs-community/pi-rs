@@ -13,7 +13,6 @@ pub use host::{
     ManagedWorktree, ManagedWorktreeService, WORKSPACE_ENTER_TOOL_NAME, WikiDreamActionResult,
     WikiDreamStatusSnapshot, WorkspaceEnterMode, WorkspaceEnterTool, apply_staging_run_in_store,
     auto_classifier_config_from_settings, build_wiki_status_snapshot, discard_staging_run_in_store,
-    permission_config_from_settings, rollback_wiki_in_store, run_offline_wiki_dream,
-    run_offline_wiki_dream_with_active_sessions,
+    permission_config_from_settings, rollback_wiki_in_store,
 };
 pub use pi_daemon_kernel::*;

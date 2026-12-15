@@ -1,8 +1,11 @@
 //! Companion [`TuiPlugin`] lifecycle, [`TuiRegisterContext`], [`TuiOverlayLauncher`],
 //! and immutable generation-local [`TuiRegistry`].
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
 use ratatui_core::text::Span;
 
 use crate::{
@@ -14,20 +17,56 @@ use super::{
     ErasedTuiOverlay, MarkdownContext, MarkdownMiddleware, MessageWidgetRenderer,
     NextMessageWidget, NextToolWidget, NextTranscriptLayout, RenderedView, ToolWidgetRenderer,
     TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiCopyFilter, TuiCopyRange,
-    TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay,
-    TuiRegionPlacement, TuiRegionWidget, TuiSpot, TuiSpotEvent, erase_tui_overlay,
+    TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseEvent,
+    TuiOverlay, TuiRegionPlacement, TuiRegionWidget, TuiSpot, TuiSpotEvent, erase_tui_overlay,
 };
 
 /// Feature-independent extension slot key used to store [`TuiRegistry`] inside [`FrozenRegistries`].
 pub const TUI_REGISTRY_SLOT: &str = "pi.tui.registry.v1";
 
-/// Host bridge accepting type-erased interactive overlays from [`TuiOverlayLauncher`].
+/// Host bridge accepting type-erased interactive overlays and async repaint notifications from
+/// Ratatui plugins.
 pub trait TuiOverlayHost: Send + Sync {
     fn open_overlay(
         &self,
         overlay: Box<dyn ErasedTuiOverlay>,
         signal: AbortSignal,
     ) -> PluginContextResult<()>;
+
+    /// Wakes the host TUI event loop to schedule a repaint (for example after an async probe
+    /// updates a [`TuiRegionWidget`]). Safe to call from any thread or Tokio task.
+    fn request_repaint(&self) {}
+}
+
+/// Cloneable repaint waker handed to Ratatui plugins via [`TuiRegisterContext::repaint_handle`]
+/// or [`TuiOverlayLauncher::repaint_handle`].
+#[derive(Clone)]
+pub struct TuiRepaintHandle {
+    host: Arc<dyn TuiOverlayHost>,
+}
+
+impl Default for TuiRepaintHandle {
+    fn default() -> Self {
+        Self::noop()
+    }
+}
+
+impl std::fmt::Debug for TuiRepaintHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("TuiRepaintHandle").finish()
+    }
+}
+
+impl TuiRepaintHandle {
+    pub fn noop() -> Self {
+        Self {
+            host: Arc::new(UnavailableTuiOverlayHost),
+        }
+    }
+
+    pub fn request_repaint(&self) {
+        self.host.request_repaint();
+    }
 }
 
 /// Default no-op overlay host used when running outside an interactive TUI.
@@ -90,6 +129,18 @@ impl TuiOverlayLauncher {
 
     pub fn is_available(&self) -> bool {
         self.available
+    }
+
+    /// Wakes the host TUI event loop so updated plugin regions/chrome repaint promptly.
+    pub fn request_repaint(&self) {
+        self.host.request_repaint();
+    }
+
+    /// Returns a lightweight cloneable repaint handle for background tasks and region widgets.
+    pub fn repaint_handle(&self) -> TuiRepaintHandle {
+        TuiRepaintHandle {
+            host: Arc::clone(&self.host),
+        }
     }
 
     /// Opens `overlay` inside the host TUI without awaiting its completion (fire-and-forget).
@@ -172,6 +223,10 @@ impl<'a> TuiRegisterContext<'a> {
 
     pub fn overlay_launcher(&self) -> TuiOverlayLauncher {
         self.overlay_launcher.clone()
+    }
+
+    pub fn repaint_handle(&self) -> TuiRepaintHandle {
+        self.overlay_launcher.repaint_handle()
     }
 
     pub fn register_transcript_middleware(&mut self, middleware: Arc<dyn TranscriptMiddleware>) {
@@ -319,30 +374,61 @@ impl TuiRegistry {
             .collect()
     }
 
-    /// Combined revision hash across all registered TUI middlewares and renderers.
+    /// Revision hash across transcript-affecting middlewares and renderers ONLY
+    /// (`TranscriptMiddleware`, `MarkdownMiddleware`, `ToolWidgetRenderer`, `MessageWidgetRenderer`).
     ///
-    /// Included in the host's outer `TranscriptLayoutKey` so pure scroll frames stay 100% cached.
-    pub fn combined_revision(&self) -> u64 {
+    /// Excluded from region/chrome-only ticks so footer probes or popovers never invalidate
+    /// the host's transcript layout cache.
+    pub fn transcript_revision(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         let mut hasher = DefaultHasher::new();
         for (owner, mw) in self.transcript_middlewares.iter() {
             owner.hash(&mut hasher);
-            mw.state_revision().hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| mw.state_revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
         }
         for (owner, mw) in self.markdown_middlewares.iter() {
             owner.hash(&mut hasher);
-            mw.revision().hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| mw.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
         }
         for (owner, r) in self.tool_renderers.iter() {
             owner.hash(&mut hasher);
-            r.revision().hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| r.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
         }
         for (owner, r) in self.message_renderers.iter() {
             owner.hash(&mut hasher);
-            r.revision().hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| r.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
         }
+        hasher.finish()
+    }
+
+    /// Revision hash across registered [`TuiRegionWidget`]s (chrome/header/footer/editor bars).
+    pub fn region_revision(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        for (owner, region) in self.regions.iter() {
+            owner.hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| region.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Combined revision hash across all registered TUI middlewares, renderers, and regions.
+    pub fn combined_revision(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.transcript_revision().hash(&mut hasher);
+        self.region_revision().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -359,7 +445,9 @@ impl TuiRegistry {
         let mut hasher = DefaultHasher::new();
         let mut any = false;
         for (owner, mw) in self.transcript_middlewares.iter() {
-            if let Some(stamp) = mw.item_dynamic_stamp(entries, index, env) {
+            if let Ok(Some(stamp)) = catch_unwind(AssertUnwindSafe(|| {
+                mw.item_dynamic_stamp(entries, index, env)
+            })) {
                 owner.hash(&mut hasher);
                 stamp.hash(&mut hasher);
                 any = true;
@@ -371,6 +459,8 @@ impl TuiRegistry {
     /// Executes the composable [`TranscriptMiddleware`] chain around `stock_next`.
     ///
     /// Later-registered plugins form outer wrappers (invoked first, delegating inward to `next`).
+    /// Panics inside a plugin middleware are caught so they degrade gracefully to `next` instead
+    /// of unwinding across a native `cdylib` boundary.
     pub fn run_transcript_middleware(
         &self,
         entries: &[TranscriptEntry],
@@ -391,7 +481,8 @@ impl TuiRegistry {
             let next = |entries: &[TranscriptEntry], env: &TuiLayoutEnv<'_>, host: &dyn TuiHost| {
                 run_slice(rest, entries, env, host, stock_next)
             };
-            outer.layout(entries, env, host, &next)
+            catch_unwind(AssertUnwindSafe(|| outer.layout(entries, env, host, &next)))
+                .unwrap_or_else(|_| run_slice(rest, entries, env, host, stock_next))
         }
 
         run_slice(&self.transcript_middlewares, entries, env, host, stock_next)
@@ -424,7 +515,9 @@ impl TuiRegistry {
             let Some(((_, outer), rest)) = slice.split_last() else {
                 return stock_next(entry, width, expanded, unframed, env, host);
             };
-            if !outer.matches(tool_name) {
+            let matched =
+                catch_unwind(AssertUnwindSafe(|| outer.matches(tool_name))).unwrap_or(false);
+            if !matched {
                 return run_slice(
                     rest, entry, tool_name, width, expanded, unframed, env, host, stock_next,
                 );
@@ -439,7 +532,14 @@ impl TuiRegistry {
                     rest, entry, tool_name, width, expanded, unframed, env, host, stock_next,
                 )
             };
-            outer.render_tool(entry, width, expanded, unframed, env, host, &next)
+            catch_unwind(AssertUnwindSafe(|| {
+                outer.render_tool(entry, width, expanded, unframed, env, host, &next)
+            }))
+            .unwrap_or_else(|_| {
+                run_slice(
+                    rest, entry, tool_name, width, expanded, unframed, env, host, stock_next,
+                )
+            })
         }
 
         run_slice(
@@ -481,7 +581,10 @@ impl TuiRegistry {
                         host: &dyn TuiHost| {
                 run_slice(rest, entry, width, env, host, stock_next)
             };
-            outer.render_message(entry, width, env, host, &next)
+            catch_unwind(AssertUnwindSafe(|| {
+                outer.render_message(entry, width, env, host, &next)
+            }))
+            .unwrap_or_else(|_| run_slice(rest, entry, width, env, host, stock_next))
         }
 
         run_slice(&self.message_renderers, entry, width, env, host, stock_next)
@@ -492,7 +595,8 @@ impl TuiRegistry {
         let mut current: Option<String> = None;
         for (_, mw) in self.markdown_middlewares.iter() {
             let input = current.as_deref().unwrap_or(source);
-            if let Some(updated) = mw.preprocess(input, ctx) {
+            if let Ok(Some(updated)) = catch_unwind(AssertUnwindSafe(|| mw.preprocess(input, ctx)))
+            {
                 current = Some(updated);
             }
         }
@@ -506,7 +610,9 @@ impl TuiRegistry {
         ctx: &MarkdownContext<'_>,
     ) -> Vec<Span<'static>> {
         for (_, mw) in self.markdown_middlewares.iter() {
-            spans = mw.transform_inline(spans, ctx);
+            let backup = spans.clone();
+            spans = catch_unwind(AssertUnwindSafe(|| mw.transform_inline(spans, ctx)))
+                .unwrap_or(backup);
         }
         spans
     }
@@ -520,7 +626,9 @@ impl TuiRegistry {
         host: &dyn TuiHost,
     ) -> Option<RenderedView> {
         for (_, mw) in self.markdown_middlewares.iter().rev() {
-            if let Some(view) = mw.render_code_block(lang, code, ctx, host) {
+            if let Ok(Some(view)) = catch_unwind(AssertUnwindSafe(|| {
+                mw.render_code_block(lang, code, ctx, host)
+            })) {
                 return Some(view);
             }
         }
@@ -536,7 +644,11 @@ impl TuiRegistry {
         host: &dyn TuiHost,
     ) -> RenderedView {
         for (_, mw) in self.markdown_middlewares.iter() {
-            rendered = mw.decorate_blockquote(quote_text, rendered, ctx, host);
+            let backup = rendered.clone();
+            rendered = catch_unwind(AssertUnwindSafe(|| {
+                mw.decorate_blockquote(quote_text, rendered, ctx, host)
+            }))
+            .unwrap_or(backup);
         }
         rendered
     }
@@ -551,11 +663,13 @@ impl TuiRegistry {
     ) -> TuiEffect {
         let mut effects = Vec::new();
         for (owner, mw) in self.transcript_middlewares.iter().rev() {
-            if owner == &spot.owner {
-                let effect = mw.on_spot_event(spot, event, entries, env);
-                if !effect.is_none() {
-                    effects.push(effect);
-                }
+            if owner == &spot.owner
+                && let Ok(effect) = catch_unwind(AssertUnwindSafe(|| {
+                    mw.on_spot_event(spot, event, entries, env)
+                }))
+                && !effect.is_none()
+            {
+                effects.push(effect);
             }
         }
         TuiEffect::batch(effects)
@@ -586,11 +700,18 @@ impl TuiRegistry {
         };
         let mut effects = Vec::new();
         for (_, mw) in self.transcript_middlewares.iter() {
-            mw.on_tui_event(clone_event(), now_ms);
-            effects.extend(mw.drain_effects());
+            let _ = catch_unwind(AssertUnwindSafe(|| mw.on_tui_event(clone_event(), now_ms)));
+            if let Ok(drained) = catch_unwind(AssertUnwindSafe(|| mw.drain_effects())) {
+                effects.extend(drained);
+            }
         }
         for (_, region) in self.regions.iter() {
-            region.on_tui_event(clone_event(), now_ms);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                region.on_tui_event(clone_event(), now_ms);
+            }));
+            if let Ok(drained) = catch_unwind(AssertUnwindSafe(|| region.drain_effects())) {
+                effects.extend(drained);
+            }
         }
         effects
     }
@@ -603,7 +724,11 @@ impl TuiRegistry {
     pub fn editor_hints(&self, env: &TuiLayoutEnv<'_>, host: &dyn TuiHost) -> Vec<String> {
         self.editor_hints
             .iter()
-            .filter_map(|(_, provider)| provider.hint(env, host))
+            .filter_map(|(_, provider)| {
+                catch_unwind(AssertUnwindSafe(|| provider.hint(env, host)))
+                    .ok()
+                    .flatten()
+            })
             .filter(|text| !text.trim().is_empty())
             .collect()
     }
@@ -621,11 +746,63 @@ impl TuiRegistry {
     ) -> String {
         let mut current = text.to_string();
         for (_, filter) in self.copy_filters.iter() {
-            if let Some(updated) = filter.filter_copy(&current, screen_rows, range) {
+            if let Ok(Some(updated)) = catch_unwind(AssertUnwindSafe(|| {
+                filter.filter_copy(&current, screen_rows, range)
+            })) {
                 current = updated;
             }
         }
         current
+    }
+
+    /// Safe panic-bounded wrapper for [`TuiRegionWidget::desired_height`].
+    pub fn region_desired_height(
+        region: &dyn TuiRegionWidget,
+        width: u16,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) -> u16 {
+        catch_unwind(AssertUnwindSafe(|| region.desired_height(width, env, host))).unwrap_or(0)
+    }
+
+    /// Safe panic-bounded wrapper for [`TuiRegionWidget::render`].
+    pub fn region_render(
+        region: &dyn TuiRegionWidget,
+        area: Rect,
+        buf: &mut Buffer,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| region.render(area, buf, env, host)));
+    }
+
+    /// Safe panic-bounded wrapper for [`TuiRegionWidget::hover_cursor`].
+    pub fn region_hover_cursor(
+        region: &dyn TuiRegionWidget,
+        col: u16,
+        row: u16,
+        area: Rect,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) -> TuiCursor {
+        catch_unwind(AssertUnwindSafe(|| {
+            region.hover_cursor(col, row, area, env, host)
+        }))
+        .unwrap_or(TuiCursor::Default)
+    }
+
+    /// Safe panic-bounded wrapper for [`TuiRegionWidget::handle_mouse`].
+    pub fn region_handle_mouse(
+        region: &dyn TuiRegionWidget,
+        mouse: TuiMouseEvent,
+        area: Rect,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) -> TuiEffect {
+        catch_unwind(AssertUnwindSafe(|| {
+            region.handle_mouse(mouse, area, env, host)
+        }))
+        .unwrap_or(TuiEffect::None)
     }
 
     /// Returns registered [`TuiRegionWidget`]s for `placement`, ordered by descending priority

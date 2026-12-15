@@ -285,25 +285,25 @@ impl WikiMemoryStore {
         }
     }
 
-    /// One-time lossless migration from legacy `<agent_dir>/daemon/home/{index.md, notes/}`
+    /// One-time lossless migration from a legacy markdown directory (`<legacy_dir>/{index.md, notes/}`)
     /// into `revisions/rev-000001/` when `wiki-store` has no revisions yet.
     ///
-    /// Never modifies or deletes legacy `daemon/home/` files or `instructions.md`.
-    pub fn migrate_legacy_daemon_home_if_needed(
+    /// Never modifies or deletes files inside `legacy_dir`.
+    pub fn migrate_legacy_markdown_dir(
         &self,
-        daemon_home_dir: &Path,
+        legacy_dir: &Path,
         now_ms: i64,
     ) -> Result<Option<CurrentRevisionPointer>, WikiMemoryError> {
         let _lock = acquire_publish_lock(&self.config.store_dir)?;
         if self.current_revision()?.is_some() || !self.list_revisions_unlocked()?.is_empty() {
             return Ok(None);
         }
-        if !daemon_home_dir.is_dir() {
+        if !legacy_dir.is_dir() {
             return Ok(None);
         }
 
-        let legacy_index_path = daemon_home_dir.join(INDEX_FILENAME);
-        let legacy_notes_dir = daemon_home_dir.join("notes");
+        let legacy_index_path = legacy_dir.join(INDEX_FILENAME);
+        let legacy_notes_dir = legacy_dir.join("notes");
 
         let legacy_index_text = match fs::symlink_metadata(&legacy_index_path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
@@ -1029,7 +1029,7 @@ mod tests {
         let store = WikiMemoryStore::open(cfg).unwrap();
 
         let migrated = store
-            .migrate_legacy_daemon_home_if_needed(&daemon_home, 1_000)
+            .migrate_legacy_markdown_dir(&daemon_home, 1_000)
             .unwrap()
             .expect("expected rev-1 migration");
         assert_eq!(migrated.revision, 1);
@@ -1045,7 +1045,7 @@ mod tests {
         // Second call is idempotent no-op
         assert!(
             store
-                .migrate_legacy_daemon_home_if_needed(&daemon_home, 2_000)
+                .migrate_legacy_markdown_dir(&daemon_home, 2_000)
                 .unwrap()
                 .is_none()
         );

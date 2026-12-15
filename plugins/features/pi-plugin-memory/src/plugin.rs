@@ -1,22 +1,35 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    PrepareError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext,
-    ToolError, ToolUpdateSink,
+    AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
+    BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
+    PrepareError, RegisterContext, SessionExecutionOrigin, SessionPluginContext,
+    SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch,
+    ToolContext, ToolError, ToolUpdateSink,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use crate::config::{WIKI_MEMORY_PROVIDER_ID, load_memory_profile_for_terminal};
+use crate::command::{
+    DreamCommand, dream_command_completions, extract_execution_hint_from_env,
+    format_auto_dream_notice,
+};
+use crate::config::{WIKI_MEMORY_PROVIDER_ID, load_memory_profile};
+use crate::dreaming::DreamService;
 use crate::inbox_notes::save_inbox_note;
 use crate::store::WikiMemoryStore;
 
 pub const WIKI_MEMORY_PLUGIN_ID: &str = "pi-plugin-memory";
 pub const WIKI_NOTE_SAVE_TOOL_NAME: &str = "wiki_note_save";
+pub const AUTO_DREAM_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 const WORKSPACE_METADATA_KEY: &str = "pi-rs.workspace";
 const WORKSPACE_CWD_KEY: &str = "cwd";
@@ -158,27 +171,163 @@ impl Tool for WikiNoteSaveTool {
     }
 }
 
-/// Unified read-only Wiki memory plugin for interactive `pi` sessions (and shared store helper).
+struct AutoDreamTask {
+    stop: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+struct AutoDreamRuntime {
+    last_activity_ms: AtomicI64,
+    agent_running: AtomicBool,
+    poll_interval: Duration,
+    task: Mutex<Option<AutoDreamTask>>,
+}
+
+impl AutoDreamRuntime {
+    fn new(poll_interval: Duration) -> Self {
+        Self {
+            last_activity_ms: AtomicI64::new(pi_utils::time::unix_timestamp_ms()),
+            agent_running: AtomicBool::new(false),
+            poll_interval,
+            task: Mutex::new(None),
+        }
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(pi_utils::time::unix_timestamp_ms(), Ordering::Release);
+    }
+
+    fn set_agent_running(&self, running: bool) {
+        self.agent_running.store(running, Ordering::Release);
+        self.touch_activity();
+    }
+
+    fn start(self: &Arc<Self>, service: Arc<DreamService>, context: SessionPluginContext) {
+        let mut guard = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return;
+        }
+        let stop = CancellationToken::new();
+        let stop_child = stop.clone();
+        let runtime = Arc::clone(self);
+        let poll_interval = self.poll_interval;
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + poll_interval,
+                poll_interval,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop_child.cancelled() => break,
+                    _ = tick.tick() => {
+                        if runtime.agent_running.load(Ordering::Acquire) || service.is_run_in_progress() {
+                            continue;
+                        }
+                        let now_ms = pi_utils::time::unix_timestamp_ms();
+                        let last_ms = runtime.last_activity_ms.load(Ordering::Acquire);
+                        let idle_elapsed = Duration::from_millis(
+                            u64::try_from(now_ms.saturating_sub(last_ms).max(0)).unwrap_or(0),
+                        );
+                        let mut active_extra = BTreeSet::new();
+                        if let Ok(sid) = context.session.id()
+                            && !sid.trim().is_empty()
+                        {
+                            active_extra.insert(sid);
+                        }
+                        let model = context.models.current().ok().flatten();
+                        let hint = extract_execution_hint_from_env(context.env(), model);
+                        if let Ok(Some(outcome)) = service
+                            .poll_auto_dream(idle_elapsed, &active_extra, &hint, now_ms)
+                            .await
+                            && let Some(notice) = format_auto_dream_notice(&outcome.output)
+                        {
+                            let _ = context.ui.notify(NoticeLevel::Info, notice);
+                        }
+                    }
+                }
+            }
+        });
+        *guard = Some(AutoDreamTask { stop, handle });
+    }
+
+    async fn shutdown(&self) {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.stop.cancel();
+            let _ = task.handle.await;
+        }
+    }
+}
+
+impl Drop for AutoDreamRuntime {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.stop.cancel();
+            task.handle.abort();
+        }
+    }
+}
+
+/// Unified domain-neutral Wiki memory plugin owning read-only prompt injection, `wiki_note_save`,
+/// optional `/dream` slash command + completions, and lifecycle-managed background Auto-Dream.
 #[derive(Clone)]
 pub struct WikiMemoryPlugin {
     store: Arc<WikiMemoryStore>,
+    dream_service: Option<Arc<DreamService>>,
+    auto_dream_enabled: bool,
+    auto_dream: Arc<AutoDreamRuntime>,
 }
 
 impl WikiMemoryPlugin {
     pub fn new(store: Arc<WikiMemoryStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            dream_service: None,
+            auto_dream_enabled: false,
+            auto_dream: Arc::new(AutoDreamRuntime::new(AUTO_DREAM_POLL_INTERVAL)),
+        }
+    }
+
+    /// Attaches a [`DreamService`] to register `/dream` (with subcommand completions) and, when
+    /// `auto_dream_enabled` is `true`, run idle Three-Gate Auto-Dream for user sessions.
+    pub fn with_dream_service(
+        mut self,
+        service: Arc<DreamService>,
+        auto_dream_enabled: bool,
+    ) -> Self {
+        self.dream_service = Some(service);
+        self.auto_dream_enabled = auto_dream_enabled;
+        self
     }
 
     pub fn store(&self) -> &Arc<WikiMemoryStore> {
         &self.store
     }
 
+    pub fn dream_service(&self) -> Option<&Arc<DreamService>> {
+        self.dream_service.as_ref()
+    }
+
     /// Loads `<agent_dir>/memory.json` and builds a [`WikiMemoryPlugin`] when enabled and
     /// selecting `"provider": "wiki"`.
     pub fn prepare_from_agent_dir(agent_dir: &Path) -> Result<Option<Self>, PrepareError> {
-        let profile = load_memory_profile_for_terminal(agent_dir)
+        let profile = load_memory_profile(agent_dir)
             .map_err(|err| PrepareError::InvalidOptions(err.to_string()))?;
-        if !profile.terminal_enabled || profile.provider != WIKI_MEMORY_PROVIDER_ID {
+        if !profile.enabled || profile.provider != WIKI_MEMORY_PROVIDER_ID {
             return Ok(None);
         }
         let wiki_cfg = profile.wiki.ok_or_else(|| {
@@ -200,6 +349,70 @@ impl Plugin for WikiMemoryPlugin {
         if self.store.config().allow_online_inbox_notes {
             context.register_tool(Arc::new(WikiNoteSaveTool::new(Arc::clone(&self.store))))?;
         }
+        if let Some(service) = &self.dream_service {
+            context.register_command_with_completions(
+                Arc::new(DreamCommand::new(
+                    Arc::clone(service),
+                    self.auto_dream_enabled,
+                )),
+                dream_command_completions(),
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn input(
+        &self,
+        _context: InputContext,
+        _event: InputEvent,
+    ) -> Result<InputPatch, PluginError> {
+        self.auto_dream.touch_activity();
+        Ok(InputPatch::Continue)
+    }
+
+    async fn agent_start(
+        &self,
+        _context: AgentPluginContext,
+        _event: AgentStartEvent,
+    ) -> Result<(), PluginError> {
+        self.auto_dream.set_agent_running(true);
+        Ok(())
+    }
+
+    async fn agent_settled(
+        &self,
+        _context: AgentPluginContext,
+        _event: AgentSettledEvent,
+    ) -> Result<(), PluginError> {
+        self.auto_dream.set_agent_running(false);
+        Ok(())
+    }
+
+    async fn session_start(
+        &self,
+        context: &SessionPluginContext,
+        _event: &SessionStartEvent,
+    ) -> Result<(), PluginError> {
+        if !self.auto_dream_enabled {
+            return Ok(());
+        }
+        let Some(service) = &self.dream_service else {
+            return Ok(());
+        };
+        if context.session.execution_origin()? != SessionExecutionOrigin::User {
+            return Ok(());
+        }
+        self.auto_dream.touch_activity();
+        self.auto_dream.start(Arc::clone(service), context.clone());
+        Ok(())
+    }
+
+    async fn session_shutdown(
+        &self,
+        _context: &SessionPluginContext,
+        _event: &SessionShutdownEvent,
+    ) -> Result<(), PluginError> {
+        self.auto_dream.shutdown().await;
         Ok(())
     }
 
@@ -569,5 +782,61 @@ mod tests {
             .register_plugins(vec![ro_plugin as Arc<dyn Plugin>])
             .unwrap();
         assert!(regs2.tool(WIKI_NOTE_SAVE_TOOL_NAME).is_none());
+    }
+
+    #[test]
+    fn test_wiki_plugin_registers_dream_command_and_completions_only_with_dream_service() {
+        use crate::dreaming::{DreamSessionHost, StaticDreamHostFactory};
+        use pi_session::{PiSession, SessionGenerationOverlay};
+
+        struct DummyHost;
+        #[async_trait]
+        impl DreamSessionHost for DummyHost {
+            async fn create_ephemeral_session(
+                &self,
+                _overlay: SessionGenerationOverlay,
+                _workspace_dir: &Path,
+            ) -> Result<PiSession, crate::WikiMemoryError> {
+                Err(crate::WikiMemoryError::InvalidConfig("dummy".to_owned()))
+            }
+            async fn close_session(&self, _session: &PiSession) {}
+            async fn apply_optional_model(
+                &self,
+                _session: &PiSession,
+                _configured_model: &str,
+                _role_label: &str,
+            ) {
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WikiMemoryConfig::default_for_agent_dir(dir.path()).unwrap();
+        let store = Arc::new(WikiMemoryStore::open(cfg).unwrap());
+
+        // Without DreamService: no `/dream` command registered.
+        let bare = Arc::new(WikiMemoryPlugin::new(Arc::clone(&store)));
+        let (_d1, regs1) = RegistriesBuilder::new()
+            .register_plugins(vec![bare as Arc<dyn Plugin>])
+            .unwrap();
+        assert!(regs1.command("dream").is_none());
+
+        // With DreamService: `/dream` command and subcommand completions registered.
+        let svc = Arc::new(DreamService::new(
+            dir.path(),
+            Arc::clone(&store),
+            Arc::new(StaticDreamHostFactory(Arc::new(DummyHost))),
+        ));
+        let full = Arc::new(WikiMemoryPlugin::new(store).with_dream_service(svc, true));
+        let (_d2, regs2) = RegistriesBuilder::new()
+            .register_plugins(vec![full as Arc<dyn Plugin>])
+            .unwrap();
+        assert!(regs2.command("dream").is_some());
+        let completions = regs2
+            .command_completions()
+            .into_iter()
+            .find(|c| c.name == "dream")
+            .expect("expected /dream completions");
+        assert!(completions.items.iter().any(|c| c.value == "dry-run"));
+        assert!(completions.items.iter().any(|c| c.value == "status"));
     }
 }

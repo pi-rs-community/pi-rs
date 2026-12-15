@@ -86,49 +86,16 @@ fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
 }
 
 fn parse_dream_command_args(raw: &str, rest: Option<&str>) -> ParsedSlashCommand {
-    let Some(arg) = rest.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ParsedSlashCommand::Dream {
-            force: false,
-            focus: None,
-        };
-    };
-    if arg.eq_ignore_ascii_case("force") {
-        return ParsedSlashCommand::Dream {
-            force: true,
-            focus: None,
-        };
-    }
-    let mut parts = arg.splitn(2, char::is_whitespace);
-    let first = parts.next().unwrap_or("");
-    let tail = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    if first.eq_ignore_ascii_case("focus") {
-        if let Some(focus_text) = tail {
-            return ParsedSlashCommand::Dream {
-                force: false,
-                focus: Some(focus_text.to_owned()),
-            };
+    match pi_plugin_memory::parse_dream_command(rest.unwrap_or("")) {
+        Ok(pi_plugin_memory::DreamCommandAction::Run(req)) if !req.dry_run => {
+            ParsedSlashCommand::Dream {
+                force: req.force,
+                focus: req.focus,
+            }
         }
-        return ParsedSlashCommand::Unknown {
+        _ => ParsedSlashCommand::Unknown {
             raw: raw.to_owned(),
-        };
-    }
-    if first.eq_ignore_ascii_case("force")
-        && let Some(after_force) = tail
-    {
-        let mut sub = after_force.splitn(2, char::is_whitespace);
-        let second = sub.next().unwrap_or("");
-        let focus_tail = sub.next().map(str::trim).filter(|s| !s.is_empty());
-        if second.eq_ignore_ascii_case("focus")
-            && let Some(focus_text) = focus_tail
-        {
-            return ParsedSlashCommand::Dream {
-                force: true,
-                focus: Some(focus_text.to_owned()),
-            };
-        }
-    }
-    ParsedSlashCommand::Unknown {
-        raw: raw.to_owned(),
+        },
     }
 }
 
@@ -1025,7 +992,7 @@ impl DaemonSessionRunner {
             }
         }
 
-        let worker = self.dream_worker();
+        let worker = self.background_dream_handle();
         let target_thread = thread.clone();
         self.log_event(
             ChannelLogLevel::Info,
@@ -1039,8 +1006,11 @@ impl DaemonSessionRunner {
             dry_run: false,
         };
         tokio::spawn(async move {
-            let _guard = owned_guard;
-            let outcome = worker.run_dream_locked(dream_req, now_ms, active_ids).await;
+            let guard = owned_guard;
+            let outcome = worker
+                .run_with_guard(&guard, dream_req, now_ms, active_ids)
+                .await;
+            drop(guard);
             let finished_ms = pi_utils::time::unix_timestamp_ms().max(now_ms);
             let message = render_dream_outcome_message(outcome, worker.log_sink.as_ref());
             let req =
@@ -1258,7 +1228,7 @@ impl DaemonSessionRunner {
             .unwrap_or_else(|| "未启用".to_owned());
 
         let dream_running = self.dream_lock.try_lock().is_err();
-        let dream_state = self.dreaming_scheduler.load_state()?;
+        let dream_state = self.dreaming_state()?.unwrap_or_default();
         let wiki_status = self.wiki_dream_status().ok();
         let wiki_label = match wiki_status.as_ref() {
             Some(ws) => {

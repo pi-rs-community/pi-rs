@@ -11,9 +11,7 @@ use crate::{
     SessionEntryView, ToolCallId,
 };
 
-use super::{
-    DiffRenderRequest, MarkdownOpts, TuiEffect, TuiSpot, TuiSpotEvent, TuiSpotKey, TuiTheme,
-};
+use super::{DiffRenderRequest, MarkdownOpts, TuiEffect, TuiSpot, TuiSpotEvent, TuiTheme};
 
 /// Assistant text/thinking segment matching the host's transcript model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +222,6 @@ pub struct TuiLayoutEnv<'a> {
     pub is_running: bool,
     pub animation_frame: usize,
     pub now_ms: i64,
-    pub hovered_spot: Option<TuiSpotKey>,
     pub activities: &'a dyn ActivityLookup,
     pub density: PresentationDensity,
     pub icon_set: PresentationIconSet,
@@ -234,8 +231,28 @@ pub struct TuiLayoutEnv<'a> {
     pub code_block_indent: &'a str,
     pub hyperlinks: bool,
     pub show_images: bool,
-    pub cwd: &'a str,
     pub env: &'a Environment,
+}
+
+impl TuiLayoutEnv<'_> {
+    /// Extracts the execution directory from domain metadata on [`Self::env`] when present,
+    /// keeping `pi-plugin` strictly domain-neutral without a hardcoded `cwd` field.
+    pub fn cwd(&self) -> Option<String> {
+        if let Ok(Some(workspace)) = self.env.metadata::<serde_json::Value>("pi-rs.workspace")
+            && let Some(dir) = workspace
+                .get("executionDir")
+                .and_then(serde_json::Value::as_str)
+            && !dir.is_empty()
+        {
+            return Some(dir.to_string());
+        }
+        if let Ok(Some(cwd)) = self.env.metadata::<String>("cwd")
+            && !cwd.is_empty()
+        {
+            return Some(cwd);
+        }
+        None
+    }
 }
 
 /// Coordinate transform applied to opaque host-owned media attachments

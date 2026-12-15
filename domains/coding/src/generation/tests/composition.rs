@@ -72,6 +72,7 @@ fn build_runtime_with_codex_credentials(
         subagents: &SubagentRuntime::default(),
         budget_service: None,
         budget_origin_override: None,
+        extra_plugins: &[],
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -98,7 +99,8 @@ async fn build_runtime_with_first_party_memory(
     config: &Config,
     settings: &GenerationSettings,
 ) -> Result<PiRuntime, RuntimeError> {
-    let memory = prepare_memory(config, settings, false).map_err(RuntimeError::Build)?;
+    let memory =
+        prepare_memory(config, settings, false, None, false).map_err(RuntimeError::Build)?;
     let catalog_config = load_provider_catalog_config(config, &settings.values);
     GenerationComponents {
         features: FeaturesPlugin::new(
@@ -116,6 +118,7 @@ async fn build_runtime_with_first_party_memory(
         subagents: &SubagentRuntime::default(),
         budget_service: None,
         budget_origin_override: None,
+        extra_plugins: &[],
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -150,7 +153,9 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
         let mut settings = GenerationSettings::default();
         settings.values.features.memory = true;
         let (runtime, session_plugins, provider) = {
-            let memory = prepare_memory(&config, &settings, false).unwrap().unwrap();
+            let memory = prepare_memory(&config, &settings, false, None, false)
+                .unwrap()
+                .unwrap();
             let memory_arc = memory.as_plugin_arc();
             let provider = Arc::downgrade(&memory_arc);
             drop(memory_arc);
@@ -170,6 +175,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 subagents: &SubagentRuntime::default(),
                 budget_service: None,
                 budget_origin_override: None,
+                extra_plugins: &[],
             };
             let catalog_config = load_provider_catalog_config(&config, &settings.values);
             let runtime = components
@@ -1323,6 +1329,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             subagents: &SubagentRuntime::default(),
             budget_service: None,
             budget_origin_override: None,
+            extra_plugins: &[],
         }
         .build_runtime(RuntimeBuildInput {
             config,
@@ -1518,11 +1525,19 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
     assert!(default_tools.iter().any(|t| t == "wiki_note_save"));
     assert!(!default_tools.iter().any(|t| t == "memory"));
     assert!(!default_tools.iter().any(|t| t == "skill_manage"));
+    let default_commands: Vec<String> = default_rt
+        .command_specs()
+        .into_iter()
+        .map(|cmd| cmd.name)
+        .collect();
     assert!(
-        !default_rt
-            .command_specs()
-            .into_iter()
-            .any(|cmd| cmd.name == "skill:hermes-managed")
+        default_commands.iter().any(|name| name == "dream"),
+        "WikiMemoryPlugin must register /dream when active"
+    );
+    assert!(
+        !default_commands
+            .iter()
+            .any(|name| name == "skill:hermes-managed")
     );
 
     // 2. Explicit `"provider": "hermes"` activates HermesMemoryPlugin
@@ -1537,14 +1552,22 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
     let hermes_tools: Vec<String> = hermes_rt.tool_specs().into_iter().map(|s| s.name).collect();
     assert!(hermes_tools.iter().any(|t| t == "memory"));
     assert!(!hermes_tools.iter().any(|t| t == "wiki_note_save"));
+    let hermes_commands: Vec<String> = hermes_rt
+        .command_specs()
+        .into_iter()
+        .map(|cmd| cmd.name)
+        .collect();
     assert!(
-        hermes_rt
-            .command_specs()
-            .into_iter()
-            .any(|cmd| cmd.name == "skill:hermes-managed")
+        hermes_commands
+            .iter()
+            .any(|name| name == "skill:hermes-managed")
+    );
+    assert!(
+        !hermes_commands.iter().any(|name| name == "dream"),
+        "Hermes provider must not register Wiki /dream command"
     );
 
-    // 3. Explicit `enabled: false` disables terminal memory completely
+    // 3. Explicit `enabled: false` disables memory completely
     std::fs::write(
         config.agent_dir.join("memory.json"),
         r#"{"version":1,"enabled":false}"#,
@@ -1560,6 +1583,13 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
         .collect();
     assert!(!disabled_tools.iter().any(|t| t == "memory"));
     assert!(!disabled_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(
+        !disabled_rt
+            .command_specs()
+            .into_iter()
+            .any(|cmd| cmd.name == "dream"),
+        "disabled memory must not register /dream command"
+    );
 }
 
 #[cfg(feature = "ratatui")]

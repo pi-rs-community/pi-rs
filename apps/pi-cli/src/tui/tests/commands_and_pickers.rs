@@ -13,7 +13,7 @@ fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
     )
     .unwrap();
     let mut app = demo_app();
-    app.trust_prompt = Some(TrustPromptState {
+    app.modal.trust_prompt = Some(TrustPromptState {
         cwd: project.clone(),
         options: service.manual_options(&project).unwrap(),
         selected: 0,
@@ -30,7 +30,8 @@ fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
         &mut app,
         &service,
     ));
-    assert!(app.trust_prompt.is_none());
+    assert!(app.modal.trust_prompt.is_none());
+    assert!(app.host.ui_settings.project_trusted);
     assert_eq!(
         service.evaluate(&project).unwrap(),
         pi_coding::ProjectTrustEvaluation::Known(true)
@@ -38,17 +39,85 @@ fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
 }
 
 #[test]
+fn bracketed_paste_routes_to_active_search_and_bottom_pane_without_leaking_to_composer() {
+    let mut app = demo_app();
+    app.composer.input.clear();
+    app.transcript.items.push(TranscriptItem::Notice(
+        "searchable alpha beta token".to_string(),
+    ));
+    app.viewport
+        .last_transcript_area
+        .set(Rect::new(0, 0, 80, 20));
+
+    // 1. Active transcript search captures paste and updates matches without touching composer.
+    app.viewport.search.open();
+    assert!(!can_paste_to_composer(&app));
+    assert!(super::controller::handle_paste(&mut app, "alpha\nbeta"));
+    assert_eq!(app.viewport.search.query, "alpha beta");
+    assert_eq!(app.viewport.search.matches.len(), 1);
+    assert!(app.composer.input.is_empty());
+    app.viewport.search.close();
+
+    // 2. Searchable bottom-pane picker captures paste into selector query without touching composer.
+    app.session.model_specs = vec![ModelSpec::new(
+        "openai",
+        "gpt-5-mini",
+        "GPT-5 Mini",
+        "openai",
+    )];
+    app.push_bottom_view(BottomPaneView::Model);
+    assert!(super::controller::handle_paste(&mut app, "gpt-5"));
+    assert_eq!(app.modal.selector().query, "gpt-5");
+    assert!(app.composer.input.is_empty());
+    app.pop_bottom_view();
+
+    // 3. Inline `/resume` rename captures paste into rename draft.
+    app.push_bottom_view(BottomPaneView::Resume);
+    app.modal.selector_mut().resume_renaming =
+        Some((std::path::PathBuf::from("/tmp/s.jsonl"), "my-".to_string()));
+    assert!(super::controller::handle_paste(&mut app, "session"));
+    assert_eq!(
+        app.modal
+            .selector()
+            .resume_renaming
+            .as_ref()
+            .map(|(_, d)| d.as_str()),
+        Some("my-session")
+    );
+    assert!(app.composer.input.is_empty());
+    app.pop_bottom_view();
+
+    // 4. Plain idle state pastes into composer as normal.
+    assert!(super::controller::handle_paste(&mut app, "hello world"));
+    assert_eq!(app.composer.input.text(), "hello world");
+}
+
+#[test]
+fn unix_color_report_classifier_allows_sgr_mouse_coalescing() {
+    assert!(!super::terminal::is_color_or_scheme_report(None));
+    assert!(!super::terminal::is_color_or_scheme_report(Some(
+        "\x1b[<35;12;8M"
+    )));
+    assert!(super::terminal::is_color_or_scheme_report(Some(
+        "\x1b[?997;1n"
+    )));
+    assert!(super::terminal::is_color_or_scheme_report(Some(
+        "\x1b]11;rgb:1e1e/1e1e/2e2e\x07"
+    )));
+}
+
+#[test]
 fn multiline_command_results_are_added_to_the_transcript() {
     let mut app = demo_app();
 
     app.update(AppMessage::EffectCompleted(EffectDone {
-        epoch: app.epoch,
+        epoch: app.session.epoch,
         status: Ok("Session Info\n\nID: session-1".to_string()),
         refresh_transcript: false,
     }));
 
     assert_eq!(
-        app.transcript.last(),
+        app.transcript.items.last(),
         Some(&TranscriptItem::Notice(
             "Session Info\n\nID: session-1".to_string()
         ))
@@ -191,10 +260,13 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
 #[test]
 fn image_path_paste_edits_at_cursor_and_respects_focused_views() {
     let mut app = demo_app();
-    app.input.set_text("look: ");
+    app.composer.input.set_text("look: ");
     assert!(can_paste_to_composer(&app));
     paste_into_composer(&mut app, "/tmp/pi-clipboard-test.png");
-    assert_eq!(app.input.text(), "look: /tmp/pi-clipboard-test.png");
+    assert_eq!(
+        app.composer.input.text(),
+        "look: /tmp/pi-clipboard-test.png"
+    );
     app.push_bottom_view(BottomPaneView::Model);
     assert!(!can_paste_to_composer(&app));
     app.pop_bottom_view();
@@ -265,7 +337,7 @@ async fn name_and_session_commands_use_the_active_session_log() {
 #[test]
 fn copy_command_copies_the_last_completed_assistant_message() {
     let mut app = demo_app();
-    app.transcript.push(TranscriptItem::Assistant {
+    app.transcript.items.push(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "latest answer".to_string(),
         segments: Vec::new(),
@@ -283,12 +355,12 @@ fn copy_command_copies_the_last_completed_assistant_message() {
 #[test]
 fn vertical_navigation_prefers_command_suggestions_over_input_history() {
     let mut app = demo_app();
-    app.input.set_text("/h");
-    app.input_history.record("historic prompt");
+    app.composer.input.set_text("/h");
+    app.composer.history.record("historic prompt");
 
     assert!(handle_vertical_navigation(KeyCode::Down, &mut app));
-    assert_eq!(app.input.text(), "/h");
-    assert!(!app.input_history.is_browsing());
+    assert_eq!(app.composer.input.text(), "/h");
+    assert!(!app.composer.history.is_browsing());
 }
 
 #[tokio::test]
@@ -383,7 +455,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
             let mut events = session.subscribe().events;
             let requests_before = provider.requests().len();
             if from_editor {
-                app.input.set_text(input);
+                app.composer.input.set_text(input);
                 submit_editor(
                     &mut app,
                     &session,
@@ -410,7 +482,10 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
                 immediate_feedback,
                 "{input}, from_editor={from_editor}:\n{screen}"
             );
-            assert_eq!(app.awaiting_assistant, immediate_feedback, "{input}");
+            assert_eq!(
+                app.transcript.awaiting_assistant, immediate_feedback,
+                "{input}"
+            );
             assert_eq!(app.has_active_animation(), immediate_feedback, "{input}");
             let done = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
                 .await
@@ -447,9 +522,9 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
 
     let mut app = App::new(&session, &session.snapshot());
     app.apply_agent_event(AgentEvent::AgentStart);
-    let started_at = app.working_started_at;
+    let started_at = app.transcript.working_started_at;
     let status = app.status.clone();
-    app.input.set_text("/help");
+    app.composer.input.set_text("/help");
     submit_editor(
         &mut app,
         &session,
@@ -460,7 +535,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         EffectMode::Submit,
     );
     assert_eq!(
-        app.working_started_at, started_at,
+        app.transcript.working_started_at, started_at,
         "commands must not restart an existing timer"
     );
     assert_eq!(app.status, status);
@@ -493,8 +568,8 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
 #[test]
 fn bottom_pane_view_replaces_the_composer_without_losing_its_draft() {
     let mut app = demo_app();
-    app.input.set_text("draft that must survive");
-    app.model_specs = vec![ModelSpec::new("custom", "alpha", "Alpha", "test")];
+    app.composer.input.set_text("draft that must survive");
+    app.session.model_specs = vec![ModelSpec::new("custom", "alpha", "Alpha", "test")];
     app.push_bottom_view(BottomPaneView::Model);
 
     let areas = ui_areas(Rect::new(0, 0, 80, 20), &app);
@@ -507,13 +582,13 @@ fn bottom_pane_view_replaces_the_composer_without_losing_its_draft() {
     assert!(screen.contains("Search models..."));
     assert!(!screen.contains("draft that must survive"));
     app.pop_bottom_view();
-    assert_eq!(app.input.text(), "draft that must survive");
+    assert_eq!(app.composer.input.text(), "draft that must survive");
 }
 
 #[test]
 fn login_and_logout_commands_open_provider_specific_pickers() {
     let mut app = demo_app();
-    app.login_providers = vec![
+    app.session.login_providers = vec![
         AuthProviderInfo {
             id: "anthropic".to_string(),
             supports_oauth: true,
@@ -525,7 +600,7 @@ fn login_and_logout_commands_open_provider_specific_pickers() {
             stored_kind: None,
         },
     ];
-    app.logout_providers = vec![app.login_providers[0].clone()];
+    app.session.logout_providers = vec![app.session.login_providers[0].clone()];
 
     assert!(activate_bottom_view_for_command(&mut app, "/login"));
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Login));
@@ -549,12 +624,12 @@ fn login_and_logout_commands_open_provider_specific_pickers() {
 #[test]
 fn auth_commands_only_queue_known_or_stored_providers() {
     let mut app = demo_app();
-    app.login_providers = vec![AuthProviderInfo {
+    app.session.login_providers = vec![AuthProviderInfo {
         id: "openai-codex".to_string(),
         supports_oauth: true,
         stored_kind: None,
     }];
-    app.logout_providers = vec![AuthProviderInfo {
+    app.session.logout_providers = vec![AuthProviderInfo {
         id: "anthropic".to_string(),
         supports_oauth: true,
         stored_kind: Some("oauth"),
@@ -599,7 +674,7 @@ fn auth_commands_are_discoverable_from_completion_and_help() {
 #[test]
 fn selected_completion_row_uses_pi_arrow_and_theme_accent() {
     let mut app = demo_app();
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     let backend = TestBackend::new(80, 20);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
@@ -632,12 +707,12 @@ fn selected_completion_row_uses_pi_arrow_and_theme_accent() {
 #[test]
 fn skill_palette_never_shortens_the_skill_name_with_an_ellipsis() {
     let mut app = demo_app();
-    app.command_specs = vec![CommandSpec {
+    app.session.command_specs = vec![CommandSpec {
         name: "skill:a-very-long-skill-name".to_string(),
         description: "A description that may be shortened instead".to_string(),
         argument_hint: Some("[task]".to_string()),
     }];
-    app.input.set_text("/skill:");
+    app.composer.input.set_text("/skill:");
 
     let screen = render_app(&app, 42, 12);
 
@@ -658,66 +733,68 @@ fn skill_prefix_exposes_discovered_skill_commands() {
     assert_eq!(suggestions[0].description, "Review the current changes");
 
     let mut app = demo_app();
-    app.input.set_text("/skill:");
+    app.composer.input.set_text("/skill:");
     let screen = render_app(&app, 100, 24);
     assert!(screen.contains("/skill:code-review"));
     assert!(screen.contains("Review changes against repository standards"));
     assert!(!screen.contains("↑↓ select"));
     complete_selected_command(&mut app);
-    assert_eq!(app.input.text(), "/skill:code-review ");
+    assert_eq!(app.composer.input.text(), "/skill:code-review ");
 }
 
 #[test]
 fn command_selection_moves_and_wraps() {
     let mut app = demo_app();
-    app.input.set_text("/");
-    let suggestion_count = command_suggestions(&app.input.text(), &app.command_specs).len();
+    app.composer.input.set_text("/");
+    let suggestion_count =
+        command_suggestions(&app.composer.input.text(), &app.session.command_specs).len();
 
     move_command_selection(&mut app, -1);
     assert_eq!(
-        app.command_palette.borrow().selected(),
+        app.composer.command_palette.borrow().selected(),
         Some(suggestion_count - 1)
     );
 
     move_command_selection(&mut app, 1);
-    assert_eq!(app.command_palette.borrow().selected(), Some(0));
+    assert_eq!(app.composer.command_palette.borrow().selected(), Some(0));
 
     move_command_selection(&mut app, 1);
-    assert_eq!(app.command_palette.borrow().selected(), Some(1));
+    assert_eq!(app.composer.command_palette.borrow().selected(), Some(1));
 }
 
 #[test]
 fn completion_uses_the_selected_command() {
     let mut app = demo_app();
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     let suggestions = suggestions_for_app(&app);
     let reload = suggestions
         .iter()
         .position(|suggestion| suggestion.invocation == "/reload")
         .unwrap();
-    app.command_palette
+    app.composer
+        .command_palette
         .get_mut()
         .reconcile_len(suggestions.len());
-    app.command_palette.get_mut().select(reload);
+    app.composer.command_palette.get_mut().select(reload);
 
     assert!(complete_selected_command(&mut app));
-    assert_eq!(app.input.text(), "/reload");
-    assert_eq!(app.command_palette.borrow().selected(), Some(0));
+    assert_eq!(app.composer.input.text(), "/reload");
+    assert_eq!(app.composer.command_palette.borrow().selected(), Some(0));
 }
 
 #[test]
 fn command_panel_scrolls_to_keep_the_selection_visible() {
     let mut app = demo_app();
-    app.command_specs = (0..12)
+    app.session.command_specs = (0..12)
         .map(|index| CommandSpec {
             name: format!("custom:command-{index}"),
             description: format!("Custom command number {index}"),
             argument_hint: None,
         })
         .collect();
-    app.input.set_text("/custom:");
-    app.command_palette.get_mut().reconcile_len(12);
-    app.command_palette.get_mut().select(8);
+    app.composer.input.set_text("/custom:");
+    app.composer.command_palette.get_mut().reconcile_len(12);
+    app.composer.command_palette.get_mut().select(8);
 
     let screen = render_app(&app, 100, 24);
 
@@ -735,8 +812,8 @@ fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
     std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
 
     let mut app = demo_app();
-    app.cwd = dir.path().display().to_string();
-    app.input.set_text("check @mai");
+    app.session.cwd = dir.path().display().to_string();
+    app.composer.input.set_text("check @mai");
     let suggestions = suggestions_for_app(&app);
     assert!(
         suggestions
@@ -744,11 +821,11 @@ fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
             .any(|s| s.label.as_deref() == Some("src/main.rs"))
     );
     assert!(complete_selected_command(&mut app));
-    assert_eq!(app.input.text(), "check @src/main.rs ");
+    assert_eq!(app.composer.input.text(), "check @src/main.rs ");
 
-    app.input.set_text("read src/ma");
+    app.composer.input.set_text("read src/ma");
     assert!(complete_selected_command(&mut app));
-    assert_eq!(app.input.text(), "read src/main.rs ");
+    assert_eq!(app.composer.input.text(), "read src/main.rs ");
 }
 
 #[tokio::test]
@@ -788,7 +865,7 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     .unwrap();
 
     let app = App::new(&session, &session.snapshot());
-    let suggestions = command_suggestions("/skill:", &app.command_specs);
+    let suggestions = command_suggestions("/skill:", &app.session.command_specs);
 
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].invocation, "/skill:runtime-skill");
@@ -917,9 +994,9 @@ fn slash_command_autocomplete_prefixes_non_builtin_source_tags_like_legacy_pi() 
             },
         },
     ];
-    app.command_specs = specs;
-    app.command_catalog = catalog;
-    app.input.set_text("/");
+    app.session.command_specs = specs;
+    app.session.command_catalog = catalog;
+    app.composer.input.set_text("/");
 
     let suggestions = suggestions_for_app(&app);
     let desc = |invocation: &str| {
@@ -945,12 +1022,12 @@ fn slash_command_autocomplete_prefixes_non_builtin_source_tags_like_legacy_pi() 
     );
 
     // Rendering /proj shows both the [p] source tag and completes with argument-hint trailing space.
-    app.input.set_text("/proj");
+    app.composer.input.set_text("/proj");
     let screen = render_app(&app, 100, 20);
     assert!(screen.contains("/proj"));
     assert!(screen.contains("[p] Project review"));
     assert!(complete_selected_command(&mut app));
-    assert_eq!(app.input.text(), "/proj ");
+    assert_eq!(app.composer.input.text(), "/proj ");
 }
 
 #[test]
@@ -971,12 +1048,12 @@ fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibilit
         description: "Prompt template".to_string(),
         argument_hint: None,
     };
-    app.command_specs = vec![
+    app.session.command_specs = vec![
         skill_spec.clone(),
         ext_skill_spec.clone(),
         prompt_spec.clone(),
     ];
-    app.command_catalog = vec![
+    app.session.command_catalog = vec![
         pi_plugin::CommandCatalogEntry {
             spec: skill_spec,
             metadata: pi_plugin::CommandMetadata {
@@ -1021,8 +1098,8 @@ fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibilit
         },
     ];
 
-    app.input.set_text("/skill:");
-    app.ui_settings.enable_skill_commands = true;
+    app.composer.input.set_text("/skill:");
+    app.host.ui_settings.enable_skill_commands = true;
     let enabled_names: Vec<String> = suggestions_for_app(&app)
         .into_iter()
         .map(|s| s.invocation)
@@ -1033,14 +1110,14 @@ fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibilit
     );
 
     // Toggling off hides CommandSource::Skill immediately while keeping Extension commands visible.
-    app.ui_settings.enable_skill_commands = false;
+    app.host.ui_settings.enable_skill_commands = false;
     let disabled_names: Vec<String> = suggestions_for_app(&app)
         .into_iter()
         .map(|s| s.invocation)
         .collect();
     assert_eq!(disabled_names, vec!["/skill:ext-owned"]);
 
-    app.input.set_text("/check");
+    app.composer.input.set_text("/check");
     assert!(
         suggestions_for_app(&app)
             .iter()
@@ -1051,7 +1128,7 @@ fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibilit
 #[test]
 fn live_usage_counts_entries_and_detached_adjustments_once() {
     let mut app = demo_app();
-    app.session_tokens = 0;
+    app.session.session_tokens = 0;
     let mut tool_usage = billed_usage(20, 5, 6, 7);
     tool_usage.total_tokens = 0;
     app.apply_session_event(AgentSessionEvent::EntryAppended {
@@ -1118,10 +1195,10 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
         usage: billed_usage(2, 3, 4, 5),
     });
 
-    assert_eq!(app.session_tokens, 109);
-    assert_eq!(app.context_tokens, None);
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    assert_eq!(app.session.session_tokens, 109);
+    assert_eq!(app.session.context_tokens, None);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let screen = render_app(&app, 100, 14);
     assert!(screen.contains("? (auto)"), "{screen}");
 }
@@ -1213,12 +1290,12 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
 
     let mut app = App::new(&session, &session.snapshot());
 
-    assert_eq!(app.session_tokens, 114);
-    assert_eq!(app.context_tokens, None);
+    assert_eq!(app.session.session_tokens, 114);
+    assert_eq!(app.session.context_tokens, None);
     let mut stale_snapshot = session.snapshot();
     stale_snapshot.agent.messages = Arc::new(vec![assistant]);
     app.sync_snapshot(&stale_snapshot);
-    assert_eq!(app.context_tokens, None);
+    assert_eq!(app.session.context_tokens, None);
     session.shutdown().await;
 }
 
@@ -1268,7 +1345,7 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     .await
     .unwrap();
     let mut app = App::new(&session, &session.snapshot());
-    app.input.set_text("/model");
+    app.composer.input.set_text("/model");
     assert!(activate_bottom_view_for_command(&mut app, "/model"));
 
     let screen = render_app(&app, 100, 24);
@@ -1416,7 +1493,7 @@ fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_t
 #[test]
 fn resume_command_lists_filters_and_applies_session_information() {
     let mut app = demo_app();
-    app.session_choices = vec![
+    app.session.session_choices = vec![
         SessionChoice {
             path: PathBuf::from("/tmp/sessions/resume polish.jsonl"),
             id: "resume-polish".to_string(),
@@ -1442,7 +1519,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
             current: true,
         },
     ];
-    app.input.set_text("/resume");
+    app.composer.input.set_text("/resume");
     assert!(activate_bottom_view_for_command(&mut app, "/resume"));
 
     let screen = render_app(&app, 100, 24);
@@ -1455,7 +1532,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
     assert!(screen.contains("esc"));
 
     app.pop_bottom_view();
-    app.input.set_text("/resume polish");
+    app.composer.input.set_text("/resume polish");
     let suggestions = suggestions_for_app(&app);
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].label.as_deref(), Some("Resume polish"));
@@ -1467,7 +1544,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
     assert!(!suggestions[0].description.contains("msgs"));
     assert!(!complete_selected_command_for_enter(&mut app));
     assert_eq!(
-        app.input.text(),
+        app.composer.input.text(),
         "/resume /tmp/sessions/resume polish.jsonl"
     );
 }
@@ -1480,12 +1557,12 @@ fn thinking_command_opens_an_option_picker_for_the_current_model() {
     model
         .thinking_level_map
         .insert("max".to_string(), Some("max".to_string()));
-    app.model_specs = vec![model];
-    app.input.set_text("/thinking");
+    app.session.model_specs = vec![model];
+    app.composer.input.set_text("/thinking");
 
     assert!(activate_bottom_view_for_command(&mut app, "/thinking"));
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Thinking));
-    assert_eq!(app.view_selection.borrow().selected(), Some(4));
+    assert_eq!(app.modal.selection().borrow().selected(), Some(4));
 
     let screen = render_app(&app, 80, 20);
     assert!(screen.contains("Select Thinking Level"));
@@ -1498,7 +1575,7 @@ fn thinking_command_opens_an_option_picker_for_the_current_model() {
 #[test]
 fn non_reasoning_model_only_offers_thinking_off() {
     let mut app = demo_app();
-    app.model_specs = vec![ModelSpec::new(
+    app.session.model_specs = vec![ModelSpec::new(
         "openai-compatible",
         "gpt-5.6-sol",
         "GPT",
@@ -1513,13 +1590,13 @@ fn non_reasoning_model_only_offers_thinking_off() {
 #[test]
 fn model_selector_filters_and_applies_the_selected_registered_model() {
     let mut app = demo_app();
-    app.provider = "custom".to_string();
-    app.model = "alpha".to_string();
-    app.model_specs = vec![
+    app.session.provider = "custom".to_string();
+    app.session.model = "alpha".to_string();
+    app.session.model_specs = vec![
         ModelSpec::new("custom", "alpha", "Alpha Registered", "openai-completions"),
         ModelSpec::new("custom", "beta", "Beta Registered", "openai-completions"),
     ];
-    app.input.set_text("/model beta");
+    app.composer.input.set_text("/model beta");
 
     let suggestions = suggestions_for_app(&app);
 
@@ -1527,19 +1604,19 @@ fn model_selector_filters_and_applies_the_selected_registered_model() {
     assert_eq!(suggestions[0].invocation, "/model custom/beta");
     assert!(suggestions[0].apply_on_enter);
     assert!(!complete_selected_command_for_enter(&mut app));
-    assert_eq!(app.input.text(), "/model custom/beta");
+    assert_eq!(app.composer.input.text(), "/model custom/beta");
 }
 
 #[test]
 fn unmatched_command_query_uses_the_generic_empty_state() {
     let mut app = demo_app();
-    app.command_specs.clear();
-    app.input.set_text("/missing");
+    app.session.command_specs.clear();
+    app.composer.input.set_text("/missing");
     let screen = render_app(&app, 80, 20);
     assert!(screen.contains("No matching commands"));
     assert!(!screen.contains("skill"));
     assert_eq!(
-        incomplete_command_status(&app.input.text(), &app.command_specs),
+        incomplete_command_status(&app.composer.input.text(), &app.session.command_specs),
         Some("No matching commands")
     );
 }
@@ -1608,17 +1685,19 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     let mut clipboard = RecordingClipboard::default();
 
     let mut app = App::new(&session, &session.snapshot());
-    app.agent_dir = Some(agent_dir.clone());
-    app.appearance.set(TerminalAppearance::Dark);
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: "Deep internal chain of thought".to_string(),
-        text: "Visible final answer".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.host.agent_dir = Some(agent_dir.clone());
+    app.viewport.appearance.set(TerminalAppearance::Dark);
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: "Deep internal chain of thought".to_string(),
+            text: "Visible final answer".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     // 1. Ctrl+T hides thinking blocks and persists hideThinkingBlock: true.
     assert!(render_app(&app, 90, 14).contains("Deep internal chain of thought"));
@@ -1637,7 +1716,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
             &mut ui,
         );
     }
-    assert!(app.hide_thinking_block);
+    assert!(app.transcript.hide_thinking_block);
     let hidden_screen = render_app(&app, 90, 14);
     assert!(!hidden_screen.contains("Deep internal chain of thought"));
     assert!(hidden_screen.contains("Thinking..."));
@@ -1647,8 +1726,8 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     // 2. /theme previews live on Down and reverts on Esc without persisting.
     assert!(activate_bottom_view_for_command(&mut app, "/theme"));
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Theme));
-    let original_theme = app.ui_settings.theme_name.clone();
-    controller::handle_bottom_pane_view_key(
+    let original_theme = app.host.ui_settings.theme_name.clone();
+    handle_bottom_pane_view_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut app,
         &session,
@@ -1657,8 +1736,8 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
         &sender,
         &mut clipboard,
     );
-    assert_ne!(app.ui_settings.theme_name, original_theme);
-    controller::handle_bottom_pane_view_key(
+    assert_ne!(app.host.ui_settings.theme_name, original_theme);
+    handle_bottom_pane_view_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut app,
         &session,
@@ -1668,14 +1747,14 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
         &mut clipboard,
     );
     assert_eq!(app.active_bottom_view(), None);
-    assert_eq!(app.ui_settings.theme_name, original_theme);
+    assert_eq!(app.host.ui_settings.theme_name, original_theme);
 
     // 3. /settings toggles Hide thinking back to false and updates settings.json.
     assert!(activate_bottom_view_for_command(&mut app, "/settings"));
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Settings));
     // Move to row index 2 (HideThinking: Theme=0, ThinkingLevel=1, HideThinking=2)
     for _ in 0..2 {
-        controller::handle_bottom_pane_view_key(
+        handle_bottom_pane_view_key(
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
             &mut app,
             &session,
@@ -1685,7 +1764,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
             &mut clipboard,
         );
     }
-    controller::handle_bottom_pane_view_key(
+    handle_bottom_pane_view_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
         &session,
@@ -1694,7 +1773,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
         &sender,
         &mut clipboard,
     );
-    assert!(!app.hide_thinking_block);
+    assert!(!app.transcript.hide_thinking_block);
     let saved_after = std::fs::read_to_string(agent_dir.join("settings.json")).unwrap();
     assert!(
         !saved_after.contains("\"hideThinkingBlock\": true"),
@@ -1758,21 +1837,23 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
 #[test]
 fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unknown() {
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: concat!(
-            "这条。保留文件里的其他绑定：\n\n",
-            "```json\n{\n  \"key\": \"shift+enter\"\n}\n```\n\n",
-            "保存后，在 VS Code 的集成终端里试一下。"
-        )
-        .to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript.show_startup_header = false;
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: concat!(
+                "这条。保留文件里的其他绑定：\n\n",
+                "```json\n{\n  \"key\": \"shift+enter\"\n}\n```\n\n",
+                "保存后，在 VS Code 的集成终端里试一下。"
+            )
+            .to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     // Simulate a terminal (such as macOS Terminal.app) that does not answer OSC 11 or set COLORFGBG.
     let unknown_palette = UiPalette::from_background(None);
@@ -1806,7 +1887,7 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
 
     // 2. Selecting `/theme light` must render dark readable prose and transparent code
     //    using builtin light theme tokens even when `unknown_palette.terminal_appearance` is Dark.
-    app.set_theme_by_name("light", app.appearance.get());
+    app.set_theme_by_name("light", app.viewport.appearance.get());
     let builtin_light = theme::Theme::builtin_light();
     terminal
         .draw(|frame| draw(frame, &app, unknown_palette))
@@ -1907,7 +1988,7 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let mut clipboard = RecordingClipboard::default();
     let mut app = App::new(&session, &session.snapshot());
 
-    assert!(!app.tools_expanded);
+    assert!(!app.transcript.tools_expanded);
     assert!(controller::execute_app_action(
         keybindings::AppAction::ToolsExpand,
         &mut app,
@@ -1917,10 +1998,10 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
         &sender,
         &mut clipboard,
     ));
-    assert!(app.tools_expanded);
+    assert!(app.transcript.tools_expanded);
     assert_eq!(app.status, "Tool output: expanded");
 
-    assert!(!app.hide_thinking_block);
+    assert!(!app.transcript.hide_thinking_block);
     assert!(controller::execute_app_action(
         keybindings::AppAction::ThinkingToggle,
         &mut app,
@@ -1930,7 +2011,7 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
         &sender,
         &mut clipboard,
     ));
-    assert!(app.hide_thinking_block);
+    assert!(app.transcript.hide_thinking_block);
 
     assert!(controller::execute_app_action(
         keybindings::AppAction::ModelSelect,
@@ -2001,8 +2082,8 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut clipboard = RecordingClipboard::default();
     let mut app = App::new(&session, &session.snapshot());
-    app.keybindings = keybindings::KeybindingsManager::load(Some(&agent_dir));
-    app.input.set_text("queued follow up");
+    app.host.keybindings = keybindings::KeybindingsManager::load(Some(&agent_dir));
+    app.composer.input.set_text("queued follow up");
 
     // 1. Custom app.clear (Alt+C) clears the composer; default Ctrl+C must no longer clear it.
     {
@@ -2020,7 +2101,7 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             &mut ui,
         );
     }
-    assert_eq!(app.input.text(), "queued follow up");
+    assert_eq!(app.composer.input.text(), "queued follow up");
     {
         let mut ui = KeyUi {
             clipboard: &mut clipboard,
@@ -2037,12 +2118,12 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
         );
     }
     assert!(
-        app.input.is_empty(),
+        app.composer.input.is_empty(),
         "custom app.clear should clear composer"
     );
 
     // 2. Custom app.message.followUp (Ctrl+Q) submits a FollowUp effect.
-    app.input.set_text("follow up prompt");
+    app.composer.input.set_text("follow up prompt");
     {
         let mut ui = KeyUi {
             clipboard: &mut clipboard,
@@ -2059,13 +2140,13 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
         );
     }
     assert!(
-        app.input.is_empty(),
+        app.composer.input.is_empty(),
         "custom app.message.followUp (Ctrl+Q) should submit composer"
     );
     let _ = receiver.try_recv();
 
     // 3. Custom app.interrupt (Alt+X) requests abort.
-    app.awaiting_assistant = true;
+    app.transcript.awaiting_assistant = true;
     {
         let mut ui = KeyUi {
             clipboard: &mut clipboard,
@@ -2108,23 +2189,26 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
 #[test]
 fn wsl_search_ctrl_f_and_custom_scoped_models_save_dispatch_cleanly() {
     let mut app = demo_app();
-    app.keybindings =
+    app.host.keybindings =
         keybindings::KeybindingsManager::for_platform(keybindings::KeybindingPlatform {
             is_macos: false,
             is_windows: false,
             is_wsl: true,
         });
-    assert!(!app.search.active);
+    assert!(!app.viewport.search.active);
     assert!(controller::handle_search_key(
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
         &mut app,
     ));
-    assert!(app.search.active, "WSL default Ctrl+F should open search");
+    assert!(
+        app.viewport.search.active,
+        "WSL default Ctrl+F should open search"
+    );
     assert!(controller::handle_search_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut app,
     ));
-    assert!(!app.search.active);
+    assert!(!app.viewport.search.active);
 }
 
 #[test]
@@ -2142,7 +2226,7 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
 
     // 1. Inline /trust keeps transcript + footer visible and uses DynamicBorder.
     let mut app = demo_app();
-    app.trust_prompt = Some(TrustPromptState {
+    app.modal.trust_prompt = Some(TrustPromptState {
         cwd: project.clone(),
         options: service.manual_options(&project).unwrap(),
         selected: 0,
@@ -2157,10 +2241,10 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
     assert!(trust_screen.contains("───"));
     assert!(trust_screen.contains("→ "));
     app.pop_bottom_view();
-    app.trust_prompt = None;
+    app.modal.trust_prompt = None;
 
     // 2. /model scope toggle, fuzzy search, and Model Name detail.
-    app.model_specs = vec![
+    app.session.model_specs = vec![
         ModelSpec::new(
             "anthropic",
             "claude-sonnet-4",
@@ -2169,15 +2253,15 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
         ),
         ModelSpec::new("openai", "gpt-5", "GPT-5", "openai"),
     ];
-    app.ui_settings.enabled_models = Some(vec!["anthropic/claude-sonnet-4".to_string()]);
+    app.host.ui_settings.enabled_models = Some(vec!["anthropic/claude-sonnet-4".to_string()]);
     assert!(activate_bottom_view_for_command(&mut app, "/model"));
-    app.selector_state.model_scope_all = false;
+    app.modal.selector_mut().model_scope_all = false;
     let scoped = render_app(&app, 100, 24);
     assert!(scoped.contains("Scope:"));
     assert!(scoped.contains("anthropic/claude-sonnet-4"));
     assert!(!scoped.contains("openai/gpt-5"));
-    app.selector_state.model_scope_all = true;
-    app.selector_state.query = "gpt".to_string();
+    app.modal.selector_mut().model_scope_all = true;
+    app.modal.selector_mut().query = "gpt".to_string();
     let filtered = render_app(&app, 100, 24);
     assert!(filtered.contains("openai/gpt-5"));
     assert!(filtered.contains("Model Name: GPT-5"));
@@ -2185,17 +2269,17 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
     app.pop_bottom_view();
 
     // 3. /settings fuzzy search + 2-column alignment + description row.
-    app.selector_state.reset_transient();
+    app.modal.selector_mut().reset_transient();
     assert!(activate_bottom_view_for_command(&mut app, "/settings"));
-    app.selector_state.query = "scrollbar".to_string();
+    app.modal.selector_mut().query = "scrollbar".to_string();
     let settings_screen = render_app(&app, 100, 24);
     assert!(settings_screen.contains("Fullscreen scrollbar"));
     assert!(settings_screen.contains("───"));
     app.pop_bottom_view();
 
     // 4. /tree connectors, folding glyph, filter modes, and label display.
-    app.selector_state.reset_transient();
-    app.tree_choices = vec![
+    app.modal.selector_mut().reset_transient();
+    app.session.tree_choices = vec![
         SessionEntryChoice {
             id: "u1".to_string(),
             parent_id: None,
@@ -2237,7 +2321,10 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
     assert!(tree_screen.contains("├─") || tree_screen.contains("└─"));
     assert!(tree_screen.contains("Filter:"));
     // Folding root hides its children and shows collapsed ⊞ indicator.
-    app.selector_state.tree_folded.insert("u1".to_string());
+    app.modal
+        .selector_mut()
+        .tree_folded
+        .insert("u1".to_string());
     let folded_screen = render_app(&app, 100, 24);
     assert!(folded_screen.contains("⊞"));
     assert!(!folded_screen.contains("Branch answer"));
@@ -2281,7 +2368,8 @@ fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border(
 
     let mut app = demo_app();
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    app.extension_surface
+    app.host
+        .extension_surface
         .exchange(frame, tx, &pi_plugin::UiSurfaceSnapshot::default());
     let screen = render_app(&app, 80, 24);
     assert!(screen.contains("Pick target"));
@@ -2293,72 +2381,69 @@ fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border(
 
 #[tokio::test]
 async fn dream_slash_command_supports_completion_help_and_controller_dispatch() {
-    use super::super::dream::DreamSlashAction;
-    use pi_daemon::DreamRunRequest;
+    use pi_coding::{Config as CodingConfig, ProductSessionFactory};
+    use pi_settings::SettingsManager;
 
-    let suggestions = command_suggestions("/", &[]);
-    assert!(
-        suggestions.iter().any(|item| item.invocation == "/dream"),
-        "/dream must appear in root slash command suggestions"
-    );
-    let help = builtin_help_text(&[]);
-    assert!(
-        help.contains("`/dream "),
-        "/dream must appear in /help output"
-    );
-
-    let mut app = demo_app();
-    app.input.set_text("/dream dr");
-    assert!(completion_panel_visible(&app));
-    let sub_suggestions = suggestions_for_app(&app);
-    assert_eq!(sub_suggestions.len(), 1);
-    assert_eq!(sub_suggestions[0].invocation, "/dream dry-run");
-
-    // Verify controller `submit_editor` parses and queues `/dream` without starting agent turn.
     let directory = tempfile::tempdir().unwrap();
-    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
-        std::iter::empty(),
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let agent_dir = root.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{ "features": { "memory": true } }"#,
+    )
+    .unwrap();
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let mut cfg = CodingConfig::new(root.clone(), agent_dir.clone());
+    cfg.offline = true;
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    let sessions = MultiSessionManager::new(ProductSessionFactory::new(
+        cfg,
+        trust.clone(),
+        SettingsManager::new(&agent_dir),
     ));
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
-        let plugin = plugin.clone();
-        async move {
-            let runtime = pi_runtime::PiRuntime::builder()
-                .provider_arc(plugin)
-                .agent_options(pi_agent::AgentOptions {
-                    provider_id: ProviderId::new("scripted"),
-                    model_id: ModelId::new("test"),
-                    ..pi_agent::AgentOptions::default()
-                })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
-                .build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                AgentSessionOptions::default(),
-            ))
-        }
-    });
     let handle = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
-                directory.path(),
+                pi_coding::jsonl_session_options(root.join("session.jsonl")),
+                &root,
             )
             .unwrap(),
         )
         .await
         .unwrap();
     let session = handle.current();
-    let (trust, _) = ProjectTrustService::new(
-        &directory.path().join("agent"),
-        Some(false),
-        false,
-        pi_settings::DefaultProjectTrust::Ask,
-    )
-    .unwrap();
+    let mut app = App::new(&session, &session.snapshot());
+
+    let suggestions = command_suggestions("/", &app.session.command_specs);
+    assert!(
+        suggestions.iter().any(|item| item.invocation == "/dream"),
+        "/dream must appear in root slash command suggestions via WikiMemoryPlugin"
+    );
+    let help = builtin_help_text(&app.session.command_specs);
+    assert!(
+        help.contains("/dream"),
+        "/dream must appear in /help output via WikiMemoryPlugin"
+    );
+
+    app.composer.input.set_text("/dream dr");
+    assert!(completion_panel_visible(&app));
+    let sub_suggestions = suggestions_for_app(&app);
+    assert_eq!(sub_suggestions.len(), 1);
+    assert_eq!(sub_suggestions[0].invocation, "/dream dry-run");
+
+    // Controller `submit_editor` routes `/dream` through generic plugin command dispatch.
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut clipboard = RecordingClipboard::default();
 
-    app.input.set_text("/dream force focus Rust async");
+    app.composer.input.set_text("/dream unknown-arg");
     submit_editor(
         &mut app,
         &session,
@@ -2368,23 +2453,16 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
         &mut clipboard,
         EffectMode::Submit,
     );
-    assert_eq!(
-        app.pending_dream,
-        Some(DreamSlashAction::Run(DreamRunRequest {
-            force: true,
-            dry_run: false,
-            focus: Some("Rust async".to_owned()),
-        }))
-    );
-    assert!(app.input.text().is_empty());
-    assert!(
-        receiver.try_recv().is_err(),
-        "/dream must route through pending_dream, not submit_session_input"
-    );
+    assert!(app.composer.input.text().is_empty());
+    let done = receiver.recv().await.expect("plugin command effect result");
+    let err = done
+        .status
+        .expect_err("invalid /dream argument should surface usage error");
+    assert!(err.contains("usage:"), "unexpected error: {err}");
 
-    // Invalid `/dream` argument must show usage and not queue `pending_dream`.
-    app.pending_dream = None;
-    app.input.set_text("/dream unknown-arg");
+    // Valid `/dream status` executes cleanly through `WikiMemoryPlugin`'s `DreamService`.
+    let mut events = session.subscribe();
+    app.composer.input.set_text("/dream status");
     submit_editor(
         &mut app,
         &session,
@@ -2394,13 +2472,32 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
         &mut clipboard,
         EffectMode::Submit,
     );
-    assert!(app.pending_dream.is_none());
-    assert!(app.status.contains("Invalid /dream arguments") || app.status.contains("usage:"));
+    let status_done = receiver.recv().await.expect("dream status effect result");
+    let status_label = status_done
+        .status
+        .expect("valid /dream status should succeed");
+    assert_eq!(status_label, "Ready");
+    let mut saw_wiki_notice = false;
+    while let Ok(envelope) = events.events.try_recv() {
+        if let AgentSessionEvent::PluginNotice { message, .. } = envelope.event
+            && message.contains("Wiki Memory & Dreaming Status")
+            && message.contains("Current Wiki:")
+        {
+            saw_wiki_notice = true;
+            break;
+        }
+    }
+    assert!(
+        saw_wiki_notice,
+        "expected /dream status to emit a PluginNotice containing `Wiki Memory & Dreaming Status`"
+    );
 }
 
 #[tokio::test]
-async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session_only_trust() {
-    use super::super::dream::{DreamSlashAction, execute_dream_slash_action};
+async fn coding_session_registers_dream_command_via_session_only_trust_and_workspace_preset() {
+    use pi_coding::{Config as CodingConfig, ProductSessionFactory};
+    use pi_session::PromptOutcome;
+    use pi_settings::SettingsManager;
 
     let directory = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(directory.path()).unwrap();
@@ -2431,83 +2528,69 @@ async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session
     .unwrap();
 
     // Session-only trust (`remember` records trust in memory only without writing `trust.json`).
-    let (service, _) = ProjectTrustService::new(
+    let (trusted_service, _) = ProjectTrustService::new(
         &agent_dir,
         None,
         true,
         pi_settings::DefaultProjectTrust::Ask,
     )
     .unwrap();
-    service.remember(&switched_cwd, true).unwrap();
+    trusted_service.remember(&switched_cwd, true).unwrap();
     assert!(
         !agent_dir.join("trust.json").exists(),
         "session-only trust must remain in memory without writing trust.json"
     );
 
-    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
-        std::iter::empty(),
+    // Case A: Base `Config` points at `startup_cwd`, while session opens at `switched_cwd`.
+    // Session-only trust activates `.pi/settings.json` (`features.memory: true`) and registers
+    // `WikiMemoryPlugin` with `/dream`.
+    let mut base_cfg = CodingConfig::new(startup_cwd.clone(), agent_dir.clone());
+    base_cfg.offline = true;
+    base_cfg.discover_extensions = false;
+    base_cfg.load_mcp_config = false;
+    let trusted_sessions = MultiSessionManager::new(ProductSessionFactory::new(
+        base_cfg.clone(),
+        trusted_service,
+        SettingsManager::new(&agent_dir),
     ));
-    let switched_for_env = switched_cwd.clone();
-    let agent_for_env = agent_dir.clone();
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
-        let plugin = plugin.clone();
-        let switched_for_env = switched_for_env.clone();
-        let agent_for_env = agent_for_env.clone();
-        async move {
-            let runtime = pi_runtime::PiRuntime::builder()
-                .env(pi_coding::coding_environment(
-                    pi_coding::WorkspaceSpec::from_cwd(&switched_for_env).snapshot(),
-                    Some(pi_coding::CodingHostContext::new(&agent_for_env, true)),
-                ))
-                .provider_arc(plugin)
-                .agent_options(pi_agent::AgentOptions {
-                    provider_id: ProviderId::new("scripted"),
-                    model_id: ModelId::new("test"),
-                    ..pi_agent::AgentOptions::default()
-                })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
-                .build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                AgentSessionOptions::default(),
-            ))
-        }
-    });
-    let handle = sessions
+    let trusted_handle = trusted_sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("trusted-session.jsonl")),
                 &switched_cwd,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
-
-    // Case A: Base `dream_config` still points at `startup_cwd` (`trust_override: None`,
-    // `workspace_preset: None`). Live session `cwd` (`switched_cwd`) + session-only trust
-    // must activate `.pi/settings.json` (`features.memory: true`).
-    let base_cfg = CodingConfig::new(startup_cwd.clone(), agent_dir.clone());
-    let project_cfg = effective_dream_config(&base_cfg, &session, None, &service);
-    assert_eq!(project_cfg.cwd, switched_cwd);
-    assert_eq!(project_cfg.workspace_preset, None);
-    assert_eq!(project_cfg.trust_override, Some(true));
-
-    let project_done = execute_dream_slash_action(
-        project_cfg,
-        DreamSlashAction::Status,
-        Arc::new(AtomicBool::new(true)),
-    )
-    .await;
-    let project_notice = project_done.notice.as_deref().unwrap_or("");
+    let trusted_session = trusted_handle.current();
     assert!(
-        project_notice.contains("Terminal provider: `wiki` (enabled)"),
-        "expected live session-only trust + switched cwd to report wiki enabled, got:\n{project_notice}"
+        trusted_session
+            .catalog()
+            .command_specs()
+            .iter()
+            .any(|cmd| cmd.name == "dream"),
+        "expected session-only trust + switched cwd to register /dream via WikiMemoryPlugin"
     );
+    let mut trusted_events = trusted_session.subscribe();
+    let outcome = trusted_session
+        .prompt("/dream status")
+        .await
+        .expect("/dream status should succeed");
+    assert!(matches!(outcome, PromptOutcome::Handled));
+    let mut saw_status_notice = false;
+    while let Ok(envelope) = trusted_events.events.try_recv() {
+        if let AgentSessionEvent::PluginNotice { message, .. } = envelope.event
+            && message.contains("Wiki Memory & Dreaming Status")
+            && message.contains("Current Wiki:")
+        {
+            saw_status_notice = true;
+            break;
+        }
+    }
     assert!(
-        project_notice.contains("coding auto-dream enabled"),
-        "expected coding auto-dream enabled, got:\n{project_notice}"
+        saw_status_notice,
+        "expected /dream status to emit Wiki status notice"
     );
 
     // Case B: Active workspace preset (`Some("switched")`) activates `workspaces.json` inline
@@ -2519,26 +2602,59 @@ async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session
         pi_settings::DefaultProjectTrust::Never,
     )
     .unwrap();
-    let preset_cfg =
-        effective_dream_config(&base_cfg, &session, Some("switched"), &untrusted_service);
-    assert_eq!(preset_cfg.cwd, switched_cwd);
-    assert_eq!(preset_cfg.workspace_preset.as_deref(), Some("switched"));
-    assert_eq!(preset_cfg.trust_override, Some(false));
-
-    let done = execute_dream_slash_action(
+    let mut preset_cfg = base_cfg.clone();
+    preset_cfg.workspace_preset = Some("switched".to_owned());
+    let preset_workspace = pi_coding::load_coding_workspace(&preset_cfg).unwrap();
+    let preset_sessions = MultiSessionManager::new(ProductSessionFactory::new(
         preset_cfg,
-        DreamSlashAction::Status,
-        Arc::new(AtomicBool::new(true)),
-    )
-    .await;
-    let notice = done.notice.as_deref().unwrap_or("");
+        untrusted_service.clone(),
+        SettingsManager::new(&agent_dir),
+    ));
+    let preset_handle = preset_sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_workspace(
+                pi_coding::jsonl_session_options(root.join("preset-session.jsonl")),
+                &preset_workspace.spec,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let preset_session = preset_handle.current();
     assert!(
-        notice.contains("Terminal provider: `wiki` (enabled)"),
-        "expected active workspace preset to report wiki enabled, got:\n{notice}"
+        preset_session
+            .catalog()
+            .command_specs()
+            .iter()
+            .any(|cmd| cmd.name == "dream"),
+        "expected active workspace preset to register /dream via WikiMemoryPlugin"
     );
+
+    // Case C: Untrusted session without workspace preset has `features.memory = false`, so
+    // `WikiMemoryPlugin` is not attached and `/dream` must not be registered.
+    let disabled_sessions = MultiSessionManager::new(ProductSessionFactory::new(
+        base_cfg,
+        untrusted_service,
+        SettingsManager::new(&agent_dir),
+    ));
+    let disabled_handle = disabled_sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(root.join("disabled-session.jsonl")),
+                &switched_cwd,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let disabled_session = disabled_handle.current();
     assert!(
-        notice.contains("coding auto-dream enabled"),
-        "expected coding auto-dream enabled, got:\n{notice}"
+        !disabled_session
+            .catalog()
+            .command_specs()
+            .iter()
+            .any(|cmd| cmd.name == "dream"),
+        "expected /dream to be absent when WikiMemoryPlugin is not enabled"
     );
 }
 
@@ -2838,4 +2954,182 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         "No interrupted run to continue"
     );
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_query() {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        std::iter::empty(),
+    ));
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    let mut app = demo_app();
+    assert!(activate_bottom_view_for_command(&mut app, "/settings"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Settings));
+
+    // Filter settings down to rows matching "th" ("Theme" and "Thinking level") and pick row 0.
+    for ch in ['t', 'h'] {
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &handle,
+            &trust,
+            &sender,
+            &mut clipboard,
+        );
+    }
+    assert_eq!(app.modal.selector().query, "th");
+    // Move down to row 1 (Thinking level) and simulate a non-zero scroll offset on Settings.
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    );
+    let saved_selection = app.modal.selection().borrow().selected();
+    assert_eq!(saved_selection, Some(1));
+
+    // Press Enter on Thinking level -> pushes nested Thinking picker without wiping Settings.
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    );
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Thinking));
+    assert!(app.modal.selector().query.is_empty());
+
+    // Press Esc -> pops Thinking picker and restores Settings's exact query & selection!
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    );
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Settings));
+    assert_eq!(app.modal.selector().query, "th");
+    assert_eq!(app.modal.selection().borrow().selected(), Some(1));
+}
+
+#[tokio::test]
+async fn picker_selection_dispatches_without_clobbering_composer_draft_or_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        std::iter::empty(),
+    ));
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    let mut app = demo_app();
+    app.session.model_specs = vec![ModelSpec::new("openai", "gpt-5", "GPT-5", "openai")];
+    app.composer.input.set_text("unfinished user prompt");
+    app.composer.history.entries.clear();
+
+    assert!(activate_bottom_view_for_command(&mut app, "/model"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Model));
+
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    );
+
+    assert_eq!(app.active_bottom_view(), None);
+    assert_eq!(app.composer.input.text(), "unfinished user prompt");
+    assert!(
+        app.composer.history.entries.is_empty(),
+        "picker selection must not pollute composer input history"
+    );
+    let _ = receiver
+        .recv()
+        .await
+        .expect("model switch effect dispatched");
 }

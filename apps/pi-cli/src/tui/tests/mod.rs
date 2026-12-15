@@ -7,8 +7,9 @@ mod transcript_and_layout;
 
 use super::bottom_pane::*;
 use super::clipboard::ClipboardWriter;
-use super::components::{ComposerInput, SelectionList};
+use super::components::ComposerInput;
 use super::controller::*;
+use super::event_loop::spawn_pending_edit_previews;
 use super::layout_cache::*;
 use super::message::AppMessage;
 use super::session_catalog::*;
@@ -21,6 +22,7 @@ use super::view::*;
 use super::*;
 use crate::commands::auth::AuthProviderInfo;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use pi_coding::ProjectTrustService;
 use pi_core::{
     AgentEvent, ContentBlock, Message, ModelId, ModelSpec, ProviderId, StopReason, ToolCallId,
 };
@@ -28,7 +30,7 @@ use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSession, AgentSessionEvent, AgentSessionOptions, CompactionEntry, MultiSessionManager,
     PreparedSessionGeneration, QueueSnapshot, SessionEntry, SessionGenerationRequest,
-    SessionHeader, SessionRecord, SessionRuntimeInventory,
+    SessionHeader, SessionInput, SessionRecord, SessionRuntimeInventory,
 };
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -36,8 +38,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::{TerminalOptions, Viewport};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,163 +83,60 @@ impl ClipboardWriter for FailingClipboard {
     }
 }
 
-fn demo_app() -> App {
-    App {
-        extension_surface: extensions::ExtensionSurface::default(),
-        transcript_meta: HashMap::new(),
-        transcript: vec![
-            TranscriptItem::User("把插件 reload 的边界再收紧一点。".to_string()),
-            TranscriptItem::Assistant {
-                thinking: String::new(),
-                text: "我会保留正在运行的 session，并原子替换完整插件 generation。\n\n- 新请求看到新 generation\n- 当前请求继续使用旧 generation".to_string(),
-                segments: Vec::new(),
-                streaming: false,
-                error: None,
-            },
-            TranscriptItem::Tool {
-                render_result: None,
-                id: ToolCallId::new("call-read"),
-                name: "read".to_string(),
-                detail: Some("crates/pi-runtime/src/lib.rs".to_string()),
-                input: Some("{\n  \"path\": \"crates/pi-runtime/src/lib.rs\"\n}".to_string()),
-                output: Some("file contents".to_string()),
-                state: ToolState::Succeeded,
-            },
-            TranscriptItem::Shell {
-                command: "cargo test -p pi-runtime".to_string(),
-                output: "running 18 tests\ntest result: ok. 18 passed".to_string(),
-                excluded_from_context: false,
-                state: ShellState::Finished {
-                    exit_code: Some(0),
-                    cancelled: false,
-                    timed_out: false,
-                    truncated: false,
-                },
-            },
-        ],
-        show_startup_header: false,
-        transcript_layout_cache: RefCell::new(TranscriptLayoutCache::default()),
-        input: ComposerInput::from_text("继续完善 reload 测试"),
-        input_history: InputHistory::default(),
-        status: "Ready".to_string(),
-        queue: QueueSnapshot {
-            steering: Vec::new(),
-            follow_up: vec!["完成后跑完整测试".to_string()],
-            items: Vec::new(),
+pub(super) fn demo_app() -> App {
+    let mut app = App::for_test();
+    app.transcript.items = super::transcript::TranscriptStore::from_vec(vec![
+        TranscriptItem::User("把插件 reload 的边界再收紧一点。".to_string()),
+        TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "我会保留正在运行的 session，并原子替换完整插件 generation。\n\n- 新请求看到新 generation\n- 当前请求继续使用旧 generation".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
         },
-        pending_recovery: None,
-        command_specs: vec![CommandSpec {
-            name: "skill:code-review".to_string(),
-            description: "Review changes against repository standards".to_string(),
-            argument_hint: Some("[task]".to_string()),
-        }],
-        command_catalog: Vec::new(),
-        command_completions: Vec::new(),
-        model_specs: Vec::new(),
-        registered_plugins: RegisteredPluginInventory::default(),
-        session_choices: Vec::new(),
-        session_choices_source: None,
-        active_workspace_preset: None,
-        tree_choices: Vec::new(),
-        fork_choices: Vec::new(),
-        login_providers: Vec::new(),
-        logout_providers: Vec::new(),
-        command_palette: RefCell::new(SelectionList::default()),
-        dismissed_completion: None,
-        view_stack: Vec::new(),
-        view_selection: RefCell::new(SelectionList::default()),
-        selector_state: SelectorState::default(),
-        streaming_assistant: None,
-        awaiting_assistant: false,
-        working_started_at: None,
-        tool_started_at: HashMap::new(),
-        bash_line: None,
-        provider: "openai-compatible".to_string(),
-        model: "gpt-5.6-sol".to_string(),
-        thinking: "high".to_string(),
-        cwd: "/workspace/project".to_string(),
-        session_name: None,
-        session_tokens: 12_450,
-        session_usage: pi_core::Usage {
-            input: 8_450,
-            output: 4_000,
-            total_tokens: 12_450,
-            ..pi_core::Usage::default()
+        TranscriptItem::Tool {
+            render_result: None,
+            id: ToolCallId::new("call-read"),
+            name: "read".to_string(),
+            detail: Some("crates/pi-runtime/src/lib.rs".to_string()),
+            input: Some("{\n  \"path\": \"crates/pi-runtime/src/lib.rs\"\n}".to_string()),
+            output: Some("file contents".to_string()),
+            state: ToolState::Succeeded,
         },
-        latest_cache_hit_rate: None,
-        git_branch: Some("main".to_string()),
-        context_tokens: Some(8_192),
-        last_context_messages: None,
-        is_running: false,
-        compacting: false,
-        tools_expanded: false,
-        hide_thinking_block: false,
-        item_expanded_overrides: HashMap::new(),
-        overrides_revision: 0,
-        tool_edit_previews: HashMap::new(),
-        pending_edit_preview_jobs: Vec::new(),
-        async_edit_previews: false,
-        presenters: Arc::new(pi_coding::builtin_tool_presenters()),
-        tui_registry: Arc::new(pi_plugin::ratatui::TuiRegistry::default()),
-        runtime_env: pi_core::Environment::empty(),
-        plugin_overlay: None,
-        plugin_overlay_signal: None,
-        hovered_tui_spot: None,
-        hovered_pointer_shape: super::terminal::PointerShape::Default,
-        tui_ui_revision: 0,
-        tui_next_repaint_at: Cell::new(None),
-        tui_effect_repaint_at: None,
-        pending_tui_effects: Vec::new(),
-        pending_tui_commands: Vec::new(),
-        last_tui_region_areas: RefCell::new(Vec::new()),
-        last_plugin_popover_area: Cell::new(Rect::default()),
-        last_plugin_bottom_pane_area: Cell::new(Rect::default()),
-        activities: super::presentation::ActivityState::default(),
-        agent_dir: None,
-        theme_override: None,
-        theme_cache: RefCell::new(ThemeCache::default()),
-        startup_header_cache: RefCell::new(StartupHeaderCache::default()),
-        workspace_files_cache: RefCell::new(None),
-        suggestions_cache: RefCell::new(None),
-        composer_had_wide_glyphs: Cell::new(false),
-        theme_file_stamp: None,
-        theme_revision: 0,
-        theme_preview_backup: None,
-        available_themes: vec![
-            theme::SYSTEM_THEME_NAME.to_string(),
-            "dark".to_string(),
-            "light".to_string(),
-        ],
-        quantize_256: false,
-        keybindings: keybindings::KeybindingsManager::default(),
-        ui_settings: settings_view::UiSettingsState::default(),
-        scoped_models_picker: settings_view::ScopedModelsPicker::default(),
-        last_transcript_area: Cell::new(Rect::default()),
-        jump_to_latest_rect: Cell::new(None),
-        fullscreen: true,
-        scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction::default(),
-        flash_toast: None,
-        last_click: None,
-        suppress_next_left_mouse_up: false,
-        selection_auto_scroll: None,
-        appearance: Cell::new(TerminalAppearance::Dark),
-        has_terminal_background: Cell::new(true),
-        terminal_colors: Cell::new(super::system_theme::TerminalColors::default()),
-        animation_frame: 0,
-        transcript_scroll: Cell::new(TranscriptScroll::new()),
-        scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
-        screen_selection: None,
-        search: super::search::TranscriptSearchState::default(),
-        image_cache: RefCell::new(HashMap::new()),
-        trust_prompt: None,
-        pending_auth: None,
-        login_dialog: None,
-        pending_host_op: None,
-        pending_dream: None,
-        dream_in_flight: false,
-        epoch: 1,
-        quit: false,
-    }
+        TranscriptItem::Shell {
+            command: "cargo test -p pi-runtime".to_string(),
+            output: "running 18 tests\ntest result: ok. 18 passed".to_string(),
+            excluded_from_context: false,
+            state: ShellState::Finished {
+                exit_code: Some(0),
+                cancelled: false,
+                timed_out: false,
+                truncated: false,
+            },
+        },
+    ]);
+    app.composer.input = ComposerInput::from_text("继续完善 reload 测试");
+    app.session.queue = QueueSnapshot {
+        steering: Vec::new(),
+        follow_up: vec!["完成后跑完整测试".to_string()],
+        items: Vec::new(),
+    };
+    app.session.command_specs = vec![CommandSpec {
+        name: "skill:code-review".to_string(),
+        description: "Review changes against repository standards".to_string(),
+        argument_hint: Some("[task]".to_string()),
+    }];
+    app.session.model = "gpt-5.6-sol".to_string();
+    app.session.thinking = "high".to_string();
+    app.session.session_tokens = 12_450;
+    app.session.session_usage = pi_core::Usage {
+        input: 8_450,
+        output: 4_000,
+        total_tokens: 12_450,
+        ..pi_core::Usage::default()
+    };
+    app.session.context_tokens = Some(8_192);
+    app
 }
 
 fn render_app(app: &App, width: u16, height: u16) -> String {

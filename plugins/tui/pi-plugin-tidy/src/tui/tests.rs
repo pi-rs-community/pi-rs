@@ -12,8 +12,7 @@ use pi_plugin::ratatui::{
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptEntryMeta, TranscriptLayout, TranscriptShellState, TranscriptToolState, TuiCopyRange,
     TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay,
-    TuiOverlayLauncher, TuiOverlayUpdate, TuiRegistry, TuiRegistryBuilder, TuiSpotEvent,
-    TuiSpotKey, TuiTheme,
+    TuiOverlayLauncher, TuiOverlayUpdate, TuiRegistry, TuiRegistryBuilder, TuiSpotEvent, TuiTheme,
 };
 use pi_plugin::{
     EmptyActivityLookup, Environment, Plugin, PrepareContext, PresentationDensity,
@@ -35,7 +34,6 @@ struct MockHost {
     registry: Arc<TuiRegistry>,
     entries: Vec<TranscriptEntry>,
     env_ref: Environment,
-    hovered: Option<TuiSpotKey>,
     now_ms: i64,
     is_running: bool,
     width: usize,
@@ -48,8 +46,10 @@ impl MockHost {
             theme: DefaultTuiTheme::default(),
             registry,
             entries,
-            env_ref: Environment::default(),
-            hovered: None,
+            env_ref: Environment::builder()
+                .metadata("cwd", &"/workspace")
+                .expect("cwd metadata")
+                .build(),
             now_ms: 1_700_000_000_000,
             is_running: false,
             width: 80,
@@ -66,7 +66,6 @@ impl MockHost {
             is_running: self.is_running,
             animation_frame: 0,
             now_ms: self.now_ms,
-            hovered_spot: self.hovered.clone(),
             activities: &EmptyActivityLookup,
             density: PresentationDensity::Comfortable,
             icon_set: PresentationIconSet::Unicode,
@@ -76,7 +75,6 @@ impl MockHost {
             code_block_indent: "  ",
             hyperlinks: false,
             show_images: false,
-            cwd: "/workspace",
             env: &self.env_ref,
         }
     }
@@ -197,7 +195,6 @@ impl TuiHost for MockHost {
             chip_prefix: opts.chip_prefix.unwrap_or("md"),
             block_index: 0,
             nested: false,
-            hovered_spot: self.hovered.as_ref(),
             theme: &self.theme,
         };
         if opts.run_middleware
@@ -1071,8 +1068,9 @@ fn tidy_settings_overlay_renders_live_previews_cancels_and_commits_minimal_diff(
     assert!(rendered.contains("collapseTurns"), "{rendered}");
 
     // Row 0 is collapseTurns: AfterRun -> Live live preview.
+    let area = Rect::new(0, 0, 84, 18);
     assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right)),
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right), area),
         TuiOverlayUpdate::Handled
     );
     assert_eq!(
@@ -1082,7 +1080,7 @@ fn tidy_settings_overlay_renders_live_previews_cancels_and_commits_minimal_diff(
 
     // Cancel restores AfterRun.
     assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Esc)),
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Esc), area),
         TuiOverlayUpdate::Cancel
     );
     overlay.on_cancel();
@@ -1093,8 +1091,8 @@ fn tidy_settings_overlay_renders_live_previews_cancels_and_commits_minimal_diff(
 
     // 2. Commit produces minimal diff with only changed keys.
     let mut overlay2 = TidySettingsOverlay::new(Arc::clone(&plugin.ui_state), None);
-    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right)); // collapseTurns -> Live
-    let outcome = match overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter)) {
+    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right), area); // collapseTurns -> Live
+    let outcome = match overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), area) {
         TuiOverlayUpdate::Complete(out) => out,
         other => panic!("expected Complete, got {other:?}"),
     };
@@ -1155,12 +1153,13 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     assert!(rendered.contains("Tab scope"), "{rendered}");
 
     // Edit row 0 (collapseTurns: AfterRun -> Live) then press Tab to switch save destination to project.
-    overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right));
+    let area = Rect::new(0, 0, 84, 18);
+    overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right), area);
     assert_eq!(
         plugin.ui_state.config().collapse_turns,
         TidyCollapseTurns::Live
     );
-    overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab));
+    overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab), area);
     let rendered_project = render_overlay(&overlay, &host);
     assert!(rendered_project.contains("[project]"), "{rendered_project}");
     assert!(
@@ -1172,7 +1171,7 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
         TidyCollapseTurns::Live
     );
 
-    let outcome = match overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter)) {
+    let outcome = match overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), area) {
         TuiOverlayUpdate::Complete(out) => out,
         other => panic!("expected Complete, got {other:?}"),
     };
@@ -1213,7 +1212,7 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     );
 
     // Tab switches to global: project overrides `style`, so status warns and live preview keeps rail.
-    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab));
+    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab), area);
     let rendered_glob = render_overlay(&overlay2, &host2);
     assert!(rendered_glob.contains("[global]"), "{rendered_glob}");
     assert!(
@@ -1222,7 +1221,7 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     );
     // Edit collapseTurns on global (not overridden by project) -> live preview updates collapseTurns
     // while preserving project's style=rail.
-    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right));
+    overlay2.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right), area);
     assert_eq!(
         plugin2.ui_state.config().collapse_turns,
         TidyCollapseTurns::Live
@@ -1255,7 +1254,7 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     let (plugin3, reg3) = build_tidy_registry(TidyConfig::default());
     let host3 = MockHost::new(Arc::clone(&reg3), Vec::new());
     let mut overlay3 = TidySettingsOverlay::from_scopes(Arc::clone(&plugin3.ui_state), resolved3);
-    overlay3.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab));
+    overlay3.handle_key(TuiKeyEvent::plain(TuiKeyCode::Tab), area);
     let rendered_blocked = render_overlay(&overlay3, &host3);
     assert!(rendered_blocked.contains("[global]"), "{rendered_blocked}");
     assert!(
@@ -1453,10 +1452,12 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
         .collect();
     assert!(!copy_spots.is_empty(), "expected copy_chip spots");
     assert!(
-        copy_spots
-            .iter()
-            .all(|spot| spot.hover_band == TuiHoverBand::SpanRange),
-        "copy_chip spots must use SpanRange hover band"
+        copy_spots.iter().all(|spot| {
+            spot.hover.band == TuiHoverBand::SpanRange
+                && spot.hover.fg == Some(ThemeToken::Accent)
+                && spot.hover.skip_fg_if == Some(ThemeToken::Success)
+        }),
+        "copy_chip spots must declare SpanRange hover band and declarative accent/skip_fg_if"
     );
 
     // Appending a streaming token only re-renders the streaming assistant reply, NOT settled items.

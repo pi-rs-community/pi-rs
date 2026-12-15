@@ -16,7 +16,7 @@ use pi_plugin::ratatui::widgets::clear::Clear;
 use pi_plugin::ratatui::{
     ThemeToken, TuiHost, TuiKeyCode, TuiKeyEvent, TuiOverlay, TuiOverlayUpdate, Widget,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::command::{ResolvedTidyScopes, TidySettingsScopeEntry};
 use crate::config::{
@@ -498,50 +498,7 @@ pub(crate) fn build_diff_patch(initial: &TidyConfig, cur: &TidyConfig) -> TidySe
     }
 }
 
-fn selector_query_matches(haystack: &str, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    let hay = haystack.to_ascii_lowercase();
-    q.split_whitespace().all(|tok| hay.contains(tok))
-}
-
-fn centered_window(selected: usize, total: usize, max_visible: usize) -> (usize, usize) {
-    if total <= max_visible {
-        return (0, total);
-    }
-    let half = max_visible / 2;
-    let start = selected
-        .saturating_sub(half)
-        .min(total.saturating_sub(max_visible));
-    (start, (start + max_visible).min(total))
-}
-
-fn truncate_end(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width == 1 {
-        return "…".to_string();
-    }
-    let budget = max_width - 1;
-    let mut used = 0usize;
-    let mut out = String::new();
-    for ch in text.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw > budget {
-            break;
-        }
-        used += cw;
-        out.push(ch);
-    }
-    out.push('…');
-    out
-}
+use pi_plugin::ratatui::chrome::{centered_window, selector_query_matches, truncate_end};
 
 /// Interactive `/tidy settings` Ratatui overlay mounted in the host's bottom pane.
 pub(crate) struct TidySettingsOverlay {
@@ -1042,7 +999,7 @@ impl TuiOverlay for TidySettingsOverlay {
         }
     }
 
-    fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+    fn handle_key(&mut self, key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
         let len = self.filtered_rows().len();
         self.clamp_selection(len);
         match (key.code, key.modifiers.ctrl) {

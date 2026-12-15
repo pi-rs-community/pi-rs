@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 native = ["dep:schemars", "serde_json/preserve_order"]
-ratatui = ["dep:ratatui-core", "dep:ratatui-widgets"]
+ratatui = ["dep:ratatui-core", "dep:ratatui-widgets", "dep:unicode-width"]
 channel = ["tokio/rt", "tokio/time"]
 
 [dependencies]
@@ -22,6 +22,7 @@ pi-plugin-macros.workspace = true
 # which changes `Cell` and `Style` struct layouts, so every artifact pins them to keep layouts equal.
 ratatui-core = { workspace = true, optional = true, features = ["std", "layout-cache", "underline-color"] }
 ratatui-widgets = { workspace = true, optional = true }
+unicode-width = { version = "0.2", optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

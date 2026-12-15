@@ -22,6 +22,7 @@ pub(crate) struct InteractiveRequestReceivers {
     pub(crate) project_trust: mpsc::UnboundedReceiver<ProjectTrustPromptRequest>,
     pub(crate) plugin_surface: tui::extensions::SurfaceReceiver,
     pub(crate) tui_overlays: tui::ratatui_host::TuiOverlayReceiver,
+    pub(crate) tui_repaint: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
 }
 
@@ -132,7 +133,6 @@ pub(crate) async fn run_mode_with_shutdown(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
-    dream_config: pi_coding::Config,
     shutdown: CliShutdown<'_>,
 ) -> Result<(), String> {
     let CliShutdown {
@@ -155,7 +155,6 @@ pub(crate) async fn run_mode_with_shutdown(
                 project_trust,
                 interactive_requests,
                 agent_dir,
-                dream_config,
             ) => result,
             () = shutdown.wait_for_shutdown() => {
                 abort_session.abort();
@@ -170,12 +169,36 @@ pub(crate) async fn run_mode_with_shutdown(
             project_trust,
             interactive_requests,
             agent_dir,
-            dream_config,
         )
         .await
     }
 }
 
+pub(crate) struct CodingToolPreviewProvider;
+
+impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
+    fn supports_tool(&self, tool_name: &str) -> bool {
+        matches!(tool_name, "edit" | "hashline_edit")
+    }
+
+    fn compute_preview(
+        &self,
+        tool_name: &str,
+        cwd: &std::path::Path,
+        args: &serde_json::Value,
+    ) -> Option<Result<String, String>> {
+        match tool_name {
+            "edit" => {
+                pi_plugin_edit::compute_edit_preview(cwd, args).map(|res| res.map(|p| p.diff))
+            }
+            "hashline_edit" => pi_plugin_hashline_edit::compute_hashline_edit_preview(cwd, args)
+                .map(|res| res.map(|p| p.diff)),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_mode(
     mode: CliMode,
     session: PiSession,
@@ -183,7 +206,6 @@ async fn run_mode(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
-    dream_config: pi_coding::Config,
 ) -> Result<(), String> {
     match mode {
         CliMode::Json { input, resume_run } => json::run_json(session, input, resume_run).await,
@@ -199,6 +221,9 @@ async fn run_mode(
             initial_prompt,
             resume_run,
         } => {
+            let hooks = tui::TuiHostHooks {
+                tool_preview_provider: Some(std::sync::Arc::new(CodingToolPreviewProvider)),
+            };
             tui::run(
                 session,
                 fullscreen,
@@ -207,7 +232,7 @@ async fn run_mode(
                 project_trust,
                 interactive_requests,
                 agent_dir,
-                dream_config,
+                hooks,
             )
             .await
         }

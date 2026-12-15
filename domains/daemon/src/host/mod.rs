@@ -46,7 +46,7 @@ use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
 };
 use pi_plugin_bash::BashToolOptions;
-use pi_plugin_memory::{WikiMemoryConfig, WikiMemoryStore, load_wiki_config_for_daemon};
+use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
     resolve_preset_spec,
@@ -59,7 +59,6 @@ use serde::{Deserialize, Serialize};
 pub use dreaming_runner::{
     DreamRunRequest, WikiDreamActionResult, WikiDreamStatusSnapshot, apply_staging_run_in_store,
     build_wiki_status_snapshot, discard_staging_run_in_store, rollback_wiki_in_store,
-    run_offline_wiki_dream, run_offline_wiki_dream_with_active_sessions,
 };
 pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
@@ -214,6 +213,8 @@ pub struct DaemonSessionRunner {
     wiki_config: Arc<std::sync::RwLock<WikiMemoryConfig>>,
     wiki_store: Arc<std::sync::RwLock<Arc<WikiMemoryStore>>>,
     dreaming_scheduler: DreamingScheduler,
+    dream_service: Arc<DreamService>,
+    last_pruned_checkpoints: Arc<AtomicUsize>,
     dream_lock: Arc<tokio::sync::Mutex<()>>,
     active_ordinary_claims: Arc<AtomicUsize>,
     extra_readonly_tools: BTreeSet<String>,
@@ -221,7 +222,7 @@ pub struct DaemonSessionRunner {
     extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
     signal_router: Option<Arc<SignalRouter>>,
     signal_rules: SignalRuleStore,
-    cache: Mutex<HashMap<ThreadKey, CachedDaemonSession>>,
+    cache: Arc<Mutex<HashMap<ThreadKey, CachedDaemonSession>>>,
     thread_turn_gates: Mutex<HashMap<ThreadKey, Arc<tokio::sync::Mutex<()>>>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
     adopted_locators: Mutex<HashMap<ThreadKey, PathBuf>>,
@@ -348,12 +349,12 @@ impl DaemonSessionRunner {
 
         let persisted_index = load_persisted_session_index(&sessions_dir);
         let signal_rules = SignalRuleStore::new(store.clone());
-        let initial_wiki_cfg = load_wiki_config_for_daemon(&config.agent_dir, None)
+        let initial_wiki_cfg = load_wiki_memory_config(&config.agent_dir, None)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         let initial_wiki_store = WikiMemoryStore::open(initial_wiki_cfg.clone())
             .map_err(|err| DaemonError::InsecurePath(err.to_string()))?;
         let _ = initial_wiki_store
-            .migrate_legacy_daemon_home_if_needed(&home_dir, pi_utils::time::unix_timestamp_ms());
+            .migrate_legacy_markdown_dir(&home_dir, pi_utils::time::unix_timestamp_ms());
         let initial_dreaming_cfg = DreamingConfig {
             enabled: initial_wiki_cfg.dreaming.enabled,
             interval_ms: initial_wiki_cfg.dreaming.interval_ms,
@@ -370,6 +371,38 @@ impl DaemonSessionRunner {
             initial_dreaming_cfg,
         )
         .with_shared_config(Arc::clone(&dreaming_config));
+        let dream_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let active_ordinary_claims = Arc::new(AtomicUsize::new(0));
+        let last_pruned_checkpoints = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(Mutex::new(HashMap::<ThreadKey, CachedDaemonSession>::new()));
+        let dream_service = dreaming_runner::build_daemon_dream_service(
+            config.agent_dir.clone(),
+            owner_config.clone(),
+            settings.clone(),
+            Arc::clone(&wiki_store),
+            Arc::clone(&dreaming_config),
+            owner_manager.clone(),
+            Arc::clone(&budget_service),
+            dreaming_scheduler.clone(),
+            inbox.clone(),
+            outbox.clone(),
+            Arc::clone(&active_ordinary_claims),
+            {
+                let cache = Arc::clone(&cache);
+                Arc::new(move || {
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .values()
+                        .filter(|entry| !entry.session.current().is_idle())
+                        .map(|entry| entry.session.id())
+                        .collect()
+                })
+            },
+            Arc::clone(&dream_lock),
+            Arc::clone(&last_pruned_checkpoints),
+            None,
+        );
 
         let initial_permission_mode = initial_permission_config
             .read()
@@ -425,14 +458,16 @@ impl DaemonSessionRunner {
             wiki_config,
             wiki_store,
             dreaming_scheduler,
-            dream_lock: Arc::new(tokio::sync::Mutex::new(())),
-            active_ordinary_claims: Arc::new(AtomicUsize::new(0)),
+            dream_service,
+            last_pruned_checkpoints,
+            dream_lock,
+            active_ordinary_claims,
             extra_readonly_tools: BTreeSet::new(),
             base_allowlisted_build_commands: Vec::new(),
             extra_presets: Arc::new(BTreeMap::new()),
             signal_router: None,
             signal_rules,
-            cache: Mutex::new(HashMap::new()),
+            cache,
             thread_turn_gates: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
             adopted_locators: Mutex::new(HashMap::new()),
@@ -544,8 +579,38 @@ impl DaemonSessionRunner {
         self
     }
 
+    fn rebuild_dream_service(&mut self) {
+        let cache = Arc::clone(&self.cache);
+        self.dream_service = dreaming_runner::build_daemon_dream_service(
+            self.base_config.agent_dir.clone(),
+            self.owner_config.clone(),
+            self.settings.clone(),
+            Arc::clone(&self.wiki_store),
+            Arc::clone(&self.dreaming_config),
+            self.owner_manager.clone(),
+            Arc::clone(&self.budget_service),
+            self.dreaming_scheduler.clone(),
+            self.inbox.clone(),
+            self.outbox.clone(),
+            Arc::clone(&self.active_ordinary_claims),
+            Arc::new(move || {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .values()
+                    .filter(|entry| !entry.session.current().is_idle())
+                    .map(|entry| entry.session.id())
+                    .collect()
+            }),
+            Arc::clone(&self.dream_lock),
+            Arc::clone(&self.last_pruned_checkpoints),
+            self.log_sink.clone(),
+        );
+    }
+
     pub fn with_log_sink(mut self, sink: Arc<dyn ChannelLogSink>) -> Self {
         self.log_sink = Some(sink);
+        self.rebuild_dream_service();
         self
     }
 
@@ -625,13 +690,12 @@ impl DaemonSessionRunner {
 
     pub async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
         self.dreaming_scheduler.reset_scan_throttle();
+        self.dream_service.reset_scan_throttle();
         let fresh_wiki_cfg = self.wiki_config();
         let next_store = WikiMemoryStore::open(fresh_wiki_cfg)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
-        let _ = next_store.migrate_legacy_daemon_home_if_needed(
-            &self.home_dir,
-            pi_utils::time::unix_timestamp_ms(),
-        );
+        let _ = next_store
+            .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
         *self
             .wiki_store
             .write()
@@ -714,6 +778,7 @@ impl DaemonSessionRunner {
             .dreaming_scheduler
             .with_shared_config(Arc::clone(&config));
         self.dreaming_config = config;
+        self.rebuild_dream_service();
         self
     }
 
@@ -726,16 +791,15 @@ impl DaemonSessionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Ok(next_store) = WikiMemoryStore::open(current_cfg) {
-            let _ = next_store.migrate_legacy_daemon_home_if_needed(
-                &self.home_dir,
-                pi_utils::time::unix_timestamp_ms(),
-            );
+            let _ = next_store
+                .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
             *self
                 .wiki_store
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_store);
         }
         self.wiki_config = config;
+        self.rebuild_dream_service();
         self
     }
 
