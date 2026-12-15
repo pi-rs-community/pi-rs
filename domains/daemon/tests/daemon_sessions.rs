@@ -15,7 +15,7 @@ use pi_plugin::channel::{
     ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
 };
 use pi_plugin_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
-use pi_session::MultiSessionManager;
+use pi_session::SessionManager;
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};
 
@@ -637,7 +637,7 @@ async fn daemon_session_skips_configured_js_extensions_with_warning_instead_of_f
             .unwrap();
     let standalone_factory =
         ProductSessionFactory::new(cfg.clone(), trust, SettingsManager::new(&agent_dir));
-    let standalone_manager = MultiSessionManager::new(standalone_factory);
+    let standalone_manager = SessionManager::new(standalone_factory);
     let standalone_err = standalone_manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(

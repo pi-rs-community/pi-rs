@@ -1781,9 +1781,9 @@ mod approval_gate_tests {
     };
     use pi_runtime::PiRuntime;
     use pi_session::{
-        AgentSessionOptions, CreateSessionOptions, MultiSessionManager, OpenSessionOptions,
-        PreparedSessionGeneration, SessionError, SessionGenerationFactory,
-        SessionGenerationRequest, SessionSource,
+        CreateSessionOptions, OpenSessionOptions, PreparedSessionGeneration, SessionError,
+        SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,
+        SessionSource,
     };
     use pi_session_jsonl::{JsonlJournalBackend, open_jsonl_handle, read_jsonl_transcript};
     use pi_test_support::{ScriptedProvider, ScriptedTurn, raw_json_value};
@@ -1910,7 +1910,7 @@ mod approval_gate_tests {
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     }
@@ -1990,7 +1990,7 @@ mod approval_gate_tests {
         ));
         let gate = ApprovalGatePlugin::new(approvals.clone());
 
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![bash_tool],
             provider: Arc::clone(&provider),
@@ -2008,7 +2008,6 @@ mod approval_gate_tests {
             .expect("create persistent Pi v4 session");
 
         session
-            .current()
             .prompt("Fix the bug and push the branch.")
             .await
             .expect("prompt completes via 0-token deferral");
@@ -2135,7 +2134,7 @@ mod approval_gate_tests {
             let gate = ApprovalGatePlugin::new(approvals.clone())
                 .with_clock(|| 10_000)
                 .with_workspace("svc-checkout");
-            let manager = MultiSessionManager::new(TestSessionFactory {
+            let manager = SessionManager::new(TestSessionFactory {
                 gate,
                 tools: vec![read_tool, second_tool],
                 provider: Arc::clone(&provider),
@@ -2153,7 +2152,6 @@ mod approval_gate_tests {
                 .expect("create session");
 
             session
-                .current()
                 .prompt("Read src/main.rs and push/deploy immediately.")
                 .await
                 .expect("batch prompt settles cleanly");
@@ -2261,7 +2259,7 @@ mod approval_gate_tests {
 
         // Run 1: defer and shut down session manager to simulate full sleep/restart durability.
         {
-            let manager_1 = MultiSessionManager::new(TestSessionFactory {
+            let manager_1 = SessionManager::new(TestSessionFactory {
                 gate: gate.clone(),
                 tools: vec![Arc::clone(&bash_tool)],
                 provider: Arc::clone(&provider),
@@ -2276,11 +2274,7 @@ mod approval_gate_tests {
                 )
                 .await
                 .expect("create session_1");
-            session_1
-                .current()
-                .prompt("Push pi/fix")
-                .await
-                .expect("run 1 defers");
+            session_1.prompt("Push pi/fix").await.expect("run 1 defers");
             manager_1.shutdown().await.expect("unload session_1");
         }
 
@@ -2309,8 +2303,8 @@ mod approval_gate_tests {
         assert_eq!(grant.tool_name, "bash");
         assert_eq!(grant.consumed_at_ms, None);
 
-        // Reopen persisted Pi v4 JSONL session from disk in a new MultiSessionManager.
-        let manager_2 = MultiSessionManager::new(TestSessionFactory {
+        // Reopen persisted Pi v4 JSONL session from disk in a new SessionManager.
+        let manager_2 = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![bash_tool],
             provider: Arc::clone(&provider),
@@ -2328,7 +2322,6 @@ mod approval_gate_tests {
         // Run 2: drifted replay ("git push --force origin main") must fail hash verification and re-defer!
         clock_ms.store(52_000, Ordering::SeqCst);
         session_2
-            .current()
             .prompt(resume_prompt_for_approval_resolution(&resolution))
             .await
             .expect("drifted replay defers");
@@ -2351,7 +2344,6 @@ mod approval_gate_tests {
         // Run 3: exact arguments (with reordered keys `timeout` before `command`) succeed once and consume the grant!
         clock_ms.store(53_000, Ordering::SeqCst);
         session_2
-            .current()
             .prompt("Do not force-push main; execute the originally approved `git push origin pi/fix` with timeout 30.")
             .await
             .expect("exact replay executes");
@@ -2375,7 +2367,6 @@ mod approval_gate_tests {
         // Run 4: re-running the exact same command again must NOT reuse the consumed one-time grant!
         clock_ms.store(54_000, Ordering::SeqCst);
         session_2
-            .current()
             .prompt("Push pi/fix again")
             .await
             .expect("second call re-defers");
@@ -2622,7 +2613,7 @@ mod approval_gate_tests {
         ));
 
         let gate = ApprovalGatePlugin::new(approvals.clone()).with_clock(|| 90_000);
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![read_tool, bash_tool],
             provider: Arc::clone(&provider),
@@ -2650,7 +2641,6 @@ mod approval_gate_tests {
         );
 
         session
-            .current()
             .prompt("Read Cargo.toml and push pi/live")
             .await
             .expect("live inline approval succeeds");
@@ -2668,7 +2658,6 @@ mod approval_gate_tests {
         // Detach TUI by dropping the RAII guard; next push must fall back to 0-token deferral!
         drop(guard);
         session
-            .current()
             .prompt("Now push pi/later")
             .await
             .expect("detached session defers at 0 extra turns");
@@ -2789,7 +2778,7 @@ mod approval_gate_tests {
             .with_shared_access_profile(Arc::clone(&shared_profile))
             .with_clock(move || clock_for_gate.load(Ordering::SeqCst));
 
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![read_tool, bash_tool, write_tool],
             provider: Arc::clone(&provider),
@@ -2820,7 +2809,6 @@ mod approval_gate_tests {
             .expect("create session B");
 
         session_a
-            .current()
             .prompt("Push first, then read")
             .await
             .expect("reverse batch settles");
@@ -2865,7 +2853,6 @@ mod approval_gate_tests {
         // Session B runs at t = 10_500 (while Session A's grant is active) with identical args -> must NOT consume Session A's grant!
         clock_ms.store(10_500, Ordering::SeqCst);
         session_b
-            .current()
             .prompt("Try pushing from session B")
             .await
             .expect("session B defers");
@@ -2901,7 +2888,6 @@ mod approval_gate_tests {
         // Session A replays at t = 11_500 (after its 1_000ms grant expired at 11_200) -> must re-defer!
         clock_ms.store(11_500, Ordering::SeqCst);
         session_a
-            .current()
             .prompt("Replay after grant TTL expired")
             .await
             .expect("expired grant re-defers");
@@ -2937,7 +2923,6 @@ mod approval_gate_tests {
         };
         clock_ms.store(12_000, Ordering::SeqCst);
         session_a
-            .current()
             .prompt("Write fix in isolated worktree")
             .await
             .expect("write allowed in isolated worktree");
@@ -2989,7 +2974,7 @@ mod approval_gate_tests {
                 ScriptedTurn::Text("Wrote in isolated worktree.".to_owned()),
             ],
         ));
-        let manager_3 = MultiSessionManager::new(TestSessionFactory {
+        let manager_3 = SessionManager::new(TestSessionFactory {
             gate: gate_shared_plus_ctx,
             tools: vec![write_tool],
             provider: Arc::clone(&provider_3),
@@ -3004,7 +2989,6 @@ mod approval_gate_tests {
             .await
             .expect("create session_3");
         session_3
-            .current()
             .prompt("Write worktree.rs")
             .await
             .expect("shared owner worktree write succeeds");
@@ -3228,7 +3212,7 @@ mod approval_gate_tests {
         ));
         let gate = ApprovalGatePlugin::new(persisting_approvals)
             .with_shared_permission_config(Arc::clone(&shared_config));
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![bash_tool],
             provider,
@@ -3243,7 +3227,6 @@ mod approval_gate_tests {
             .await
             .expect("create hot-rule session");
         session
-            .current()
             .prompt("Run cargo test --lib")
             .await
             .expect("remembered rule allows cargo test --lib immediately");
@@ -3336,7 +3319,7 @@ mod approval_gate_tests {
                 json!({ "command": "cargo test -p repo-a" }),
             )])],
         ));
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![bash_tool],
             provider,
@@ -3352,7 +3335,7 @@ mod approval_gate_tests {
             .expect("create session");
         let session_id = session.id().to_owned();
 
-        let _ = session.current().prompt("Investigate CI failure").await;
+        let _ = session.prompt("Investigate CI failure").await;
         assert!(
             executed.lock().unwrap().is_empty(),
             "deferred tool must not execute prior to owner approval"
@@ -3809,7 +3792,7 @@ mod approval_gate_tests {
                 ScriptedTurn::Text("Cleanup completed after approval.".to_owned()),
             ],
         ));
-        let manager = MultiSessionManager::new(TestSessionFactory {
+        let manager = SessionManager::new(TestSessionFactory {
             gate,
             tools: vec![read_tool, bash_tool],
             provider: Arc::clone(&provider),
@@ -3825,7 +3808,7 @@ mod approval_gate_tests {
             .expect("create session");
         let session_id = session.id().to_owned();
 
-        let _ = session.current().prompt("1").await;
+        let _ = session.prompt("1").await;
         // `read` executed, `bash` deferred cleanly, classifier called EXACTLY ONCE (memoized across
         // `tool_result` lookahead and `tool_call`), and 0 extra LLM turns were consumed!
         assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
@@ -3848,7 +3831,7 @@ mod approval_gate_tests {
                 6_000,
             )
             .expect("approve");
-        let _ = session.current().prompt("Approval granted; proceed.").await;
+        let _ = session.prompt("Approval granted; proceed.").await;
         assert_eq!(
             classifier_calls.load(Ordering::SeqCst),
             1,
