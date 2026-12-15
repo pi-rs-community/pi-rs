@@ -272,14 +272,14 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Adding `ratatui` (`#[pi_plugin::native_plugin(ratatui)]` or
 `#[pi_plugin::native_plugin(factory, ratatui)]`) requires `pi-plugin = { ..., features = ["native", "ratatui"] }`
-and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v46` (for
-headless hosts) and `pi_plugin_create_tui_v46` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
+and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v47` (for
+headless hosts) and `pi_plugin_create_tui_v47` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
 from the same `Arc<Self>` instance) and populates `ratatui_abi_version` + `ratatui_fingerprint` on
 `NativePluginDescriptorV1`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK: ABI 46 uses `PluginCreateV46`, `PluginCreateTuiV46`, `ProviderPluginCreateV46`, and
-`ChannelPluginCreateV46` (`pi_plugin_create_v46`, `pi_plugin_create_tui_v46`,
-`pi_provider_plugin_create_v46`, `pi_channel_plugin_create_v46`) and keeps
+updated SDK: ABI 47 uses `PluginCreateV47`, `PluginCreateTuiV47`, `ProviderPluginCreateV47`, and
+`ChannelPluginCreateV47` (`pi_plugin_create_v47`, `pi_plugin_create_tui_v47`,
+`pi_provider_plugin_create_v47`, `pi_channel_plugin_create_v47`) and keeps
 `NativePluginDescriptorV1` layout-invariant across `--features native`, `--features native,ratatui`,
 and `--features native,channel`.
 See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example,
@@ -394,9 +394,9 @@ impl ChannelPlugin for MyChannel {
 ```
 
 - **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
-  `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`46`), `kind = NativePluginKind::Channel as u32` (`3`),
-  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`5`), alongside `pi_channel_plugin_create_v46`
-  (`ChannelPluginCreateV46`) and `pi_plugin_options_schema_v1`. Channel ABI `5` adds
+  `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`47`), `kind = NativePluginKind::Channel as u32` (`3`),
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`5`), alongside `pi_channel_plugin_create_v47`
+  (`ChannelPluginCreateV47`) and `pi_plugin_options_schema_v1`. Channel ABI `5` adds
   `InboundKind::ObservedSignal` for passive channel-observed signals routed through the host's signal
   rules (building on Channel ABI `4`'s channel-neutral `ControlPanel` declarative interactive panel IR
   (`ControlPanel`, `ControlPanelRow`, `ControlPanelButton`, `ControlSelectOption`, `ControlToast`,
@@ -408,7 +408,7 @@ impl ChannelPlugin for MyChannel {
   `OutboundAttachmentKind` and `OutboundDelivery::attachments`, which did not bump
   `NATIVE_PLUGIN_ABI_VERSION` on their own). `NativePluginLoader`
   verifies both the exact-build `build_fingerprint` and
-  `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v46`
+  `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v47`
   (returning `NativePluginError::ChannelAbiMismatch` on mismatch).
   See `domains/daemon/plugins/channels/pi-plugin-feishu/examples/feishu_cdylib.rs` for a configured
   `#[pi_plugin::channel(factory, id = "pi-plugin-feishu")]` wrapper pattern (`feishu-cdylib` example).
@@ -437,13 +437,15 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 46** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
-ABI 46 adds `Provider::classify_error`, `ProviderErrorClass::{ContextOverflow, Transient, Other}`,
+The current contract is native **ABI 47** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
+ABI 47 makes all journal-mutating `SessionContextAccess` / `SessionContext` /
+`CommandSessionContext` / `IsolatedSessionHandle` and `ModelsContextAccess::set_thinking_level`
+capabilities asynchronous (`async fn`), and uses `PluginCreateV47` (`pi_plugin_create_v47`),
+`PluginCreateTuiV47` (`pi_plugin_create_tui_v47`), `ProviderPluginCreateV47`
+(`pi_provider_plugin_create_v47`), and `ChannelPluginCreateV47` (`pi_channel_plugin_create_v47`).
+Previously, ABI 46 added `Provider::classify_error`, `ProviderErrorClass::{ContextOverflow, Transient, Other}`,
 `classify_provider_error_message` / `classify_provider_error_message_with`, and
-`ProviderError::strip_display_prefix` while removing `is_retryable_provider_error_message`, and
-uses `PluginCreateV46` (`pi_plugin_create_v46`), `PluginCreateTuiV46` (`pi_plugin_create_tui_v46`),
-`ProviderPluginCreateV46` (`pi_provider_plugin_create_v46`), and `ChannelPluginCreateV46`
-(`pi_channel_plugin_create_v46`). Channel ABI 5 adds `InboundKind::ObservedSignal` for passive
+`ProviderError::strip_display_prefix` while removing `is_retryable_provider_error_message`. Channel ABI 5 adds `InboundKind::ObservedSignal` for passive
 channel-observed signals. Channel ABI 4 added the
 channel-neutral `ControlPanel` declarative interactive panel IR,
 `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`,
@@ -481,12 +483,12 @@ exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolat
 `SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
 The stable descriptor entry point remains `pi_plugin_descriptor_v1` / `PluginDescriptorFnV1`.
 
-The loader reads `abi_version` at offset 0 first, verifies ABI 46 before dereferencing the full
+The loader reads `abi_version` at offset 0 first, verifies ABI 47 before dereferencing the full
 `NativePluginDescriptorV1`, and checks the exact-build fingerprint (plus `ratatui_abi_version` and
 `ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`, and `channel_abi_version` when
 `kind == NativePluginKind::Channel as u32`) before resolving any Rust
 constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts,
-Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v46`, and
+Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v47`, and
 Channel native `cdylib` plugins are skipped cleanly by non-daemon session runtimes.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,

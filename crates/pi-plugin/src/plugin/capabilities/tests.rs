@@ -407,8 +407,8 @@ async fn reload_handoff_survives_old_epoch_retirement() {
     assert_eq!(replacement.ui.mode().unwrap(), PresentationMode::Tui);
 }
 
-#[test]
-fn retired_epoch_rejects_stored_native_contexts() {
+#[tokio::test]
+async fn retired_epoch_rejects_stored_native_contexts() {
     let access: Arc<dyn PluginContext> = access();
     let epoch = PluginContextEpoch::new(access);
     let context = epoch.context();
@@ -416,7 +416,7 @@ fn retired_epoch_rejects_stored_native_contexts() {
 
     epoch.retire();
     assert!(matches!(
-        context.session.set_active_tools(vec!["read".into()]),
+        context.session.set_active_tools(vec!["read".into()]).await,
         Err(PluginContextError::Retired)
     ));
     assert!(matches!(
@@ -424,7 +424,11 @@ fn retired_epoch_rejects_stored_native_contexts() {
         Err(PluginContextError::Retired)
     ));
     assert!(matches!(
-        epoch.command_context().session.set_active_tools(vec![]),
+        epoch
+            .command_context()
+            .session
+            .set_active_tools(vec![])
+            .await,
         Err(PluginContextError::Retired)
     ));
     assert!(matches!(
@@ -438,6 +442,270 @@ fn retired_epoch_rejects_stored_native_contexts() {
         context.ui.mode(),
         Err(PluginContextError::Retired)
     ));
+}
+
+#[tokio::test]
+async fn async_write_capabilities_yield_and_complete_through_wrappers() {
+    struct AsyncWriteAccess {
+        events: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl UiContextAccess for AsyncWriteAccess {}
+
+    #[async_trait]
+    impl ModelsContextAccess for AsyncWriteAccess {
+        async fn set_thinking_level(&self, level: crate::ThinkingLevel) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("thinking:{level:?}"));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SessionContextAccess for AsyncWriteAccess {
+        async fn append_entries(
+            &self,
+            entries: Vec<CustomEntryInput>,
+        ) -> PluginContextResult<Vec<String>> {
+            tokio::task::yield_now().await;
+            let ids = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("append:{}", entry.custom_type));
+                    format!("id-{index}")
+                })
+                .collect();
+            Ok(ids)
+        }
+
+        async fn append_entry_with_receipt(
+            &self,
+            entry: CustomEntryInput,
+        ) -> PluginContextResult<CustomEntryReceipt> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("receipt:{}", entry.custom_type));
+            Ok(CustomEntryReceipt {
+                id: "receipt-1".to_string(),
+                sequence: 7,
+                timestamp_ms: 123,
+            })
+        }
+
+        async fn record_usage(
+            &self,
+            _usage: Usage,
+            _details: Option<Arc<RawValue>>,
+        ) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events.lock().unwrap().push("usage".to_string());
+            Ok(())
+        }
+
+        async fn set_session_name(&self, name: String) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events.lock().unwrap().push(format!("name:{name}"));
+            Ok(())
+        }
+
+        async fn set_label(
+            &self,
+            entry_id: String,
+            label: Option<String>,
+        ) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("label:{entry_id}:{label:?}"));
+            Ok(())
+        }
+
+        async fn set_active_tools(&self, tool_names: Vec<String>) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("tools:{}", tool_names.join(",")));
+            Ok(())
+        }
+
+        async fn send_message(
+            &self,
+            message: crate::CustomMessageInput,
+            _options: SendMessageOptions,
+        ) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("send_message:{}", message.custom_type));
+            Ok(())
+        }
+
+        async fn send_user_message(
+            &self,
+            _content: CustomMessageContent,
+            _options: SendUserMessageOptions,
+        ) -> PluginContextResult<()> {
+            tokio::task::yield_now().await;
+            self.events.lock().unwrap().push("send_user".to_string());
+            Ok(())
+        }
+
+        async fn send_to_isolated_session(
+            &self,
+            _scope: PluginContextScope,
+            id: IsolatedSessionId,
+            _content: CustomMessageContent,
+        ) -> PluginContextResult<IsolatedMessageReceipt> {
+            tokio::task::yield_now().await;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("isolated_send:{}", id.as_str()));
+            Ok(IsolatedMessageReceipt {
+                accepted_as: IsolatedMessageDelivery::Mailbox,
+                turn_id: None,
+            })
+        }
+
+        async fn send_custom_to_isolated_session(
+            &self,
+            _scope: PluginContextScope,
+            id: IsolatedSessionId,
+            message: crate::CustomMessageInput,
+        ) -> PluginContextResult<IsolatedMessageReceipt> {
+            tokio::task::yield_now().await;
+            self.events.lock().unwrap().push(format!(
+                "isolated_custom:{}:{}",
+                id.as_str(),
+                message.custom_type
+            ));
+            Ok(IsolatedMessageReceipt {
+                accepted_as: IsolatedMessageDelivery::Steer,
+                turn_id: Some(IsolatedSessionTurnId::new("turn-1")),
+            })
+        }
+    }
+
+    let access = Arc::new(AsyncWriteAccess {
+        events: Mutex::new(Vec::new()),
+    });
+    let epoch = PluginContextEpoch::new(access.clone());
+    let context = epoch.context();
+
+    context.session.append_entry("note", None).await.unwrap();
+    let receipt = context
+        .session
+        .append_entry_with_receipt("marker", None)
+        .await
+        .unwrap();
+    assert_eq!(receipt.id, "receipt-1");
+    let ids = context
+        .session
+        .append_entries(vec![CustomEntryInput {
+            custom_type: "batch".to_string(),
+            data: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(ids, vec!["id-0".to_string()]);
+    context
+        .session
+        .record_usage(Usage::default(), None)
+        .await
+        .unwrap();
+    context
+        .session
+        .set_active_tools(vec!["read".to_string()])
+        .await
+        .unwrap();
+    context
+        .session
+        .send_message(
+            crate::CustomMessageInput {
+                custom_type: "notice".to_string(),
+                content: CustomMessageContent::Text("hello".to_string()),
+                display: true,
+                details: None,
+            },
+            SendMessageOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let isolated = context
+        .session
+        .isolated_session_handle(IsolatedSessionId::new("child-1"));
+    let iso_receipt = isolated
+        .send_message(CustomMessageContent::Text("ping".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(iso_receipt.accepted_as, IsolatedMessageDelivery::Mailbox);
+    let iso_custom = isolated
+        .send_custom_message(crate::CustomMessageInput {
+            custom_type: "custom-iso".to_string(),
+            content: CustomMessageContent::Text("payload".to_string()),
+            display: true,
+            details: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(iso_custom.accepted_as, IsolatedMessageDelivery::Steer);
+
+    let adapter = context
+        .session
+        .handle_for_adapter()
+        .access_for_adapter()
+        .unwrap();
+    adapter
+        .set_session_name("renamed".to_string())
+        .await
+        .unwrap();
+    adapter
+        .set_label("e1".to_string(), Some("mark".to_string()))
+        .await
+        .unwrap();
+    adapter
+        .send_user_message(
+            CustomMessageContent::Text("user".to_string()),
+            SendUserMessageOptions::default(),
+        )
+        .await
+        .unwrap();
+    adapter
+        .set_thinking_level(crate::ThinkingLevel::High)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *access.events.lock().unwrap(),
+        vec![
+            "append:note",
+            "receipt:marker",
+            "append:batch",
+            "usage",
+            "tools:read",
+            "send_message:notice",
+            "isolated_send:child-1",
+            "isolated_custom:child-1:custom-iso",
+            "name:renamed",
+            "label:e1:Some(\"mark\")",
+            "send_user",
+            "thinking:High",
+        ]
+    );
 }
 
 #[test]

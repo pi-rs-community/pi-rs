@@ -134,8 +134,9 @@ macro_rules! impl_session_context {
             }
 
             /// Replaces the active selection through the host's ordinary session mutation path.
-            pub fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
-                self.handle.access()?.set_active_tools(tools)
+            pub async fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
+                let access = self.handle.access()?;
+                access.set_active_tools(tools).await
             }
 
             /// Whether the current generation has a capable, execution-allowed entry point.
@@ -190,54 +191,59 @@ macro_rules! impl_session_context {
             }
 
             /// Delivers a custom message through the session's live queue or next-run dispatcher.
-            pub fn send_message(
+            pub async fn send_message(
                 &self,
                 message: CustomMessageInput,
                 options: SendMessageOptions,
             ) -> PluginContextResult<()> {
-                self.handle.access()?.send_message(message, options)
+                let access = self.handle.access()?;
+                access.send_message(message, options).await
             }
 
             /// Appends an extension-defined entry to the canonical session
             /// journal without projecting it into provider context.
-            pub fn append_entry(
+            pub async fn append_entry(
                 &self,
                 custom_type: impl Into<String>,
                 data: Option<Arc<RawValue>>,
             ) -> PluginContextResult<()> {
-                self.handle.access()?.append_entry(custom_type.into(), data)
+                let access = self.handle.access()?;
+                access.append_entry(custom_type.into(), data).await
             }
 
             /// Appends an extension-defined entry and returns its committed journal identity and sequence.
-            pub fn append_entry_with_receipt(
+            pub async fn append_entry_with_receipt(
                 &self,
                 custom_type: impl Into<String>,
                 data: Option<Arc<RawValue>>,
             ) -> PluginContextResult<CustomEntryReceipt> {
-                self.handle
-                    .access()?
+                let access = self.handle.access()?;
+                access
                     .append_entry_with_receipt(CustomEntryInput {
                         custom_type: custom_type.into(),
                         data,
                     })
+                    .await
             }
 
             /// Appends one durable ordered batch of extension-defined entries.
-            pub fn append_entries(
+            pub async fn append_entries(
                 &self,
                 entries: Vec<CustomEntryInput>,
             ) -> PluginContextResult<Vec<String>> {
-                self.handle.access()?.append_entries(entries)
+                let access = self.handle.access()?;
+                access.append_entries(entries).await
             }
 
             /// Adds out-of-band billed work to the session usage ledger
             /// without adding a message to the conversation tree.
-            pub fn record_usage(
+            pub async fn record_usage(
                 &self,
                 usage: Usage,
                 details: Option<Arc<RawValue>>,
             ) -> PluginContextResult<()> {
-                self.handle.access()?.record_usage(usage, details)
+                let access = self.handle.access()?;
+                access.record_usage(usage, details).await
             }
 
             pub fn system_prompt(&self) -> PluginContextResult<String> {
