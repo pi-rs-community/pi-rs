@@ -8,27 +8,28 @@ use std::sync::{Arc, Mutex};
 /// executable plugins can retain this reader, but never the session or its freshness lease.
 #[derive(Clone, Default)]
 pub struct McpToolSelectionBinding {
-    session: Arc<Mutex<std::sync::Weak<pi_session::AgentSession>>>,
+    generation: Arc<Mutex<Option<pi_session::WeakGenerationHandle>>>,
 }
 
 impl McpToolSelectionBinding {
-    pub fn bind(&self, session: &Arc<pi_session::AgentSession>) {
+    pub fn bind(&self, generation: &pi_session::GenerationHandle) {
         *self
-            .session
+            .generation
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(session);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation.downgrade());
     }
 
     pub fn reader(&self) -> Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync> {
         let binding = self.clone();
         Arc::new(move || {
-            let session = binding
-                .session
+            let generation = binding
+                .generation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .upgrade()
+                .as_ref()
+                .and_then(pi_session::WeakGenerationHandle::upgrade)
                 .ok_or("MCP tool selection is not bound to a live session")?;
-            session
+            generation
                 .desired_active_tools()
                 .map_err(|error| error.to_string())
         })

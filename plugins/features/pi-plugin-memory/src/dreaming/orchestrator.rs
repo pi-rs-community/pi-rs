@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use pi_core::{AssistantMessage, ContentBlock, Message, StopReason};
-use pi_session::{PiSession, PromptOutcome, SessionGenerationOverlay, SessionInput};
+use pi_session::{PromptOutcome, Session, SessionGenerationOverlay, SessionInput};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -56,15 +56,15 @@ pub trait DreamSessionHost: Send + Sync {
         &self,
         overlay: SessionGenerationOverlay,
         workspace_dir: &Path,
-    ) -> Result<PiSession, WikiMemoryError>;
+    ) -> Result<Session, WikiMemoryError>;
 
     /// Closes an ephemeral session previously returned by [`Self::create_ephemeral_session`].
-    async fn close_session(&self, session: &PiSession);
+    async fn close_session(&self, session: &Session);
 
     /// Applies an optional `analyzerModel` / `organizerModel` override (`provider/id` or `id`).
     async fn apply_optional_model(
         &self,
-        session: &PiSession,
+        session: &Session,
         configured_model: &str,
         role_label: &str,
     );
@@ -381,8 +381,9 @@ pub async fn run_wiki_dream(
                 }
             };
             let _ = session
-                .current()
-                .set_active_tools(ANALYZER_ALLOWED_TOOLS.iter().copied());
+                .config()
+                .set_active_tools(ANALYZER_ALLOWED_TOOLS.iter().copied())
+                .await;
 
             if let Some(ref model_ref) = analyzer_model_task {
                 host_task
@@ -403,7 +404,7 @@ pub async fn run_wiki_dream(
                     focus_task.as_deref(),
                     &today_task,
                 );
-                let prompt_res = session.current().prompt(SessionInput::new(prompt)).await;
+                let prompt_res = session.prompt(SessionInput::new(prompt)).await;
                 let outcome = match prompt_res {
                     Ok(out) => out,
                     Err(err) => {
@@ -677,8 +678,9 @@ pub async fn run_wiki_dream(
     };
     let org_tools = organizer_allowed_tools(has_hashline);
     let _ = org_session
-        .current()
-        .set_active_tools(org_tools.iter().map(String::as_str));
+        .config()
+        .set_active_tools(org_tools.iter().map(String::as_str))
+        .await;
 
     if let Some(ref model_ref) = dream_cfg.organizer_model {
         host.apply_optional_model(&org_session, model_ref, "organizer")
@@ -694,11 +696,7 @@ pub async fn run_wiki_dream(
         clean_focus.as_deref(),
         &today_iso,
     );
-    let org_outcome = match org_session
-        .current()
-        .prompt(SessionInput::new(org_prompt))
-        .await
-    {
+    let org_outcome = match org_session.prompt(SessionInput::new(org_prompt)).await {
         Ok(out) => out,
         Err(err) => {
             host.close_session(&org_session).await;
@@ -763,10 +761,7 @@ pub async fn run_wiki_dream(
             wiki_cfg.max_index_bytes,
             &verify_report.issues,
         );
-        let repair_res = org_session
-            .current()
-            .prompt(SessionInput::new(repair_prompt))
-            .await;
+        let repair_res = org_session.prompt(SessionInput::new(repair_prompt)).await;
         match repair_res {
             Ok(repair_out) => {
                 if let Some(budget_reason) = extract_budget_abort_reason(&repair_out) {
