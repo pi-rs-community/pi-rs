@@ -15,7 +15,7 @@ use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 use super::*;
 use crate::{
-    AgentSessionOptions, PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
+    PluginError, SessionOptions, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,7 @@ struct GatedGenerationFactory(ReplacementGates);
 
 #[async_trait]
 impl SessionGenerationFactory for GatedGenerationFactory {
-    fn session_registered(&self, _session: &PiSession) {
+    fn session_registered(&self, _session: &Session) {
         self.0.registered.notify_one();
     }
 
@@ -124,7 +124,7 @@ impl SessionGenerationFactory for GatedGenerationFactory {
                 ..AgentOptions::default()
             })
             .build()?;
-        let options = AgentSessionOptions::default();
+        let options = SessionOptions::default();
         Ok(PreparedSessionGeneration::new(runtime, options)
             .with_activation(GatedActivation(Arc::clone(&self.0.activation_committed))))
     }
@@ -148,21 +148,21 @@ fn scripted_generation_factory(
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     }
 }
 
-fn test_manager(repo: &InMemorySessionRepository) -> MultiSessionManager {
+fn test_manager(repo: &InMemorySessionRepository) -> SessionManager {
     test_manager_with_repo(repo, [])
 }
 
 fn test_manager_with_repo(
     repo: &InMemorySessionRepository,
     turns: impl IntoIterator<Item = ScriptedTurn>,
-) -> MultiSessionManager {
-    MultiSessionManager::new(RepositorySessionFactory::new(
+) -> SessionManager {
+    SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         scripted_generation_factory(turns.into_iter().collect()),
     ))
@@ -193,8 +193,8 @@ fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTurn {
     ])
 }
 
-fn test_manager_with_turns(turns: impl IntoIterator<Item = ScriptedTurn>) -> MultiSessionManager {
-    MultiSessionManager::new(scripted_generation_factory(turns.into_iter().collect()))
+fn test_manager_with_turns(turns: impl IntoIterator<Item = ScriptedTurn>) -> SessionManager {
+    SessionManager::new(scripted_generation_factory(turns.into_iter().collect()))
 }
 
 #[tokio::test]
@@ -211,7 +211,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     assert_eq!(document.messages().len(), 2);
     assert!(!session.current().history().is_persistent());
     assert!(!session.current().history().is_materialized());
-    assert!(session.storage_key().is_none());
+    assert!(session.location().storage_key().is_none());
     assert!(repo.list().unwrap().is_empty());
     let first_user = document
         .entries
@@ -283,7 +283,7 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
         .unwrap();
 
     assert_eq!(session.id(), "requested-id");
-    assert!(session.storage_key().is_none());
+    assert!(session.location().storage_key().is_none());
     assert!(!session.current().history().is_persistent());
     assert!(!session.current().history().is_materialized());
 
@@ -383,8 +383,8 @@ async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesyst
         .await
         .unwrap();
     assert_ne!(first.id(), second.id());
-    assert!(first.storage_key().is_none());
-    assert!(first.session_file().is_none());
+    assert!(first.location().storage_key().is_none());
+    assert!(first.location().file_path().is_none());
     assert!(!first.current().history().is_persistent());
 
     first.current().prompt("hello 1").await.unwrap();
@@ -489,7 +489,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     let outcome = owner.wait_for_isolated_session(&isolated_id).await.unwrap();
 
     assert_eq!(owner.id(), owner_id);
-    assert_eq!(owner.storage_key().as_deref(), Some(owner_key.as_str()));
+    assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
     assert_eq!(owner.current().store().leaf_id(), owner_leaf);
     assert!(!owner.current().runtime().agent().is_running());
     assert!(!outcome.aborted);
@@ -546,7 +546,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
         owner.current().runtime().execution_origin(),
         pi_plugin::SessionExecutionOrigin::User
     );
-    let child_key = child.storage_key().unwrap();
+    let child_key = child.location().storage_key().unwrap().to_owned();
     assert!(child_key.starts_with(&format!("{owner_key}/isolated/")));
     assert!(child.current().history().is_materialized());
     assert!(repo.open(&child_key).is_ok());
@@ -1050,7 +1050,7 @@ async fn isolated_session_abort_finishes_with_an_aborted_outcome() {
     let outcome = owner.wait_for_isolated_session(&isolated_id).await.unwrap();
 
     assert!(outcome.aborted);
-    assert_eq!(owner.storage_key().as_deref(), Some(owner_key.as_str()));
+    assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
     manager.shutdown().await.unwrap();
 }
 
@@ -1113,7 +1113,7 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
                 "orphan".to_string()
             ),))
             .await,
-        Err(MultiSessionManagerError::UnknownSession)
+        Err(SessionManagerError::UnknownSession)
     ));
 
     manager.shutdown().await.unwrap();
@@ -1173,7 +1173,7 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
     assert!(first.current().is_closed());
     assert!(matches!(
         first.reload().await,
-        Err(MultiSessionManagerError::UnknownSession)
+        Err(SessionManagerError::UnknownSession)
     ));
     assert!(!second.current().is_closed());
     assert_eq!(manager.sessions().len(), 1);
@@ -1187,7 +1187,7 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
                 repo.create_backend_spec("third").unwrap(),
             ))
             .await,
-        Err(MultiSessionManagerError::Closed)
+        Err(SessionManagerError::Closed)
     ));
 }
 
@@ -1262,7 +1262,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
         .unwrap();
 
     assert_eq!(opened.id(), "preloaded-session");
-    assert_eq!(opened.storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(opened.location().storage_key(), Some(key.as_str()));
     assert_eq!(
         opened.current().catalog().execution_origin(),
         pi_plugin::SessionExecutionOrigin::Subagent
@@ -1275,7 +1275,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
 async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let original_key = InMemorySessionRepository::storage_key_for("original");
     let replacement_key = InMemorySessionRepository::storage_key_for("replacement");
     let owner = manager
@@ -1303,7 +1303,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
 
     replacement.abort();
     assert!(replacement.await.unwrap_err().is_cancelled());
-    assert_eq!(owner.storage_key().as_deref(), Some(original_key.as_str()));
+    assert_eq!(owner.location().storage_key(), Some(original_key.as_str()));
 
     let mut contender = tokio::spawn({
         let manager = manager.clone();
@@ -1327,7 +1327,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
         .expect("detached replacement did not publish")
         .unwrap();
     assert_eq!(
-        owner.storage_key().as_deref(),
+        owner.location().storage_key(),
         Some(replacement_key.as_str())
     );
     assert!(original.is_closed());
@@ -1343,7 +1343,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
     };
     assert!(matches!(
         error,
-        MultiSessionManagerError::SessionAlreadyActive(active_key) if active_key == replacement_key
+        SessionManagerError::SessionAlreadyActive(active_key) if active_key == replacement_key
     ));
     assert_eq!(manager.sessions().len(), 1);
     manager.shutdown().await.unwrap();
@@ -1353,7 +1353,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
 async fn close_cancels_activated_unpublished_replacement_without_publishing_candidate() {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
         .create_session(CreateSessionOptions::backend_spec(
             repo.create_backend_spec("session").unwrap(),
@@ -1383,7 +1383,7 @@ async fn close_cancels_activated_unpublished_replacement_without_publishing_cand
     .unwrap();
     assert!(matches!(
         reload.await.unwrap(),
-        Err(MultiSessionManagerError::Session(SessionError::Closed))
+        Err(SessionManagerError::Session(SessionError::Closed))
     ));
     assert!(Arc::ptr_eq(&original, &owner.current()));
     assert!(owner.current().is_closed());
@@ -1396,7 +1396,7 @@ async fn close_cancels_activated_unpublished_replacement_without_publishing_cand
 async fn manager_gate_serializes_replacements_before_runtime_snapshot() {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let replacement_key = InMemorySessionRepository::storage_key_for("replacement");
     let owner = manager
         .create_session(CreateSessionOptions::backend_spec(
@@ -1431,13 +1431,10 @@ async fn manager_gate_serializes_replacements_before_runtime_snapshot() {
     );
 
     gates.resume();
-    assert_eq!(
-        first.await.unwrap().unwrap(),
-        AgentSessionReplacement::Replaced
-    );
+    assert_eq!(first.await.unwrap().unwrap(), SessionReplacement::Replaced);
     second.await.unwrap().unwrap();
     assert_eq!(
-        owner.storage_key().as_deref(),
+        owner.location().storage_key(),
         Some(replacement_key.as_str())
     );
     assert!(!owner.current().is_closed());
@@ -1464,7 +1461,7 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
     gates.pause_at(ReplacementPause::Start);
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let key = InMemorySessionRepository::storage_key_for("session");
 
     let acquisition = tokio::spawn({
@@ -1514,7 +1511,7 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
     .expect("detached acquisition did not register");
     let sessions = manager.sessions();
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(sessions[0].location().storage_key(), Some(key.as_str()));
     assert!(!sessions[0].current().is_closed());
 
     let contender_result = tokio::time::timeout(std::time::Duration::from_secs(2), contender)
@@ -1527,7 +1524,7 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
     };
     assert!(matches!(
         error,
-        MultiSessionManagerError::SessionAlreadyActive(active_key) if active_key == key
+        SessionManagerError::SessionAlreadyActive(active_key) if active_key == key
     ));
     manager.shutdown().await.unwrap();
 }
@@ -1535,7 +1532,7 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 async fn assert_cancelled_isolated_acquisition_closes_unclaimed_child(phase: ReplacementPause) {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
         .create_session(CreateSessionOptions::backend_spec(
             repo.create_backend_spec("owner").unwrap(),
@@ -1604,7 +1601,7 @@ async fn cancelling_isolated_acquisition_during_start_closes_the_unclaimed_child
 async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers() {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
         .create_session(CreateSessionOptions::backend_spec(
             repo.create_backend_spec("owner").unwrap(),
@@ -1690,8 +1687,8 @@ async fn transition_rejects_a_path_owned_by_another_handle() {
 
     assert!(matches!(
         error,
-        MultiSessionManagerError::SessionAlreadyActive(active_key) if active_key == second_key
+        SessionManagerError::SessionAlreadyActive(active_key) if active_key == second_key
     ));
-    assert_eq!(first.storage_key().as_deref(), Some(first_key.as_str()));
+    assert_eq!(first.location().storage_key(), Some(first_key.as_str()));
     manager.shutdown().await.unwrap();
 }

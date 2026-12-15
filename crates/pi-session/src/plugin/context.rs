@@ -1,4 +1,6 @@
-use crate::{AgentSession, AgentSessionReplacement, PiSession, SessionDocument, WeakPiSession};
+use crate::management::ManagedOwnerLatch;
+use crate::runtime::Generation;
+use crate::{Session, SessionDocument, SessionReplacement, WeakSession};
 use async_trait::async_trait;
 use pi_plugin::{
     NoticeLevel, PluginContextError, PluginContextReplacement, PluginContextScope,
@@ -188,7 +190,7 @@ pub trait PluginUiBridge: Send + Sync {
 
 #[derive(Default)]
 struct PluginContextBindingState {
-    sessions: Vec<WeakPiSession>,
+    sessions: Vec<WeakSession>,
 }
 
 /// Stable outer-session capability shared by native and JavaScript generations.
@@ -213,7 +215,7 @@ impl PluginContextBinding {
         }
     }
 
-    pub fn bind(&self, session: PiSession) {
+    pub fn bind(&self, session: Session) {
         let session = session.downgrade();
         let mut state = self
             .state
@@ -240,7 +242,7 @@ impl PluginContextBinding {
         }
     }
 
-    pub(super) fn session(&self, generation_session_id: Option<&str>) -> Option<PiSession> {
+    pub(super) fn session(&self, generation_session_id: Option<&str>) -> Option<Session> {
         let mut state = self
             .state
             .lock()
@@ -265,14 +267,19 @@ impl PluginContextBinding {
     }
 }
 
+struct GenerationBinding {
+    generation: Weak<Generation>,
+    owner_latch: Option<Arc<ManagedOwnerLatch>>,
+}
+
 /// `pi-session` implementation of the core plugin-context contract.
 ///
 /// This handle is generation-bound by `pi-core::PluginContextEpoch`, but
-/// its behavior is implemented against the real `AgentSession`, `PiSession`,
+/// its behavior is implemented against the real `Generation`, `Session`,
 /// and each session's `PiRuntime`. It is not a JavaScript protocol adapter.
 pub struct PiPluginContext {
     pub(super) mode: PresentationMode,
-    generation_session: RwLock<Option<Weak<AgentSession>>>,
+    generation_binding: RwLock<Option<GenerationBinding>>,
     pub(super) binding: PluginContextBinding,
     pub(super) runtime: tokio::runtime::Handle,
     provider_mutations: Option<Arc<dyn PluginProviderMutationAccess>>,
@@ -289,7 +296,7 @@ impl PiPluginContext {
     pub fn new(mode: PresentationMode, binding: PluginContextBinding) -> Self {
         Self {
             mode,
-            generation_session: RwLock::new(None),
+            generation_binding: RwLock::new(None),
             binding,
             runtime: tokio::runtime::Handle::current(),
             provider_mutations: None,
@@ -331,47 +338,69 @@ impl PiPluginContext {
         self
     }
 
-    pub fn bind_generation_session(&self, session: Arc<AgentSession>) {
+    pub(crate) fn bind_generation(
+        &self,
+        generation: Arc<Generation>,
+        owner_latch: Option<Arc<ManagedOwnerLatch>>,
+    ) {
         *self
-            .generation_session
+            .generation_binding
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&session));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(GenerationBinding {
+            generation: Arc::downgrade(&generation),
+            owner_latch,
+        });
     }
 
-    pub(super) fn session(&self) -> Result<Arc<AgentSession>, PluginContextError> {
-        let generation = self
-            .generation_session
+    fn bound_state(&self) -> (Option<Arc<Generation>>, Option<Arc<ManagedOwnerLatch>>) {
+        let guard = self
+            .generation_binding
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(binding) => (binding.generation.upgrade(), binding.owner_latch.clone()),
+            None => (None, None),
+        }
+    }
+
+    pub(super) fn session(&self) -> Result<Arc<Generation>, PluginContextError> {
+        let (generation, owner_latch) = self.bound_state();
         if let Some(session) = &generation
             && !session.is_closed()
         {
             return Ok(Arc::clone(session));
         }
-        self.binding
-            .session(
-                generation
-                    .as_ref()
-                    .map(|session| session.store().id().to_owned())
-                    .as_deref(),
-            )
-            .map(|session| session.current())
-            .or(generation)
-            .ok_or(PluginContextError::Unbound)
+        if let Some(owner) = owner_latch.as_ref().and_then(|latch| latch.owner()) {
+            let current = owner.current();
+            return if !current.is_closed() {
+                Ok(current)
+            } else {
+                Err(PluginContextError::Retired)
+            };
+        }
+        if let Some(session) = self.binding.session(
+            generation
+                .as_ref()
+                .map(|session| session.store().id().to_owned())
+                .as_deref(),
+        ) {
+            let current = session.current();
+            return if !current.is_closed() {
+                Ok(current)
+            } else {
+                Err(PluginContextError::Retired)
+            };
+        }
+        if generation.is_some() {
+            Err(PluginContextError::Retired)
+        } else {
+            Err(PluginContextError::Unbound)
+        }
     }
 
-    pub(super) fn pi_session(&self) -> Result<PiSession, PluginContextError> {
-        let generation = self
-            .generation_session
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if let Some(session) = &generation
-            && let Some(owner) = session.generation_owner().and_then(|owner| owner.upgrade())
-        {
+    pub(super) fn managed_session(&self) -> Result<Session, PluginContextError> {
+        let (generation, owner_latch) = self.bound_state();
+        if let Some(owner) = owner_latch.as_ref().and_then(|latch| latch.owner()) {
             return Ok(owner);
         }
         let generation_session_id = generation.map(|session| session.store().id().to_owned());
@@ -380,30 +409,27 @@ impl PiPluginContext {
             .ok_or(PluginContextError::Unbound)
     }
 
-    pub(super) async fn wait_for_pi_session(&self) -> Result<PiSession, PluginContextError> {
-        if let Ok(session) = self.pi_session() {
+    pub(super) async fn wait_for_managed_session(&self) -> Result<Session, PluginContextError> {
+        if let Ok(session) = self.managed_session() {
             return Ok(session);
         }
-        let generation = self
-            .generation_session
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .filter(|session| session.is_managed_candidate() && !session.is_closed())
+        let (generation, owner_latch) = self.bound_state();
+        let generation = generation
+            .filter(|generation| !generation.is_closed())
             .ok_or(PluginContextError::Unbound)?;
-        let mut owner_ready = generation.subscribe_generation_owner_ready();
+        let owner_latch = owner_latch.ok_or(PluginContextError::Unbound)?;
+        let mut owner_ready = owner_latch.subscribe_ready();
         let mut retired = self.ui_retired.subscribe();
         let mut shutdown = self.binding.shutdown.subscribe();
         loop {
-            if let Ok(session) = self.pi_session() {
+            if let Ok(session) = self.managed_session() {
                 return Ok(session);
             }
             if generation.is_closed() || *retired.borrow() || *shutdown.borrow() {
                 return Err(PluginContextError::Retired);
             }
             if *owner_ready.borrow() {
-                return self.pi_session();
+                return self.managed_session();
             }
             tokio::select! {
                 biased;
@@ -420,7 +446,7 @@ impl PiPluginContext {
 
     pub(super) fn document(
         &self,
-    ) -> Result<(Arc<AgentSession>, Arc<SessionDocument>), PluginContextError> {
+    ) -> Result<(Arc<Generation>, Arc<SessionDocument>), PluginContextError> {
         let session = self.session()?;
         let document = session
             .store()
@@ -432,15 +458,15 @@ impl PiPluginContext {
 
 impl PiPluginContext {
     pub(super) fn replacement(
-        pi_session: PiSession,
+        session: Session,
         scope: PluginContextScope,
-        replacement: AgentSessionReplacement,
+        replacement: SessionReplacement,
     ) -> Result<PluginContextReplacement, PluginContextError> {
-        let cancelled = replacement == AgentSessionReplacement::Cancelled;
+        let cancelled = replacement == SessionReplacement::Cancelled;
         let context = if cancelled {
             None
         } else {
-            Some(pi_session.current().runtime().plugin_context_handle(scope))
+            Some(session.current().runtime().plugin_context_handle(scope))
         };
         Ok(PluginContextReplacement { cancelled, context })
     }
@@ -457,7 +483,7 @@ impl PiPluginContext {
         access
             .stage(mutation)
             .map_err(PluginContextError::Invalid)?;
-        let session = self.pi_session()?;
+        let session = self.managed_session()?;
         let access = Arc::clone(access);
         let gate = Arc::clone(&self.generation_reload_gate);
         self.runtime.spawn(async move {
@@ -487,7 +513,7 @@ impl PiPluginContext {
         access
             .stage(mutation)
             .map_err(PluginContextError::Invalid)?;
-        let session = self.pi_session()?;
+        let session = self.managed_session()?;
         let access = Arc::clone(access);
         let gate = Arc::clone(&self.generation_reload_gate);
         self.runtime.spawn(async move {
@@ -513,7 +539,10 @@ impl PiPluginContext {
         {
             return Ok(());
         }
-        self.pi_session()?.reload().await.map_err(context_failed)
+        self.managed_session()?
+            .reload()
+            .await
+            .map_err(context_failed)
     }
 }
 

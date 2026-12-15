@@ -134,10 +134,10 @@ impl ModelsContextAccess for PiPluginContext {
             return Ok(None);
         }
         let _provider_reload = self.generation_reload_gate.lock().await;
-        let pi_session = self.pi_session()?;
-        pi_session.reload().await.map_err(context_failed)?;
+        let session = self.managed_session()?;
+        session.reload().await.map_err(context_failed)?;
         Ok(Some(
-            pi_session.current().runtime().plugin_context_handle(scope),
+            session.current().runtime().plugin_context_handle(scope),
         ))
     }
 

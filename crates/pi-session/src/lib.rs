@@ -3,8 +3,9 @@
 //! Product session runtime, managed generations and plugin capability adapters.
 //!
 //! Durable values and storage live in the internal `history` module and are re-exported
-//! here. `AgentSession` owns one generation's activity; `PiSession` follows managed
-//! replacements and exposes an ordered observation stream across those generations.
+//! here. [`Session`] owns one frontend-facing session across managed replacements,
+//! while read-only [`GenerationHandle`] values allow pre-activation observation without
+//! exposing internal runtime mutations.
 
 extern crate self as pi_session;
 
@@ -21,16 +22,16 @@ pub use history::*;
 pub mod plugin;
 
 pub use runtime::{
-    SessionCatalog, SessionEventObserver, SessionEventObserverGuard, SessionHistory,
+    GenerationHandle, SessionCatalog, SessionEventObserver, SessionEventObserverGuard,
+    SessionHistory, WeakGenerationHandle,
 };
 
 pub use management::{
-    AgentSessionReplacement, AllocatedSessionTarget, LiveRuntimeScopeId,
-    NewSessionAllocationRequest, PreparedSessionGeneration, RepositorySessionFactory,
-    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest, SessionPersistenceSnapshot, default_allocate_new_session,
+    AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
+    PreparedSessionGeneration, RepositorySessionFactory, SessionGenerationActivation,
+    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
+    SessionPersistenceSnapshot, SessionReplacement, default_allocate_new_session,
 };
-pub(crate) use runtime::PreparedAgentSession;
 pub use runtime::compaction::{
     ContextUsageEstimate, GenericCompactionPolicy, SUMMARIZATION_SYSTEM_PROMPT,
     SessionCompactionPolicy, calculate_context_tokens, current_session_context_tokens,
@@ -38,9 +39,9 @@ pub use runtime::compaction::{
 };
 pub(crate) use runtime::compaction::{compact, estimate_session_context_tokens, estimate_tokens};
 pub use runtime::{
-    AgentSession, PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary,
-    PromptDisposition, PromptOutcome, ReplayOptions, ResumeOutcome, SessionCompactionResult,
-    SessionInput, ShellExecutionOptions,
+    PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary, PromptDisposition,
+    PromptOutcome, ReplayOptions, ResumeOutcome, SessionCompactionResult, SessionInput,
+    ShellExecutionOptions,
 };
 
 pub use management::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
@@ -52,9 +53,9 @@ pub use runtime::events::{
 };
 
 pub use management::{
-    CreateSessionOptions, IntoSessionLocator, MultiSessionManager, MultiSessionManagerError,
-    OpenSessionOptions, PiSession, SessionBackendFactory, SessionBackendSpec,
-    SessionPersistenceConfig, SessionSource, WeakPiSession,
+    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, Session, SessionBackendFactory,
+    SessionBackendSpec, SessionManager, SessionManagerError, SessionPersistenceConfig,
+    SessionSource, WeakSession,
 };
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{
@@ -72,10 +73,10 @@ pub use plugin::{
 };
 pub use runtime::SessionShellExecutor;
 pub use runtime::{
-    AgentSessionInitialModelSource, AgentSessionInitialState, AgentSessionOptions,
     AutoRetrySettings, CompactionSettingsResolver, GenerationFreshness, InitialModelRequest,
     InitialModelResolveError, InitialModelSelection, ModelCycleResult, ModelSwitchPolicy,
-    RestoredSessionConfiguration, RestoredToolSelection, SessionRuntimeInventory, SessionSetting,
+    RestoredSessionConfiguration, RestoredToolSelection, SessionInitialModelSource,
+    SessionInitialState, SessionOptions, SessionRuntimeInventory, SessionSetting,
     SessionSettingsWriter, StartupResourceDiagnostic, StartupResourceEntry,
     ToolSelectionAvailability, resolve_model_scope, validate_initial_model_scope,
 };

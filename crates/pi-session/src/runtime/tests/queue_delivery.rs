@@ -16,7 +16,7 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("queued-command").unwrap(),
         Default::default(),
@@ -45,7 +45,7 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("queued-command").unwrap(),
         Default::default(),
@@ -60,7 +60,7 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
 #[tokio::test]
 async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([ScriptedTurn::WaitForAbort]),
         repo.create_backend_spec("queued-session").unwrap(),
         Default::default(),
@@ -139,7 +139,7 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("queued-session").unwrap(),
         Default::default(),
@@ -171,7 +171,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
     for fail in [false, true] {
         let repo = InMemorySessionRepository::new();
         let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_spec(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
             fail_toggle_backend_spec(&repo, "queue", Arc::clone(&fail_writes)),
             Default::default(),
@@ -242,7 +242,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             ));
             let partial_store = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
             let partial =
-                AgentSession::open_store(scripted_runtime([]), partial_store, Default::default())
+                Generation::open_store(scripted_runtime([]), partial_store, Default::default())
                     .await
                     .unwrap();
             assert_eq!(partial.snapshot().queue.follow_up, before.follow_up[2..]);
@@ -252,7 +252,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             );
             partial.shutdown().await;
         }
-        let restored = AgentSession::open_store(
+        let restored = Generation::open_store(
             scripted_runtime([]),
             repo.open("queue").unwrap(),
             Default::default(),

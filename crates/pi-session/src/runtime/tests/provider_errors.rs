@@ -62,13 +62,13 @@ fn failed_assistant(provider: &str, error: &str) -> AssistantMessage {
     }
 }
 
-async fn session() -> Arc<AgentSession> {
+async fn session() -> Arc<Generation> {
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .provider(ClassifyingProviderPlugin)
         .build()
         .unwrap();
-    AgentSession::create_ephemeral(runtime, Default::default())
+    Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap()
 }

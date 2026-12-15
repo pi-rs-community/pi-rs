@@ -1,4 +1,4 @@
-use super::AgentSession;
+use super::Generation;
 use super::activity::ActivityPhase;
 use super::options::AutoRetrySettings;
 use crate::{
@@ -9,7 +9,8 @@ use pi_agent::QueueMode;
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
 use pi_runtime::{PiRuntime, PreparedRuntimeConfiguration, RuntimeConfigurationPatch};
 
-impl AgentSession {
+#[allow(dead_code)] // Remaining methods wired onto SessionConfig in Task C2.
+impl Generation {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {
         self.ensure_open()?;
         if let Some(writer) = &self.config.settings_writer {

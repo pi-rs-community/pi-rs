@@ -2,7 +2,7 @@
 //!
 //! Callers hold Session operation admission and run policy hooks before entering
 //! here. The journal owns persistence; this module owns activation and publication.
-use super::AgentSession;
+use super::Generation;
 use super::state::LifecyclePhase;
 use crate::{
     CustomEntry, LaneRecordEntry, MAIN_LANE, NewLaneRecord, SessionUsage, UsageAttribution,
@@ -382,7 +382,7 @@ pub(super) fn restore_runtime_context_with_request(
     Ok(fallback_message)
 }
 
-impl AgentSession {
+impl Generation {
     pub(crate) fn isolated_fork_point(
         &self,
     ) -> Result<Option<pi_plugin::IsolatedForkPoint>, SessionError> {
@@ -474,7 +474,8 @@ impl AgentSession {
     /// Persists extension state that is deliberately excluded from model
     /// context and publishes the same semantic entry event as other session
     /// mutations.
-    pub fn append_custom_entry(
+    #[allow(dead_code)] // Wired onto SessionNavigation::append_custom_entry in Task C2.
+    pub(crate) fn append_custom_entry(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
@@ -487,7 +488,8 @@ impl AgentSession {
     ///
     /// Callers that need a durable event cursor should use this form instead
     /// of reconstructing identity from a later snapshot.
-    pub fn append_custom_record(
+    #[allow(dead_code)] // Wired onto SessionNavigation::append_custom_record in Task C2.
+    pub(crate) fn append_custom_record(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,

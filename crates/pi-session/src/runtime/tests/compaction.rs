@@ -6,7 +6,7 @@ async fn compaction_uses_persisted_retained_tail() {
         .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     session
@@ -50,9 +50,9 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
         }),
@@ -118,9 +118,9 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             reserve_tokens: 1_000,
             keep_recent_tokens: 1,
             enabled: true,
@@ -159,9 +159,9 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
         keep_recent_tokens: 1,
         ..CompactionSettings::default()
     };
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default()
+        SessionOptions::default()
             .compaction(settings)
             .context_window(100),
     )
@@ -216,9 +216,9 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
         }),
@@ -271,9 +271,9 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
         }),
@@ -315,10 +315,10 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
 async fn context_budget_uses_session_limits_and_clears_after_compaction_and_restore() {
     let repo = InMemorySessionRepository::new();
     let runtime = scripted_runtime([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("context-budget").unwrap(),
-        AgentSessionOptions {
+        SessionOptions {
             context_window: Some(100_000),
             compaction: CompactionSettings {
                 reserve_tokens: 7_000,
@@ -372,7 +372,7 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
         .unwrap();
     assert!(session.context_budget().is_none());
     session.shutdown().await;
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("context-budget").unwrap(),
         Default::default(),

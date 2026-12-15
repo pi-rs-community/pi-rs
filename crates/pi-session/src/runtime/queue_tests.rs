@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([ScriptedTurn::Text("unused".into())]),
         Default::default(),
     )
@@ -53,7 +53,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
 {
     for commit in [false, true] {
         let repo = InMemorySessionRepository::new();
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_spec(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
             repo.create_backend_spec("in-flight").unwrap(),
             Default::default(),
@@ -157,7 +157,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         }
         session.shutdown().await;
         drop(session);
-        let reopened = AgentSession::open_store(
+        let reopened = Generation::open_store(
             scripted_runtime([]),
             repo.open("in-flight").unwrap(),
             Default::default(),
@@ -186,7 +186,7 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder().provider(plugin).build().unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("aborted-follow-up").unwrap(),
         Default::default(),
@@ -309,7 +309,7 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     );
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("aborted-follow-up").unwrap(),
         Default::default(),
@@ -332,7 +332,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
             ScriptedTurn::Text("follow-up answer".into()),
         ]);
         let provider = plugin.provider();
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_spec(
             PiRuntime::builder().provider(plugin).build().unwrap(),
             repo.create_backend_spec("aborted-mixed-queue").unwrap(),
             Default::default(),
@@ -424,7 +424,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         drop(session);
         let replay_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("fresh".into())]);
         let replay_provider = replay_plugin.provider();
-        let reopened = AgentSession::open_store(
+        let reopened = Generation::open_store(
             PiRuntime::builder()
                 .provider(replay_plugin)
                 .build()
@@ -445,7 +445,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
 async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Text("follow-up answer".into()),
@@ -514,7 +514,7 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
     assert_eq!(settled, [false]);
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("idle-queue").unwrap(),
         Default::default(),
@@ -531,7 +531,7 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
 async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
         repo.create_backend_spec("idle-recovery").unwrap(),
         Default::default(),
@@ -556,7 +556,7 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("idle-recovery").unwrap(),
         Default::default(),
@@ -588,7 +588,7 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
 #[tokio::test]
 async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
         repo.create_backend_spec("queue").unwrap(),
         Default::default(),
@@ -620,7 +620,7 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     let history_len = session.history().load().unwrap().entries.len();
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([ScriptedTurn::Text("explicit queued response".into())]),
         repo.open("queue").unwrap(),
         Default::default(),
@@ -642,7 +642,7 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     assert_eq!(reopened.snapshot().queue.items, expected[1..]);
     drop(reopened);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("queue").unwrap(),
         Default::default(),
@@ -660,7 +660,7 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
 async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence() {
     let repo = InMemorySessionRepository::new();
     let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([
             ScriptedTurn::Text("saved".into()),
             ScriptedTurn::WaitForAbort,
@@ -721,7 +721,7 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         "the live queue retains its mode for the next explicit prompt"
     );
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("live").unwrap(),
         Default::default(),

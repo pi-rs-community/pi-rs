@@ -44,7 +44,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
         .unwrap();
     drop(store);
 
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("interrupted-session").unwrap(),
         Default::default(),
@@ -76,7 +76,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     reopened.shutdown().await;
     drop(reopened);
 
-    let reopened_again = AgentSession::open_store(
+    let reopened_again = Generation::open_store(
         scripted_runtime([]),
         repo.open("interrupted-session").unwrap(),
         Default::default(),
@@ -167,10 +167,10 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         })
         .build()
         .unwrap();
-    let session = AgentSession::open_store(
+    let session = Generation::open_store(
         runtime,
         repo.open("aborted-reopen").unwrap(),
-        AgentSessionOptions::default(),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -212,13 +212,14 @@ mod safe_replay_recovery_tests {
     use pi_runtime::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
+    use crate::runtime::Generation;
     use crate::{
-        AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, CustomEntry,
-        ForkPosition, InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, MultiSessionManager,
-        NewLaneRecord, OpenSessionOptions, OperationError, OperationIntent, OperationKind,
-        OperationOutcome, PendingRecoveryPhase, ProvisionedEntry, QueueKind, ReplayOptions,
-        RepositorySessionFactory, ResumeOutcome, SessionEntry, SessionGenerationRequest,
-        SessionHeader, SessionRepository, StepKind,
+        AgentMessage, CompactionSettings, CustomEntry, ForkPosition, InMemorySessionRepository,
+        LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions, OperationError,
+        OperationIntent, OperationKind, OperationOutcome, PendingRecoveryPhase, ProvisionedEntry,
+        QueueKind, ReplayOptions, RepositorySessionFactory, ResumeOutcome, SessionEntry,
+        SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+        StepKind,
     };
 
     struct CountingTool {
@@ -599,7 +600,7 @@ mod safe_replay_recovery_tests {
         let provider_requests = Arc::new(AtomicUsize::new(0));
         let downgrade_safe_on_reload = Arc::new(AtomicBool::new(false));
 
-        let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), {
+        let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), {
             let safe_calls = Arc::clone(&safe_calls);
             let unsafe_calls = Arc::clone(&unsafe_calls);
             let provider_requests = Arc::clone(&provider_requests);
@@ -650,7 +651,7 @@ mod safe_replay_recovery_tests {
                     provider_requests.fetch_add(provider.requests().len(), Ordering::SeqCst);
                     Ok(crate::PreparedSessionGeneration::new(
                         runtime,
-                        AgentSessionOptions::default(),
+                        SessionOptions::default(),
                     ))
                 }
             }
@@ -736,7 +737,7 @@ mod safe_replay_recovery_tests {
             let key = format!("auto-abandon-{op}");
             let (user_entry_id, _) = seed_interrupted_tool_batch(&repo, &key, false);
 
-            let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+            let manager = SessionManager::new(RepositorySessionFactory::new(
                 repo.clone(),
                 move |request: SessionGenerationRequest| async move {
                     let runtime = request
@@ -774,7 +775,7 @@ mod safe_replay_recovery_tests {
                         .build()?;
                     Ok(crate::PreparedSessionGeneration::new(
                         runtime,
-                        AgentSessionOptions::default().compaction(CompactionSettings {
+                        SessionOptions::default().compaction(CompactionSettings {
                             enabled: false,
                             keep_recent_tokens: 1,
                             ..CompactionSettings::default()
@@ -957,10 +958,10 @@ mod safe_replay_recovery_tests {
                 .build()
                 .unwrap();
 
-            let session = AgentSession::open_store(
+            let session = Generation::open_store(
                 runtime,
                 repo.open(&key).unwrap(),
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             )
             .await
             .unwrap();
@@ -1132,10 +1133,10 @@ mod safe_replay_recovery_tests {
             .build()
             .unwrap();
 
-        let session = AgentSession::open_store(
+        let session = Generation::open_store(
             runtime,
             repo.open("circuit-breaker").unwrap(),
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         )
         .await
         .unwrap();
@@ -1319,7 +1320,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        let session = Generation::create_ephemeral(runtime, SessionOptions::default())
             .await
             .unwrap();
 
@@ -1420,7 +1421,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = AgentSession::open_store(runtime, store, AgentSessionOptions::default())
+        let session = Generation::open_store(runtime, store, SessionOptions::default())
             .await
             .unwrap();
 
@@ -1478,9 +1479,9 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(
+        let session = Generation::create_ephemeral(
             runtime,
-            AgentSessionOptions::default().retry(crate::AutoRetrySettings {
+            SessionOptions::default().retry(crate::AutoRetrySettings {
                 enabled: false,
                 ..Default::default()
             }),
@@ -1534,7 +1535,7 @@ mod deferred_redemption_tests {
             .build()
             .unwrap();
         let live_session = Arc::new(
-            AgentSession::create_ephemeral(live_runtime, AgentSessionOptions::default())
+            Generation::create_ephemeral(live_runtime, SessionOptions::default())
                 .await
                 .unwrap(),
         );
@@ -1579,7 +1580,7 @@ mod deferred_redemption_tests {
             .build()
             .unwrap();
         let abandon_session =
-            AgentSession::open_store(abandon_runtime, crash_store, AgentSessionOptions::default())
+            Generation::open_store(abandon_runtime, crash_store, SessionOptions::default())
                 .await
                 .unwrap();
         assert!(abandon_provider.cancelled_deferred_handles().is_empty());
@@ -1618,7 +1619,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        let session = Generation::create_ephemeral(runtime, SessionOptions::default())
             .await
             .unwrap();
 
@@ -1669,7 +1670,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = AgentSession::open_store(runtime, store, AgentSessionOptions::default())
+        let session = Generation::open_store(runtime, store, SessionOptions::default())
             .await
             .unwrap();
         assert!(!session.can_continue_stopped());
@@ -1757,10 +1758,10 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let reopened = AgentSession::open_store(
+        let reopened = Generation::open_store(
             reopen_runtime,
             repo.open("manual-stop-stream").unwrap(),
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         )
         .await
         .unwrap();
@@ -1858,10 +1859,9 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let tool_session =
-            AgentSession::create_ephemeral(tool_runtime, AgentSessionOptions::default())
-                .await
-                .unwrap();
+        let tool_session = Generation::create_ephemeral(tool_runtime, SessionOptions::default())
+            .await
+            .unwrap();
 
         let entered_wait = tool_entered.notified();
         let running_tool = tokio::spawn({

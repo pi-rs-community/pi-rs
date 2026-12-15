@@ -1,6 +1,6 @@
 use super::activity::ActivityPhase;
 use super::context::ContextActivation;
-use super::{AgentSession, ShellExecutionOptions};
+use super::{Generation, ShellExecutionOptions};
 use crate::{AgentMessage, SessionEntry, SessionError, next_unique_id, now_ms};
 use async_trait::async_trait;
 use pi_core::AbortHandle;
@@ -24,7 +24,8 @@ pub trait SessionShellExecutor: Send + Sync {
     async fn execute(&self, request: ShellRequest) -> Result<ShellResult, ShellError>;
 }
 
-impl AgentSession {
+#[allow(dead_code)] // Wired onto Session::execute_shell in Task C2.
+impl Generation {
     pub async fn execute_shell(
         &self,
         command: impl Into<String>,
@@ -156,6 +157,7 @@ impl AgentSession {
     }
 }
 
+#[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
 struct PluginShellOperations(Arc<dyn UserBashOperations>);
 
 #[async_trait::async_trait]

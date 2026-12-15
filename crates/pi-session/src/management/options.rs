@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+pub use crate::runtime::SessionPersistenceConfig;
 pub use pi_session_store::{SessionBackendFactory, SessionBackendSpec};
 
 use crate::{
@@ -52,46 +53,6 @@ impl IntoSessionLocator for &Path {
 impl IntoSessionLocator for &PathBuf {
     fn into_session_locator(self) -> String {
         self.to_string_lossy().into_owned()
-    }
-}
-
-/// Persistence target for a newly created session.
-///
-/// By default ([`Self::Ephemeral`]), sessions run purely in memory without external
-/// storage or filesystem I/O. Hosts attach any [`SessionJournalBackend`] (for example
-/// local JSONL via `pi-session-jsonl`, SQLite, Postgres, S3, or [`crate::InMemorySessionRepository`])
-/// through [`Self::Backend`].
-#[derive(Clone, Default)]
-pub enum SessionPersistenceConfig {
-    /// Pure programmable session: history lives in memory with zero external I/O.
-    #[default]
-    Ephemeral,
-    /// Caller-supplied persistence backend specification.
-    Backend(SessionBackendSpec),
-}
-
-impl std::fmt::Debug for SessionPersistenceConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ephemeral => formatter.write_str("Ephemeral"),
-            Self::Backend(spec) => formatter.debug_tuple("Backend").field(spec).finish(),
-        }
-    }
-}
-
-impl SessionPersistenceConfig {
-    pub fn storage_key(&self) -> Option<&str> {
-        match self {
-            Self::Ephemeral => None,
-            Self::Backend(spec) => spec.storage_key(),
-        }
-    }
-
-    pub fn session_file(&self) -> Option<&Path> {
-        match self {
-            Self::Ephemeral => None,
-            Self::Backend(spec) => spec.session_file(),
-        }
     }
 }
 

@@ -1,7 +1,7 @@
-use super::activity::{ActivityPhase, CancellationStage};
+use super::activity::{ActivityGuard, ActivityPhase, CancellationStage};
 use super::options::AutoRetrySettings;
 use super::{
-    AgentSession, PreparedSessionPrompt, PromptDisposition, PromptOutcome, SessionInput,
+    Generation, PreparedSessionPrompt, PromptDisposition, PromptOutcome, SessionInput,
     SessionSubmission,
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
@@ -14,7 +14,8 @@ use pi_telemetry::{
     RunStart, SpanStatus,
 };
 
-impl AgentSession {
+#[allow(dead_code)] // Remaining methods wired onto Session / SessionQueue in Task C2.
+impl Generation {
     /// Invokes an exact registered command from a product control.
     ///
     /// Unknown names are errors, never model input. The existing submission
@@ -93,35 +94,9 @@ impl AgentSession {
             return Err(SessionError::Runtime("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.".into()));
         }
         if self.accepts_live_messages() {
-            let SessionSubmission::Text {
-                display_text,
-                input,
-            } = submission
-            else {
-                unreachable!("text command preparation only produces text submissions");
-            };
-            let expected = self.activity.delivery_target()?;
-            let prepared = self
-                .runtime
-                .process_queued_input_after_command(
-                    display_text,
-                    input.text,
-                    input.images,
-                    input.source,
-                    streaming_behavior,
-                )
+            let outcome = self
+                .enqueue_live_text_submission(submission, streaming_behavior)
                 .await?;
-            let outcome = if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
-                PromptOutcome::Handled
-            } else {
-                let kind = match streaming_behavior {
-                    Some(InputStreamingBehavior::Steer) => QueueKind::Steer,
-                    Some(InputStreamingBehavior::FollowUp) => QueueKind::FollowUp,
-                    None => return Err(SessionError::Runtime("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into())),
-                };
-                self.activity
-                    .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)?
-            };
             receipt(outcome.disposition());
             return Ok(outcome);
         }
@@ -142,9 +117,52 @@ impl AgentSession {
         })
     }
 
+    pub(crate) fn is_summarizing(&self) -> bool {
+        self.activity.is_summarizing()
+    }
+
+    pub(crate) async fn enqueue_live_text_submission(
+        &self,
+        submission: SessionSubmission,
+        streaming_behavior: Option<InputStreamingBehavior>,
+    ) -> Result<PromptOutcome, SessionError> {
+        let SessionSubmission::Text {
+            display_text,
+            input,
+        } = submission
+        else {
+            unreachable!("text command preparation only produces text submissions");
+        };
+        let expected = self.activity.delivery_target()?;
+        let prepared = self
+            .runtime
+            .process_queued_input_after_command(
+                display_text,
+                input.text,
+                input.images,
+                input.source,
+                streaming_behavior,
+            )
+            .await?;
+        if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
+            return Ok(PromptOutcome::Handled);
+        }
+        let kind = match streaming_behavior {
+            Some(InputStreamingBehavior::Steer) => QueueKind::Steer,
+            Some(InputStreamingBehavior::FollowUp) => QueueKind::FollowUp,
+            None => {
+                return Err(SessionError::Runtime(
+                    "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into(),
+                ));
+            }
+        };
+        self.activity
+            .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)
+    }
+
     /// Commands may switch the current session, so they run before activity
     /// admission. Input hooks remain inside the admitted generation lease.
-    pub(super) async fn prepare_text_command(
+    pub(crate) async fn prepare_text_command(
         &self,
         mut input: SessionInput,
     ) -> Result<Option<SessionSubmission>, SessionError> {
@@ -169,6 +187,10 @@ impl AgentSession {
         }))
     }
 
+    pub(crate) async fn begin_submission_gate(&self, phase: ActivityPhase) -> ActivityGuard<'_> {
+        self.activity.begin(phase).await
+    }
+
     pub(super) async fn run_submission(
         &self,
         submission: SessionSubmission,
@@ -181,48 +203,19 @@ impl AgentSession {
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
-        self.run_submission_at_epoch(submission, admitted, self.submission_abort_epoch())
+        let operation = self.begin_submission_gate(ActivityPhase::Preparing).await;
+        self.execute_submission_locked(operation, submission, admitted)
             .await
     }
 
-    async fn run_submission_at_epoch(
+    pub(crate) async fn execute_submission_locked(
         &self,
+        _operation: ActivityGuard<'_>,
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
-        abort_epoch: u64,
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
-        let _operation = loop {
-            self.check_submission_epoch(abort_epoch)?;
-            if let Some(current) = self.refreshed_generation().await? {
-                return Box::pin(current.run_submission_at_epoch(
-                    submission,
-                    admitted,
-                    abort_epoch,
-                ))
-                .await;
-            }
-            let operation = self.activity.begin(ActivityPhase::Preparing).await;
-            self.check_submission_epoch(abort_epoch)?;
-            if let Some(current) = self.replacement_generation() {
-                drop(operation);
-                return Box::pin(current.run_submission_at_epoch(
-                    submission,
-                    admitted,
-                    abort_epoch,
-                ))
-                .await;
-            }
-            // A previous activity or another submitter may have won admission
-            // while we waited. Recheck at the actual boundary; never hold the
-            // activity gate while asking the manager to replace this generation.
-            if self.generation_is_stale()? {
-                drop(operation);
-                continue;
-            }
-            self.ensure_open()?;
-            self.abandon_interrupted_locked().await?;
-            break operation;
-        };
+        self.ensure_open()?;
+        self.abandon_interrupted_locked().await?;
         let (prepared, run_id) = match submission {
             SessionSubmission::Text {
                 display_text,
@@ -595,10 +588,7 @@ impl AgentSession {
 
     /// Requests cancellation without waiting for the operation gate. Any
     /// undelivered queue items are retained for [`Self::clear_queue`].
-    pub fn abort(&self) {
-        if let Some(epoch) = self.submission_abort_epoch.get() {
-            epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+    pub(crate) fn abort(&self) {
         self.activity.abort();
         self.runtime.abort();
     }
@@ -893,7 +883,7 @@ pub(super) fn retry_delay_ms(base_delay_ms: u64, attempt: u32) -> u64 {
     base_delay_ms.saturating_mul(multiplier)
 }
 
-impl AgentSession {
+impl Generation {
     fn is_retryable_assistant_outcome(&self, outcome: &AgentLoopOutcome) -> bool {
         last_assistant(outcome).is_some_and(|message| {
             is_retryable_assistant_error(message, |message| self.classify_assistant_error(message))

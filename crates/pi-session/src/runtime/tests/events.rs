@@ -2,9 +2,9 @@ use super::*;
 
 #[tokio::test]
 async fn initial_model_fallback_is_reported_to_the_frontend() {
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([]),
-        AgentSessionOptions::default()
+        SessionOptions::default()
             .initial_model_fallback_message(Some("using fallback model".to_string())),
     )
     .await
@@ -41,7 +41,7 @@ async fn agent_settled_hooks_finish_before_the_product_event_and_isolate_failure
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let mut subscription = session.subscribe();
@@ -98,7 +98,7 @@ async fn transformed_command_publishes_the_original_text_to_product_frontends() 
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let mut subscription = session.subscribe();
@@ -141,7 +141,7 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
 

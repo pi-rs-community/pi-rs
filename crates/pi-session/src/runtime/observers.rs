@@ -13,7 +13,7 @@ use super::events::RevisionedAgentSessionEvent;
 ///
 /// Reentrant publications are queued until every observer has seen the current event.
 /// Concurrent publishers preserve revision order. A producer that can await calls
-/// `AgentSession::flush_events` to acknowledge delivery; synchronous bursts are not
+/// `Generation::flush_events` to acknowledge delivery; synchronous bursts are not
 /// hard memory-bounded. Implementations own serialization, I/O and their error policy.
 #[async_trait::async_trait]
 pub trait SessionEventObserver: Send + Sync {

@@ -12,6 +12,7 @@ pub(crate) mod compaction;
 mod control;
 pub(crate) mod events;
 mod freshness;
+mod handle;
 mod lifecycle;
 mod navigation;
 mod observers;
@@ -22,14 +23,16 @@ mod selection_intent;
 mod shell;
 mod state;
 mod views;
+pub use handle::{GenerationHandle, WeakGenerationHandle};
 pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
 pub use shell::SessionShellExecutor;
 pub use views::{SessionCatalog, SessionHistory};
 
+pub(crate) use activity::ActivityPhase;
 use activity::SessionActivity;
 use context::ContextUpdates;
-pub(crate) use lifecycle::PreparedAgentSession;
+pub(crate) use lifecycle::PreparedGeneration;
 pub use recovery::{
     PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary, ReplayOptions, ResumeOutcome,
 };
@@ -151,16 +154,13 @@ impl From<&str> for SessionInput {
     }
 }
 
-pub struct AgentSession {
+pub(crate) struct Generation {
     runtime: PiRuntime,
     store: SessionStore,
+    #[allow(dead_code)] // Wired onto Session::runtime_inventory in Task C2.
     runtime_inventory: SessionRuntimeInventory,
     config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
-    managed_candidate: AtomicBool,
-    generation_owner: std::sync::OnceLock<crate::WeakPiSession>,
-    generation_owner_ready: tokio::sync::watch::Sender<bool>,
-    submission_abort_epoch: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     context_updates: ContextUpdates,
     plugin_driver: Arc<PluginDriver>,
     diagnostic_subscriptions: Vec<pi_plugin::PluginDiagnosticSubscription>,
@@ -172,7 +172,7 @@ pub struct AgentSession {
     activity: Arc<SessionActivity>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
-    /// Memoized `(store_sequence, context_tokens)` for `AgentSession::context_usage()`.
+    /// Memoized `(store_sequence, context_tokens)` for `Generation::context_usage()`.
     cached_context_tokens: std::sync::Mutex<Option<(u64, Option<u64>)>>,
 }
 
@@ -182,7 +182,7 @@ enum CompactionActivation {
     AfterRun,
 }
 
-enum SessionSubmission {
+pub(crate) enum SessionSubmission {
     Text {
         display_text: String,
         input: SessionInput,
@@ -221,32 +221,36 @@ struct CompletedCompaction {
     estimated_tokens_after: u64,
 }
 
-impl AgentSession {
+impl Generation {
     pub(crate) fn runtime(&self) -> &PiRuntime {
         &self.runtime
     }
 
     /// Read-only generation, model, tool and resource queries.
-    pub fn catalog(&self) -> crate::SessionCatalog<'_> {
+    pub(crate) fn catalog(&self) -> crate::SessionCatalog {
         crate::SessionCatalog {
-            runtime: &self.runtime,
+            runtime: self.runtime.clone(),
         }
     }
 
     /// Read-only queries over this session's journal.
-    pub fn history(&self) -> crate::SessionHistory<'_> {
-        crate::SessionHistory { store: &self.store }
+    pub(crate) fn history(&self) -> crate::SessionHistory {
+        crate::SessionHistory {
+            store: self.store.clone(),
+        }
     }
 
     /// Generation-bound capabilities for host and plugin adapters.
-    pub fn plugin_context(
+    #[allow(dead_code)] // Wired onto Session::plugin_context in Task C2.
+    pub(crate) fn plugin_context(
         &self,
         scope: pi_plugin::PluginContextScope,
     ) -> pi_plugin::PluginContextHandle {
         self.runtime.plugin_context_handle(scope)
     }
 
-    pub fn runtime_inventory(&self) -> &SessionRuntimeInventory {
+    #[allow(dead_code)] // Wired onto Session::runtime_inventory in Task C2.
+    pub(crate) fn runtime_inventory(&self) -> &SessionRuntimeInventory {
         &self.runtime_inventory
     }
 
@@ -347,7 +351,8 @@ impl AgentSession {
 
     /// Acknowledge observer delivery through the publications preceding this call.
     /// Abort releases the producer but does not discard data already accepted by an observer.
-    pub async fn flush_events(
+    #[allow(dead_code)] // Wired onto Session::flush_events in Task C2.
+    pub(crate) async fn flush_events(
         &self,
         signal: pi_core::AbortSignal,
     ) -> Result<(), crate::SessionError> {

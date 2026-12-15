@@ -1,11 +1,11 @@
 //! Awaited product model mutations dispatch observers after committing the selected model.
 
-use super::AgentSession;
+use super::Generation;
 use crate::{ModelCycleResult, SessionError};
 use pi_core::{ModelId, ModelSpec, ProviderId, ThinkingLevel};
 use pi_plugin::{ModelSelectEvent, ModelSelectSource, ThinkingLevelSelectEvent};
 
-impl AgentSession {
+impl Generation {
     pub(super) fn emit_thinking_level_select(
         &self,
         level: ThinkingLevel,
@@ -39,7 +39,10 @@ impl AgentSession {
         Ok(())
     }
 
-    pub async fn cycle_model_with_hooks(&self) -> Result<Option<ModelCycleResult>, SessionError> {
+    #[allow(dead_code)] // Wired onto SessionConfig::cycle_model_with_hooks in Task C2.
+    pub(crate) async fn cycle_model_with_hooks(
+        &self,
+    ) -> Result<Option<ModelCycleResult>, SessionError> {
         let previous = self.selected_model();
         let result = self.cycle_model()?;
         if result.is_some() {

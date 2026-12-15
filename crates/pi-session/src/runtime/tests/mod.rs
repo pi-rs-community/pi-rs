@@ -46,7 +46,7 @@ use super::compaction::prepare_compaction;
 use super::navigation::{branch_summary_input_messages, tree_preparation};
 use super::options::AutoRetrySettings;
 use super::shell::SessionShellExecutor;
-use super::{AgentSession, PromptOutcome, SessionInput, ShellExecutionOptions};
+use super::{Generation, PromptOutcome, SessionInput, ShellExecutionOptions};
 use crate::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CompactionSettings, CustomEntry,
     InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, ModelChangeEntry, NewLaneRecord,
@@ -55,10 +55,10 @@ use crate::{
     ThinkingLevelEntry, now_ms,
 };
 use crate::{
-    AgentSessionEvent, AgentSessionOptions, EntryOrder, EntryQuery, GenericCompactionPolicy,
-    OperationError, OperationOutcome, ProvisionedEntry, SUMMARIZATION_SYSTEM_PROMPT,
-    SessionBeforeCompactResult, SessionBeforeTreeResult, SessionEntryType, SessionHeader,
-    SessionPluginContext, SessionStartEvent, SessionStartReason,
+    AgentSessionEvent, EntryOrder, EntryQuery, GenericCompactionPolicy, OperationError,
+    OperationOutcome, ProvisionedEntry, SUMMARIZATION_SYSTEM_PROMPT, SessionBeforeCompactResult,
+    SessionBeforeTreeResult, SessionEntryType, SessionHeader, SessionOptions, SessionPluginContext,
+    SessionStartEvent, SessionStartReason,
 };
 use pi_core::{ImageContent, ModelId, ProviderId, StopReason, ThinkingLevel};
 use pi_runtime::PiRuntime;

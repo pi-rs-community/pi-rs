@@ -13,40 +13,39 @@ use pi_runtime::PiRuntime;
 use super::activity::{RecoveredQueue, SessionActivity};
 use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};
+use super::options::SessionPersistenceConfig;
 use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
-use super::{AgentSession, bridge};
-use crate::management::SessionPersistenceConfig;
+use super::{Generation, bridge};
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
-    ActiveToolsEntry, AgentSessionOptions, GenericCompactionPolicy, ModelChangeEntry,
-    SessionBackendSpec, SessionEntry, SessionError, SessionHeader, SessionIdentity,
-    SessionJournalBackend, SessionModel, SessionStartEvent, SessionStartReason, SessionStore,
-    ThinkingLevelEntry, next_unique_id,
+    ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionBackendSpec, SessionEntry,
+    SessionError, SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
+    SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
 };
 
-/// A fully constructed session whose `session_start` lifecycle event has not
+/// A fully constructed generation whose `session_start` lifecycle event has not
 /// been emitted yet.
 ///
 /// Multi-session hosts use this two-phase form to prepare a replacement while
-/// the current session is still valid, then order the lifecycle transition as
+/// the current generation is still valid, then order the lifecycle transition as
 /// old `session_shutdown` followed by new `session_start`.
-pub(crate) struct PreparedAgentSession {
-    session: Arc<AgentSession>,
+pub(crate) struct PreparedGeneration {
+    session: Arc<Generation>,
     activation_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
-impl PreparedAgentSession {
+impl PreparedGeneration {
     /// Returns a clone of the prepared generation before lifecycle activation.
     ///
     /// Hosts use this to bind generation-scoped capabilities that must already
     /// be available to the subsequent `session_start` callbacks.
-    pub(crate) fn session(&self) -> Arc<AgentSession> {
+    pub(crate) fn session(&self) -> Arc<Generation> {
         Arc::clone(&self.session)
     }
 
     /// Attaches generation-external state that must become visible with this
-    /// prepared session, immediately before its `session_start` hooks run.
+    /// prepared generation, immediately before its `session_start` hooks run.
     ///
     /// Dropping the preparation without activating it drops the callback and
     /// its captures instead. Product adapters use RAII captures to roll back
@@ -54,7 +53,7 @@ impl PreparedAgentSession {
     pub(crate) fn with_activation_commit(
         mut self,
         commit: impl FnOnce() + Send + 'static,
-    ) -> PreparedAgentSession {
+    ) -> PreparedGeneration {
         self.activation_commit = Some(match self.activation_commit.take() {
             Some(previous) => Box::new(move || {
                 previous();
@@ -65,7 +64,7 @@ impl PreparedAgentSession {
         self
     }
 
-    pub(crate) async fn activate(mut self, event: SessionStartEvent) -> Arc<AgentSession> {
+    pub(crate) async fn activate(mut self, event: SessionStartEvent) -> Arc<Generation> {
         if let Some(commit) = self.activation_commit.take() {
             commit();
         }
@@ -77,11 +76,12 @@ impl PreparedAgentSession {
     }
 }
 
-impl AgentSession {
-    /// Creates and activates a pure ephemeral session with no filesystem path or disk I/O.
-    pub async fn create_ephemeral(
+impl Generation {
+    /// Creates and activates a pure ephemeral generation with no filesystem path or disk I/O.
+    #[allow(dead_code)] // Wired onto Session::ephemeral in Task C2.
+    pub(crate) async fn create_ephemeral(
         runtime: PiRuntime,
-        options: AgentSessionOptions,
+        options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
         let session = Self::prepare_create_with_persistence(
             runtime,
@@ -96,51 +96,12 @@ impl AgentSession {
         Ok(session)
     }
 
-    /// Creates and activates a session backed by a caller-supplied [`SessionJournalBackend`].
-    pub async fn create_with_backend(
-        runtime: PiRuntime,
-        backend: Box<dyn SessionJournalBackend>,
-        options: AgentSessionOptions,
-    ) -> Result<Arc<Self>, SessionError> {
-        let storage_key = backend.storage_key();
-        let session_file = backend.session_file().map(std::path::Path::to_path_buf);
-        let backend_slot = std::sync::Mutex::new(Some(backend));
-        let mut spec = SessionBackendSpec::from_factory(Arc::new(move || {
-            backend_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .ok_or_else(|| {
-                    crate::HistoryError::Storage(
-                        "single-shot session backend already consumed".into(),
-                    )
-                })
-        }));
-        if let Some(key) = storage_key {
-            spec = spec.with_storage_key(key);
-        }
-        if let Some(file) = session_file {
-            spec = spec.with_session_file(file);
-        }
-        Self::create_with_spec(runtime, spec, options).await
-    }
-
-    /// Creates and activates a session backed by a [`SessionBackendSpec`].
-    ///
-    /// Preparation and activation are private to the session implementation:
-    /// ```compile_fail
-    /// fn prepare(runtime: pi_runtime::PiRuntime) {
-    ///     pi_session::AgentSession::prepare_create_with_persistence(
-    ///         runtime,
-    ///         pi_session::SessionPersistenceConfig::Ephemeral,
-    ///         Default::default(),
-    ///     );
-    /// }
-    /// ```
-    pub async fn create_with_spec(
+    /// Creates and activates a generation backed by a [`SessionBackendSpec`].
+    #[allow(dead_code)] // Used by runtime unit tests and standalone creation in Task C2.
+    pub(crate) async fn create_with_spec(
         runtime: PiRuntime,
         spec: SessionBackendSpec,
-        options: AgentSessionOptions,
+        options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
         let session = Self::prepare_create_with_persistence(
             runtime,
@@ -158,8 +119,8 @@ impl AgentSession {
     pub(crate) fn prepare_create_with_persistence(
         runtime: PiRuntime,
         persistence: SessionPersistenceConfig,
-        mut options: AgentSessionOptions,
-    ) -> Result<PreparedAgentSession, SessionError> {
+        mut options: SessionOptions,
+    ) -> Result<PreparedGeneration, SessionError> {
         default_configure_session_message_conversion(&runtime)?;
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
         let desired_tools = tool_selection.reconcile(runtime.active_tools());
@@ -231,7 +192,7 @@ impl AgentSession {
             None,
             tool_selection,
         )?;
-        Ok(PreparedAgentSession {
+        Ok(PreparedGeneration {
             session,
             activation_commit: None,
         })
@@ -239,10 +200,11 @@ impl AgentSession {
 
     /// Restores only data state from an already-opened [`SessionStore`].
     /// Plugin code, registries and resources always come from the supplied runtime.
-    pub async fn open_store(
+    #[allow(dead_code)] // Wired onto Session::open_standalone in Task C2.
+    pub(crate) async fn open_store(
         runtime: PiRuntime,
         store: SessionStore,
-        options: AgentSessionOptions,
+        options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
         let recovery = SessionRecoveryPlan::prepare(&store)?;
         let session = Self::prepare_loaded(runtime, store, options, recovery)?
@@ -254,34 +216,23 @@ impl AgentSession {
         Ok(session)
     }
 
-    /// Loads an existing session from `backend` via [`SessionJournalBackend::load`]
-    /// and activates a live [`AgentSession`].
-    pub async fn open_backend(
-        runtime: PiRuntime,
-        backend: Box<dyn SessionJournalBackend>,
-        options: AgentSessionOptions,
-    ) -> Result<Arc<Self>, SessionError> {
-        let store = SessionStore::open_backend(backend)?;
-        Self::open_store(runtime, store, options).await
-    }
-
     /// Reuses the in-memory log with recovery already prepared by the Manager,
     /// keeping an unmaterialized session lazy across reload.
     pub(crate) fn prepare_reuse_with_recovery(
         runtime: PiRuntime,
         store: SessionStore,
-        options: AgentSessionOptions,
+        options: SessionOptions,
         recovery: SessionRecoveryPlan,
-    ) -> Result<PreparedAgentSession, SessionError> {
+    ) -> Result<PreparedGeneration, SessionError> {
         Self::prepare_loaded(runtime, store, options, recovery)
     }
 
     pub(super) fn prepare_loaded(
         runtime: PiRuntime,
         store: SessionStore,
-        mut options: AgentSessionOptions,
+        mut options: SessionOptions,
         recovery: SessionRecoveryPlan,
-    ) -> Result<PreparedAgentSession, SessionError> {
+    ) -> Result<PreparedGeneration, SessionError> {
         let header = store.header();
         default_configure_session_message_conversion(&runtime)?;
         let (recovered_queue, pending_recovery) =
@@ -343,7 +294,7 @@ impl AgentSession {
             }
             session.store.append_batch(configuration)?;
         }
-        Ok(PreparedAgentSession {
+        Ok(PreparedGeneration {
             session,
             activation_commit: None,
         })
@@ -352,7 +303,7 @@ impl AgentSession {
     pub(super) fn assemble(
         runtime: PiRuntime,
         store: SessionStore,
-        options: AgentSessionOptions,
+        options: SessionOptions,
         recovered_queue: RecoveredQueue,
         pending_recovery: Option<PendingSessionRecovery>,
         tool_selection: Arc<ToolSelection>,
@@ -419,10 +370,6 @@ impl AgentSession {
             store,
             runtime_inventory: options.runtime_inventory,
             generation_freshness: options.generation_freshness,
-            managed_candidate: AtomicBool::new(false),
-            generation_owner: std::sync::OnceLock::new(),
-            generation_owner_ready: tokio::sync::watch::channel(false).0,
-            submission_abort_epoch: std::sync::OnceLock::new(),
             plugin_driver,
             diagnostic_subscriptions,
             executor: tokio::runtime::Handle::current(),
@@ -466,17 +413,16 @@ pub(super) fn default_configure_session_message_conversion(
     Ok(())
 }
 
-pub(crate) struct AgentSessionTransitionGuard {
+pub(crate) struct GenerationTransitionGuard {
     lifecycle: SessionLifecycle,
 }
 
-struct AgentSessionShutdownGuard<'a>(&'a AgentSession);
+struct GenerationShutdownGuard<'a>(&'a Generation);
 
-impl Drop for AgentSessionShutdownGuard<'_> {
+impl Drop for GenerationShutdownGuard<'_> {
     fn drop(&mut self) {
         self.0.usage_recording_open.store(false, Ordering::Release);
         self.0.lifecycle.force(LifecyclePhase::Closed);
-        self.0.generation_owner_ready.send_replace(true);
         for subscription in &self.0.diagnostic_subscriptions {
             subscription.close();
         }
@@ -485,7 +431,7 @@ impl Drop for AgentSessionShutdownGuard<'_> {
     }
 }
 
-impl Drop for AgentSessionTransitionGuard {
+impl Drop for GenerationTransitionGuard {
     fn drop(&mut self) {
         let _ = self
             .lifecycle
@@ -493,8 +439,8 @@ impl Drop for AgentSessionTransitionGuard {
     }
 }
 
-impl AgentSession {
-    pub async fn shutdown(&self) {
+impl Generation {
+    pub(crate) async fn shutdown(&self) {
         self.shutdown_with(SessionShutdownEvent {
             reason: SessionShutdownReason::Quit,
             target_session_file: None,
@@ -510,7 +456,7 @@ impl AgentSession {
         self.lifecycle.force(LifecyclePhase::ShuttingDown);
         // Hooks may persist their final checkpoint while their context is still
         // valid. Retire it even if shutdown is cancelled while awaiting a hook.
-        let _shutdown = AgentSessionShutdownGuard(self);
+        let _shutdown = GenerationShutdownGuard(self);
         self.plugin_driver()
             .session_shutdown(self.session_dispatch_context(), &event)
             .await;
@@ -523,15 +469,13 @@ impl AgentSession {
         let _ = self.events.retire_observers().await;
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.lifecycle.phase() == LifecyclePhase::Closed
     }
 
     /// Automatic freshness replacement must never interrupt another admitted
     /// activity. Reserve lifecycle and admission together, without aborting runs.
-    pub(crate) fn begin_idle_replacement(
-        &self,
-    ) -> Result<AgentSessionTransitionGuard, SessionError> {
+    pub(crate) fn begin_idle_replacement(&self) -> Result<GenerationTransitionGuard, SessionError> {
         let _operation = self.activity.try_begin()?;
         self.lifecycle
             .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
@@ -542,14 +486,14 @@ impl AgentSession {
                     SessionError::Busy
                 }
             })?;
-        Ok(AgentSessionTransitionGuard {
+        Ok(GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
         })
     }
 
     pub(crate) async fn begin_replacement(
         &self,
-    ) -> Result<AgentSessionTransitionGuard, SessionError> {
+    ) -> Result<GenerationTransitionGuard, SessionError> {
         match self
             .lifecycle
             .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
@@ -559,7 +503,7 @@ impl AgentSession {
             Err(_) => return Err(SessionError::Busy),
         }
 
-        let transition = AgentSessionTransitionGuard {
+        let transition = GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
         };
 
@@ -570,7 +514,7 @@ impl AgentSession {
         Ok(transition)
     }
 
-    pub(super) fn ensure_open(&self) -> Result<(), SessionError> {
+    pub(crate) fn ensure_open(&self) -> Result<(), SessionError> {
         match self.lifecycle.phase() {
             LifecyclePhase::Open => Ok(()),
             LifecyclePhase::Closed => Err(SessionError::Closed),

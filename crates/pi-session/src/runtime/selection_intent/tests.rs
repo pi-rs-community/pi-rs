@@ -12,11 +12,12 @@ use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{json, value::RawValue};
 
+use crate::runtime::Generation;
 use crate::{
-    ActiveToolsEntry, AgentSession, AgentSessionOptions, CreateSessionOptions, ForkPosition,
-    InMemorySessionRepository, ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration,
-    RepositorySessionFactory, SessionEntry, SessionGenerationRequest, SessionHeader,
-    SessionRepository, SessionStore, ThinkingLevelEntry,
+    ActiveToolsEntry, CreateSessionOptions, ForkPosition, InMemorySessionRepository,
+    ModelChangeEntry, PreparedSessionGeneration, RepositorySessionFactory, SessionEntry,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStore, ThinkingLevelEntry,
 };
 
 struct Tools(bool);
@@ -65,8 +66,8 @@ impl Tool for NamedTool {
     }
 }
 
-fn options(allowed: bool) -> AgentSessionOptions {
-    AgentSessionOptions::default().temporarily_unavailable_tools(if allowed {
+fn options(allowed: bool) -> SessionOptions {
+    SessionOptions::default().temporarily_unavailable_tools(if allowed {
         vec!["later".into()]
     } else {
         Vec::new()
@@ -109,7 +110,7 @@ fn saved(repo: &InMemorySessionRepository, tools: &[&str]) -> String {
     store.id().to_string()
 }
 
-fn desired(session: &AgentSession) -> Vec<String> {
+fn desired(session: &Generation) -> Vec<String> {
     session.store.selected_active_tools().unwrap().unwrap()
 }
 
@@ -135,7 +136,7 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
     let key = saved(&repo, &["later", "known"]);
     let before = repo.open(&key).unwrap().encode_jsonl().unwrap();
     let (runtime, provider) = runtime(false);
-    let session = AgentSession::open_store(runtime, repo.open(&key).unwrap(), options(true))
+    let session = Generation::open_store(runtime, repo.open(&key).unwrap(), options(true))
         .await
         .unwrap();
     assert_eq!(
@@ -199,7 +200,7 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
 async fn exact_absent_selection_is_lazy_and_unknown_names_are_transactionally_rejected() {
     let repo = InMemorySessionRepository::new();
     let (runtime, _) = runtime(false);
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("draft").unwrap(),
         options(true),
@@ -234,7 +235,7 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
         let repo = InMemorySessionRepository::new();
         let key = saved(&repo, &["later", "known"]);
         let session =
-            AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+            Generation::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
                 .await
                 .unwrap();
         session.set_active_tools(selected.clone()).unwrap();
@@ -245,7 +246,7 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
         assert_eq!(desired(&session), selected);
         session.shutdown().await;
         let ready =
-            AgentSession::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
+            Generation::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
                 .await
                 .unwrap();
         assert_eq!(desired(&ready), selected);
@@ -258,30 +259,29 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
 async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["later", "known", "unknown"]);
-    let pending =
-        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
-            .await
-            .unwrap();
+    let pending = Generation::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+        .await
+        .unwrap();
     assert_eq!(
         desired(&pending),
         ["later", "known"],
         "allowance is exact, not a wildcard"
     );
     pending.shutdown().await;
-    let removed = AgentSession::open_store(
+    let removed = Generation::open_store(
         runtime(false).0,
         repo.open(&key).unwrap(),
-        AgentSessionOptions::default(),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
     assert_eq!(desired(&removed), ["known"]);
     assert!(removed.set_active_tools(["later"]).is_err());
     removed.shutdown().await;
-    let ready = AgentSession::open_store(
+    let ready = Generation::open_store(
         runtime(true).0,
         repo.open(&key).unwrap(),
-        AgentSessionOptions::default(),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -294,7 +294,7 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
 async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
     let repo = InMemorySessionRepository::new();
     let mode = Arc::new(AtomicUsize::new(0));
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), {
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), {
         let mode = mode.clone();
         move |_request: SessionGenerationRequest| {
             let mode = mode.load(Ordering::Acquire);
@@ -363,7 +363,7 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
 #[tokio::test]
 async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current_empty() {
     let repo = InMemorySessionRepository::new();
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         |_request: SessionGenerationRequest| async move {
             Ok(PreparedSessionGeneration::new(
@@ -384,7 +384,7 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
         pi_plugin::PresentationMode::Print,
         crate::PluginContextBinding::new(),
     );
-    context.bind_generation_session(session.clone());
+    context.bind_generation(session.clone(), None);
     context
         .set_active_tools(vec!["later".into(), "unknown".into(), "known".into()])
         .unwrap();
@@ -400,7 +400,7 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
 
     // Old journals can have no baseline or selected entry at the root.
     let key = saved(&repo, &["known"]);
-    let old = AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(false))
+    let old = Generation::open_store(runtime(false).0, repo.open(&key).unwrap(), options(false))
         .await
         .unwrap();
     old.checkout(None).await.unwrap();
@@ -529,10 +529,9 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
 async fn failed_run_repairs_only_effective_selection_without_overwriting_pending_intent() {
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["later", "known"]);
-    let session =
-        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
-            .await
-            .unwrap();
+    let session = Generation::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+        .await
+        .unwrap();
     session
         .runtime
         .agent()

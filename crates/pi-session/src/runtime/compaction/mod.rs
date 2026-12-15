@@ -1,6 +1,6 @@
 use super::activity::{ActivityPhase, CancellationStage};
 use super::context::ContextActivation;
-use super::{AgentSession, CompactionActivation, CompletedCompaction};
+use super::{CompactionActivation, CompletedCompaction, Generation};
 use crate::{
     CompactionEntry, CompactionPreparation, FileOperations, SessionBeforeCompactEvent,
     SessionCompactEvent, SessionCompactFailedEvent, SessionEntry, SessionError,
@@ -38,7 +38,7 @@ mod oracle_tests;
 mod tests;
 
 struct SessionCompactionCompleter<'a> {
-    session: &'a AgentSession,
+    session: &'a Generation,
     reason: crate::CompactionReason,
     model: pi_core::ModelSelection,
 }
@@ -79,7 +79,7 @@ impl CompactionCompleter for SessionCompactionCompleter<'_> {
     }
 }
 
-impl AgentSession {
+impl Generation {
     pub(super) async fn complete_summary(
         &self,
         request: RuntimeCompletionRequest,
@@ -139,7 +139,8 @@ impl AgentSession {
         Ok(Some(next))
     }
 
-    pub async fn append_compaction(
+    #[allow(dead_code)] // Wired onto SessionCompaction::append in Task C2.
+    pub(crate) async fn append_compaction(
         &self,
         mut compaction: CompactionEntry,
     ) -> Result<String, SessionError> {

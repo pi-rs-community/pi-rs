@@ -9,11 +9,11 @@ use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
     BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
-    SessionHeader, SessionStats, SessionStore, SessionSummary, SharedLaneRecord,
+    SessionHeader, SessionLocation, SessionStats, SessionStore, SessionSummary, SharedLaneRecord,
     SharedSessionRecord, build_context_entries, current_session_context_tokens,
 };
 
-impl super::AgentSession {
+impl super::Generation {
     /// Historical usage for the default projection, with stale checkpoints left unknown.
     /// This differs from both configured live context and the latest request's budget.
     pub(crate) fn context_usage(&self) -> Result<Option<ContextUsage>, HistoryError> {
@@ -58,7 +58,8 @@ impl super::AgentSession {
     }
 
     /// Canonical session context before provider conversion, including opaque message extensions.
-    pub fn context_messages(&self) -> Result<Vec<crate::AgentMessage>, SessionError> {
+    #[allow(dead_code)] // Wired onto Session / SessionHistory in Task C2.
+    pub(crate) fn context_messages(&self) -> Result<Vec<crate::AgentMessage>, SessionError> {
         Ok(self
             .store
             .context_with_options(self.context_updates.options())?
@@ -67,24 +68,25 @@ impl super::AgentSession {
 }
 
 /// Generation and catalog queries. This view cannot configure or reload the session.
-/// Read the current tool selection from `session.snapshot().agent.active_tools`.
+/// Read the current tool selection from the session snapshot.
 ///
 /// ```compile_fail
-/// fn configure(session: &pi_session::AgentSession) {
-///     session.catalog().set_active_tools(["read"]);
+/// fn configure(generation: &pi_session::GenerationHandle) {
+///     generation.catalog().set_active_tools(["read"]);
 /// }
 /// ```
 /// ```compile_fail
-/// async fn reload(session: &pi_session::AgentSession) {
-///     session.catalog().reload().await;
+/// async fn reload(generation: &pi_session::GenerationHandle) {
+///     generation.catalog().reload().await;
 /// }
 /// ```
-pub struct SessionCatalog<'a> {
-    pub(crate) runtime: &'a PiRuntime,
+#[derive(Clone)]
+pub struct SessionCatalog {
+    pub(crate) runtime: PiRuntime,
 }
 
-impl<'a> SessionCatalog<'a> {
-    pub fn env(&self) -> &'a Environment {
+impl SessionCatalog {
+    pub fn env(&self) -> &Environment {
         self.runtime.env()
     }
 
@@ -197,38 +199,43 @@ impl<'a> SessionCatalog<'a> {
 /// Read-only journal queries. Returned documents and records are snapshots, not write handles.
 ///
 /// ```compile_fail
-/// fn append(session: &pi_session::AgentSession, message: pi_core::Message) {
-///     session.history().append_message(message);
+/// fn append(generation: &pi_session::GenerationHandle, message: pi_core::Message) {
+///     generation.history().append_message(message);
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_store(session: &pi_session::AgentSession) -> &pi_session::SessionStore {
-///     session.store()
+/// fn raw_store(generation: &pi_session::GenerationHandle) -> &pi_session::SessionStore {
+///     generation.store()
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_runtime(session: &pi_session::AgentSession) -> &pi_runtime::PiRuntime {
-///     session.runtime()
+/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_runtime::PiRuntime {
+///     generation.runtime()
 /// }
 /// ```
-pub struct SessionHistory<'a> {
-    pub(crate) store: &'a SessionStore,
+#[derive(Clone)]
+pub struct SessionHistory {
+    pub(crate) store: SessionStore,
 }
 
-impl<'a> SessionHistory<'a> {
+impl SessionHistory {
     pub fn main_branch_snapshot(&self) -> Result<Vec<crate::SessionMutation>, SessionError> {
         self.store.main_branch_snapshot().map_err(Into::into)
     }
 
-    pub fn id(&self) -> &'a str {
+    pub fn id(&self) -> &str {
         self.store.id()
     }
 
-    pub fn storage_key(&self) -> Option<&'a str> {
+    pub fn location(&self) -> SessionLocation {
+        self.store.location()
+    }
+
+    pub fn storage_key(&self) -> Option<&str> {
         self.store.storage_key()
     }
 
-    pub fn session_file(&self) -> Option<&'a Path> {
+    pub fn session_file(&self) -> Option<&Path> {
         self.store.session_file()
     }
 

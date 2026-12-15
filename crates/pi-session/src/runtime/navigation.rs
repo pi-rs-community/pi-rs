@@ -1,4 +1,4 @@
-use super::AgentSession;
+use super::Generation;
 use super::activity::{ActivityPhase, CancellationStage, SessionActivity};
 use super::compaction::{CompactionCompleter, serialize_conversation};
 use crate::{
@@ -17,7 +17,7 @@ impl Drop for TreeCancellation<'_> {
     }
 }
 
-impl AgentSession {
+impl Generation {
     fn tree_cancellation(&self) -> (TreeCancellation<'_>, AbortSignal) {
         let (handle, signal) = AbortHandle::new();
         self.activity
@@ -63,7 +63,8 @@ impl AgentSession {
         Ok(context)
     }
 
-    pub async fn branch_with_summary(
+    #[allow(dead_code)] // Wired onto SessionNavigation::branch_with_summary in Task C2.
+    pub(crate) async fn branch_with_summary(
         &self,
         leaf_id: Option<&str>,
         mut summary: BranchSummaryEntry,
@@ -420,6 +421,7 @@ impl AgentSession {
         })
     }
 
+    #[allow(dead_code)] // Used by branch_with_summary (wired in Task C2).
     async fn commit_summary_branch(
         &self,
         leaf_id: Option<&str>,
