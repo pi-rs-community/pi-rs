@@ -1785,7 +1785,7 @@ mod approval_gate_tests {
         SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,
         SessionSource,
     };
-    use pi_session_jsonl::{JsonlJournalBackend, open_jsonl_handle, read_jsonl_transcript};
+    use pi_session_jsonl::{JsonlJournal, open_jsonl_journal, read_jsonl_transcript};
     use pi_test_support::{ScriptedProvider, ScriptedTurn, raw_json_value};
     use serde_json::{Value, json, value::RawValue};
 
@@ -2001,8 +2001,10 @@ mod approval_gate_tests {
         let jsonl_path = agent_dir.join("sessions").join("defer-single.jsonl");
         let session = manager
             .create_session(
-                CreateSessionOptions::backend_spec(JsonlJournalBackend::deferred_spec(&jsonl_path))
-                    .session_id(Some(session_id.clone())),
+                CreateSessionOptions::journal(Box::new(
+                    JsonlJournal::deferred(&jsonl_path).unwrap(),
+                ))
+                .session_id(Some(session_id.clone())),
             )
             .await
             .expect("create persistent Pi v4 session");
@@ -2145,9 +2147,9 @@ mod approval_gate_tests {
                 .join("sessions")
                 .join(format!("batch-{case_name}.jsonl"));
             let session = manager
-                .create_session(CreateSessionOptions::backend_spec(
-                    JsonlJournalBackend::deferred_spec(&jsonl_path),
-                ))
+                .create_session(CreateSessionOptions::journal(Box::new(
+                    JsonlJournal::deferred(&jsonl_path).unwrap(),
+                )))
                 .await
                 .expect("create session");
 
@@ -2267,8 +2269,8 @@ mod approval_gate_tests {
             });
             let session_1 = manager_1
                 .create_session(
-                    CreateSessionOptions::backend_spec(JsonlJournalBackend::deferred_spec(
-                        &jsonl_path,
+                    CreateSessionOptions::journal(Box::new(
+                        JsonlJournal::deferred(&jsonl_path).unwrap(),
                     ))
                     .session_id(Some(session_id.clone())),
                 )
@@ -2310,10 +2312,12 @@ mod approval_gate_tests {
             provider: Arc::clone(&provider),
             env: Arc::new(RwLock::new(Environment::empty())),
         });
-        let reopened_store = open_jsonl_handle(&jsonl_path).expect("reopen Pi v4 JSONL from disk");
+        let reopened = open_jsonl_journal(&jsonl_path)
+            .await
+            .expect("reopen Pi v4 JSONL from disk");
         let session_2 = manager_2
             .open_session(
-                SessionSource::Store(reopened_store),
+                SessionSource::Opened(reopened),
                 OpenSessionOptions::default(),
             )
             .await
@@ -2623,8 +2627,9 @@ mod approval_gate_tests {
         let session_id = "01900000-0000-7000-8000-000000000099".to_owned();
         let session = manager
             .create_session(
-                CreateSessionOptions::backend_spec(JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("inline.jsonl"),
+                CreateSessionOptions::journal(Box::new(
+                    JsonlJournal::deferred(agent_dir.join("sessions").join("inline.jsonl"))
+                        .unwrap(),
                 ))
                 .session_id(Some(session_id.clone())),
             )
@@ -2791,8 +2796,9 @@ mod approval_gate_tests {
         let session_b_id = "01900000-0000-7000-8000-0000000000bb".to_owned();
         let session_a = manager
             .create_session(
-                CreateSessionOptions::backend_spec(JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("session-a.jsonl"),
+                CreateSessionOptions::journal(Box::new(
+                    JsonlJournal::deferred(agent_dir.join("sessions").join("session-a.jsonl"))
+                        .unwrap(),
                 ))
                 .session_id(Some(session_a_id.clone())),
             )
@@ -2800,8 +2806,9 @@ mod approval_gate_tests {
             .expect("create session A");
         let session_b = manager
             .create_session(
-                CreateSessionOptions::backend_spec(JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("session-b.jsonl"),
+                CreateSessionOptions::journal(Box::new(
+                    JsonlJournal::deferred(agent_dir.join("sessions").join("session-b.jsonl"))
+                        .unwrap(),
                 ))
                 .session_id(Some(session_b_id.clone())),
             )
@@ -2981,11 +2988,10 @@ mod approval_gate_tests {
             env: Arc::new(RwLock::new(Environment::empty())),
         });
         let session_3 = manager_3
-            .create_session(CreateSessionOptions::backend_spec(
-                JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("shared-kept.jsonl"),
-                ),
-            ))
+            .create_session(CreateSessionOptions::journal(Box::new(
+                JsonlJournal::deferred(agent_dir.join("sessions").join("shared-kept.jsonl"))
+                    .unwrap(),
+            )))
             .await
             .expect("create session_3");
         session_3
@@ -3219,11 +3225,9 @@ mod approval_gate_tests {
             env: Arc::new(RwLock::new(Environment::empty())),
         });
         let session = manager
-            .create_session(CreateSessionOptions::backend_spec(
-                JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("hot-rule.jsonl"),
-                ),
-            ))
+            .create_session(CreateSessionOptions::journal(Box::new(
+                JsonlJournal::deferred(agent_dir.join("sessions").join("hot-rule.jsonl")).unwrap(),
+            )))
             .await
             .expect("create hot-rule session");
         session
@@ -3326,11 +3330,10 @@ mod approval_gate_tests {
             env: Arc::new(RwLock::new(Environment::empty())),
         });
         let session = manager
-            .create_session(CreateSessionOptions::backend_spec(
-                JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("signal-appr.jsonl"),
-                ),
-            ))
+            .create_session(CreateSessionOptions::journal(Box::new(
+                JsonlJournal::deferred(agent_dir.join("sessions").join("signal-appr.jsonl"))
+                    .unwrap(),
+            )))
             .await
             .expect("create session");
         let session_id = session.id().to_owned();
@@ -3799,11 +3802,10 @@ mod approval_gate_tests {
             env: Arc::new(RwLock::new(Environment::empty())),
         });
         let session = manager
-            .create_session(CreateSessionOptions::backend_spec(
-                JsonlJournalBackend::deferred_spec(
-                    agent_dir.join("sessions").join("classifier.jsonl"),
-                ),
-            ))
+            .create_session(CreateSessionOptions::journal(Box::new(
+                JsonlJournal::deferred(agent_dir.join("sessions").join("classifier.jsonl"))
+                    .unwrap(),
+            )))
             .await
             .expect("create session");
         let session_id = session.id().to_owned();

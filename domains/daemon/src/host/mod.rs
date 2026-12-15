@@ -1369,6 +1369,7 @@ impl DaemonSessionRunner {
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
         } else {
             let create_opts = jsonl_session_options(&jsonl_path)
+                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
                 .overlay(overlay)
                 .with_cwd(&self.home_dir)
                 .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
@@ -1587,7 +1588,7 @@ impl DaemonSessionRunner {
         })
     }
 
-    fn resolve_adoptable_session_path(
+    async fn resolve_adoptable_session_path(
         &self,
         session_id_or_path: &str,
     ) -> Result<PathBuf, DaemonError> {
@@ -1606,7 +1607,7 @@ impl DaemonSessionRunner {
                 continue;
             }
             let repo = JsonlSessionRepo::new(&root);
-            if let Ok(summaries) = SessionRepository::list(&repo)
+            if let Ok(summaries) = SessionRepository::list(&repo).await
                 && let Some(path) = summaries
                     .into_iter()
                     .find(|summary| {

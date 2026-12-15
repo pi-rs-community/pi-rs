@@ -446,7 +446,7 @@ impl DaemonSessionRunner {
                     });
                 }
                 ControlAction::AdoptSession { session_id } => {
-                    let target_path = self.resolve_adoptable_session_path(session_id)?;
+                    let target_path = self.resolve_adoptable_session_path(session_id).await?;
                     let adopted_id = self.adopt_session(&claim.thread, &target_path).await?;
                     self.inbox.complete_claim(&claim.claim_id, now_ms)?;
                     return Ok(DaemonClaimOutcome {
@@ -1601,7 +1601,9 @@ impl DaemonSessionHost for DaemonSessionRunner {
         thread: &ThreadKey,
         session_id_or_path: &str,
     ) -> Result<DaemonHandoffReport, DaemonError> {
-        let target_path = self.resolve_adoptable_session_path(session_id_or_path)?;
+        let target_path = self
+            .resolve_adoptable_session_path(session_id_or_path)
+            .await?;
         let canonical = fs::canonicalize(&target_path).unwrap_or(target_path);
         let session_id = self.adopt_session(thread, &canonical).await?;
         Ok(DaemonHandoffReport {

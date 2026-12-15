@@ -641,7 +641,7 @@ async fn daemon_session_skips_configured_js_extensions_with_warning_instead_of_f
     let standalone_err = standalone_manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent_dir.join("standalone.jsonl")),
+                pi_coding::jsonl_session_options(agent_dir.join("standalone.jsonl")).unwrap(),
                 &project_dir,
             )
             .unwrap(),
@@ -2559,7 +2559,11 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
     let _crashed_claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
 
     {
-        let handle = pi_session_jsonl::open_jsonl_handle(&session_jsonl).unwrap();
+        let opened = pi_session_jsonl::open_jsonl_journal(&session_jsonl)
+            .await
+            .unwrap();
+        let handle =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let leaf = handle.leaf_id();
         let user_entry: SessionEntry = serde_json::from_value(json!({
             "type": "message",
@@ -2592,8 +2596,9 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                     },
                 }),
             })
+            .await
             .unwrap();
-        handle.append_entry(user_prov, MAIN_LANE).unwrap();
+        handle.append_entry(user_prov, MAIN_LANE).await.unwrap();
         handle
             .append_record(NewLaneRecord {
                 id: "step-daemon-crash-1".to_string(),
@@ -2606,6 +2611,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                     compaction_reason: None,
                 }),
             })
+            .await
             .unwrap();
         let assistant_entry: SessionEntry = serde_json::from_value(json!({
             "type": "message",
@@ -2637,6 +2643,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                 },
                 MAIN_LANE,
             )
+            .await
             .unwrap();
         let raw_args =
             Arc::from(serde_json::value::to_raw_value(&json!({"path": "notes.txt"})).unwrap());
@@ -2655,6 +2662,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                     result_entry_id: "tr-crash-1".to_string(),
                 }),
             })
+            .await
             .unwrap();
     }
 
@@ -2727,7 +2735,11 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
     let _crashed_cb_claim = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
 
     {
-        let handle = pi_session_jsonl::open_jsonl_handle(&session_jsonl).unwrap();
+        let opened = pi_session_jsonl::open_jsonl_journal(&session_jsonl)
+            .await
+            .unwrap();
+        let handle =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let leaf = handle.leaf_id();
         let user_entry: SessionEntry = serde_json::from_value(json!({
             "type": "message",
@@ -2760,8 +2772,9 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                     },
                 }),
             })
+            .await
             .unwrap();
-        let committed = handle.append_entry(user_prov, MAIN_LANE).unwrap();
+        let committed = handle.append_entry(user_prov, MAIN_LANE).await.unwrap();
         let anchor_seq = committed.seq;
         handle
             .append_record(NewLaneRecord {
@@ -2775,10 +2788,12 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
                     compaction_reason: None,
                 }),
             })
+            .await
             .unwrap();
         for attempt in 1..=5 {
             handle
                 .record_recovery_attempt(MAIN_LANE, "run-daemon-cb", anchor_seq, attempt)
+                .await
                 .unwrap();
         }
     }
