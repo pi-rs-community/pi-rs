@@ -1890,10 +1890,10 @@ mod tests {
     #[test]
     fn recovery_attempt_adjustment_markers_preserve_v4_stats_and_deferred_newest_own_and_reset_on_new_anchor()
      {
-        let store = crate::SessionStore::ephemeral(crate::SessionHeader::new("crash-loop-test"))
-            .expect("create ephemeral store");
-        let started = store
-            .append_record(crate::NewLaneRecord {
+        let header = crate::SessionHeader::new("crash-loop-test");
+        let mut state = crate::SessionState::new();
+        let (started, batch) = state
+            .prepare_append_lane_record(crate::NewLaneRecord {
                 id: "run-1".to_string(),
                 lane: crate::MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::OperationStarted {
@@ -1907,8 +1907,9 @@ mod tests {
                 }),
             })
             .unwrap();
-        store
-            .append_record(crate::NewLaneRecord {
+        state.apply(batch);
+        let (_step, batch) = state
+            .prepare_append_lane_record(crate::NewLaneRecord {
                 id: "step-1".to_string(),
                 lane: crate::MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::StepAttempt {
@@ -1920,6 +1921,7 @@ mod tests {
                 }),
             })
             .unwrap();
+        state.apply(batch);
 
         let Message::Assistant(deferred_arc) =
             assistant_message(Vec::new(), StopReason::Deferred, true)
@@ -1939,8 +1941,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let deferred_record = store
-            .append_entry(
+        let (deferred_record, batch) = state
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "deferred-entry".to_string(),
                     entry: Arc::new(SessionEntry::message(
@@ -1950,38 +1952,41 @@ mod tests {
                 crate::MAIN_LANE,
             )
             .unwrap();
+        state.apply(batch);
 
         let anchor_seq = deferred_record.seq;
-        let stats_before = store.stats();
+        let stats_before = state.stats();
         assert_eq!(
-            store
+            state
                 .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
                 .unwrap(),
             0
         );
 
-        store
-            .record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 1)
+        let (_r1, batch) = state
+            .prepare_record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 1)
             .unwrap();
-        store
-            .record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 2)
+        state.apply(batch);
+        let (_r2, batch) = state
+            .prepare_record_recovery_attempt(crate::MAIN_LANE, "run-1", anchor_seq, 2)
             .unwrap();
+        state.apply(batch);
 
         assert_eq!(
-            store
+            state
                 .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
                 .unwrap(),
             2
         );
         assert_eq!(
-            store.stats(),
+            state.stats(),
             stats_before,
             "zero-usage recovery attempt markers must not alter token or cost stats"
         );
 
-        let encoded = store.encode_jsonl().unwrap();
+        let encoded = state.encode_jsonl(&header).unwrap();
         let decoded = crate::decode_jsonl_bytes(encoded.as_bytes().into()).unwrap();
-        let rehydrated = crate::SessionStore::from_decoded(decoded, 0.0, None).unwrap();
+        let (decoded_header, mut rehydrated, _) = decoded.into_parts();
         assert_eq!(
             rehydrated
                 .consecutive_recovery_attempts(crate::MAIN_LANE, "run-1", anchor_seq)
@@ -1989,7 +1994,7 @@ mod tests {
             2
         );
 
-        let doc = rehydrated.shared_document().unwrap();
+        let doc = rehydrated.shared_document(&decoded_header);
         let branch = doc.branch().unwrap();
         let own_entries = branch
             .iter()

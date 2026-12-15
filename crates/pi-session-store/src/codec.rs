@@ -26,9 +26,19 @@ pub enum JsonlTailRepair {
     TruncateTo(usize),
 }
 
-/// Opaque replayed in-memory session state produced by [`decode_jsonl_bytes`].
+/// Replayed in-memory session state produced by [`decode_jsonl_bytes`].
 pub struct DecodedSessionState {
     pub(crate) state: SessionState,
+}
+
+impl DecodedSessionState {
+    pub fn into_state(self) -> SessionState {
+        self.state
+    }
+
+    pub fn as_state(&self) -> &SessionState {
+        &self.state
+    }
 }
 
 impl std::fmt::Debug for DecodedSessionState {
@@ -51,7 +61,28 @@ pub struct DecodedJsonl {
 impl DecodedJsonl {
     /// Materializes a [`SessionDocument`] snapshot from the decoded stream.
     pub fn into_document(self) -> SessionDocument {
-        self.state.state.document(self.header)
+        self.state.state.document(&self.header)
+    }
+
+    /// Consumes the decoded stream and returns its replayed [`SessionState`].
+    pub fn into_state(self) -> SessionState {
+        self.state.state
+    }
+
+    /// Consumes the decoded stream into its header, replayed state, and tail-repair action.
+    pub fn into_parts(self) -> (SessionHeader, SessionState, JsonlTailRepair) {
+        (self.header, self.state.state, self.tail_repair)
+    }
+
+    /// Converts the decoded stream into a [`crate::LoadedSessionJournal`] without
+    /// re-encoding or re-parsing JSONL lines.
+    pub fn into_loaded(self, modified_at_ms: Option<f64>) -> crate::LoadedSessionJournal {
+        let mutations = self.state.state.mutations();
+        crate::LoadedSessionJournal {
+            header: self.header,
+            mutations,
+            modified_at_ms,
+        }
     }
 }
 
@@ -989,4 +1020,112 @@ pub fn normalize_entry_for_commit(
             .map_err(HistoryError::from)?,
     );
     Ok(Arc::new(normalized))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pi_core::{Message, UserMessage};
+
+    use super::*;
+    use crate::{HeaderKind, SessionState};
+
+    fn header() -> SessionHeader {
+        let mut header = SessionHeader {
+            kind: HeaderKind::Header,
+            version: 4,
+            id: "session".to_string(),
+            created_at: 1,
+            parent_session_id: None,
+            metadata: None,
+            extra: std::collections::BTreeMap::new(),
+        };
+        header
+            .set_wire_field_value("cwd", Some(&"/project"))
+            .unwrap();
+        header
+    }
+
+    #[test]
+    fn codec_rejects_optional_nulls_and_missing_required_nullables() {
+        let invalid_header = serde_json::json!({
+            "kind": "header",
+            "version": 4,
+            "id": "invalid-header",
+            "createdAt": 1,
+            "cwd": "/project",
+            "parentSessionId": null
+        });
+        assert!(matches!(
+            decode_jsonl_bytes(Arc::from(format!("{invalid_header}\n").into_bytes())),
+            Err(HistoryError::InvalidJson { .. })
+        ));
+
+        let valid_header = serde_json::to_string(&header()).unwrap();
+        let invalid_fact = serde_json::json!({
+            "kind": "fact",
+            "seq": 1,
+            "fact": "name",
+            "name": null
+        });
+        assert!(matches!(
+            decode_jsonl_bytes(Arc::from(
+                format!("{valid_header}\n{invalid_fact}\n").into_bytes()
+            )),
+            Err(HistoryError::InvalidJson { .. })
+        ));
+
+        for mutation in [
+            serde_json::json!({
+                "kind": "entry",
+                "seq": 1,
+                "id": "entry",
+                "timestamp": 1,
+                "type": "message",
+                "message": {"role": "user", "content": "hello", "timestamp": 1}
+            }),
+            serde_json::json!({
+                "kind": "lane",
+                "seq": 1,
+                "lane": "review"
+            }),
+        ] {
+            assert!(matches!(
+                decode_jsonl_bytes(Arc::from(
+                    format!("{valid_header}\n{mutation}\n").into_bytes()
+                )),
+                Err(HistoryError::InvalidJson { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn parallel_replay_codec_preserves_order_and_detects_torn_tail() {
+        let hdr = header();
+        let mut state = SessionState::new();
+        let payload = "x".repeat(512);
+        let (_ids, batch) = state
+            .prepare_append_batch((0..2_048).map(|index| {
+                SessionEntry::message(
+                    AgentMessage::from_message(Message::User(UserMessage::text(
+                        format!("{index}:{payload}"),
+                        index,
+                    )))
+                    .unwrap(),
+                )
+            }))
+            .unwrap();
+        state.apply(batch);
+
+        let mut bytes = state.encode_jsonl(&hdr).unwrap().into_bytes();
+        let valid_len = bytes.len();
+        bytes.extend_from_slice(br#"{"kind":"entry"#);
+
+        let decoded = decode_jsonl_bytes(Arc::from(bytes)).unwrap();
+        assert_eq!(decoded.tail_repair, JsonlTailRepair::TruncateTo(valid_len));
+        let replayed = decoded.into_state();
+        let entries = replayed.branch_entries().unwrap();
+        assert_eq!(entries.len(), 2_048);
+    }
 }
