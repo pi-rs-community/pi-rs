@@ -9,7 +9,6 @@ use pi_agent::QueueMode;
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
 use pi_runtime::{PiRuntime, PreparedRuntimeConfiguration, RuntimeConfigurationPatch};
 
-#[allow(dead_code)] // Remaining methods wired onto SessionConfig in Task C2.
 impl Generation {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {
         self.ensure_open()?;
@@ -273,7 +272,12 @@ impl Generation {
     }
 
     pub async fn set_name(&self, name: Option<String>) -> Result<(), SessionError> {
-        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        self.ensure_open()?;
+        let _operation = if self.activity.accepts_live_messages() {
+            None
+        } else {
+            Some(self.activity.begin(ActivityPhase::Updating).await)
+        };
         self.ensure_open()?;
         let normalized = self.set_name_locked(name)?;
         self.plugin_driver()

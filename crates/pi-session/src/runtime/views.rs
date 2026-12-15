@@ -58,7 +58,6 @@ impl super::Generation {
     }
 
     /// Canonical session context before provider conversion, including opaque message extensions.
-    #[allow(dead_code)] // Wired onto Session / SessionHistory in Task C2.
     pub(crate) fn context_messages(&self) -> Result<Vec<crate::AgentMessage>, SessionError> {
         Ok(self
             .store

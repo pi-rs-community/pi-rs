@@ -1321,19 +1321,14 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
     };
     use pi_test_support::ScriptedTurn;
 
+    type LaunchedChildHandle =
+        tokio::task::JoinHandle<Result<pi_plugin::IsolatedSessionId, PluginContextError>>;
+
     struct StartupLaunchPlugin {
         access: Arc<crate::PiPluginContext>,
         entered_start: Arc<tokio::sync::Notify>,
         release_start: Arc<tokio::sync::Notify>,
-        launched: Arc<
-            StdMutex<
-                Option<
-                    tokio::task::JoinHandle<
-                        Result<pi_plugin::IsolatedSessionId, PluginContextError>,
-                    >,
-                >,
-            >,
-        >,
+        launched: Arc<StdMutex<Option<LaunchedChildHandle>>>,
     }
 
     #[pi_plugin::plugin]
@@ -1477,18 +1472,19 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        session.wait_for_isolated_session(&child_id),
+        session.children().wait(&child_id),
     )
     .await
     .expect("child completed")
     .unwrap();
     assert!(!outcome.aborted);
 
-    let handles = observed_handles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(handles[0].ptr_eq(&session.current_generation()));
-    drop(handles);
+    {
+        let handles = observed_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(handles[0].ptr_eq(&session.current_generation()));
+    }
 
     manager.shutdown().await.unwrap();
 }
@@ -1749,7 +1745,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
         .expect("managed call completed after publication")
         .unwrap()
         .expect("child launched against published session");
-    let outcome = session.wait_for_isolated_session(&child_id).await.unwrap();
+    let outcome = session.children().wait(&child_id).await.unwrap();
     assert!(!outcome.aborted);
 
     manager.shutdown().await.unwrap();
@@ -2579,19 +2575,14 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
     };
     use pi_test_support::ScriptedTurn;
 
+    type LaunchedChildHandle =
+        tokio::task::JoinHandle<Result<pi_plugin::IsolatedSessionId, PluginContextError>>;
+
     struct StartupWaitLaunchPlugin {
         access: Arc<crate::PiPluginContext>,
         entered_start: Arc<tokio::sync::Notify>,
         release_start: Arc<tokio::sync::Notify>,
-        launched: Arc<
-            StdMutex<
-                Option<
-                    tokio::task::JoinHandle<
-                        Result<pi_plugin::IsolatedSessionId, PluginContextError>,
-                    >,
-                >,
-            >,
-        >,
+        launched: Arc<StdMutex<Option<LaunchedChildHandle>>>,
     }
 
     #[pi_plugin::plugin]
@@ -2746,13 +2737,13 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
     // Child must belong to session2, not session1.
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        session2.wait_for_isolated_session(&child_id),
+        session2.children().wait(&child_id),
     )
     .await
     .expect("session2 owns isolated child")
     .unwrap();
     assert!(!outcome.aborted);
-    assert!(session1.wait_for_isolated_session(&child_id).await.is_err());
+    assert!(session1.children().wait(&child_id).await.is_err());
 
     // 2. Dropped pending OwnerLatchGuard with session1 live in shared binding must return Unbound.
     let failed_ctx = Arc::new(crate::PiPluginContext::new(

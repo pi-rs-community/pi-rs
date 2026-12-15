@@ -157,7 +157,6 @@ impl From<&str> for SessionInput {
 pub(crate) struct Generation {
     runtime: PiRuntime,
     store: SessionStore,
-    #[allow(dead_code)] // Wired onto Session::runtime_inventory in Task C2.
     runtime_inventory: SessionRuntimeInventory,
     config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
@@ -241,7 +240,6 @@ impl Generation {
     }
 
     /// Generation-bound capabilities for host and plugin adapters.
-    #[allow(dead_code)] // Wired onto Session::plugin_context in Task C2.
     pub(crate) fn plugin_context(
         &self,
         scope: pi_plugin::PluginContextScope,
@@ -249,7 +247,6 @@ impl Generation {
         self.runtime.plugin_context_handle(scope)
     }
 
-    #[allow(dead_code)] // Wired onto Session::runtime_inventory in Task C2.
     pub(crate) fn runtime_inventory(&self) -> &SessionRuntimeInventory {
         &self.runtime_inventory
     }
@@ -351,7 +348,6 @@ impl Generation {
 
     /// Acknowledge observer delivery through the publications preceding this call.
     /// Abort releases the producer but does not discard data already accepted by an observer.
-    #[allow(dead_code)] // Wired onto Session::flush_events in Task C2.
     pub(crate) async fn flush_events(
         &self,
         signal: pi_core::AbortSignal,

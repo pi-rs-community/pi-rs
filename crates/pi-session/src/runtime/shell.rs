@@ -24,7 +24,6 @@ pub trait SessionShellExecutor: Send + Sync {
     async fn execute(&self, request: ShellRequest) -> Result<ShellResult, ShellError>;
 }
 
-#[allow(dead_code)] // Wired onto Session::execute_shell in Task C2.
 impl Generation {
     pub async fn execute_shell(
         &self,
@@ -157,7 +156,6 @@ impl Generation {
     }
 }
 
-#[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
 struct PluginShellOperations(Arc<dyn UserBashOperations>);
 
 #[async_trait::async_trait]

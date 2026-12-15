@@ -1,35 +1,70 @@
-//! Operations on a stable session handle and its owned children.
-use std::collections::HashSet;
+//! Operations on a stable session handle.
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pi_agent::AgentLoopOutcome;
-use pi_core::{CustomMessageContent, CustomMessageInput, Message, ModelSelection};
-use pi_plugin::{
-    InputStreamingBehavior, IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId,
-    IsolatedSessionOptions, IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionTurnId,
-    PluginContextError,
-};
+use pi_core::{CustomMessageInput, Message};
+use pi_plugin::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
+use pi_runtime::PiRuntime;
 #[cfg(test)]
 use tokio::sync::watch;
 
-use super::IsolatedSessionObservation;
+use super::handles::{
+    IsolatedSessions, SessionCompaction, SessionConfig, SessionNavigation, SessionQueue,
+};
 use super::options::IntoSessionLocator;
-use super::replacement::{SessionSlot, SessionTarget};
+use super::replacement::SessionSlot;
 use super::{
-    CreateSessionOptions, ExistingSessionPolicy, ManagedSessionReplacement, Session,
-    SessionAcquisition, SessionGenerationOverlay, SessionManagerError, SessionManagerInner,
-    SessionObservation, SessionPersistenceConfig, SessionReplacement, SessionReplacementRequest,
-    UnclaimedSessionPolicy, WeakSession, WeakSessionInner,
+    CreateSessionOptions, ManagedSessionReplacement, Session, SessionManagerError,
+    SessionManagerInner, SessionObservation, SessionPersistenceConfig, SessionReplacement,
+    SessionReplacementRequest, WeakSession, WeakSessionInner,
 };
 use crate::runtime::{ActivityPhase, DeliveryPlan, Generation, SessionDelivery, SessionSubmission};
 use crate::{
-    ForkPosition, GenerationHandle, PromptDisposition, PromptOutcome, ReplayOptions, ResumeOutcome,
-    SessionError, SessionInitialModelSource, SessionInitialState, SessionInput, SessionLocation,
-    SessionStore,
+    AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, ForkPosition, GenerationHandle,
+    NoticeLevel, PendingRecoverySummary, PromptDisposition, PromptOutcome, ReplayOptions,
+    ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver, SessionEventObserverGuard,
+    SessionHistory, SessionInput, SessionLocation, SessionOptions, SessionRuntimeInventory,
+    SessionStore, ShellExecutionOptions,
 };
 
 impl Session {
+    /// Creates and activates a pure ephemeral standalone session with no disk persistence.
+    pub async fn ephemeral(
+        runtime: PiRuntime,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        Self::create_standalone(runtime, SessionPersistenceConfig::Ephemeral, options).await
+    }
+
+    /// Creates and activates a standalone session with explicit persistence configuration.
+    pub async fn create_standalone(
+        runtime: PiRuntime,
+        persistence: SessionPersistenceConfig,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        let slot = SessionSlot::create_standalone(runtime, persistence, options).await?;
+        Ok(Self::from_standalone_slot(slot))
+    }
+
+    /// Opens a standalone session from an already-opened [`SessionStore`].
+    pub async fn open_standalone(
+        runtime: PiRuntime,
+        store: SessionStore,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        let slot = SessionSlot::open_standalone(runtime, store, options).await?;
+        Ok(Self::from_standalone_slot(slot))
+    }
+
+    fn from_standalone_slot(slot: SessionSlot) -> Self {
+        Self {
+            registration_id: Arc::from(uuid::Uuid::now_v7().to_string()),
+            slot,
+            manager: None,
+        }
+    }
+
     pub fn downgrade(&self) -> WeakSession {
         let inner = match &self.manager {
             Some(manager) => WeakSessionInner::Managed(manager.clone()),
@@ -63,6 +98,29 @@ impl Session {
         self.slot.observe()
     }
 
+    /// Captures the current snapshot and subscribes to subsequent product events
+    /// pinned to the current generation.
+    ///
+    /// Unlike [`Self::observe`], this subscription does not follow managed
+    /// replacements (`new_session`, `resume_session`, `fork_session`, `reload`).
+    pub fn subscribe_run(&self) -> AgentSessionSubscription {
+        self.current().subscribe()
+    }
+
+    /// Observes publications synchronously on the current generation without
+    /// broadcast lag. Retain the returned guard.
+    pub fn observe_events(
+        &self,
+        observer: Arc<dyn SessionEventObserver>,
+    ) -> SessionEventObserverGuard {
+        self.current().observe_events(observer)
+    }
+
+    /// Acknowledges observer delivery through the publications preceding this call.
+    pub async fn flush_events(&self, signal: pi_core::AbortSignal) -> Result<(), SessionError> {
+        self.current().flush_events(signal).await
+    }
+
     pub fn id(&self) -> String {
         self.current().store().id().to_owned()
     }
@@ -72,8 +130,123 @@ impl Session {
         self.current().store().location()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.slot.is_closed()
+    }
+
+    /// Returns product-level idleness without cloning the frontend snapshot.
+    pub fn is_idle(&self) -> bool {
+        self.current().is_idle()
+    }
+
+    /// Returns whether any product message queue contains pending input.
+    pub fn has_pending_messages(&self) -> bool {
+        self.current().has_pending_messages()
+    }
+
+    /// Returns whether this settled session ended on a manually aborted (`Esc`),
+    /// provider-errored, or unresponded turn that can be continued without
+    /// submitting a new user message.
+    pub fn can_continue_stopped(&self) -> bool {
+        self.current().can_continue_stopped()
+    }
+
+    /// Returns the read-only summary of an interrupted operation awaiting explicit
+    /// [`Self::resume_interrupted`] or [`Self::abandon_interrupted`], if any.
+    pub fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
+        self.current().pending_recovery()
+    }
+
+    /// Returns the context window used by compaction for the active model.
+    pub fn active_context_window(&self) -> Option<u64> {
+        self.current().active_context_window()
+    }
+
+    /// Budget for the latest effective request. A fresh/restored or invalidated
+    /// session has no snapshot until its next model request.
+    pub fn context_budget(&self) -> Option<pi_core::ContextBudget> {
+        self.current().context_budget()
+    }
+
+    /// Canonical session context before provider conversion, including opaque message extensions.
+    pub fn context_messages(&self) -> Result<Vec<AgentMessage>, SessionError> {
+        self.current().context_messages()
+    }
+
+    /// Startup resource and plugin inventory for the current generation.
+    pub fn runtime_inventory(&self) -> SessionRuntimeInventory {
+        self.current().runtime_inventory().clone()
+    }
+
+    /// Returns the authoritative frontend state at its current revision.
+    pub fn snapshot(&self) -> AgentSessionSnapshot {
+        self.current().snapshot()
+    }
+
+    /// Read-only queries over the current generation's journal.
+    pub fn history(&self) -> SessionHistory {
+        self.current().history()
+    }
+
+    /// Read-only generation, model, tool and resource queries.
+    pub fn catalog(&self) -> SessionCatalog {
+        self.current().catalog()
+    }
+
+    /// Generation-bound capabilities for host and plugin adapters.
+    pub fn plugin_context(
+        &self,
+        scope: pi_plugin::PluginContextScope,
+    ) -> pi_plugin::PluginContextHandle {
+        self.current().plugin_context(scope)
+    }
+
+    /// Borrowed handle for session configuration reads and mutations.
+    pub fn config(&self) -> SessionConfig<'_> {
+        SessionConfig::new(self)
+    }
+
+    /// Borrowed handle for queue manipulation.
+    pub fn queue(&self) -> SessionQueue<'_> {
+        SessionQueue::new(self)
+    }
+
+    /// Borrowed handle for tree navigation, context editing, labels, and journal appends.
+    pub fn navigation(&self) -> SessionNavigation<'_> {
+        SessionNavigation::new(self)
+    }
+
+    /// Borrowed handle for manual compaction operations.
+    pub fn compaction(&self) -> SessionCompaction<'_> {
+        SessionCompaction::new(self)
+    }
+
+    /// Borrowed handle for launching, restoring, messaging, observing, and aborting isolated children.
+    pub fn children(&self) -> IsolatedSessions<'_> {
+        IsolatedSessions::new(self)
+    }
+
     pub(crate) fn registration_id(&self) -> &str {
         &self.registration_id
+    }
+
+    /// Invokes an exact registered command from a product control.
+    ///
+    /// Unknown names are errors, never model input. Handled commands run
+    /// immediately; transformed input passes through input hooks and the
+    /// submission pipeline (including idle freshness refresh) once.
+    pub async fn invoke_command(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.current().validate_registered_command(name)?;
+        let text = if arguments.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {arguments}")
+        };
+        self.prompt(text).await
     }
 
     /// Processes user text and images through commands and input hooks, refreshing
@@ -145,6 +318,82 @@ impl Session {
             Some(outcome) => PromptOutcome::Agent(outcome),
             None => PromptOutcome::Handled,
         })
+    }
+
+    /// Queues a steering message for the active run after command/input-hook preprocessing.
+    pub async fn steer(
+        &self,
+        input: impl Into<SessionInput>,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.current().steer(input).await
+    }
+
+    /// Queues a follow-up message for the active run.
+    pub async fn follow_up(
+        &self,
+        input: impl Into<SessionInput>,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.current().follow_up(input).await
+    }
+
+    /// Queues explicit user input, including while idle, without executing extension commands.
+    pub async fn queue_user_input(
+        &self,
+        input: impl Into<SessionInput>,
+        behavior: InputStreamingBehavior,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.current().queue_user_input(input, behavior).await
+    }
+
+    /// Stores preprocessed input for the next explicitly requested run without
+    /// injecting it into the current agent loop or starting provider work.
+    pub async fn queue_next_run(
+        &self,
+        input: impl Into<SessionInput>,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.current().queue_next_run(input).await
+    }
+
+    /// Executes a user shell command through the session shell lifecycle.
+    pub async fn execute_shell(
+        &self,
+        command: impl Into<String>,
+        options: ShellExecutionOptions,
+    ) -> Result<pi_shell::ShellResult, SessionError> {
+        self.current().execute_shell(command, options).await
+    }
+
+    /// Aborts an in-flight user shell command.
+    pub fn abort_shell(&self) {
+        self.current().abort_shell();
+    }
+
+    /// Explicitly closes a pending interrupted operation without re-executing
+    /// tools or provider requests.
+    pub async fn abandon_interrupted(&self) -> Result<bool, SessionError> {
+        self.current().abandon_interrupted().await
+    }
+
+    /// Cancels the current activity and waits for its settlement callbacks to finish.
+    pub async fn abort_and_wait(&self) {
+        self.abort();
+        self.wait_for_idle().await;
+    }
+
+    /// Cancels an active auto-retry backoff wait.
+    pub fn abort_retry(&self) {
+        self.current().abort_retry();
+    }
+
+    /// Waits for the entire product operation, including retry, compaction, and
+    /// settled callbacks.
+    pub async fn wait_for_idle(&self) {
+        self.current().wait_for_idle().await;
+    }
+
+    /// Publishes a transient, presentation-neutral notice from an extension.
+    pub fn notify_plugin(&self, message: String, level: NoticeLevel) {
+        self.current().notify_plugin(message, level);
     }
 
     pub(crate) fn dispatch_message(
@@ -359,312 +608,6 @@ impl Session {
         }
     }
 
-    pub async fn launch_isolated_session(
-        &self,
-        request: IsolatedSessionRequest,
-    ) -> Result<IsolatedSessionId, SessionManagerError> {
-        let manager = self.manager()?;
-        // Isolated paths are UUID-derived, so child preparations may run in
-        // parallel while session replacement, close, and shutdown remain
-        // excluded by the write side of this gate.
-        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
-        manager.ensure_open()?;
-        if !manager
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(self.registration_id())
-        {
-            return Err(SessionManagerError::UnknownSession);
-        }
-        let parent = self.current();
-        let initial_context = match request.options.context {
-            pi_plugin::IsolatedContextMode::Fresh => {
-                if request.options.fork_point.is_some() || request.options.fork_turns.is_some() {
-                    return Err(SessionManagerError::InvalidIsolatedRequest(
-                        "fresh context cannot use an isolated fork point or fork turn limit".into(),
-                    ));
-                }
-                None
-            }
-            pi_plugin::IsolatedContextMode::Fork => {
-                if request.options.fork_turns == Some(0) {
-                    return Err(SessionManagerError::InvalidIsolatedRequest(
-                        "fork turn limit must be positive".into(),
-                    ));
-                }
-                if !parent.store().is_materialized() {
-                    return Err(SessionManagerError::InvalidIsolatedRequest(
-                        "cannot fork an unsaved session; wait for the first assistant response or use fresh context".to_string(),
-                    ));
-                }
-                let seed = match &request.options.fork_point {
-                    Some(fork_point) => {
-                        parent.isolated_context_seed_at(fork_point, request.options.fork_turns)
-                    }
-                    None => parent.isolated_context_seed(request.options.fork_turns),
-                };
-                Some(seed.map_err(|error| {
-                    SessionManagerError::InvalidIsolatedRequest(error.to_string())
-                })?)
-            }
-        };
-        let fresh_context = initial_context.is_none();
-        let initial_state = resolve_isolated_initial_state(&parent, request.options)?;
-        let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
-        let parent_header = parent.store().header();
-        let parent_session_id = parent.store().id().to_owned();
-        let child_session_id = uuid::Uuid::now_v7().to_string();
-        let persistence = match parent
-            .store()
-            .spawn_isolated_backend_spec(&child_session_id)
-            .map_err(SessionError::from)?
-        {
-            Some(spec) => SessionPersistenceConfig::Backend(spec),
-            None => SessionPersistenceConfig::Ephemeral,
-        };
-        let target = SessionTarget::Create {
-            persistence,
-            metadata: parent_header.metadata,
-            wire_fields: parent_header.extra,
-            parent_session_id: None,
-            session_id: Some(child_session_id),
-        };
-        let acquired = Arc::clone(&manager)
-            .acquire_with_guard(
-                operation,
-                SessionAcquisition {
-                    target,
-                    existing: ExistingSessionPolicy::Reject,
-                    generation_overlay: SessionGenerationOverlay::default()
-                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
-                        .with_allowed_tools(allowed_tools),
-                    initial_state: Some(initial_state),
-                    initial_context,
-                    unclaimed: UnclaimedSessionPolicy::Close,
-                },
-            )
-            .await?;
-        let (child, operation) = acquired.claim();
-        if fresh_context {
-            let origin = crate::SessionEntry::Custom(crate::CustomEntry {
-                custom_type: crate::history::ISOLATED_ORIGIN_TYPE.into(),
-                data: Some(
-                    crate::raw_json::document(&serde_json::json!({
-                        "parentSessionId": parent_session_id,
-                    }))
-                    .map_err(SessionManagerError::InvalidIsolatedRequest)?,
-                ),
-            });
-            if let Err(error) = child.current().store().append_session_record(origin) {
-                manager.close_session_tree_locked(&child).await?;
-                return Err(SessionManagerError::InvalidIsolatedRequest(
-                    error.to_string(),
-                ));
-            }
-        }
-        let pending = manager.isolated_sessions.begin_launch(
-            self.registration_id().to_owned(),
-            child,
-            request.input,
-        );
-        // Once the child and its initial turn are registered under this owner,
-        // close/shutdown will drain them. Release the shared lifecycle gate
-        // before waiting for turn admission so an idle freshness refresh on the
-        // child can acquire the exclusive gate without deadlocking.
-        drop(operation);
-        Ok(pending.wait_until_live().await)
-    }
-
-    /// Reattaches one persisted direct child as an idle isolated session.
-    ///
-    /// This never starts or replays a model turn. The target must live in this
-    /// owner's isolated-session namespace and carry durable provenance naming
-    /// the current owner session.
-    pub async fn restore_isolated_session(
-        &self,
-        locator: impl IntoSessionLocator,
-    ) -> Result<IsolatedSessionId, SessionManagerError> {
-        self.restore_isolated_session_with_id(locator, None).await
-    }
-
-    pub(crate) async fn restore_isolated_session_with_id(
-        &self,
-        locator: impl IntoSessionLocator,
-        expected_session_id: Option<&str>,
-    ) -> Result<IsolatedSessionId, SessionManagerError> {
-        let locator = locator.into_session_locator();
-        let parent_generation = self.current();
-        let storage_key = parent_generation
-            .store()
-            .validate_isolated_child_locator(&locator)
-            .map_err(|error| SessionManagerError::InvalidIsolatedRequest(error.to_string()))?;
-
-        let manager = self.manager()?;
-        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
-        manager.ensure_open()?;
-        manager.ensure_managed(self)?;
-        let parent_session_id = self.id();
-
-        if let Some(active) = manager.session_by_storage_key(&storage_key) {
-            if let Some(expected) = expected_session_id
-                && active.id() != expected
-            {
-                return Err(SessionManagerError::InvalidIsolatedRequest(format!(
-                    "restored child id {:?} does not match checkpoint {:?}",
-                    active.id(),
-                    expected
-                )));
-            }
-            validate_isolated_parent(&active, &parent_session_id)?;
-            return manager
-                .isolated_sessions
-                .restored_id(self.registration_id(), &active)
-                .ok_or(SessionManagerError::SessionAlreadyActive(storage_key));
-        }
-
-        let store = parent_generation
-            .store()
-            .open_isolated_child(&locator)
-            .map_err(SessionError::from)?;
-        if let Some(expected) = expected_session_id
-            && store.id() != expected
-        {
-            return Err(SessionManagerError::InvalidIsolatedRequest(format!(
-                "restored child id {:?} does not match checkpoint {:?}",
-                store.id(),
-                expected
-            )));
-        }
-        let document = store.shared_document().map_err(SessionError::from)?;
-        let actual_parent = document
-            .isolated_parent_session_id()
-            .map_err(SessionError::from)?;
-        if actual_parent.as_deref() != Some(parent_session_id.as_str()) {
-            return Err(SessionManagerError::InvalidIsolatedRequest(format!(
-                "restored child belongs to parent {:?}, not {:?}",
-                actual_parent, parent_session_id,
-            )));
-        }
-        // The initial selection records the launch grant. Older journals keep
-        // it in their first tree selection; later changes cannot erase it.
-        let header_tools = document
-            .header
-            .initial_active_tools()
-            .map_err(SessionError::from)?;
-        let initial_tools = header_tools
-            .as_deref()
-            .or_else(|| {
-                document
-                    .entries
-                    .iter()
-                    .find_map(|record| match record.entry.as_ref() {
-                        crate::SessionEntry::ActiveToolsChange(entry) => {
-                            Some(entry.active_tool_names.as_slice())
-                        }
-                        _ => None,
-                    })
-            })
-            .unwrap_or_default();
-        let allowed_tools = isolated_tool_scope(&self.current(), initial_tools);
-        drop(document);
-        let acquired = Arc::clone(&manager)
-            .acquire_with_guard(
-                operation,
-                SessionAcquisition {
-                    target: SessionTarget::Reuse { store },
-                    existing: ExistingSessionPolicy::Reject,
-                    generation_overlay: SessionGenerationOverlay::default()
-                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
-                        .with_allowed_tools(allowed_tools),
-                    initial_state: None,
-                    initial_context: None,
-                    unclaimed: UnclaimedSessionPolicy::Close,
-                },
-            )
-            .await?;
-        let (child, _operation) = acquired.claim();
-        if let Err(error) = validate_isolated_parent(&child, &parent_session_id) {
-            manager.close_session_tree_locked(&child).await?;
-            return Err(error);
-        }
-        Ok(manager
-            .isolated_sessions
-            .restore(self.registration_id().to_owned(), child))
-    }
-
-    pub async fn wait_for_isolated_session(
-        &self,
-        id: &IsolatedSessionId,
-    ) -> Result<IsolatedSessionOutcome, PluginContextError> {
-        self.isolated_session_waiter(id)?.await
-    }
-
-    pub(crate) fn isolated_session_waiter(
-        &self,
-        id: &IsolatedSessionId,
-    ) -> Result<
-        impl Future<Output = Result<IsolatedSessionOutcome, PluginContextError>>
-        + Send
-        + 'static
-        + use<>,
-        PluginContextError,
-    > {
-        let waiting = self
-            .manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .wait(self.registration_id(), id);
-        Ok(async move { waiting.await.map_err(PluginContextError::Failed) })
-    }
-
-    pub(crate) fn isolated_session_turn_waiter(
-        &self,
-        id: &IsolatedSessionId,
-        turn_id: &IsolatedSessionTurnId,
-    ) -> Result<
-        impl Future<Output = Result<IsolatedSessionOutcome, PluginContextError>>
-        + Send
-        + 'static
-        + use<>,
-        PluginContextError,
-    > {
-        let waiting = self
-            .manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .wait_turn(self.registration_id(), id, turn_id);
-        Ok(async move { waiting.await.map_err(PluginContextError::Failed) })
-    }
-
-    pub fn send_to_isolated_session(
-        &self,
-        id: &IsolatedSessionId,
-        content: CustomMessageContent,
-    ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .send_message(self.registration_id(), id, content)
-            .map_err(PluginContextError::Failed)
-    }
-
-    /// Delivers a typed custom message to an owned isolated session without
-    /// starting a new turn. This is used by first-party session features that
-    /// need durable projection metadata in addition to visible content.
-    #[doc(hidden)]
-    pub fn send_custom_to_isolated_session(
-        &self,
-        id: &IsolatedSessionId,
-        message: CustomMessageInput,
-    ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .send_custom_message(self.registration_id(), id, message)
-            .map_err(PluginContextError::Failed)
-    }
-
     /// Delivers a typed custom message to this session's active run, or starts
     /// a new run when it is idle.
     #[doc(hidden)]
@@ -694,66 +637,6 @@ impl Session {
             accepted_as: pi_plugin::IsolatedMessageDelivery::Mailbox,
             turn_id: None,
         })
-    }
-
-    pub async fn follow_up_isolated_session(
-        &self,
-        id: &IsolatedSessionId,
-        content: CustomMessageContent,
-    ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .follow_up(self.registration_id(), id, content)
-            .await
-            .map_err(PluginContextError::Failed)
-    }
-
-    pub fn abort_isolated_session_turn(
-        &self,
-        id: &IsolatedSessionId,
-        turn_id: &IsolatedSessionTurnId,
-    ) -> Result<(), PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .abort_turn(self.registration_id(), id, turn_id)
-            .map_err(PluginContextError::Failed)
-    }
-
-    pub fn abort_isolated_session(&self, id: &IsolatedSessionId) -> Result<(), PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .abort(self.registration_id(), id)
-            .map_err(PluginContextError::Failed)
-    }
-
-    /// Returns a read-only observation handle for a live isolated child.
-    ///
-    /// Ownership is checked against this session just like wait and abort.
-    /// The child remains lifecycle-owned by the multi-session manager.
-    pub fn observe_isolated_session(
-        &self,
-        id: &IsolatedSessionId,
-    ) -> Result<IsolatedSessionObservation, PluginContextError> {
-        self.manager()
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?
-            .isolated_sessions
-            .observe(self.registration_id(), id)
-            .map_err(PluginContextError::Failed)
-    }
-
-    pub(crate) fn subscribe_isolated_session_progress(
-        &self,
-        id: &IsolatedSessionId,
-    ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
-        let observation = self.observe_isolated_session(id)?;
-        Ok(super::isolated::spawn_progress_subscription(
-            self.downgrade(),
-            observation,
-            id.clone(),
-        ))
     }
 
     /// Replaces this managed session with a fresh session allocated through the
@@ -867,6 +750,35 @@ impl Session {
         Ok(())
     }
 
+    /// Closes this session and shuts down its active generation.
+    ///
+    /// Standalone sessions shut down their generation directly. Managed sessions
+    /// delegate to their [`crate::SessionManager`] to drain and close the entire
+    /// owned session tree (including isolated children). Closing an already closed
+    /// session is a no-op.
+    pub async fn close(&self) -> Result<(), SessionError> {
+        let Some(manager) = self.manager.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return self.slot.shutdown().await;
+        };
+        manager.request_close_session_tree(self);
+        let session = self.clone();
+        super::complete_on_drop(async move {
+            let _operation = manager.operation_gate.write().await;
+            if manager.ensure_open().is_err() {
+                return session.slot.shutdown().await;
+            }
+            match manager.close_session_tree_locked(&session).await {
+                Ok(()) => Ok(()),
+                Err(SessionManagerError::UnknownSession | SessionManagerError::Closed) => {
+                    session.slot.shutdown().await
+                }
+                Err(SessionManagerError::Session(error)) => Err(error),
+                Err(error) => Err(SessionError::Runtime(error.to_string())),
+            }
+        })
+        .await
+    }
+
     pub fn abort(&self) {
         self.slot.abort();
     }
@@ -890,116 +802,6 @@ impl Session {
             .await?
             .run(request)
             .await
-    }
-}
-
-/// Keep selected tools and the parent's visible deferred catalog within a nonempty grant.
-/// Deferred tools need not be active to be called through a permitted discovery entry point.
-fn isolated_tool_scope(parent: &Generation, selected: &[String]) -> Vec<String> {
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    parent
-        .runtime()
-        .agent()
-        .runtime()
-        .registries()
-        .tool_infos()
-        .into_iter()
-        .filter(|tool| {
-            selected.contains(&tool.spec.name)
-                || tool.discovery.exposure == pi_plugin::ToolExposure::Deferred
-        })
-        .map(|tool| tool.spec.name)
-        .collect()
-}
-
-fn resolve_isolated_initial_state(
-    parent: &Generation,
-    options: IsolatedSessionOptions,
-) -> Result<SessionInitialState, SessionManagerError> {
-    let parent_state = parent.runtime().agent().state();
-    let active_tools = match options.active_tools {
-        None => parent_state.active_tools.clone(),
-        Some(requested) => {
-            let ceiling = parent_state
-                .active_tools
-                .iter()
-                .map(String::as_str)
-                .collect::<HashSet<_>>();
-            let mut seen = HashSet::new();
-            let mut selected = Vec::new();
-            let mut unavailable = Vec::new();
-            for raw in requested {
-                let tool = raw.trim();
-                if tool.is_empty() {
-                    return Err(SessionManagerError::InvalidIsolatedRequest(
-                        "active tool names must not be empty".to_string(),
-                    ));
-                }
-                if !ceiling.contains(tool) {
-                    unavailable.push(tool.to_string());
-                } else if seen.insert(tool.to_string()) {
-                    selected.push(tool.to_string());
-                }
-            }
-            if !unavailable.is_empty() {
-                unavailable.sort();
-                unavailable.dedup();
-                return Err(SessionManagerError::InvalidIsolatedRequest(format!(
-                    "tools are not active in the calling session: {}",
-                    unavailable.join(", ")
-                )));
-            }
-            selected
-        }
-    };
-    let (model, model_source) = options.model.map_or_else(
-        || {
-            (
-                ModelSelection {
-                    provider: parent_state.provider_id.clone(),
-                    model_id: parent_state.model_id.clone(),
-                },
-                SessionInitialModelSource::Inherited,
-            )
-        },
-        |model| (model, SessionInitialModelSource::Requested),
-    );
-    if model.provider.as_str().trim().is_empty() || model.model_id.as_str().trim().is_empty() {
-        return Err(SessionManagerError::InvalidIsolatedRequest(
-            "model provider and id must not be empty".to_string(),
-        ));
-    }
-    Ok(SessionInitialState {
-        model,
-        model_source,
-        thinking_level: options
-            .thinking_level
-            .unwrap_or(parent_state.thinking_level),
-        active_tools,
-    })
-}
-
-fn validate_isolated_parent(
-    child: &Session,
-    expected_parent_session_id: &str,
-) -> Result<(), SessionManagerError> {
-    let actual = child
-        .current()
-        .store()
-        .shared_document()
-        .map_err(SessionError::from)?
-        .isolated_parent_session_id()
-        .map_err(SessionError::from)?;
-    if actual.as_deref() == Some(expected_parent_session_id) {
-        Ok(())
-    } else {
-        Err(SessionManagerError::InvalidIsolatedRequest(format!(
-            "restored child belongs to parent {:?}, not {:?}",
-            actual.as_deref(),
-            expected_parent_session_id
-        )))
     }
 }
 

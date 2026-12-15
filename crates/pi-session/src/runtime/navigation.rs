@@ -63,7 +63,6 @@ impl Generation {
         Ok(context)
     }
 
-    #[allow(dead_code)] // Wired onto SessionNavigation::branch_with_summary in Task C2.
     pub(crate) async fn branch_with_summary(
         &self,
         leaf_id: Option<&str>,
@@ -421,7 +420,6 @@ impl Generation {
         })
     }
 
-    #[allow(dead_code)] // Used by branch_with_summary (wired in Task C2).
     async fn commit_summary_branch(
         &self,
         leaf_id: Option<&str>,

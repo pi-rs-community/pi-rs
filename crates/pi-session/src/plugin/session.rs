@@ -519,7 +519,8 @@ impl SessionContextAccess for PiPluginContext {
     ) -> Result<IsolatedSessionId, PluginContextError> {
         self.wait_for_managed_session()
             .await?
-            .launch_isolated_session(request)
+            .children()
+            .launch(request)
             .await
             .map_err(context_failed)
     }
@@ -531,7 +532,7 @@ impl SessionContextAccess for PiPluginContext {
     ) -> Result<IsolatedSessionOutcome, PluginContextError> {
         // Capture only the receipt channel before awaiting. Retaining a parent
         // Session here would keep its plugin runtime (and monitor owner) alive.
-        let waiting = self.managed_session()?.isolated_session_waiter(&id)?;
+        let waiting = self.managed_session()?.children().waiter(&id)?;
         waiting.await
     }
 
@@ -543,7 +544,8 @@ impl SessionContextAccess for PiPluginContext {
     ) -> Result<IsolatedSessionOutcome, PluginContextError> {
         let waiting = self
             .managed_session()?
-            .isolated_session_turn_waiter(&id, &turn_id)?;
+            .children()
+            .turn_waiter(&id, &turn_id)?;
         waiting.await
     }
 
@@ -553,8 +555,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.managed_session()?
-            .send_to_isolated_session(&id, content)
+        self.managed_session()?.children().send(&id, content)
     }
 
     fn send_custom_to_isolated_session(
@@ -563,8 +564,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.managed_session()?
-            .send_custom_to_isolated_session(&id, message)
+        self.managed_session()?.children().send_custom(&id, message)
     }
 
     async fn restore_isolated_session(
@@ -575,7 +575,8 @@ impl SessionContextAccess for PiPluginContext {
     ) -> Result<IsolatedSessionId, PluginContextError> {
         let session = self.wait_for_managed_session().await?;
         session
-            .restore_isolated_session_with_id(&path, Some(&expected_session_id))
+            .children()
+            .restore_with_id(&path, Some(&expected_session_id))
             .await
             .map_err(context_failed)
     }
@@ -587,7 +588,8 @@ impl SessionContextAccess for PiPluginContext {
         content: CustomMessageContent,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
         self.managed_session()?
-            .follow_up_isolated_session(&id, content)
+            .children()
+            .follow_up(&id, content)
             .await
     }
 
@@ -597,8 +599,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         turn_id: IsolatedSessionTurnId,
     ) -> Result<(), PluginContextError> {
-        self.managed_session()?
-            .abort_isolated_session_turn(&id, &turn_id)
+        self.managed_session()?.children().abort_turn(&id, &turn_id)
     }
 
     fn abort_isolated_session(
@@ -606,7 +607,7 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         id: IsolatedSessionId,
     ) -> Result<(), PluginContextError> {
-        self.managed_session()?.abort_isolated_session(&id)
+        self.managed_session()?.children().abort(&id)
     }
 
     fn subscribe_isolated_session_progress(
@@ -614,8 +615,7 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         id: IsolatedSessionId,
     ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
-        self.managed_session()?
-            .subscribe_isolated_session_progress(&id)
+        self.managed_session()?.children().subscribe_progress(&id)
     }
 
     fn publish_activity(

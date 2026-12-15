@@ -131,7 +131,6 @@ impl RunFlags {
 }
 
 /// Generation-scoped configuration and policy inputs of one `Generation`.
-#[allow(dead_code)] // Remaining config fields read by SessionConfig / execute_shell in Task C2.
 pub(super) struct SessionConfigState {
     pub(super) model_switch: ModelSwitchPolicy,
     pub(super) scoped_models: Vec<pi_plugin::ScopedModel>,

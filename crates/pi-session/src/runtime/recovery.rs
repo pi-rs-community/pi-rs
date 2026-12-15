@@ -330,7 +330,6 @@ fn interrupted_tool_result_entry(
 impl Generation {
     /// Returns the read-only summary of an interrupted operation awaiting explicit
     /// [`Self::resume_interrupted`] or [`Self::abandon_interrupted`], if any.
-    #[allow(dead_code)] // Wired onto Session::pending_recovery in Task C2.
     pub(crate) fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
         self.pending_recovery
             .lock()
@@ -466,7 +465,7 @@ impl Generation {
 
     /// Explicitly resumes an interrupted operation using opt-in dual-end `Safe`
     /// tool replay and crash-loop circuit breaking.
-    #[allow(dead_code)] // Used by runtime unit tests; managed sessions call resume_interrupted_locked.
+    #[cfg(test)]
     pub(crate) async fn resume_interrupted(
         &self,
         options: ReplayOptions,

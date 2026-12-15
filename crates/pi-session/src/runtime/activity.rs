@@ -85,7 +85,6 @@ pub(crate) enum ActivityPhase {
     Summarizing,
     BeforeSettle,
     Settling,
-    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     Shell,
     Updating,
 }
@@ -645,7 +644,6 @@ impl SessionActivity {
     }
     /// Clears queued messages and returns their editor-ready text. The
     /// cancellation records make the same result survive process recovery.
-    #[allow(dead_code)] // Wired onto SessionQueue::clear in Task C2.
     pub(super) fn clear_queue(&self, agent: &Agent) -> Result<QueueSnapshot, SessionError> {
         let _dispatch = self.events.defer_observers();
         let mut activity = self.lock();
@@ -1096,7 +1094,6 @@ impl SessionActivity {
         }
     }
 
-    #[allow(dead_code)] // Wired onto Session::execute_shell in Task C2.
     pub(super) fn register_shell(
         &self,
         id: String,
@@ -1124,7 +1121,6 @@ impl SessionActivity {
         }
     }
 
-    #[allow(dead_code)] // Wired onto Session::execute_shell in Task C2.
     pub(super) fn clear_shell(&self, id: &str) {
         let mut cancellation = self
             .cancellation

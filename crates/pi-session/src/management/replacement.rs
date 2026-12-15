@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
+use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 use tokio::sync::watch;
 
@@ -19,8 +20,9 @@ use super::options::SessionPersistenceConfig;
 use crate::runtime::{Generation, PreparedGeneration, SessionRecoveryPlan};
 use crate::{
     ForkOptions, ForkPosition, GenerationHandle, SessionBeforeForkEvent, SessionBeforeSwitchEvent,
-    SessionError, SessionHeader, SessionInitialState, SessionShutdownEvent, SessionShutdownReason,
-    SessionStartEvent, SessionStartReason, SessionStore, SessionSwitchReason,
+    SessionError, SessionHeader, SessionInitialState, SessionOptions, SessionShutdownEvent,
+    SessionShutdownReason, SessionStartEvent, SessionStartReason, SessionStore,
+    SessionSwitchReason,
 };
 
 #[derive(Debug, Clone)]
@@ -392,7 +394,38 @@ impl SessionSlot {
         Ok(slot)
     }
 
-    #[allow(dead_code)]
+    pub(super) async fn create_standalone(
+        runtime: PiRuntime,
+        persistence: SessionPersistenceConfig,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        let snapshot = snapshot_for_persistence(&persistence);
+        let generation = match persistence {
+            SessionPersistenceConfig::Ephemeral => {
+                Generation::create_ephemeral(runtime, options).await?
+            }
+            persistence => {
+                Generation::prepare_create_with_persistence(runtime, persistence, options)?
+                    .activate(SessionStartEvent {
+                        reason: SessionStartReason::Startup,
+                        previous_session_file: None,
+                    })
+                    .await
+            }
+        };
+        Ok(Self::standalone(generation, snapshot))
+    }
+
+    pub(super) async fn open_standalone(
+        runtime: PiRuntime,
+        store: SessionStore,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        let snapshot = snapshot_for_existing_store(&store, None);
+        let generation = Generation::open_store(runtime, store, options).await?;
+        Ok(Self::standalone(generation, snapshot))
+    }
+
     pub(crate) fn standalone(
         generation: Arc<Generation>,
         persistence: SessionPersistenceSnapshot,

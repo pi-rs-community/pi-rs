@@ -457,7 +457,7 @@ async fn cancelling_launch_before_readiness_stops_the_unclaimed_child() {
     drop(launch);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        owner.wait_for_isolated_session(&id),
+        owner.children().wait(&id),
     )
     .await
     .unwrap();
@@ -481,12 +481,13 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     let owner_leaf = owner.current().store().leaf_id();
 
     let isolated_id = owner
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "inspect independently".to_string(),
         )))
         .await
         .unwrap();
-    let outcome = owner.wait_for_isolated_session(&isolated_id).await.unwrap();
+    let outcome = owner.children().wait(&isolated_id).await.unwrap();
 
     assert_eq!(owner.id(), owner_id);
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
@@ -506,7 +507,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
         .find(|session| session.registration_id() == isolated_id.as_str())
         .unwrap();
     assert_eq!(outcome.session_id, child.id());
-    let observed = owner.observe_isolated_session(&isolated_id).unwrap();
+    let observed = owner.children().observe(&isolated_id).unwrap();
     let usage = observed.usage_snapshot().unwrap();
     assert_eq!(usage.usage.total_tokens, 37);
     assert!(usage.context_tokens.is_some());
@@ -524,15 +525,13 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
         pi_plugin::SessionExecutionOrigin::Subagent
     );
     let grandchild_id = child
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "nested inspection".into(),
         )))
         .await
         .unwrap();
-    child
-        .wait_for_isolated_session(&grandchild_id)
-        .await
-        .unwrap();
+    child.children().wait(&grandchild_id).await.unwrap();
     let grandchild = manager
         .sessions()
         .into_iter()
@@ -573,23 +572,26 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         .await
         .unwrap();
     let id = owner
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "first task".into(),
         )))
         .await
         .unwrap();
-    let first = owner.wait_for_isolated_session(&id).await.unwrap();
+    let first = owner.children().wait(&id).await.unwrap();
     assert_eq!(first.usage.total_tokens, 11);
 
     let message = owner
-        .send_to_isolated_session(&id, CustomMessageContent::Text("mailbox context".into()))
+        .children()
+        .send(&id, CustomMessageContent::Text("mailbox context".into()))
         .unwrap();
     assert_eq!(
         message.accepted_as,
         pi_plugin::IsolatedMessageDelivery::Mailbox
     );
     let custom = owner
-        .send_custom_to_isolated_session(
+        .children()
+        .send_custom(
             &id,
             CustomMessageInput {
                 custom_type: "agent_message".into(),
@@ -606,7 +608,8 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         pi_plugin::IsolatedMessageDelivery::Mailbox
     );
     let follow_up = owner
-        .follow_up_isolated_session(
+        .children()
+        .follow_up(
             &id,
             CustomMessageContent::Text("continue in the same session".into()),
         )
@@ -615,7 +618,8 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
     assert!(follow_up.started);
     assert_ne!(follow_up.turn_id.as_str(), id.as_str());
     let second = owner
-        .isolated_session_turn_waiter(&id, &follow_up.turn_id)
+        .children()
+        .turn_waiter(&id, &follow_up.turn_id)
         .unwrap()
         .await
         .unwrap();
@@ -653,7 +657,8 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
         .unwrap();
     let owner_state = owner.current().runtime().agent().state();
     let isolated_id = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("inspect".to_string())).options(
                 IsolatedSessionOptions {
                     active_tools: Some(Vec::new()),
@@ -691,8 +696,8 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
     assert_eq!(owner_after.thinking_level, owner_state.thinking_level);
     assert_eq!(owner_after.active_tools, owner_state.active_tools);
 
-    owner.abort_isolated_session(&isolated_id).unwrap();
-    owner.wait_for_isolated_session(&isolated_id).await.unwrap();
+    owner.children().abort(&isolated_id).unwrap();
+    owner.children().wait(&isolated_id).await.unwrap();
     manager.shutdown().await.unwrap();
 }
 
@@ -707,7 +712,8 @@ async fn fork_context_rejects_an_unsaved_parent_before_creating_a_child() {
         .await
         .unwrap();
     let error = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
                     context: pi_plugin::IsolatedContextMode::Fork,
@@ -747,7 +753,8 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
     owner.current().prompt("user three").await.unwrap();
 
     let id = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
                     context: pi_plugin::IsolatedContextMode::Fork,
@@ -758,7 +765,7 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         )
         .await
         .unwrap();
-    owner.wait_for_isolated_session(&id).await.unwrap();
+    owner.children().wait(&id).await.unwrap();
     let child = manager
         .sessions()
         .into_iter()
@@ -795,7 +802,8 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
     ] {
         assert!(
             owner
-                .launch_isolated_session(
+                .children()
+                .launch(
                     IsolatedSessionRequest::new(CustomMessageContent::Text("invalid".into()))
                         .options(options)
                 )
@@ -844,7 +852,8 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         }))
         .unwrap();
     let id = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
                     context: pi_plugin::IsolatedContextMode::Fork,
@@ -855,7 +864,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         )
         .await
         .unwrap();
-    owner.wait_for_isolated_session(&id).await.unwrap();
+    owner.children().wait(&id).await.unwrap();
     let child = manager
         .sessions()
         .into_iter()
@@ -899,7 +908,8 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     ] {
         assert!(
             owner
-                .launch_isolated_session(
+                .children()
+                .launch(
                     IsolatedSessionRequest::new(CustomMessageContent::Text("invalid".into()))
                         .options(IsolatedSessionOptions {
                             context: mode,
@@ -950,7 +960,8 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     let before = owner.current().store().load().unwrap();
     let expected = before.context().unwrap().messages;
     let id = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
                     context: pi_plugin::IsolatedContextMode::Fork,
@@ -961,7 +972,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         )
         .await
         .unwrap();
-    let outcome = owner.wait_for_isolated_session(&id).await.unwrap();
+    let outcome = owner.children().wait(&id).await.unwrap();
     assert_eq!(outcome.messages.len(), 2);
     let child = manager
         .sessions()
@@ -1009,7 +1020,8 @@ async fn isolated_tools_cannot_exceed_the_calling_session_ceiling() {
         .await
         .unwrap();
     let error = owner
-        .launch_isolated_session(
+        .children()
+        .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("inspect".to_string())).options(
                 IsolatedSessionOptions {
                     active_tools: Some(vec!["write".to_string()]),
@@ -1041,13 +1053,14 @@ async fn isolated_session_abort_finishes_with_an_aborted_outcome() {
         .await
         .unwrap();
     let isolated_id = owner
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "wait".to_string(),
         )))
         .await
         .unwrap();
-    owner.abort_isolated_session(&isolated_id).unwrap();
-    let outcome = owner.wait_for_isolated_session(&isolated_id).await.unwrap();
+    owner.children().abort(&isolated_id).unwrap();
+    let outcome = owner.children().wait(&isolated_id).await.unwrap();
 
     assert!(outcome.aborted);
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
@@ -1071,13 +1084,14 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
         .await
         .unwrap();
     let isolated_id = owner
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "wait".to_string(),
         )))
         .await
         .unwrap();
 
-    let observation = owner.observe_isolated_session(&isolated_id).unwrap();
+    let observation = owner.children().observe(&isolated_id).unwrap();
     assert_eq!(observation.isolated_id(), &isolated_id);
     assert_eq!(
         observation.env().metadata_entries().count(),
@@ -1088,28 +1102,23 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
     let subscription = observation.subscribe();
     assert!(subscription.snapshot.revision <= observation.snapshot().revision);
 
-    assert!(other.abort_isolated_session(&isolated_id).is_err());
-    assert!(other.observe_isolated_session(&isolated_id).is_err());
+    assert!(other.children().abort(&isolated_id).is_err());
+    assert!(other.children().observe(&isolated_id).is_err());
     let foreign_wait = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        other.wait_for_isolated_session(&isolated_id),
+        other.children().wait(&isolated_id),
     )
     .await
     .expect("ownership rejection must not wait for the child");
     assert!(foreign_wait.is_err());
 
-    owner.abort_isolated_session(&isolated_id).unwrap();
-    assert!(
-        owner
-            .wait_for_isolated_session(&isolated_id)
-            .await
-            .unwrap()
-            .aborted
-    );
+    owner.children().abort(&isolated_id).unwrap();
+    assert!(owner.children().wait(&isolated_id).await.unwrap().aborted);
     manager.close_session(&owner).await.unwrap();
     assert!(matches!(
         owner
-            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+            .children()
+            .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
                 "orphan".to_string()
             ),))
             .await,
@@ -1130,7 +1139,8 @@ async fn closing_an_owner_closes_its_isolated_sessions() {
         .await
         .unwrap();
     let isolated_id = owner
-        .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
             "wait".to_string(),
         )))
         .await
@@ -1549,7 +1559,8 @@ async fn assert_cancelled_isolated_acquisition_closes_unclaimed_child(phase: Rep
         let owner = owner.clone();
         async move {
             owner
-                .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                .children()
+                .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
                     "inspect".to_string(),
                 )))
                 .await
@@ -1618,7 +1629,8 @@ async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers(
         let owner = owner.clone();
         async move {
             owner
-                .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                .children()
+                .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
                     "inspect".to_string(),
                 )))
                 .await
