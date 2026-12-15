@@ -122,17 +122,22 @@ mod tests {
 
     #[test]
     fn older_seed_without_parent_boundary_keeps_the_snapshot() {
-        let log = crate::SessionStore::ephemeral(crate::SessionHeader::new("child")).unwrap();
-        let record = log
-            .append_session_record(SessionEntry::Custom(crate::CustomEntry {
-                custom_type: CUSTOM_TYPE.into(),
-                data: Some(crate::test_raw_json(serde_json::json!({
-                    "parentSessionId": "parent",
-                    "messages": [],
-                }))),
-            }))
+        let header = crate::SessionHeader::new("child");
+        let mut state = crate::SessionState::new();
+        let (record, batch) = state
+            .prepare_append_session_record(
+                SessionEntry::Custom(crate::CustomEntry {
+                    custom_type: CUSTOM_TYPE.into(),
+                    data: Some(crate::test_raw_json(serde_json::json!({
+                        "parentSessionId": "parent",
+                        "messages": [],
+                    }))),
+                }),
+                crate::MAIN_LANE,
+            )
             .unwrap();
-        let document = log.load().unwrap();
+        state.apply(batch);
+        let document = state.document(&header);
         let inherited = document.inherited_context().unwrap().unwrap();
         assert_eq!(inherited.parent_session_id, "parent");
         assert_eq!(inherited.parent_entry_id, None);

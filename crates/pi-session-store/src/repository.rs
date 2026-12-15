@@ -1,44 +1,87 @@
-//! High-level [`SessionRepository`] abstraction and zero-disk [`InMemorySessionRepository`].
+//! Async [`SessionRepository`] abstraction and zero-disk [`InMemorySessionRepository`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+
 use crate::{
-    ForkRollbackGuard, HistoryError, LoadedSessionJournal, SESSION_SCHEMA_VERSION,
-    SessionBackendSpec, SessionDocument, SessionHeader, SessionJournalBackend, SessionMutation,
-    SessionStore, SessionSummary, StagedSessionFork, now_ms,
+    HistoryError, LoadedSessionJournal, OpenedJournal, SESSION_SCHEMA_VERSION, SessionDocument,
+    SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionState, SessionSummary,
+    StagedJournal, now_ms, validate_header,
 };
 
-/// High-level persistence repository for discovering, allocating, opening, and
-/// deleting sessions across arbitrary storage engines (e.g. SQLite, Postgres,
-/// S3, JSONL directories, or in-memory storage).
+/// Async high-level persistence repository for discovering, allocating, opening,
+/// forking, importing, isolating, and deleting sessions across arbitrary storage
+/// engines (e.g. JSONL directories, SQLite, Postgres, S3, or memory).
+#[async_trait]
 pub trait SessionRepository: Send + Sync {
-    /// Lists persisted sessions known to this repository (newest first when available).
-    fn list(&self) -> Result<Vec<SessionSummary>, HistoryError>;
+    /// Lists persisted top-level sessions known to this repository (newest first when available).
+    async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError>;
 
-    /// Creates a lazy [`SessionBackendSpec`] for a newly allocated session ID.
-    ///
-    /// Allocation does not need to materialize storage immediately; backends may
-    /// buffer mutations until [`SessionJournalBackend::materialize`] is called.
-    fn create_backend_spec(&self, session_id: &str) -> Result<SessionBackendSpec, HistoryError>;
+    /// Allocates a new (deferred, unmaterialized) [`SessionJournal`] for `header`.
+    async fn create(&self, header: &SessionHeader)
+    -> Result<Box<dyn SessionJournal>, HistoryError>;
 
     /// Opens an existing persisted session identified by its storage key or session ID.
-    fn open(&self, locator: &str) -> Result<SessionStore, HistoryError>;
+    async fn open(&self, locator: &str) -> Result<OpenedJournal, HistoryError>;
 
     /// Reads an existing session document without modifying storage.
-    fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
-        self.open(locator)?.load()
+    async fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
+        let opened = self.open(locator).await?;
+        let state = SessionState::from_loaded(&opened.loaded)?;
+        Ok(state.document(&opened.loaded.header))
+    }
+
+    /// Persists a staged fork destination initialized with `header` and `snapshot`.
+    /// Dropping the returned [`StagedJournal`] before [`StagedJournal::commit`]
+    /// rolls back the staged destination.
+    async fn fork(
+        &self,
+        header: &SessionHeader,
+        snapshot: &[SessionMutation],
+    ) -> Result<StagedJournal, HistoryError>;
+
+    /// Allocates a deferred [`SessionJournal`] for an isolated child session scoped
+    /// to `parent`'s namespace.
+    async fn create_child(
+        &self,
+        parent: &SessionLocation,
+        header: &SessionHeader,
+    ) -> Result<Box<dyn SessionJournal>, HistoryError>;
+
+    /// Validates that `locator` belongs to `parent`'s isolated-child namespace and
+    /// opens the persisted child session.
+    async fn open_child(
+        &self,
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<OpenedJournal, HistoryError>;
+
+    /// Validates that `locator` belongs to `parent`'s isolated-child namespace and
+    /// returns its canonical storage key.
+    async fn validate_child_locator(
+        &self,
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<String, HistoryError>;
+
+    /// Stages an import of an external session source into this repository.
+    async fn import(&self, _source: &str) -> Result<StagedJournal, HistoryError> {
+        Err(HistoryError::Storage(
+            "session import is not supported by this repository".into(),
+        ))
     }
 
     /// Normalizes a locator string (such as a bare ID or relative file path)
-    /// into the canonical storage key returned by [`SessionJournalBackend::storage_key`].
+    /// into the canonical storage key reported by [`SessionLocation::storage_key`].
     fn normalize_locator(&self, locator: &str) -> String {
         locator.to_string()
     }
 
     /// Deletes a persisted session by its storage key or session ID.
     /// Returns `Ok(true)` if an existing session was removed.
-    fn delete(&self, locator: &str) -> Result<bool, HistoryError>;
+    async fn delete(&self, locator: &str) -> Result<bool, HistoryError>;
 }
 
 #[derive(Clone)]
@@ -104,67 +147,46 @@ impl InMemorySessionRepository {
         }
     }
 
-    /// Creates and immediately materializes a session store inside this repository.
-    pub fn create_store(&self, header: SessionHeader) -> Result<SessionStore, HistoryError> {
-        let key = Self::storage_key_for(&header.id);
-        let backend = InMemoryJournalBackend::deferred(Arc::clone(&self.inner), key, None);
-        let store = SessionStore::with_backend(header, Box::new(backend))?;
-        store.materialize()?;
-        Ok(store)
+    fn parent_memory_key(parent: &SessionLocation) -> Result<&str, HistoryError> {
+        match parent {
+            SessionLocation::Memory { key } if !key.is_empty() => Ok(key.as_str()),
+            SessionLocation::Ephemeral => Err(HistoryError::Storage(
+                "ephemeral session has no persistent isolated child namespace".to_string(),
+            )),
+            _ => Err(HistoryError::Storage(
+                "in-memory repository requires a memory parent session location".to_string(),
+            )),
+        }
     }
 
-    /// Creates a deferred [`SessionBackendSpec`] for an explicit storage key.
-    pub fn create_backend_spec_for_key(
-        &self,
-        storage_key: impl Into<String>,
-    ) -> SessionBackendSpec {
-        let storage_key = storage_key.into();
-        let inner = Arc::clone(&self.inner);
-        let key_for_factory = storage_key.clone();
-        SessionBackendSpec::new(move || {
-            let guard = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.sessions.contains_key(&key_for_factory) {
-                return Err(HistoryError::AlreadyExists(key_for_factory.clone()));
-            }
-            drop(guard);
-            Ok(InMemoryJournalBackend::deferred(
-                Arc::clone(&inner),
-                key_for_factory.clone(),
-                None,
-            ))
-        })
-        .with_storage_key(storage_key)
-    }
+    fn open_key(&self, key: String) -> Result<OpenedJournal, HistoryError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = guard.sessions.get(&key) else {
+            return Err(HistoryError::NotFound(key));
+        };
+        let loaded = LoadedSessionJournal {
+            header: record.header.clone(),
+            mutations: record.mutations.clone(),
+            modified_at_ms: Some(record.modified_at_ms),
+        };
+        let isolated_parent_key = record.isolated_parent_key.clone();
+        drop(guard);
 
-    fn create_isolated_backend_spec(
-        inner: Arc<Mutex<InMemoryRepoInner>>,
-        parent_key: String,
-        child_session_id: &str,
-    ) -> SessionBackendSpec {
-        let storage_key = Self::isolated_storage_key(&parent_key, child_session_id);
-        let key_for_factory = storage_key.clone();
-        SessionBackendSpec::new(move || {
-            let guard = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.sessions.contains_key(&key_for_factory) {
-                return Err(HistoryError::AlreadyExists(key_for_factory.clone()));
-            }
-            drop(guard);
-            Ok(InMemoryJournalBackend::deferred(
-                Arc::clone(&inner),
-                key_for_factory.clone(),
-                Some(parent_key.clone()),
-            ))
+        let journal =
+            InMemoryJournal::materialized(Arc::clone(&self.inner), key, isolated_parent_key);
+        Ok(OpenedJournal {
+            loaded,
+            journal: Box::new(journal),
         })
-        .with_storage_key(storage_key)
     }
 }
 
+#[async_trait]
 impl SessionRepository for InMemorySessionRepository {
-    fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
+    async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
         let guard = self
             .inner
             .lock()
@@ -194,248 +216,139 @@ impl SessionRepository for InMemorySessionRepository {
         Ok(summaries)
     }
 
-    fn create_backend_spec(&self, session_id: &str) -> Result<SessionBackendSpec, HistoryError> {
-        let storage_key = Self::storage_key_for(session_id);
-        Ok(self.create_backend_spec_for_key(storage_key))
-    }
-
-    fn open(&self, locator: &str) -> Result<SessionStore, HistoryError> {
-        let key = Self::normalize_locator(locator);
-        let backend = InMemoryJournalBackend::existing(Arc::clone(&self.inner), key)?;
-        SessionStore::open_backend(Box::new(backend))
-    }
-
-    fn normalize_locator(&self, locator: &str) -> String {
-        Self::normalize_locator(locator)
-    }
-
-    fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
-        let key = Self::normalize_locator(locator);
-        let mut guard = self
+    async fn create(
+        &self,
+        header: &SessionHeader,
+    ) -> Result<Box<dyn SessionJournal>, HistoryError> {
+        validate_header(header)?;
+        let key = Self::storage_key_for(&header.id);
+        let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.sessions.remove(&key).is_some())
-    }
-}
-
-enum InMemoryBackendState {
-    Deferred {
-        buffered: Vec<SessionMutation>,
-        isolated_parent_key: Option<String>,
-    },
-    Materialized,
-    Retired,
-}
-
-struct InMemoryJournalBackend {
-    repo: Arc<Mutex<InMemoryRepoInner>>,
-    storage_key: String,
-    state: InMemoryBackendState,
-}
-
-impl InMemoryJournalBackend {
-    fn deferred(
-        repo: Arc<Mutex<InMemoryRepoInner>>,
-        storage_key: String,
-        isolated_parent_key: Option<String>,
-    ) -> Self {
-        Self {
-            repo,
-            storage_key,
-            state: InMemoryBackendState::Deferred {
-                buffered: Vec::new(),
-                isolated_parent_key,
-            },
-        }
-    }
-
-    fn existing(
-        repo: Arc<Mutex<InMemoryRepoInner>>,
-        storage_key: String,
-    ) -> Result<Self, HistoryError> {
-        let guard = repo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.sessions.contains_key(&storage_key) {
-            return Err(HistoryError::NotFound(storage_key));
+        if guard.sessions.contains_key(&key) {
+            return Err(HistoryError::AlreadyExists(key));
         }
         drop(guard);
-        Ok(Self {
-            repo,
-            storage_key,
-            state: InMemoryBackendState::Materialized,
-        })
+        Ok(Box::new(InMemoryJournal::deferred(
+            Arc::clone(&self.inner),
+            key,
+            None,
+        )))
     }
-}
 
-impl SessionJournalBackend for InMemoryJournalBackend {
-    fn append_mutations(&mut self, mutations: &[SessionMutation]) -> Result<(), HistoryError> {
-        match &mut self.state {
-            InMemoryBackendState::Deferred { buffered, .. } => {
-                buffered.extend(mutations.iter().cloned());
-                Ok(())
+    async fn open(&self, locator: &str) -> Result<OpenedJournal, HistoryError> {
+        let key = Self::normalize_locator(locator);
+        self.open_key(key)
+    }
+
+    async fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
+        let key = Self::normalize_locator(locator);
+        let loaded = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(record) = guard.sessions.get(&key) else {
+                return Err(HistoryError::NotFound(key));
+            };
+            LoadedSessionJournal {
+                header: record.header.clone(),
+                mutations: record.mutations.clone(),
+                modified_at_ms: Some(record.modified_at_ms),
             }
-            InMemoryBackendState::Materialized => {
-                let mut guard = self
-                    .repo
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(record) = guard.sessions.get_mut(&self.storage_key) else {
-                    return Err(HistoryError::NotFound(self.storage_key.clone()));
-                };
-                record.mutations.extend(mutations.iter().cloned());
-                record.modified_at_ms = now_ms() as f64;
-                Ok(())
-            }
-            InMemoryBackendState::Retired => Err(HistoryError::Storage(
-                "in-memory session backend is permanently retired".to_string(),
-            )),
-        }
-    }
-
-    fn materialize(&mut self, header: &SessionHeader) -> Result<bool, HistoryError> {
-        let InMemoryBackendState::Deferred {
-            buffered,
-            isolated_parent_key,
-        } = &mut self.state
-        else {
-            return Ok(false);
         };
-        let mut guard = self
-            .repo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.sessions.contains_key(&self.storage_key) {
-            return Err(HistoryError::AlreadyExists(self.storage_key.clone()));
-        }
-        let mutations = std::mem::take(buffered);
-        let isolated_parent_key = isolated_parent_key.take();
-        guard.sessions.insert(
-            self.storage_key.clone(),
-            InMemorySessionRecord {
-                storage_key: self.storage_key.clone(),
-                header: header.clone(),
-                mutations,
-                modified_at_ms: now_ms() as f64,
-                isolated_parent_key,
-            },
-        );
-        self.state = InMemoryBackendState::Materialized;
-        Ok(true)
+        let state = SessionState::from_loaded(&loaded)?;
+        Ok(state.document(&loaded.header))
     }
 
-    fn is_materialized(&self) -> bool {
-        matches!(self.state, InMemoryBackendState::Materialized)
-    }
-
-    fn load(&mut self) -> Result<LoadedSessionJournal, HistoryError> {
-        let guard = self
-            .repo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = guard.sessions.get(&self.storage_key) else {
-            return Err(HistoryError::NotFound(self.storage_key.clone()));
-        };
-        Ok(LoadedSessionJournal {
-            header: record.header.clone(),
-            mutations: record.mutations.clone(),
-            modified_at_ms: Some(record.modified_at_ms),
-        })
-    }
-
-    fn storage_key(&self) -> Option<String> {
-        Some(self.storage_key.clone())
-    }
-
-    fn modified_at_ms(&self) -> Result<Option<f64>, HistoryError> {
-        if !self.is_materialized() {
-            return Ok(None);
-        }
-        let guard = self
-            .repo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .sessions
-            .get(&self.storage_key)
-            .map(|record| record.modified_at_ms))
-    }
-
-    fn fork_staged(
+    async fn fork(
         &self,
         header: &SessionHeader,
-        mutations: &[SessionMutation],
-    ) -> Result<Option<StagedSessionFork>, HistoryError> {
-        if !self.is_materialized() {
-            return Err(HistoryError::Storage(
-                "session has not been saved yet; wait for the first assistant response".to_string(),
-            ));
+        snapshot: &[SessionMutation],
+    ) -> Result<StagedJournal, HistoryError> {
+        validate_header(header)?;
+        let target_key = Self::storage_key_for(&header.id);
+        let modified_at_ms = now_ms() as f64;
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.sessions.contains_key(&target_key) {
+                return Err(HistoryError::AlreadyExists(target_key));
+            }
+            guard.sessions.insert(
+                target_key.clone(),
+                InMemorySessionRecord {
+                    storage_key: target_key.clone(),
+                    header: header.clone(),
+                    mutations: snapshot.to_vec(),
+                    modified_at_ms,
+                    isolated_parent_key: None,
+                },
+            );
         }
-        let target_key = InMemorySessionRepository::storage_key_for(&header.id);
-        let mut guard = self
-            .repo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.sessions.contains_key(&target_key) {
-            return Err(HistoryError::AlreadyExists(target_key));
-        }
-        guard.sessions.insert(
-            target_key.clone(),
-            InMemorySessionRecord {
-                storage_key: target_key.clone(),
-                header: header.clone(),
-                mutations: mutations.to_vec(),
-                modified_at_ms: now_ms() as f64,
-                isolated_parent_key: None,
-            },
-        );
-        drop(guard);
 
-        let rollback_repo = Arc::clone(&self.repo);
-        let rollback_key = target_key.clone();
-        let rollback = ForkRollbackGuard::new(move || {
-            let mut guard = rollback_repo
+        let loaded = LoadedSessionJournal {
+            header: header.clone(),
+            mutations: snapshot.to_vec(),
+            modified_at_ms: Some(modified_at_ms),
+        };
+        let journal = Box::new(InMemoryJournal::materialized(
+            Arc::clone(&self.inner),
+            target_key.clone(),
+            None,
+        ));
+        let rollback_inner = Arc::clone(&self.inner);
+        let rollback_key = target_key;
+        Ok(StagedJournal::new(loaded, journal, move || {
+            let mut guard = rollback_inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.sessions.remove(&rollback_key);
-        });
-        let backend = Self {
-            repo: Arc::clone(&self.repo),
-            storage_key: target_key,
-            state: InMemoryBackendState::Materialized,
-        };
-        Ok(Some(StagedSessionFork {
-            backend: Box::new(backend),
-            rollback,
         }))
     }
 
-    fn allocate_sibling_backend_spec(
+    async fn create_child(
         &self,
-        new_session_id: &str,
-    ) -> Result<Option<SessionBackendSpec>, HistoryError> {
-        let repo = InMemorySessionRepository {
-            inner: Arc::clone(&self.repo),
-        };
-        Ok(Some(repo.create_backend_spec(new_session_id)?))
+        parent: &SessionLocation,
+        header: &SessionHeader,
+    ) -> Result<Box<dyn SessionJournal>, HistoryError> {
+        validate_header(header)?;
+        let parent_key = Self::parent_memory_key(parent)?.to_string();
+        let child_key = Self::isolated_storage_key(&parent_key, &header.id);
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.sessions.contains_key(&child_key) {
+            return Err(HistoryError::AlreadyExists(child_key));
+        }
+        drop(guard);
+        Ok(Box::new(InMemoryJournal::deferred(
+            Arc::clone(&self.inner),
+            child_key,
+            Some(parent_key),
+        )))
     }
 
-    fn spawn_isolated_backend_spec(
+    async fn open_child(
         &self,
-        child_session_id: &str,
-    ) -> Result<Option<SessionBackendSpec>, HistoryError> {
-        Ok(Some(
-            InMemorySessionRepository::create_isolated_backend_spec(
-                Arc::clone(&self.repo),
-                self.storage_key.clone(),
-                child_session_id,
-            ),
-        ))
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<OpenedJournal, HistoryError> {
+        let key = self.validate_child_locator(parent, locator).await?;
+        self.open_key(key)
     }
 
-    fn validate_isolated_child_locator(&self, locator: &str) -> Result<String, HistoryError> {
-        let expected_prefix = format!("{}/isolated/", self.storage_key);
+    async fn validate_child_locator(
+        &self,
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<String, HistoryError> {
+        let parent_key = Self::parent_memory_key(parent)?;
+        let expected_prefix = format!("{parent_key}/isolated/");
         let normalized = if locator.starts_with(&expected_prefix) {
             locator.to_string()
         } else if !locator.contains('/') && !locator.starts_with("memory://") {
@@ -456,14 +369,138 @@ impl SessionJournalBackend for InMemoryJournalBackend {
         Ok(normalized)
     }
 
-    fn open_isolated_child(&self, locator: &str) -> Result<SessionStore, HistoryError> {
-        let key = self.validate_isolated_child_locator(locator)?;
-        let backend = Self::existing(Arc::clone(&self.repo), key)?;
-        SessionStore::open_backend(Box::new(backend))
+    fn normalize_locator(&self, locator: &str) -> String {
+        Self::normalize_locator(locator)
     }
 
-    fn retire_for_rollback(&mut self) {
-        self.state = InMemoryBackendState::Retired;
+    async fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
+        let key = Self::normalize_locator(locator);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.sessions.remove(&key).is_some())
+    }
+}
+
+struct InMemoryJournal {
+    repo: Arc<Mutex<InMemoryRepoInner>>,
+    location: SessionLocation,
+    storage_key: String,
+    isolated_parent_key: Option<String>,
+    materialized: bool,
+}
+
+impl InMemoryJournal {
+    fn deferred(
+        repo: Arc<Mutex<InMemoryRepoInner>>,
+        storage_key: String,
+        isolated_parent_key: Option<String>,
+    ) -> Self {
+        let location = SessionLocation::Memory {
+            key: storage_key.clone(),
+        };
+        Self {
+            repo,
+            location,
+            storage_key,
+            isolated_parent_key,
+            materialized: false,
+        }
+    }
+
+    fn materialized(
+        repo: Arc<Mutex<InMemoryRepoInner>>,
+        storage_key: String,
+        isolated_parent_key: Option<String>,
+    ) -> Self {
+        let location = SessionLocation::Memory {
+            key: storage_key.clone(),
+        };
+        Self {
+            repo,
+            location,
+            storage_key,
+            isolated_parent_key,
+            materialized: true,
+        }
+    }
+}
+
+#[async_trait]
+impl SessionJournal for InMemoryJournal {
+    fn location(&self) -> &SessionLocation {
+        &self.location
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, HistoryError> {
+        if !self.materialized {
+            return Ok(None);
+        }
+        let guard = self
+            .repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .sessions
+            .get(&self.storage_key)
+            .map(|record| record.modified_at_ms))
+    }
+
+    async fn materialize(
+        &mut self,
+        header: &SessionHeader,
+        backlog: &[SessionMutation],
+    ) -> Result<bool, HistoryError> {
+        if self.materialized {
+            return Ok(false);
+        }
+        validate_header(header)?;
+        let mut guard = self
+            .repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.sessions.contains_key(&self.storage_key) {
+            return Err(HistoryError::AlreadyExists(self.storage_key.clone()));
+        }
+        guard.sessions.insert(
+            self.storage_key.clone(),
+            InMemorySessionRecord {
+                storage_key: self.storage_key.clone(),
+                header: header.clone(),
+                mutations: backlog.to_vec(),
+                modified_at_ms: now_ms() as f64,
+                isolated_parent_key: self.isolated_parent_key.clone(),
+            },
+        );
+        self.materialized = true;
+        Ok(true)
+    }
+
+    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), HistoryError> {
+        if !self.materialized {
+            return Err(HistoryError::Storage(format!(
+                "session journal {} is not materialized",
+                self.storage_key
+            )));
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = guard.sessions.get_mut(&self.storage_key) else {
+            return Err(HistoryError::NotFound(self.storage_key.clone()));
+        };
+        record.mutations.extend(batch.iter().cloned());
+        record.modified_at_ms = now_ms() as f64;
+        Ok(())
     }
 }
 
@@ -472,112 +509,448 @@ mod tests {
     use pi_core::{Message, UserMessage};
 
     use super::*;
-    use crate::{ForkOptions, ForkPosition};
+    use crate::{
+        AgentMessage, ForkOptions, ForkPosition, HeaderKind, LaneRecordEntry, MAIN_LANE,
+        NewLaneRecord, SessionEntry, SessionUsage, UsageAttribution, UsageRecord,
+    };
+
+    fn message_entry(message: Message) -> SessionEntry {
+        SessionEntry::message(AgentMessage::from_message(message).unwrap())
+    }
+
+    #[test]
+    fn in_memory_repository_create_open_fork_child_delete() {
+        crate::block_on(async {
+            let repo = InMemorySessionRepository::new();
+            let header = SessionHeader::new("sess-async");
+
+            let mut journal = repo.create(&header).await.unwrap();
+            assert!(!journal.is_materialized());
+            assert_eq!(
+                journal.location(),
+                &SessionLocation::Memory {
+                    key: "memory://sess-async".to_string(),
+                }
+            );
+            assert!(repo.list().await.unwrap().is_empty());
+
+            let mut state = SessionState::new();
+            let (first_id, batch) = state
+                .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+                .unwrap();
+            assert!(batch.contains_conversation());
+            assert!(
+                journal
+                    .materialize(&header, batch.mutations())
+                    .await
+                    .unwrap()
+            );
+            assert!(!journal.materialize(&header, &[]).await.unwrap());
+            state.apply(batch);
+            assert!(journal.is_materialized());
+            assert_eq!(repo.list().await.unwrap().len(), 1);
+
+            let (_second_id, batch2) = state
+                .prepare_append_message(Message::User(UserMessage::text("world", 2)))
+                .unwrap();
+            journal.append(batch2.mutations()).await.unwrap();
+            state.apply(batch2);
+
+            let opened = repo.open("sess-async").await.unwrap();
+            let reopened_state = SessionState::from_loaded(&opened.loaded).unwrap();
+            assert_eq!(reopened_state.sequence(), 2);
+            assert_eq!(
+                repo.read_document("sess-async")
+                    .await
+                    .unwrap()
+                    .messages()
+                    .len(),
+                2
+            );
+
+            // Fork: dropped staged journal rolls back; committed fork persists.
+            let fork_snapshot = state
+                .create_fork_mutations(&ForkOptions::Branch {
+                    entry_id: Some(first_id.clone()),
+                    position: Some(ForkPosition::At),
+                })
+                .unwrap();
+            let aborted_fork = repo
+                .fork(&SessionHeader::new("fork-drop"), &fork_snapshot)
+                .await
+                .unwrap();
+            assert!(repo.open("fork-drop").await.is_ok());
+            drop(aborted_fork);
+            assert!(repo.open("fork-drop").await.is_err());
+
+            let committed_fork = repo
+                .fork(&SessionHeader::new("fork-keep"), &fork_snapshot)
+                .await
+                .unwrap()
+                .commit();
+            assert_eq!(committed_fork.loaded.mutations.len(), fork_snapshot.len());
+            assert!(repo.open("fork-keep").await.is_ok());
+
+            // Child lifecycle: create_child, materialize, validate_child_locator, open_child.
+            let parent_loc = journal.location().clone();
+            let child_header = SessionHeader::new("child-async");
+            let mut child_journal = repo.create_child(&parent_loc, &child_header).await.unwrap();
+            assert!(!child_journal.is_materialized());
+            let mut child_state = SessionState::new();
+            let (_child_msg, child_batch) = child_state
+                .prepare_append_message(Message::User(UserMessage::text("subtask", 3)))
+                .unwrap();
+            assert!(
+                child_journal
+                    .materialize(&child_header, child_batch.mutations())
+                    .await
+                    .unwrap()
+            );
+            child_state.apply(child_batch);
+
+            // Top-level list excludes isolated children.
+            assert_eq!(repo.list().await.unwrap().len(), 2);
+
+            let child_key = repo
+                .validate_child_locator(&parent_loc, "child-async")
+                .await
+                .unwrap();
+            assert_eq!(child_key, "memory://sess-async/isolated/child-async");
+            let opened_child = repo.open_child(&parent_loc, &child_key).await.unwrap();
+            assert_eq!(
+                SessionState::from_loaded(&opened_child.loaded)
+                    .unwrap()
+                    .sequence(),
+                1
+            );
+            assert!(
+                repo.open_child(&parent_loc, "memory://other/isolated/child-async")
+                    .await
+                    .is_err()
+            );
+
+            // Delete removes from repository.
+            assert!(repo.delete("fork-keep").await.unwrap());
+            assert!(!repo.delete("fork-keep").await.unwrap());
+            assert_eq!(repo.list().await.unwrap().len(), 1);
+        });
+    }
 
     #[test]
     fn in_memory_repository_supports_full_deferred_reopen_fork_and_isolated_lifecycle() {
-        let repo = InMemorySessionRepository::new();
-        let spec = repo.create_backend_spec("sess-1").unwrap();
-        assert_eq!(spec.storage_key(), Some("memory://sess-1"));
-        assert!(spec.session_file().is_none());
+        crate::block_on(async {
+            let repo = InMemorySessionRepository::new();
+            let header = SessionHeader::new("sess-1");
+            let mut journal = repo.create(&header).await.unwrap();
+            assert_eq!(journal.location().storage_key(), Some("memory://sess-1"));
+            assert!(journal.location().file_path().is_none());
+            assert!(journal.location().is_persistent());
+            assert!(!journal.is_materialized());
+            assert_eq!(journal.modified_at_ms().await.unwrap(), None);
 
-        let store = SessionStore::with_backend(SessionHeader::new("sess-1"), spec.build().unwrap())
-            .unwrap();
-        assert!(store.is_persistent());
-        assert!(!store.is_materialized());
-        let first_id = store
-            .append_message(Message::User(UserMessage::text("hello", 1)))
-            .unwrap();
-        store
-            .set_label(&first_id, Some("greeting".to_string()))
-            .unwrap();
-
-        // Still deferred until materialized.
-        assert!(repo.list().unwrap().is_empty());
-        assert!(
-            store
-                .fork_staged(SessionHeader::new("fork-early"), &ForkOptions::default())
-                .is_err()
-        );
-
-        // Materialize once; second call is a no-op.
-        assert!(store.materialize().unwrap());
-        assert!(!store.materialize().unwrap());
-        assert_eq!(repo.list().unwrap().len(), 1);
-
-        // Append after materialization and reopen via SessionRepository::open.
-        store
-            .append_message(Message::User(UserMessage::text("follow-up", 2)))
-            .unwrap();
-        let reopened = repo.open("sess-1").unwrap();
-        assert_eq!(reopened.load().unwrap().messages().len(), 2);
-        assert_eq!(reopened.label(&first_id).as_deref(), Some("greeting"));
-
-        // Staged fork rolled back removes the forked entry cleanly.
-        let (rolled_back_fork, rollback) = store
-            .fork_staged(
-                SessionHeader::new("fork-aborted"),
-                &ForkOptions::Branch {
-                    entry_id: Some(first_id.clone()),
-                    position: Some(ForkPosition::At),
-                },
-            )
-            .unwrap();
-        assert_eq!(rolled_back_fork.load().unwrap().messages().len(), 1);
-        assert!(repo.open("fork-aborted").is_ok());
-        drop(rollback);
-        assert!(repo.open("fork-aborted").is_err());
-
-        // Committed fork persists and accepts further mutations independently.
-        let (committed_fork, rollback) = store
-            .fork_staged(
-                SessionHeader::new("fork-committed"),
-                &ForkOptions::Branch {
-                    entry_id: Some(first_id.clone()),
-                    position: Some(ForkPosition::At),
-                },
-            )
-            .unwrap();
-        rollback.commit();
-        committed_fork
-            .append_message(Message::User(UserMessage::text("branched", 3)))
-            .unwrap();
-        assert_eq!(
-            repo.open("fork-committed")
-                .unwrap()
-                .load()
-                .unwrap()
-                .messages()
-                .len(),
-            2
-        );
-
-        // Isolated child namespace & restore.
-        let child_spec = store
-            .spawn_isolated_backend_spec("child-1")
-            .unwrap()
-            .expect("in-memory backend spawns isolated children");
-        let child_key = child_spec.storage_key().unwrap().to_string();
-        let child_store =
-            SessionStore::with_backend(SessionHeader::new("child-1"), child_spec.build().unwrap())
+            // Pre-materialization mutations live in SessionState; append before materialize errors.
+            let mut state = SessionState::new();
+            let (first_id, b1) = state
+                .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
                 .unwrap();
-        child_store
-            .append_message(Message::User(UserMessage::text("subagent task", 4)))
-            .unwrap();
-        child_store.materialize().unwrap();
-        // Isolated children are excluded from top-level list().
-        assert_eq!(repo.list().unwrap().len(), 2);
-        let restored_child = store.open_isolated_child(&child_key).unwrap();
-        assert_eq!(restored_child.load().unwrap().messages().len(), 1);
-        assert!(
-            store
-                .open_isolated_child("memory://other/isolated/child-1")
-                .is_err()
-        );
+            assert!(journal.append(b1.mutations()).await.is_err());
+            state.apply(b1);
+            let b2 = state
+                .prepare_set_label(&first_id, Some("greeting".to_string()))
+                .unwrap();
+            state.apply(b2);
 
-        // Delete removes from repository.
-        assert!(repo.delete("fork-committed").unwrap());
-        assert!(!repo.delete("fork-committed").unwrap());
-        assert_eq!(repo.list().unwrap().len(), 1);
+            // Still deferred until materialized.
+            assert!(repo.list().await.unwrap().is_empty());
+
+            // Materialize with accumulated backlog once; second call is a no-op.
+            let backlog = state.mutations();
+            assert!(journal.materialize(&header, &backlog).await.unwrap());
+            assert!(!journal.materialize(&header, &[]).await.unwrap());
+            assert!(journal.modified_at_ms().await.unwrap().is_some());
+            assert_eq!(repo.list().await.unwrap().len(), 1);
+
+            // Append after materialization and reopen via SessionRepository::open.
+            let (_second_id, b3) = state
+                .prepare_append_message(Message::User(UserMessage::text("follow-up", 2)))
+                .unwrap();
+            journal.append(b3.mutations()).await.unwrap();
+            state.apply(b3);
+
+            let reopened = repo.open("sess-1").await.unwrap();
+            let reopened_state = SessionState::from_loaded(&reopened.loaded).unwrap();
+            assert_eq!(
+                reopened_state
+                    .document(&reopened.loaded.header)
+                    .messages()
+                    .len(),
+                2
+            );
+            assert_eq!(reopened_state.label(&first_id).as_deref(), Some("greeting"));
+
+            // Staged fork rolled back removes the forked entry cleanly.
+            let (fork_header, fork_mutations, _) = state
+                .prepare_fork(
+                    &header,
+                    SessionHeader::new("fork-aborted"),
+                    &ForkOptions::Branch {
+                        entry_id: Some(first_id.clone()),
+                        position: Some(ForkPosition::At),
+                    },
+                )
+                .unwrap();
+            let staged_aborted = repo.fork(&fork_header, &fork_mutations).await.unwrap();
+            assert_eq!(
+                SessionState::from_loaded(staged_aborted.loaded())
+                    .unwrap()
+                    .document(&staged_aborted.loaded().header)
+                    .messages()
+                    .len(),
+                1
+            );
+            assert!(repo.open("fork-aborted").await.is_ok());
+            drop(staged_aborted);
+            assert!(repo.open("fork-aborted").await.is_err());
+
+            // Committed fork persists and accepts further mutations independently.
+            let (fork_header2, fork_mutations2, mut fork_state) = state
+                .prepare_fork(
+                    &header,
+                    SessionHeader::new("fork-committed"),
+                    &ForkOptions::Branch {
+                        entry_id: Some(first_id.clone()),
+                        position: Some(ForkPosition::At),
+                    },
+                )
+                .unwrap();
+            let mut committed_fork = repo
+                .fork(&fork_header2, &fork_mutations2)
+                .await
+                .unwrap()
+                .commit();
+            let (_branched_id, branched_batch) = fork_state
+                .prepare_append_message(Message::User(UserMessage::text("branched", 3)))
+                .unwrap();
+            committed_fork
+                .journal
+                .append(branched_batch.mutations())
+                .await
+                .unwrap();
+            fork_state.apply(branched_batch);
+            assert_eq!(
+                repo.read_document("fork-committed")
+                    .await
+                    .unwrap()
+                    .messages()
+                    .len(),
+                2
+            );
+
+            // Isolated child namespace & restore.
+            let parent_location = journal.location().clone();
+            let child_header = SessionHeader::new("child-1");
+            let mut child_journal = repo
+                .create_child(&parent_location, &child_header)
+                .await
+                .unwrap();
+            let child_key = child_journal.location().storage_key().unwrap().to_string();
+            let mut child_state = SessionState::new();
+            let (_sub_id, sub_batch) = child_state
+                .prepare_append_message(Message::User(UserMessage::text("subagent task", 4)))
+                .unwrap();
+            child_journal
+                .materialize(&child_header, sub_batch.mutations())
+                .await
+                .unwrap();
+            child_state.apply(sub_batch);
+
+            // Isolated children are excluded from top-level list().
+            assert_eq!(repo.list().await.unwrap().len(), 2);
+            let restored_child = repo.open_child(&parent_location, &child_key).await.unwrap();
+            assert_eq!(
+                SessionState::from_loaded(&restored_child.loaded)
+                    .unwrap()
+                    .document(&restored_child.loaded.header)
+                    .messages()
+                    .len(),
+                1
+            );
+            assert!(
+                repo.open_child(&parent_location, "memory://other/isolated/child-1")
+                    .await
+                    .is_err()
+            );
+
+            // Default import returns unsupported storage error.
+            assert!(matches!(
+                repo.import("memory://sess-1").await,
+                Err(HistoryError::Storage(_))
+            ));
+
+            // Delete removes from repository.
+            assert!(repo.delete("fork-committed").await.unwrap());
+            assert!(!repo.delete("fork-committed").await.unwrap());
+            assert_eq!(repo.list().await.unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn shared_document_matches_owned_document_and_jsonl_roundtrip() {
+        fn assert_same(actual: &SessionDocument, expected: &SessionDocument) {
+            assert_eq!(actual.header, expected.header);
+            assert_eq!(actual.entries, expected.entries);
+            assert_eq!(actual.records, expected.records);
+            assert_eq!(actual.lanes, expected.lanes);
+            assert_eq!(actual.log, expected.log);
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.labels, expected.labels);
+            assert_eq!(actual.stats, expected.stats);
+        }
+
+        fn make_header() -> SessionHeader {
+            let mut header = SessionHeader {
+                kind: HeaderKind::Header,
+                version: 4,
+                id: "session".to_string(),
+                created_at: 1,
+                parent_session_id: None,
+                metadata: None,
+                extra: std::collections::BTreeMap::new(),
+            };
+            header
+                .set_wire_field_value("cwd", Some(&"/project"))
+                .unwrap();
+            header
+        }
+
+        crate::block_on(async {
+            for retain_snapshots in [false, true] {
+                let repo = InMemorySessionRepository::new();
+                let hdr = make_header();
+                let mut journal = repo.create(&hdr).await.unwrap();
+                let mut state = SessionState::new();
+                let mut retained = Vec::new();
+                let mut check = |state: &mut SessionState| {
+                    let actual = state.shared_document(&hdr);
+                    let expected = state.document(&hdr);
+                    assert_same(&actual, &expected);
+                    if retain_snapshots {
+                        retained.push((actual, expected));
+                    }
+                };
+
+                check(&mut state);
+                let (root, b) = state
+                    .prepare_append_message(Message::User(UserMessage::text("root", 1)))
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let (_ids, b) = state
+                    .prepare_append_batch([
+                        message_entry(Message::User(UserMessage::text("second", 2))),
+                        message_entry(Message::User(UserMessage::text("third", 3))),
+                    ])
+                    .unwrap();
+                state.apply(b);
+                let (_id, b) = state
+                    .prepare_append_custom_entry(
+                        "checkpoint",
+                        Some(crate::test_raw_json(serde_json::json!({"version": 1}))),
+                    )
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state.prepare_create_lane("worker", Some(&root)).unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let (_id, b) = state
+                    .prepare_append_entry(
+                        message_entry(Message::User(UserMessage::text("worker", 4))),
+                        "worker",
+                    )
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state.prepare_branch(Some(&root)).unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state
+                    .prepare_set_name(Some("first name".to_string()))
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state
+                    .prepare_set_label(&root, Some("first label".to_string()))
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let (_rec, b) = state
+                    .prepare_append_lane_record(NewLaneRecord {
+                        id: "usage".to_string(),
+                        lane: MAIN_LANE.to_string(),
+                        record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
+                            usage: SessionUsage {
+                                input: 10,
+                                output: 5,
+                                cache_read: 2,
+                                cache_write: 3,
+                                total_tokens: 20,
+                                cost: pi_core::UsageCost {
+                                    total: 0.5,
+                                    ..pi_core::UsageCost::default()
+                                },
+                                ..SessionUsage::default()
+                            },
+                            attribution: UsageAttribution::Adjustment {
+                                run_id: None,
+                                entry_id: None,
+                                details: None,
+                            },
+                        })),
+                    })
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state.prepare_set_name(Some("renamed".to_string())).unwrap();
+                state.apply(b);
+                let b = state
+                    .prepare_set_label(&root, Some("relabeled".to_string()))
+                    .unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                let b = state.prepare_set_name(None).unwrap();
+                state.apply(b);
+                let b = state.prepare_set_label(&root, None).unwrap();
+                state.apply(b);
+                let b = state.prepare_move_lane("worker", None).unwrap();
+                state.apply(b);
+                check(&mut state);
+
+                for (snapshot, expected) in retained {
+                    assert_same(&snapshot, &expected);
+                }
+                let current = state.shared_document(&hdr);
+                assert!(state.prepare_branch(Some("missing")).is_err());
+                assert!(Arc::ptr_eq(&current, &state.shared_document(&hdr)));
+
+                let backlog = state.mutations();
+                journal.materialize(&hdr, &backlog).await.unwrap();
+                let reopened = repo.read_document("session").await.unwrap();
+                assert_same(&current, &reopened);
+
+                let jsonl = state.encode_jsonl(&hdr).unwrap();
+                let decoded = crate::decode_jsonl_bytes(Arc::from(jsonl.into_bytes())).unwrap();
+                assert_same(&current, &decoded.into_document());
+            }
+        });
     }
 }
