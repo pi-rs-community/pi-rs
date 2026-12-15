@@ -10,8 +10,8 @@ use pi_test_support::ScriptedProviderPlugin;
 
 use super::*;
 use crate::{
-    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, MultiSessionManagerError,
-    PluginError, RepositorySessionFactory, SessionGenerationActivation, SessionPluginContext,
+    InMemorySessionRepository, PluginError, RepositorySessionFactory, SessionGenerationActivation,
+    SessionManager, SessionManagerError, SessionOptions, SessionPluginContext, SessionReplacement,
     SessionRepository,
 };
 use pi_plugin::PluginContextError;
@@ -400,7 +400,7 @@ impl SessionGenerationFactory for TestFactory {
             .build()?;
         Ok(PreparedSessionGeneration::new(
             runtime,
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         ))
     }
 }
@@ -410,8 +410,7 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
     let repo = InMemorySessionRepository::new();
     let key = InMemorySessionRepository::storage_key_for("session");
     let factory = TestFactory::new();
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("session").unwrap(),
@@ -419,7 +418,7 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
         .await
         .unwrap();
 
-    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(session.location().storage_key(), Some(key.as_str()));
     assert_eq!(
         factory.requests(),
         [GenerationRequestSnapshot {
@@ -433,7 +432,7 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
 
     session.reload().await.unwrap();
 
-    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(session.location().storage_key(), Some(key.as_str()));
     assert_eq!(
         factory.requests()[1],
         GenerationRequestSnapshot {
@@ -478,6 +477,7 @@ async fn prepared_session_defers_external_state_until_activation() {
         None,
         None,
         LiveRuntimeScopeId::new(),
+        None,
         None,
     )
     .await
@@ -531,6 +531,7 @@ async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
         None,
         LiveRuntimeScopeId::new(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -551,7 +552,7 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
         factory_loads.fetch_add(1, Ordering::AcqRel);
         Arc::new(OverlayPlugin)
     });
-    let manager = MultiSessionManager::new(TestFactory::new());
+    let manager = SessionManager::new(TestFactory::new());
     let session = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
@@ -604,8 +605,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
     let first_key = InMemorySessionRepository::storage_key_for("first");
     let second_key = InMemorySessionRepository::storage_key_for("second");
     let factory = TestFactory::new();
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -623,7 +623,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         .await
         .unwrap();
 
-    assert_eq!(outcome, AgentSessionReplacement::Replaced);
+    assert_eq!(outcome, SessionReplacement::Replaced);
     changes.changed().await.unwrap();
     let second = session.current();
     assert!(!Arc::ptr_eq(&first, &second));
@@ -647,8 +647,8 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
 
     let outcome = session.resume_session(&first_key).await.unwrap();
 
-    assert_eq!(outcome, AgentSessionReplacement::Replaced);
-    assert_eq!(session.storage_key().as_deref(), Some(first_key.as_str()));
+    assert_eq!(outcome, SessionReplacement::Replaced);
+    assert_eq!(session.location().storage_key(), Some(first_key.as_str()));
     assert_eq!(
         &factory.events()[6..],
         [
@@ -673,8 +673,7 @@ async fn current_resume_uses_the_selected_source_directly() {
         .unwrap();
     drop(source_store);
     let factory = TestFactory::new();
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("current").unwrap(),
@@ -684,8 +683,8 @@ async fn current_resume_uses_the_selected_source_directly() {
 
     let outcome = session.resume_session(&source_key).await.unwrap();
 
-    assert_eq!(outcome, AgentSessionReplacement::Replaced);
-    assert_eq!(session.storage_key().as_deref(), Some(source_key.as_str()));
+    assert_eq!(outcome, SessionReplacement::Replaced);
+    assert_eq!(session.location().storage_key(), Some(source_key.as_str()));
     assert_eq!(
         factory.requests()[1].storage_key.as_deref(),
         Some(source_key.as_str())
@@ -698,7 +697,7 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
     let repo = InMemorySessionRepository::new();
     let parent_key = InMemorySessionRepository::storage_key_for("parent");
     let child_key = InMemorySessionRepository::storage_key_for("child");
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         TestFactory::new(),
     ));
@@ -747,7 +746,7 @@ async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     let parent_key = parent_store.storage_key().unwrap().to_owned();
     let original = parent_store.encode_jsonl().unwrap();
     drop(parent_store);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         TestFactory::new(),
     ));
@@ -789,8 +788,7 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
     let repo = InMemorySessionRepository::new();
     let child_key = InMemorySessionRepository::storage_key_for("child");
     let factory = TestFactory::new();
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("initial").unwrap(),
@@ -823,7 +821,7 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     let repo = InMemorySessionRepository::new();
     let first_key = InMemorySessionRepository::storage_key_for("first");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -842,7 +840,7 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
         .await
         .unwrap();
 
-    assert_eq!(outcome, AgentSessionReplacement::Replaced);
+    assert_eq!(outcome, SessionReplacement::Replaced);
     assert!(first.is_closed());
     let fork = session.current();
     assert!(fork.store().storage_key().is_some());
@@ -863,7 +861,7 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
 async fn cancelled_switch_does_not_prepare_or_replace() {
     let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -880,7 +878,7 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
         .await
         .unwrap();
 
-    assert_eq!(outcome, AgentSessionReplacement::Cancelled);
+    assert_eq!(outcome, SessionReplacement::Cancelled);
     assert!(Arc::ptr_eq(&first, &session.current()));
     assert_eq!(factory.prepare_count.load(Ordering::Acquire), 1);
     assert_eq!(
@@ -894,7 +892,7 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
 async fn preparation_failure_keeps_current_session_active() {
     let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -911,7 +909,7 @@ async fn preparation_failure_keeps_current_session_active() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, MultiSessionManagerError::Session(_)));
+    assert!(matches!(error, SessionManagerError::Session(_)));
     assert!(Arc::ptr_eq(&first, &session.current()));
     assert!(!first.is_closed());
     first
@@ -936,7 +934,7 @@ async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
     let repo = InMemorySessionRepository::new();
     let prepared_path = PathBuf::from("virtual/prepared.jsonl");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -957,7 +955,7 @@ async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, MultiSessionManagerError::Session(_)));
+    assert!(matches!(error, SessionManagerError::Session(_)));
     assert!(!committed.load(Ordering::Acquire));
     assert!(rolled_back.load(Ordering::Acquire));
     assert!(Arc::ptr_eq(&current, &session.current()));
@@ -973,7 +971,7 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
     let inner = TestFactory::new();
     let generation_committed = Arc::new(AtomicBool::new(false));
     let generation_rolled_back = Arc::new(AtomicBool::new(false));
-    let manager = MultiSessionManager::new(ActivationFactory {
+    let manager = SessionManager::new(ActivationFactory {
         inner: inner.clone(),
         committed: Arc::clone(&generation_committed),
         rolled_back: Arc::clone(&generation_rolled_back),
@@ -1027,7 +1025,7 @@ async fn close_cancels_prepared_resume_and_rolls_back_publication() {
     let repo = InMemorySessionRepository::new();
     let prepared_path = PathBuf::from("virtual/prepared.jsonl");
     let started = Arc::new(tokio::sync::Notify::new());
-    let manager = MultiSessionManager::new(BlockingResumeFactory {
+    let manager = SessionManager::new(BlockingResumeFactory {
         inner: TestFactory::new(),
         started: Arc::clone(&started),
     });
@@ -1067,7 +1065,7 @@ async fn close_cancels_prepared_resume_and_rolls_back_publication() {
 
     assert!(matches!(
         replacement.await.unwrap(),
-        Err(MultiSessionManagerError::Session(SessionError::Closed))
+        Err(SessionManagerError::Session(SessionError::Closed))
     ));
     assert!(!committed.load(Ordering::Acquire));
     assert!(rolled_back.load(Ordering::Acquire));
@@ -1079,7 +1077,7 @@ async fn close_cancels_prepared_resume_and_rolls_back_publication() {
 async fn session_plugin_load_failure_keeps_whole_generation_active() {
     let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("session").unwrap(),
@@ -1117,7 +1115,7 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
         started: Arc::clone(&started),
         dropped: Arc::clone(&dropped),
     };
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("first").unwrap(),
@@ -1143,17 +1141,14 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
         .expect("duplicate closes must not wait forever behind reload");
     assert!(
         (first_close.is_ok()
-            && matches!(
-                duplicate_close,
-                Err(MultiSessionManagerError::UnknownSession)
-            ))
+            && matches!(duplicate_close, Err(SessionManagerError::UnknownSession)))
             || (duplicate_close.is_ok()
-                && matches!(first_close, Err(MultiSessionManagerError::UnknownSession)))
+                && matches!(first_close, Err(SessionManagerError::UnknownSession)))
     );
     assert!(dropped.load(Ordering::Acquire));
     assert!(matches!(
         reload.await.unwrap(),
-        Err(MultiSessionManagerError::Session(SessionError::Closed))
+        Err(SessionManagerError::Session(SessionError::Closed))
     ));
     assert!(session.current().is_closed());
     assert!(manager.sessions().is_empty());
@@ -1177,7 +1172,7 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
         started: Arc::clone(&started),
         dropped: Arc::clone(&dropped),
     };
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let owner = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("owner").unwrap(),
@@ -1222,7 +1217,7 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     assert!(dropped.load(Ordering::Acquire));
     assert!(matches!(
         reload.await.unwrap(),
-        Err(MultiSessionManagerError::Session(SessionError::Closed))
+        Err(SessionManagerError::Session(SessionError::Closed))
     ));
     assert!(owner.current().is_closed());
     assert!(child.current().is_closed());
@@ -1248,7 +1243,7 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
         started: Arc::clone(&started),
         dropped: Arc::clone(&dropped),
     };
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("session").unwrap(),
@@ -1270,7 +1265,7 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
     assert!(dropped.load(Ordering::Acquire));
     assert!(matches!(
         reload.await.unwrap(),
-        Err(MultiSessionManagerError::Closed)
+        Err(SessionManagerError::Closed)
     ));
     assert!(session.current().is_closed());
 }
@@ -1280,7 +1275,7 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     let repo = InMemorySessionRepository::new();
     let key = InMemorySessionRepository::storage_key_for("session");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(pi_session::CreateSessionOptions::backend_spec(
             repo.create_backend_spec("session").unwrap(),
@@ -1293,7 +1288,7 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     session.reload().await.unwrap();
 
     assert!(!Arc::ptr_eq(&first, &session.current()));
-    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(session.location().storage_key(), Some(key.as_str()));
     assert!(repo.read_document(&key).is_err());
     assert!(!session.current().store().is_materialized());
     assert_eq!(
@@ -1315,6 +1310,597 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     );
     assert!(matches!(
         session.reload().await.unwrap_err(),
-        MultiSessionManagerError::Closed
+        SessionManagerError::Closed
     ));
+}
+
+#[tokio::test]
+async fn plugin_call_before_first_publication_waits_then_succeeds() {
+    use pi_plugin::{
+        IsolatedSessionOptions, IsolatedSessionRequest, PresentationMode, SessionContextAccess,
+    };
+    use pi_test_support::ScriptedTurn;
+
+    struct StartupLaunchPlugin {
+        access: Arc<crate::PiPluginContext>,
+        entered_start: Arc<tokio::sync::Notify>,
+        release_start: Arc<tokio::sync::Notify>,
+        launched: Arc<
+            StdMutex<
+                Option<
+                    tokio::task::JoinHandle<
+                        Result<pi_plugin::IsolatedSessionId, PluginContextError>,
+                    >,
+                >,
+            >,
+        >,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for StartupLaunchPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("startup-launch")
+        }
+
+        async fn session_start(
+            &self,
+            _context: &SessionPluginContext,
+            event: &SessionStartEvent,
+        ) -> Result<(), PluginError> {
+            if event.reason != SessionStartReason::Startup {
+                return Ok(());
+            }
+            let access = Arc::clone(&self.access);
+            let task = tokio::spawn(async move {
+                access
+                    .launch_isolated_session(
+                        pi_plugin::PluginContextScope::Base,
+                        IsolatedSessionRequest {
+                            input: pi_core::CustomMessageContent::Text("hello child".into()),
+                            options: IsolatedSessionOptions::default(),
+                        },
+                    )
+                    .await
+            });
+            *self
+                .launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+            self.entered_start.notify_one();
+            self.release_start.notified().await;
+            Ok(())
+        }
+    }
+
+    let entered_start = Arc::new(tokio::sync::Notify::new());
+    let release_start = Arc::new(tokio::sync::Notify::new());
+    let launched = Arc::new(StdMutex::new(None));
+    let observed_handles = Arc::new(StdMutex::new(Vec::<GenerationHandle>::new()));
+    let binding = crate::PluginContextBinding::new();
+
+    let manager = SessionManager::new({
+        let entered_start = Arc::clone(&entered_start);
+        let release_start = Arc::clone(&release_start);
+        let launched = Arc::clone(&launched);
+        let observed_handles = Arc::clone(&observed_handles);
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let entered_start = Arc::clone(&entered_start);
+            let release_start = Arc::clone(&release_start);
+            let launched = Arc::clone(&launched);
+            let observed_handles = Arc::clone(&observed_handles);
+            let binding = binding.clone();
+            async move {
+                let access = Arc::new(crate::PiPluginContext::new(
+                    PresentationMode::Print,
+                    binding,
+                ));
+                let mut builder = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "child answer".into(),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    });
+                if request.generation_overlay.execution_origin()
+                    == pi_plugin::SessionExecutionOrigin::User
+                {
+                    builder = builder.plugin(StartupLaunchPlugin {
+                        access: Arc::clone(&access),
+                        entered_start,
+                        release_start,
+                        launched,
+                    });
+                }
+                let runtime = builder.build()?;
+                Ok(
+                    PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                        .bind_plugin_context(access)
+                        .bind_generation(move |handle| {
+                            observed_handles
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(handle);
+                        }),
+                )
+            }
+        }
+    });
+
+    let create = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .create_session(pi_session::CreateSessionOptions::ephemeral())
+                .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_start.notified())
+        .await
+        .expect("session_start entered");
+
+    // Yield to confirm the spawned launch stays pending on ManagedOwnerLatch before publication.
+    tokio::task::yield_now().await;
+    {
+        let guard = launched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !guard.as_ref().expect("launch task spawned").is_finished(),
+            "plugin call must wait for initial owner publication instead of failing unbound"
+        );
+    }
+
+    release_start.notify_one();
+    let session = tokio::time::timeout(std::time::Duration::from_secs(2), create)
+        .await
+        .expect("create_session finished")
+        .unwrap()
+        .unwrap();
+
+    let task = launched
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("launch task");
+    let child_id = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("waiting plugin launch completed after publication")
+        .unwrap()
+        .expect("isolated child launch succeeded");
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.wait_for_isolated_session(&child_id),
+    )
+    .await
+    .expect("child completed")
+    .unwrap();
+    assert!(!outcome.aborted);
+
+    let handles = observed_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(handles[0].ptr_eq(&session.current_generation()));
+    drop(handles);
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_latch_drop_without_publish_unblocks_waiter() {
+    use pi_plugin::{
+        IsolatedSessionOptions, IsolatedSessionRequest, PresentationMode, SessionContextAccess,
+    };
+
+    let access = Arc::new(crate::PiPluginContext::new(
+        PresentationMode::Print,
+        crate::PluginContextBinding::new(),
+    ));
+    let runtime = PiRuntime::builder()
+        .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let generation = Generation::create_ephemeral(runtime, SessionOptions::default())
+        .await
+        .unwrap();
+    let (latch, guard) = crate::management::OwnerLatchGuard::new();
+    access.bind_generation(Arc::clone(&generation), Some(latch));
+
+    let waiting = tokio::spawn({
+        let access = Arc::clone(&access);
+        async move {
+            access
+                .launch_isolated_session(
+                    pi_plugin::PluginContextScope::Base,
+                    IsolatedSessionRequest {
+                        input: pi_core::CustomMessageContent::Text("never runs".into()),
+                        options: IsolatedSessionOptions::default(),
+                    },
+                )
+                .await
+        }
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+
+    // Simulate preparation failure/rollback by dropping the guard without publishing.
+    drop(guard);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+        .await
+        .expect("dropping OwnerLatchGuard must unblock waiters")
+        .unwrap();
+    assert!(matches!(result, Err(PluginContextError::Unbound)));
+    generation.shutdown().await;
+}
+
+#[tokio::test]
+async fn plugin_call_during_replacement_targets_published_generation() {
+    use pi_plugin::{
+        CustomEntryInput, IsolatedSessionOptions, IsolatedSessionRequest, PluginContextScope,
+        PresentationMode, SessionContextAccess,
+    };
+    use pi_test_support::ScriptedTurn;
+
+    struct PauseReloadStartPlugin {
+        entered_reload_start: Arc<tokio::sync::Notify>,
+        release_reload_start: Arc<tokio::sync::Notify>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for PauseReloadStartPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("pause-reload-start")
+        }
+
+        async fn session_start(
+            &self,
+            _context: &SessionPluginContext,
+            event: &SessionStartEvent,
+        ) -> Result<(), PluginError> {
+            if event.reason == SessionStartReason::Reload {
+                self.entered_reload_start.notify_one();
+                self.release_reload_start.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    let entered_reload_start = Arc::new(tokio::sync::Notify::new());
+    let release_reload_start = Arc::new(tokio::sync::Notify::new());
+    let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
+    let handles = Arc::new(StdMutex::new(Vec::<GenerationHandle>::new()));
+    let binding = crate::PluginContextBinding::new();
+
+    let manager = SessionManager::new({
+        let entered_reload_start = Arc::clone(&entered_reload_start);
+        let release_reload_start = Arc::clone(&release_reload_start);
+        let contexts = Arc::clone(&contexts);
+        let handles = Arc::clone(&handles);
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let entered_reload_start = Arc::clone(&entered_reload_start);
+            let release_reload_start = Arc::clone(&release_reload_start);
+            let contexts = Arc::clone(&contexts);
+            let handles = Arc::clone(&handles);
+            let binding = binding.clone();
+            async move {
+                let access = Arc::new(crate::PiPluginContext::new(
+                    PresentationMode::Print,
+                    binding,
+                ));
+                let mut builder = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "isolated answer".into(),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    });
+                if request.generation_overlay.execution_origin()
+                    == pi_plugin::SessionExecutionOrigin::User
+                {
+                    builder = builder.plugin(PauseReloadStartPlugin {
+                        entered_reload_start,
+                        release_reload_start,
+                    });
+                    contexts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Arc::clone(&access));
+                }
+                let runtime = builder.build()?;
+                let record_handle = request.generation_overlay.execution_origin()
+                    == pi_plugin::SessionExecutionOrigin::User;
+                let prepared = PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(access);
+                if record_handle {
+                    Ok(prepared.bind_generation(move |handle| {
+                        handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(handle);
+                    }))
+                } else {
+                    Ok(prepared)
+                }
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let gen1_handle = session.current_generation();
+    let gen1_plugin_handle = pi_plugin::CommandContextParts::new(
+        session
+            .current()
+            .plugin_context(PluginContextScope::Command),
+    );
+
+    let reload = tokio::spawn({
+        let session = session.clone();
+        async move { session.reload().await }
+    });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        entered_reload_start.notified(),
+    )
+    .await
+    .expect("reload entered new generation session_start");
+
+    let (gen1_ctx, gen2_ctx) = {
+        let list = contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(list.len(), 2);
+        (Arc::clone(&list[0]), Arc::clone(&list[1]))
+    };
+
+    // Old generation is already closed and retired; neither its PluginContextHandle
+    // nor its underlying PiPluginContext may write into the closed generation.
+    assert!(gen1_handle.is_closed());
+    assert!(matches!(
+        gen1_plugin_handle
+            .session
+            .append_entry("stale-handle", None),
+        Err(PluginContextError::Retired)
+    ));
+    assert!(matches!(
+        gen1_ctx.append_entry_with_receipt(CustomEntryInput {
+            custom_type: "stale-direct".into(),
+            data: None,
+        }),
+        Err(PluginContextError::Retired)
+    ));
+
+    // New generation's context writes cleanly into the incoming generation, and a
+    // managed call waits for replacement publication to finish before targeting it.
+    let gen2_receipt = gen2_ctx
+        .append_entry_with_receipt(CustomEntryInput {
+            custom_type: "during-reload".into(),
+            data: None,
+        })
+        .expect("new generation context accepts writes during activation");
+    let launch_during_reload = tokio::spawn({
+        let gen2_ctx = Arc::clone(&gen2_ctx);
+        async move {
+            gen2_ctx
+                .launch_isolated_session(
+                    PluginContextScope::Base,
+                    IsolatedSessionRequest {
+                        input: pi_core::CustomMessageContent::Text("after publish".into()),
+                        options: IsolatedSessionOptions::default(),
+                    },
+                )
+                .await
+        }
+    });
+
+    release_reload_start.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), reload)
+        .await
+        .expect("reload completed")
+        .unwrap()
+        .unwrap();
+
+    let gen2_handle = session.current_generation();
+    assert!(!gen1_handle.ptr_eq(&gen2_handle));
+    assert!(
+        handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[1]
+            .ptr_eq(&gen2_handle)
+    );
+    assert!(gen2_handle.history().get_entry(&gen2_receipt.id).is_some());
+
+    // After gen2 is published, even a retained direct context resolves to the
+    // newly published generation rather than the closed old one.
+    let post_publish = gen1_ctx
+        .append_entry_with_receipt(CustomEntryInput {
+            custom_type: "after-publish".into(),
+            data: None,
+        })
+        .expect("post-publish fallback targets published generation");
+    assert!(gen2_handle.history().get_entry(&post_publish.id).is_some());
+
+    let child_id = tokio::time::timeout(std::time::Duration::from_secs(2), launch_during_reload)
+        .await
+        .expect("managed call completed after publication")
+        .unwrap()
+        .expect("child launched against published session");
+    let outcome = session.wait_for_isolated_session(&child_id).await.unwrap();
+    assert!(!outcome.aborted);
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_outer_loop_refreshes_stale_generation_and_respects_abort_epoch() {
+    use pi_test_support::ScriptedTurn;
+
+    let revision = Arc::new(AtomicUsize::new(0));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let pause_next = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let manager = SessionManager::new({
+        let revision = Arc::clone(&revision);
+        let builds = Arc::clone(&builds);
+        let pause_next = Arc::clone(&pause_next);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_request: SessionGenerationRequest| {
+            let revision = Arc::clone(&revision);
+            let builds = Arc::clone(&builds);
+            let pause_next = Arc::clone(&pause_next);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                let build_index = builds.fetch_add(1, Ordering::AcqRel);
+                if build_index > 0 && pause_next.swap(false, Ordering::AcqRel) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let baseline = revision.load(Ordering::Acquire);
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        format!("rev-{baseline}"),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default().generation_freshness(Arc::new(move || {
+                        Ok(revision.load(Ordering::Acquire) != baseline)
+                    })),
+                ))
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let gen0 = session.current_generation();
+
+    revision.store(1, Ordering::Release);
+    pause_next.store(true, Ordering::Release);
+    let cancelled = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("cancel while refreshing").await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("refresh entered");
+    session.abort();
+    release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), cancelled)
+        .await
+        .expect("aborted prompt finished")
+        .unwrap();
+    assert!(matches!(result, Err(SessionError::Cancelled(_))));
+    assert!(!gen0.ptr_eq(&session.current_generation()));
+    assert!(
+        session
+            .current_generation()
+            .history()
+            .load()
+            .unwrap()
+            .messages()
+            .is_empty()
+    );
+
+    let outcome = session.prompt("after cancel").await.unwrap();
+    assert!(matches!(outcome, crate::PromptOutcome::Agent(_)));
+    assert_eq!(builds.load(Ordering::Acquire), 2);
+    let doc = session.current_generation().history().load().unwrap();
+    let text = serde_json::to_string(&doc.messages()).unwrap();
+    assert!(text.contains("rev-1"));
+    assert!(!text.contains("cancel while refreshing"));
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn generation_handle_exposes_read_only_identity_location_and_observers() {
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("handle-test");
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        TestFactory::new(),
+    ));
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("handle-test").unwrap(),
+        ))
+        .await
+        .unwrap();
+
+    let handle = session.current_generation();
+    let weak = handle.downgrade();
+    assert_eq!(handle.id(), session.id());
+    assert_eq!(
+        handle.location(),
+        crate::SessionLocation::Memory { key: key.clone() }
+    );
+    assert_eq!(handle.location(), session.location());
+    assert_eq!(handle.history().id(), session.id());
+    assert_eq!(
+        handle.catalog().generation(),
+        session.current().catalog().generation()
+    );
+    assert!(handle.desired_active_tools().unwrap().is_empty());
+    assert!(!handle.is_closed());
+    assert!(
+        weak.upgrade()
+            .is_some_and(|upgraded| upgraded.ptr_eq(&handle))
+    );
+    assert!(weak.ptr_eq(&handle.downgrade()));
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    struct CountObserver(Arc<AtomicUsize>);
+    impl crate::SessionEventObserver for CountObserver {
+        fn on_event(&self, _event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+    let _guard = handle.observe_events(Arc::new(CountObserver(Arc::clone(&seen))));
+    session
+        .current()
+        .notify_plugin("ping".into(), crate::NoticeLevel::Info);
+    assert_eq!(seen.load(Ordering::Acquire), 1);
+
+    manager.shutdown().await.unwrap();
+    assert!(handle.is_closed());
+    drop(handle);
+    drop(session);
+    assert!(weak.upgrade().is_none());
 }

@@ -25,7 +25,7 @@ async fn settled_open_restores_the_selected_context() {
         .unwrap();
     drop(store);
 
-    let session = AgentSession::open_store(
+    let session = Generation::open_store(
         runtime,
         repo.open("settled-session").unwrap(),
         Default::default(),
@@ -60,7 +60,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -136,7 +136,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .provider(resumed_plugin)
         .build()
         .unwrap();
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         resumed_runtime,
         repo.open("session").unwrap(),
         Default::default(),
@@ -170,7 +170,7 @@ async fn session_preserves_an_explicit_agent_message_converter() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let custom = CustomMessage {
@@ -193,12 +193,12 @@ async fn session_preserves_an_explicit_agent_message_converter() {
 #[tokio::test]
 async fn new_session_options_preserve_the_parent_session_id() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([]),
         repo.create_backend_spec("child").unwrap(),
-        AgentSessionOptions {
+        SessionOptions {
             parent_session_id: Some("parent-id".to_string()),
-            ..AgentSessionOptions::default()
+            ..SessionOptions::default()
         },
     )
     .await
@@ -215,12 +215,12 @@ async fn new_session_options_preserve_the_parent_session_id() {
 #[tokio::test]
 async fn new_session_options_preserve_an_exact_session_id_without_materializing() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([]),
         repo.create_backend_spec("botmux-session").unwrap(),
-        AgentSessionOptions {
+        SessionOptions {
             session_id: Some("botmux-session".to_string()),
-            ..AgentSessionOptions::default()
+            ..SessionOptions::default()
         },
     )
     .await
@@ -238,10 +238,10 @@ async fn new_session_options_preserve_an_exact_session_id_without_materializing(
 #[tokio::test]
 async fn new_session_is_saved_only_after_the_first_conversation_message() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("first answer".to_string())]),
         repo.create_backend_spec("session").unwrap(),
-        AgentSessionOptions::default().shell_executor(Arc::new(FixtureShellExecutor)),
+        SessionOptions::default().shell_executor(Arc::new(FixtureShellExecutor)),
     )
     .await
     .unwrap();
@@ -295,7 +295,7 @@ async fn new_session_is_saved_only_after_the_first_conversation_message() {
 #[tokio::test]
 async fn generic_session_requires_an_explicit_shell_executor() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         scripted_runtime([]),
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -333,7 +333,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .build()
             .unwrap()
     };
-    let parent = AgentSession::create_with_spec(
+    let parent = Generation::create_with_spec(
         runtime(100),
         repo.create_backend_spec("parent").unwrap(),
         Default::default(),
@@ -341,10 +341,10 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     .await
     .unwrap();
     parent.prompt("parent request").await.unwrap();
-    let small = AgentSession::prepare_create_with_persistence(
+    let small = Generation::prepare_create_with_persistence(
         runtime(7),
         crate::SessionPersistenceConfig::Backend(repo.create_backend_spec("too-small").unwrap()),
-        AgentSessionOptions {
+        SessionOptions {
             context_window: Some(1),
             ..Default::default()
         },
@@ -384,10 +384,10 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .messages
             .is_empty()
     );
-    let prepared = AgentSession::prepare_create_with_persistence(
+    let prepared = Generation::prepare_create_with_persistence(
         runtime(7),
         crate::SessionPersistenceConfig::Backend(repo.create_backend_spec("child").unwrap()),
-        AgentSessionOptions::default(),
+        SessionOptions::default(),
     )
     .unwrap();
     let child = prepared.session();
@@ -484,7 +484,7 @@ async fn create_records_only_v4_configuration_and_messages() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -537,7 +537,7 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+    let session = Generation::create_ephemeral(runtime, SessionOptions::default())
         .await
         .unwrap();
     let leaf = session

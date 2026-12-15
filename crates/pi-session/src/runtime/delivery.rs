@@ -4,7 +4,7 @@ use std::sync::Arc;
 use pi_core::{ContentBlock, CustomMessage, CustomMessageContent, Message, UserMessage};
 
 use super::activity::ActivityPhase;
-use super::{AgentSession, SessionInput};
+use super::{Generation, SessionInput};
 use crate::{QueueKind, SessionError};
 
 pub(crate) enum SessionDelivery {
@@ -27,7 +27,7 @@ enum DeliveryPlan {
     Append { message: CustomMessage, wait: bool },
 }
 
-impl AgentSession {
+impl Generation {
     /// Immediate delivery stays synchronous; admitted background work pins this generation.
     pub(crate) fn dispatch_message(
         self: Arc<Self>,

@@ -6,7 +6,7 @@ use pi_plugin::{
     SessionBoundaryDraftView, TurnEndEvent,
 };
 
-use super::AgentSession;
+use super::Generation;
 use super::context::ContextActivation;
 use crate::{
     AgentMessage, CompactionEntry, ContextEditEntry, ContextEditReplacement, ProjectedSessionEntry,
@@ -41,9 +41,10 @@ struct PreparedBoundary {
     entries: Vec<(SharedSessionEntry, i64)>,
 }
 
-impl AgentSession {
+impl Generation {
     /// Append a branch-local content edit without changing the stored original message.
-    pub fn edit_context(
+    #[allow(dead_code)] // Wired onto SessionNavigation::edit_context in Task C2.
+    pub(crate) fn edit_context(
         &self,
         target_id: impl Into<String>,
         replacement: Option<ContextEditReplacement>,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::ToolSelectionAvailability::{Denied, TemporarilyUnavailable, UnresolvedUntilInventory};
 
-fn classified(availability: crate::ToolSelectionAvailability) -> AgentSessionOptions {
+fn classified(availability: crate::ToolSelectionAvailability) -> SessionOptions {
     options(true)
         .tool_selection_availability([("later".into(), availability)].into_iter().collect())
 }
@@ -13,7 +13,7 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
         let key = saved(&repo, &["later", "known"]);
         let original_leaf = repo.open(&key).unwrap().leaf_id().unwrap();
         let (generation, provider) = runtime(true);
-        let session = AgentSession::open_store(
+        let session = Generation::open_store(
             generation,
             repo.open(&key).unwrap(),
             classified(availability),
@@ -55,7 +55,7 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
                 pi_plugin::PresentationMode::Print,
                 crate::PluginContextBinding::new(),
             );
-            adapter.bind_generation_session(session.clone());
+            adapter.bind_generation(session.clone(), None);
             assert!(
                 adapter
                     .set_active_tools(vec!["later".into(), "unknown".into()])
@@ -82,7 +82,7 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
         );
         session.shutdown().await;
         let ready =
-            AgentSession::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
+            Generation::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
                 .await
                 .unwrap();
         assert_eq!(ready.snapshot().agent.active_tools, expected_desired);
@@ -96,7 +96,7 @@ async fn fresh_header_never_publishes_unresolved_or_denied_registered_names() {
         let repo = InMemorySessionRepository::new();
         let (generation, _) = runtime(true);
         generation.set_active_tools(["later", "known"]).unwrap();
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_spec(
             generation,
             repo.create_backend_spec("draft").unwrap(),
             classified(availability),
@@ -124,7 +124,7 @@ async fn unresolved_registered_selection_stays_withheld_during_explicit_set_and_
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["known"]);
     let (generation, provider) = runtime(true);
-    let session = AgentSession::open_store(
+    let session = Generation::open_store(
         generation,
         repo.open(&key).unwrap(),
         classified(UnresolvedUntilInventory),

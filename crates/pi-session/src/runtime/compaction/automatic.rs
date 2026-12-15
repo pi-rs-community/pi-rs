@@ -1,7 +1,7 @@
 //! Automatic triggering is Session policy; provider signals and preparation are pure.
 use pi_core::{AssistantMessage, Message, StopReason};
 
-use super::super::{AgentSession, CompactionActivation};
+use super::super::{CompactionActivation, Generation};
 use super::overflow::{is_implicit_context_overflow, is_recoverable_length};
 use super::{
     calculate_context_tokens, estimate_context_tokens, estimate_projected_context_tokens,
@@ -38,7 +38,7 @@ fn predates_compaction(message: &AssistantMessage, entries: &[SharedSessionRecor
         .is_some_and(|record| message.timestamp_ms <= record.timestamp_ms)
 }
 
-impl AgentSession {
+impl Generation {
     /// None means ordinary retry/threshold checks may run. Some(false) means an
     /// overflow was handled (or recovery failed); do not attempt another summary.
     pub(in crate::runtime) async fn maybe_overflow_compact_locked(

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
 use serde_json::value::RawValue;
@@ -14,13 +14,13 @@ use super::generation::{
     PreparedSessionGeneration, SessionGenerationFactory, SessionGenerationOverlay,
     SessionGenerationRequest, SessionPersistenceSnapshot,
 };
+use super::latch::ManagedOwnerLatch;
 use super::options::SessionPersistenceConfig;
-use crate::runtime::SessionRecoveryPlan;
+use crate::runtime::{Generation, PreparedGeneration, SessionRecoveryPlan};
 use crate::{
-    AgentSession, AgentSessionInitialState, ForkOptions, ForkPosition, PreparedAgentSession,
-    SessionBeforeForkEvent, SessionBeforeSwitchEvent, SessionError, SessionHeader,
-    SessionShutdownEvent, SessionShutdownReason, SessionStartEvent, SessionStartReason,
-    SessionStore, SessionSwitchReason,
+    ForkOptions, ForkPosition, GenerationHandle, SessionBeforeForkEvent, SessionBeforeSwitchEvent,
+    SessionError, SessionHeader, SessionInitialState, SessionShutdownEvent, SessionShutdownReason,
+    SessionStartEvent, SessionStartReason, SessionStore, SessionSwitchReason,
 };
 
 #[derive(Debug, Clone)]
@@ -71,7 +71,7 @@ impl SessionTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSessionReplacement {
+pub enum SessionReplacement {
     Replaced,
     Cancelled,
 }
@@ -99,21 +99,26 @@ pub(crate) enum ResolvedSessionTransition {
     Refresh,
 }
 
-/// Owns the replaceable current `AgentSession`.
+/// Owns the replaceable current [`Generation`].
 ///
-/// Managed replacement is serialized by `MultiSessionManager`. The current
-/// agent is first settled, then the factory prepares the next product
+/// Managed replacement is serialized by [`super::SessionManager`]. The current
+/// generation is first settled, then the factory prepares the next product
 /// generation and this module binds it to the target journal. A preparation
-/// failure leaves the current session active. A successful transition emits
+/// failure leaves the current generation active. A successful transition emits
 /// old `session_shutdown`, then new `session_start`, then publishes the new
 /// handle to subscribers.
 #[derive(Clone)]
 pub(crate) struct SessionSlot {
-    current: watch::Sender<Arc<AgentSession>>,
-    runtime_scope: Arc<std::sync::Mutex<LiveRuntimeScopeId>>,
-    persistence: Arc<std::sync::Mutex<SessionPersistenceSnapshot>>,
+    inner: Arc<SessionSlotInner>,
+}
+
+pub(crate) struct SessionSlotInner {
+    current: watch::Sender<Arc<Generation>>,
+    runtime_scope: std::sync::Mutex<LiveRuntimeScopeId>,
+    persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
+    owner_latch: Option<Arc<ManagedOwnerLatch>>,
     state: Arc<SessionSlotState>,
-    factory: Arc<dyn SessionGenerationFactory>,
+    factory: Option<Arc<dyn SessionGenerationFactory>>,
     generation_overlay: SessionGenerationOverlay,
 }
 
@@ -166,8 +171,8 @@ struct CloseObservation<'a>(&'a SessionSlot);
 impl Drop for CloseObservation<'_> {
     fn drop(&mut self) {
         // Wake observers even when shutdown is cancelled while awaiting a hook.
-        self.0.current.send_modify(|_| {
-            self.0.state.closed.store(true, Ordering::Release);
+        self.0.inner.current.send_modify(|_| {
+            self.0.inner.state.closed.store(true, Ordering::Release);
         });
     }
 }
@@ -187,13 +192,13 @@ enum ResolvedSessionTarget {
 }
 
 struct PreparedSessionCandidate {
-    session: PreparedAgentSession,
+    session: PreparedGeneration,
     persistence: SessionPersistenceSnapshot,
 }
 
 impl PreparedSessionCandidate {
     #[cfg(test)]
-    async fn activate(self, event: SessionStartEvent) -> Arc<AgentSession> {
+    async fn activate(self, event: SessionStartEvent) -> Arc<Generation> {
         self.session.activate(event).await
     }
 }
@@ -228,7 +233,7 @@ impl ResolvedSessionTarget {
         target: SessionTarget,
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
-        initial_state: Option<AgentSessionInitialState>,
+        initial_state: Option<SessionInitialState>,
         runtime_scope: LiveRuntimeScopeId,
         prior_persistence: Option<&SessionPersistenceSnapshot>,
     ) -> Result<(Self, SessionGenerationRequest, SessionPersistenceSnapshot), SessionError> {
@@ -347,8 +352,9 @@ impl SessionSlot {
         factory: Arc<dyn SessionGenerationFactory>,
         initial_target: SessionTarget,
         generation_overlay: SessionGenerationOverlay,
-        initial_state: Option<AgentSessionInitialState>,
+        initial_state: Option<SessionInitialState>,
         initial_context: Option<crate::history::IsolatedContextSeed>,
+        owner_latch: Arc<ManagedOwnerLatch>,
     ) -> Result<Self, SessionError> {
         let start_event = SessionStartEvent {
             reason: SessionStartReason::Startup,
@@ -364,6 +370,7 @@ impl SessionSlot {
             None,
             runtime_scope,
             None,
+            Some(Arc::clone(&owner_latch)),
         )
         .await?;
         let PreparedSessionCandidate {
@@ -376,7 +383,8 @@ impl SessionSlot {
         let session = prepared.activate(start_event).await;
         let slot = Self::from_parts(
             session,
-            factory,
+            Some(factory),
+            Some(owner_latch),
             generation_overlay,
             runtime_scope,
             persistence,
@@ -384,63 +392,112 @@ impl SessionSlot {
         Ok(slot)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn standalone(
+        generation: Arc<Generation>,
+        persistence: SessionPersistenceSnapshot,
+    ) -> Self {
+        Self::from_parts(
+            generation,
+            None,
+            None,
+            SessionGenerationOverlay::default(),
+            LiveRuntimeScopeId::new(),
+            persistence,
+        )
+    }
+
     fn from_parts(
-        session: Arc<AgentSession>,
-        factory: Arc<dyn SessionGenerationFactory>,
+        session: Arc<Generation>,
+        factory: Option<Arc<dyn SessionGenerationFactory>>,
+        owner_latch: Option<Arc<ManagedOwnerLatch>>,
         generation_overlay: SessionGenerationOverlay,
         runtime_scope: LiveRuntimeScopeId,
         persistence: SessionPersistenceSnapshot,
     ) -> Self {
         let (current, _) = watch::channel(session);
         Self {
-            current,
-            runtime_scope: Arc::new(std::sync::Mutex::new(runtime_scope)),
-            persistence: Arc::new(std::sync::Mutex::new(persistence)),
-            state: Arc::default(),
-            factory,
-            generation_overlay,
+            inner: Arc::new(SessionSlotInner {
+                current,
+                runtime_scope: std::sync::Mutex::new(runtime_scope),
+                persistence: std::sync::Mutex::new(persistence),
+                owner_latch,
+                state: Arc::default(),
+                factory,
+                generation_overlay,
+            }),
         }
     }
 
-    pub(crate) fn session(&self) -> Arc<AgentSession> {
-        Arc::clone(&self.current.borrow())
+    pub(crate) fn downgrade(&self) -> Weak<SessionSlotInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn from_inner(inner: Arc<SessionSlotInner>) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.state.closed.load(Ordering::Acquire) || self.session().is_closed()
+    }
+
+    pub(crate) fn session(&self) -> Arc<Generation> {
+        Arc::clone(&self.inner.current.borrow())
     }
 
     pub(crate) fn persistence_snapshot(&self) -> SessionPersistenceSnapshot {
-        self.persistence
+        self.inner
+            .persistence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<AgentSession>> {
-        self.current.subscribe()
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Generation>> {
+        self.inner.current.subscribe()
     }
 
     pub(super) fn observe(&self) -> super::SessionObservation {
-        super::SessionObservation::new(self.subscribe(), Arc::clone(&self.state))
+        super::SessionObservation::new(self.subscribe(), Arc::clone(&self.inner.state))
     }
 
     pub(crate) fn submission_abort_epoch(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.state.submission_abort_epoch)
+        Arc::clone(&self.inner.state.submission_abort_epoch)
     }
 
     fn runtime_scope(&self) -> LiveRuntimeScopeId {
         *self
+            .inner
             .runtime_scope
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn require_factory(&self) -> Result<&dyn SessionGenerationFactory, SessionError> {
+        self.inner
+            .factory
+            .as_deref()
+            .ok_or_else(|| SessionError::Runtime("operation requires a managed session".into()))
+    }
+
+    fn replacement_owner_latch(&self) -> Option<Arc<ManagedOwnerLatch>> {
+        let latch = self.inner.owner_latch.as_ref()?;
+        match latch.weak_owner() {
+            Some(owner) => Some(Arc::new(ManagedOwnerLatch::published(owner))),
+            None => Some(Arc::clone(latch)),
+        }
     }
 
     pub(super) fn begin_managed_replacement(
         &self,
     ) -> Result<ReplacementCancellation, SessionError> {
         let mut replacement = self
+            .inner
             .state
             .replacement
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if replacement.closing || self.state.closed.load(Ordering::Acquire) {
+        if replacement.closing || self.inner.state.closed.load(Ordering::Acquire) {
             return Err(SessionError::Closed);
         }
         replacement.sequence = replacement.sequence.saturating_add(1);
@@ -448,7 +505,7 @@ impl SessionSlot {
         let (abort, signal) = AbortHandle::new();
         replacement.active = Some((sequence, abort));
         Ok(ReplacementCancellation {
-            state: Arc::clone(&self.state),
+            state: Arc::clone(&self.inner.state),
             sequence,
             signal,
         })
@@ -456,6 +513,7 @@ impl SessionSlot {
 
     pub(super) fn request_close(&self) {
         let mut replacement = self
+            .inner
             .state
             .replacement
             .lock()
@@ -468,37 +526,35 @@ impl SessionSlot {
 
     fn publish(
         &self,
-        next: Arc<AgentSession>,
+        next: Arc<Generation>,
         runtime_scope: LiveRuntimeScopeId,
         persistence: SessionPersistenceSnapshot,
     ) {
-        // Bind before publication: observers may submit immediately.
-        if let Some(owner) = self.session().generation_owner() {
-            next.bind_generation_owner(owner);
-        }
-        self.current.send_modify(|current| {
+        self.inner.current.send_modify(|current| {
             // Replacement owns the manager's lifecycle gate. Publish the scope
-            // only with the validated session, never while preparing its candidate.
+            // only with the validated generation, never while preparing its candidate.
             *self
+                .inner
                 .runtime_scope
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime_scope;
             *self
+                .inner
                 .persistence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
             *current = next;
-            self.state.epoch.fetch_add(1, Ordering::Release);
+            self.inner.state.epoch.fetch_add(1, Ordering::Release);
         });
     }
 
     pub(crate) async fn transition(
         &self,
         transition: ResolvedSessionTransition,
-    ) -> Result<AgentSessionReplacement, SessionError> {
-        // MultiSessionManager holds its lifecycle write guard across this
-        // entire call. AgentSession::begin_replacement remains the inner gate
-        // against live mutations of the captured session.
+    ) -> Result<SessionReplacement, SessionError> {
+        // SessionManager holds its lifecycle write guard across this
+        // entire call. Generation::begin_replacement remains the inner gate
+        // against live mutations of the captured generation.
         let current = self.session();
         if current.is_closed() {
             return Err(SessionError::Closed);
@@ -519,9 +575,9 @@ impl SessionSlot {
     /// Executes the shared Pi switch transaction for new and resume.
     async fn replace_with_switch(
         &self,
-        current: Arc<AgentSession>,
+        current: Arc<Generation>,
         transition: ResolvedSessionTransition,
-    ) -> Result<AgentSessionReplacement, SessionError> {
+    ) -> Result<SessionReplacement, SessionError> {
         let before_event = match &transition {
             ResolvedSessionTransition::New { .. } => SessionBeforeSwitchEvent {
                 reason: SessionSwitchReason::New,
@@ -545,7 +601,7 @@ impl SessionSlot {
             .session_before_switch(current.session_dispatch_context(), &before_event)
             .await;
         if before.is_some_and(|result| result.cancel) {
-            return Ok(AgentSessionReplacement::Cancelled);
+            return Ok(SessionReplacement::Cancelled);
         }
 
         let previous_session_file = current.store().session_file().map(Path::to_path_buf);
@@ -610,17 +666,17 @@ impl SessionSlot {
             false,
         )
         .await?;
-        Ok(AgentSessionReplacement::Replaced)
+        Ok(SessionReplacement::Replaced)
     }
 
     /// Forks the current session at a message and atomically switches to the fork.
     /// `Before` is Pi's `/fork` behavior; `At` is `/clone`.
     async fn replace_with_fork(
         &self,
-        current: Arc<AgentSession>,
+        current: Arc<Generation>,
         entry_id: String,
         position: ForkPosition,
-    ) -> Result<AgentSessionReplacement, SessionError> {
+    ) -> Result<SessionReplacement, SessionError> {
         let before = current
             .plugin_driver()
             .session_before_fork(
@@ -632,7 +688,7 @@ impl SessionSlot {
             )
             .await;
         if before.is_some_and(|result| result.cancel) {
-            return Ok(AgentSessionReplacement::Cancelled);
+            return Ok(SessionReplacement::Cancelled);
         }
 
         current.abandon_interrupted().await?;
@@ -669,14 +725,15 @@ impl SessionSlot {
         let runtime_scope = LiveRuntimeScopeId::new();
         let prior_persistence = self.persistence_snapshot();
         let candidate = Self::prepare_session(
-            self.factory.as_ref(),
+            self.require_factory()?,
             SessionTarget::reuse_store(fork),
             start_event.reason,
-            self.generation_overlay.clone(),
+            self.inner.generation_overlay.clone(),
             None,
             None,
             runtime_scope,
             Some(&prior_persistence),
+            self.replacement_owner_latch(),
         )
         .await?;
         let PreparedSessionCandidate {
@@ -692,7 +749,7 @@ impl SessionSlot {
         let next = prepared.activate(start_event).await;
         fork_rollback.commit();
         self.publish(next, runtime_scope, persistence);
-        Ok(AgentSessionReplacement::Replaced)
+        Ok(SessionReplacement::Replaced)
     }
 
     /// Rebuilds the entire current session through the factory. This reloads
@@ -700,9 +757,9 @@ impl SessionSlot {
     /// one product-level transition.
     async fn replace_with_reload(
         &self,
-        current: Arc<AgentSession>,
+        current: Arc<Generation>,
         idle_only: bool,
-    ) -> Result<AgentSessionReplacement, SessionError> {
+    ) -> Result<SessionReplacement, SessionError> {
         // Both generations refer to the same conversation. Sharing its journal
         // includes final shutdown-hook writes and preserves one mutation sequence,
         // including when the file has already materialized.
@@ -725,10 +782,14 @@ impl SessionSlot {
             idle_only,
         )
         .await?;
-        Ok(AgentSessionReplacement::Replaced)
+        Ok(SessionReplacement::Replaced)
     }
 
     pub(crate) fn abort(&self) {
+        self.inner
+            .state
+            .submission_abort_epoch
+            .fetch_add(1, Ordering::AcqRel);
         let session = self.session();
         session.abort();
         session.abort_compaction();
@@ -750,10 +811,10 @@ impl SessionSlot {
 
     async fn replace_current(
         &self,
-        current: Arc<AgentSession>,
+        current: Arc<Generation>,
         target: SessionTarget,
         events: SessionReplacementEvents,
-        initial_state: Option<AgentSessionInitialState>,
+        initial_state: Option<SessionInitialState>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
         idle_only: bool,
     ) -> Result<(), SessionError> {
@@ -779,14 +840,15 @@ impl SessionSlot {
         let prior_persistence =
             (start.reason == SessionStartReason::Reload).then(|| self.persistence_snapshot());
         let candidate = Self::prepare_session(
-            self.factory.as_ref(),
+            self.require_factory()?,
             target,
             start.reason,
-            self.generation_overlay.clone(),
+            self.inner.generation_overlay.clone(),
             initial_state,
             reload_registered_tools,
             runtime_scope,
             prior_persistence.as_ref(),
+            self.replacement_owner_latch(),
         )
         .await?;
         if let Some(publication) = publication.as_deref() {
@@ -821,10 +883,11 @@ impl SessionSlot {
         target: SessionTarget,
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
-        initial_state: Option<AgentSessionInitialState>,
+        initial_state: Option<SessionInitialState>,
         reload_registered_tools: Option<Vec<String>>,
         runtime_scope: LiveRuntimeScopeId,
         prior_persistence: Option<&SessionPersistenceSnapshot>,
+        owner_latch: Option<Arc<ManagedOwnerLatch>>,
     ) -> Result<PreparedSessionCandidate, SessionError> {
         let (target, mut request, persistence_snapshot) = ResolvedSessionTarget::resolve(
             factory,
@@ -840,7 +903,8 @@ impl SessionSlot {
         let PreparedSessionGeneration {
             runtime,
             mut options,
-            session_bindings,
+            plugin_contexts,
+            generation_bindings,
             activations,
         } = generation;
 
@@ -870,12 +934,12 @@ impl SessionSlot {
                         options.header_wire_fields.entry(key).or_insert(value);
                     }
                 }
-                AgentSession::prepare_create_with_persistence(runtime, persistence, options)
+                Generation::prepare_create_with_persistence(runtime, persistence, options)
             }
             ResolvedSessionTarget::Existing { store, recovery } => {
                 options.parent_session_id = None;
                 options.session_id = None;
-                AgentSession::prepare_reuse_with_recovery(runtime, store, options, *recovery)
+                Generation::prepare_reuse_with_recovery(runtime, store, options, *recovery)
             }
         };
         let prepared = match prepared {
@@ -884,10 +948,12 @@ impl SessionSlot {
                 return Err(PreparedSessionGeneration::rollback(activations, error));
             }
         };
-        prepared.session().mark_managed_candidate();
         let session = prepared.session();
-        for binding in session_bindings {
-            binding(Arc::clone(&session));
+        for context in plugin_contexts {
+            context.bind_generation(Arc::clone(&session), owner_latch.clone());
+        }
+        for binding in generation_bindings {
+            binding(GenerationHandle::new(Arc::clone(&session)));
         }
         if activations.is_empty() {
             Ok(PreparedSessionCandidate {

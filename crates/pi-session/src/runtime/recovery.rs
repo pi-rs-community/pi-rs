@@ -10,9 +10,9 @@ use pi_plugin::FrozenRegistries;
 use pi_runtime::PiRuntime;
 use serde::{Deserialize, Serialize};
 
-use super::activity::{ActivityPhase, RecoveredQueue};
+use super::activity::{ActivityGuard, ActivityPhase, RecoveredQueue};
 use super::context::ContextActivation;
-use super::{AgentSession, CompactionActivation};
+use super::{CompactionActivation, Generation};
 use crate::{
     AgentMessage, CompactionReason, EntryOrder, LaneOperationState, LaneRecordEntry, MAIN_LANE,
     NewLaneRecord, OperationError, OperationIntent, OperationKind, OperationOutcome,
@@ -327,10 +327,11 @@ fn interrupted_tool_result_entry(
     Ok(Arc::new(SessionEntry::message(wire)))
 }
 
-impl AgentSession {
+impl Generation {
     /// Returns the read-only summary of an interrupted operation awaiting explicit
     /// [`Self::resume_interrupted`] or [`Self::abandon_interrupted`], if any.
-    pub fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
+    #[allow(dead_code)] // Wired onto Session::pending_recovery in Task C2.
+    pub(crate) fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
         self.pending_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -465,18 +466,20 @@ impl AgentSession {
 
     /// Explicitly resumes an interrupted operation using opt-in dual-end `Safe`
     /// tool replay and crash-loop circuit breaking.
-    pub async fn resume_interrupted(
+    #[allow(dead_code)] // Used by runtime unit tests; managed sessions call resume_interrupted_locked.
+    pub(crate) async fn resume_interrupted(
         &self,
         options: ReplayOptions,
     ) -> Result<ResumeOutcome, SessionError> {
-        if let Some(current) = self.refreshed_generation().await? {
-            return Box::pin(current.resume_interrupted(options)).await;
-        }
-        let _operation = self.activity.begin(ActivityPhase::Running).await;
-        if let Some(current) = self.replacement_generation() {
-            drop(_operation);
-            return Box::pin(current.resume_interrupted(options)).await;
-        }
+        let operation = self.begin_submission_gate(ActivityPhase::Running).await;
+        self.resume_interrupted_locked(operation, options).await
+    }
+
+    pub(crate) async fn resume_interrupted_locked(
+        &self,
+        _operation: ActivityGuard<'_>,
+        options: ReplayOptions,
+    ) -> Result<ResumeOutcome, SessionError> {
         self.ensure_open()?;
 
         let plan = SessionRecoveryPlan::prepare(&self.store)?;

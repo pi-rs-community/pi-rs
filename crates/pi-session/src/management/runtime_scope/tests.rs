@@ -8,10 +8,10 @@ use pi_agent::AgentOptions;
 use pi_core::{Message, ModelId, ProviderId, UserMessage};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, ForkPosition, InMemorySessionRepository,
-    LiveRuntimeScopeId, MultiSessionManager, PreparedSessionGeneration, RepositorySessionFactory,
-    SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionHeader,
-    SessionRepository, SessionStartReason,
+    CreateSessionOptions, ForkPosition, InMemorySessionRepository, LiveRuntimeScopeId,
+    PreparedSessionGeneration, RepositorySessionFactory, SessionError, SessionGenerationFactory,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStartReason,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -38,11 +38,11 @@ struct Gate {
 }
 
 impl Factory {
-    fn manager(self: &Arc<Self>, repo: &InMemorySessionRepository) -> MultiSessionManager {
+    fn manager(self: &Arc<Self>, repo: &InMemorySessionRepository) -> SessionManager {
         // Multiple managers deliberately forward into the very same factory,
         // rather than relying on independent state in factory clones.
         let factory = self.clone();
-        MultiSessionManager::new(RepositorySessionFactory::new(
+        SessionManager::new(RepositorySessionFactory::new(
             repo.clone(),
             move |request: SessionGenerationRequest| {
                 let factory = factory.clone();
@@ -94,10 +94,9 @@ impl SessionGenerationFactory for Factory {
             .build()?;
         let revision = self.revision.clone();
         let baseline = revision.load(Ordering::Acquire);
-        let mut options =
-            AgentSessionOptions::default().generation_freshness(Arc::new(move || {
-                Ok(revision.load(Ordering::Acquire) != baseline)
-            }));
+        let mut options = SessionOptions::default().generation_freshness(Arc::new(move || {
+            Ok(revision.load(Ordering::Acquire) != baseline)
+        }));
         if failure == 2 {
             // Return a complete candidate which fails the slot's later validation.
             options
@@ -173,7 +172,7 @@ async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
         .unwrap();
     assert_ne!(factory.last_scope(), first_scope);
     assert_ne!(factory.last_scope(), second_scope);
-    assert_eq!(reopened.storage_key().as_deref(), Some(key.as_str()));
+    assert_eq!(reopened.location().storage_key(), Some(key.as_str()));
     second.reload().await.unwrap();
     assert_eq!(factory.last_scope(), second_scope);
     first_manager.shutdown().await.unwrap();
@@ -199,11 +198,7 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
     assert!(repo.read_document(&key).is_err());
 
     factory.revision.fetch_add(1, Ordering::AcqRel);
-    session
-        .current()
-        .prompt("refresh before submission")
-        .await
-        .unwrap();
+    session.prompt("refresh before submission").await.unwrap();
     assert_eq!(session.id(), conversation);
     assert_eq!(factory.requests().len(), 3);
     assert!(
@@ -232,7 +227,7 @@ async fn manager_for_replay(
     factory: &Arc<Factory>,
     repo: &InMemorySessionRepository,
     locator: &str,
-) -> (MultiSessionManager, LiveRuntimeScopeId) {
+) -> (SessionManager, LiveRuntimeScopeId) {
     let manager = factory.manager(repo);
     manager
         .open_session(locator, Default::default())
@@ -373,7 +368,7 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     });
     gate.entered.notified().await;
     assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.storage_key().as_deref(), Some(first_key.as_str()));
+    assert_eq!(session.location().storage_key(), Some(first_key.as_str()));
     let second = tokio::spawn({
         let session = session.clone();
         let third_spec = repo.create_backend_spec("third").unwrap();
@@ -386,7 +381,7 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     gate.release.notify_one();
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
-    assert_eq!(session.storage_key().as_deref(), Some(third_key.as_str()));
+    assert_eq!(session.location().storage_key(), Some(third_key.as_str()));
     let requests = factory.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(

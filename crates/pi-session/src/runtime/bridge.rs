@@ -4,10 +4,10 @@ use std::sync::Arc;
 use pi_agent::EventError;
 use pi_core::{AgentEvent, ContentBlock, Message, UserMessage};
 
-use super::AgentSession;
+use super::Generation;
 use super::run::will_retry_after_agent_end;
 
-pub(super) fn attach(session: &Arc<AgentSession>) {
+pub(super) fn attach(session: &Arc<Generation>) {
     session.runtime.agent().set_intent_sink(Some(
         Arc::clone(&session.activity) as Arc<dyn pi_agent::ToolIntentSink>
     ));

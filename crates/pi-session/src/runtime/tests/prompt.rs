@@ -16,7 +16,7 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("before-start").unwrap(),
         Default::default(),
@@ -80,7 +80,7 @@ async fn session_input_images_reach_the_provider_and_persist() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("multimodal").unwrap(),
         Default::default(),
@@ -128,7 +128,7 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -148,7 +148,7 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         if matches!(&assistant.content[0], ContentBlock::Text(text)
             if text.text == "persisted assistant")));
 
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
         repo.open("session").unwrap(),
         Default::default(),
@@ -163,7 +163,7 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
 #[tokio::test]
 async fn explicit_commands_run_immediately_during_active_turn_without_queuing_or_prompting() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::WaitForAbort),
         Default::default(),
     )
@@ -220,7 +220,7 @@ async fn explicit_commands_run_immediately_during_active_turn_without_queuing_or
 async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_model_input() {
     let repo = InMemorySessionRepository::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::Text("done".into())),
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -270,7 +270,7 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -310,9 +310,9 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().retry(AutoRetrySettings {
+        SessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
             base_delay_ms: 0,
@@ -410,9 +410,9 @@ async fn assert_failure_is_not_retried(message: &str) {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().retry(AutoRetrySettings {
+        SessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
             base_delay_ms: 0,
@@ -458,9 +458,9 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().retry(AutoRetrySettings {
+        SessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
             base_delay_ms: 30_000,
@@ -694,9 +694,9 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         .build()
         .unwrap();
 
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             enabled: false,
             keep_recent_tokens: 1,
             ..CompactionSettings::default()

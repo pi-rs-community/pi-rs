@@ -313,7 +313,7 @@ impl SessionContextAccess for PiPluginContext {
 
     fn shutdown(&self) -> Result<(), PluginContextError> {
         if self.mode != pi_plugin::PresentationMode::Rpc
-            && let Ok(session) = self.pi_session()
+            && let Ok(session) = self.managed_session()
         {
             session.abort();
         }
@@ -472,7 +472,7 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         request: IsolatedSessionRequest,
     ) -> Result<IsolatedSessionId, PluginContextError> {
-        self.wait_for_pi_session()
+        self.wait_for_managed_session()
             .await?
             .launch_isolated_session(request)
             .await
@@ -485,8 +485,8 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
     ) -> Result<IsolatedSessionOutcome, PluginContextError> {
         // Capture only the receipt channel before awaiting. Retaining a parent
-        // PiSession here would keep its plugin runtime (and monitor owner) alive.
-        let waiting = self.pi_session()?.isolated_session_waiter(&id)?;
+        // Session here would keep its plugin runtime (and monitor owner) alive.
+        let waiting = self.managed_session()?.isolated_session_waiter(&id)?;
         waiting.await
     }
 
@@ -497,7 +497,7 @@ impl SessionContextAccess for PiPluginContext {
         turn_id: IsolatedSessionTurnId,
     ) -> Result<IsolatedSessionOutcome, PluginContextError> {
         let waiting = self
-            .pi_session()?
+            .managed_session()?
             .isolated_session_turn_waiter(&id, &turn_id)?;
         waiting.await
     }
@@ -508,7 +508,8 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.pi_session()?.send_to_isolated_session(&id, content)
+        self.managed_session()?
+            .send_to_isolated_session(&id, content)
     }
 
     fn send_custom_to_isolated_session(
@@ -517,7 +518,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.pi_session()?
+        self.managed_session()?
             .send_custom_to_isolated_session(&id, message)
     }
 
@@ -527,8 +528,8 @@ impl SessionContextAccess for PiPluginContext {
         path: PathBuf,
         expected_session_id: String,
     ) -> Result<IsolatedSessionId, PluginContextError> {
-        let pi_session = self.wait_for_pi_session().await?;
-        pi_session
+        let session = self.wait_for_managed_session().await?;
+        session
             .restore_isolated_session_with_id(&path, Some(&expected_session_id))
             .await
             .map_err(context_failed)
@@ -540,7 +541,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
-        self.pi_session()?
+        self.managed_session()?
             .follow_up_isolated_session(&id, content)
             .await
     }
@@ -551,7 +552,7 @@ impl SessionContextAccess for PiPluginContext {
         id: IsolatedSessionId,
         turn_id: IsolatedSessionTurnId,
     ) -> Result<(), PluginContextError> {
-        self.pi_session()?
+        self.managed_session()?
             .abort_isolated_session_turn(&id, &turn_id)
     }
 
@@ -560,7 +561,7 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         id: IsolatedSessionId,
     ) -> Result<(), PluginContextError> {
-        self.pi_session()?.abort_isolated_session(&id)
+        self.managed_session()?.abort_isolated_session(&id)
     }
 
     fn subscribe_isolated_session_progress(
@@ -568,7 +569,8 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         id: IsolatedSessionId,
     ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
-        self.pi_session()?.subscribe_isolated_session_progress(&id)
+        self.managed_session()?
+            .subscribe_isolated_session_progress(&id)
     }
 
     fn publish_activity(
@@ -595,12 +597,9 @@ impl SessionContextAccess for PiPluginContext {
         options: NewSessionOptions,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "newSession")?;
-        let pi_session = self.pi_session()?;
-        let replacement = pi_session
-            .new_session(options)
-            .await
-            .map_err(context_failed)?;
-        Self::replacement(pi_session, scope, replacement)
+        let session = self.managed_session()?;
+        let replacement = session.new_session(options).await.map_err(context_failed)?;
+        Self::replacement(session, scope, replacement)
     }
 
     async fn fork(
@@ -610,12 +609,12 @@ impl SessionContextAccess for PiPluginContext {
         options: ForkOptions,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "fork")?;
-        let pi_session = self.pi_session()?;
-        let replacement = pi_session
+        let session = self.managed_session()?;
+        let replacement = session
             .fork_session(entry_id, options.position)
             .await
             .map_err(context_failed)?;
-        Self::replacement(pi_session, scope, replacement)
+        Self::replacement(session, scope, replacement)
     }
 
     async fn navigate_tree(
@@ -656,12 +655,12 @@ impl SessionContextAccess for PiPluginContext {
         session_path: PathBuf,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "switchSession")?;
-        let pi_session = self.pi_session()?;
-        let replacement = pi_session
+        let session = self.managed_session()?;
+        let replacement = session
             .resume_session(session_path)
             .await
             .map_err(context_failed)?;
-        Self::replacement(pi_session, scope, replacement)
+        Self::replacement(session, scope, replacement)
     }
 
     async fn switch_prepared_session(
@@ -670,12 +669,12 @@ impl SessionContextAccess for PiPluginContext {
         prepared: Box<dyn pi_plugin::PreparedSessionSwitch>,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "switchSession")?;
-        let pi_session = self.pi_session()?;
-        let replacement = pi_session
+        let session = self.managed_session()?;
+        let replacement = session
             .resume_prepared_session(prepared)
             .await
             .map_err(context_failed)?;
-        Self::replacement(pi_session, scope, replacement)
+        Self::replacement(session, scope, replacement)
     }
 
     async fn reload(
@@ -683,11 +682,11 @@ impl SessionContextAccess for PiPluginContext {
         scope: PluginContextScope,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "reload")?;
-        let pi_session = self.pi_session()?;
-        pi_session.reload().await.map_err(context_failed)?;
+        let session = self.managed_session()?;
+        session.reload().await.map_err(context_failed)?;
         Ok(PluginContextReplacement {
             cancelled: false,
-            context: Some(pi_session.current().runtime().plugin_context_handle(scope)),
+            context: Some(session.current().runtime().plugin_context_handle(scope)),
         })
     }
 }

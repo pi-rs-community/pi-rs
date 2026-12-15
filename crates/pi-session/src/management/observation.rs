@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{broadcast, watch};
 
 use super::replacement::SessionSlotState;
-use crate::{AgentSession, AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription};
+use crate::runtime::Generation;
+use crate::{AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, GenerationHandle};
 
 /// A cursor belongs to a managed handle. Revisions are comparable only within an epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +43,9 @@ pub enum SessionUpdate {
 /// It does not reduce transcript or presentation state. `recv` is cancellation-safe
 /// and drains final events before returning `None` after the managed handle closes.
 pub struct SessionObservation {
-    replacements: watch::Receiver<Arc<AgentSession>>,
+    replacements: watch::Receiver<Arc<Generation>>,
     state: Arc<SessionSlotState>,
-    current: Arc<AgentSession>,
+    current: Arc<Generation>,
     subscription: AgentSessionSubscription,
     version: SessionVersion,
     closed: bool,
@@ -52,7 +53,7 @@ pub struct SessionObservation {
 
 impl SessionObservation {
     pub(super) fn new(
-        mut replacements: watch::Receiver<Arc<AgentSession>>,
+        mut replacements: watch::Receiver<Arc<Generation>>,
         state: Arc<SessionSlotState>,
     ) -> Self {
         let (current, epoch, closed) = {
@@ -79,15 +80,14 @@ impl SessionObservation {
         }
     }
 
-    /// The generation associated with the last returned update.
-    pub fn current(&self) -> Arc<AgentSession> {
-        Arc::clone(&self.current)
+    /// Read-only handle to the generation associated with the last returned update.
+    pub fn current_generation(&self) -> GenerationHandle {
+        GenerationHandle::new(Arc::clone(&self.current))
     }
 
     /// State captured when subscribing or at the most recent reset.
     ///
-    /// Apply subsequent `Event` updates to this baseline. For a fresh read without
-    /// advancing the event cursor, use `current().snapshot()`.
+    /// Apply subsequent `Event` updates to this baseline.
     pub fn snapshot(&self) -> &AgentSessionSnapshot {
         &self.subscription.snapshot
     }

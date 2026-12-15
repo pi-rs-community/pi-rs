@@ -53,7 +53,7 @@ pub use reducer::{
     validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
-pub use store::{IntoJournalMessage, SessionStore};
+pub use store::{IntoJournalMessage, SessionLocation, SessionStore};
 pub use system_snapshot::current_system_snapshot;
 pub use types::*;
 pub use usage::{aggregate_document_usage, aggregate_session_usage, session_entry_usage};

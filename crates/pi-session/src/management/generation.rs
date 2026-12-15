@@ -15,8 +15,8 @@ use super::LiveRuntimeScopeId;
 use super::options::{SessionBackendSpec, SessionPersistenceConfig};
 use crate::runtime::RestoredSessionConfiguration;
 use crate::{
-    AgentSession, AgentSessionInitialState, AgentSessionOptions, PiSession, SessionError,
-    SessionHeader, SessionStartReason, SessionStore,
+    GenerationHandle, PiPluginContext, Session, SessionError, SessionHeader, SessionInitialState,
+    SessionOptions, SessionStartReason, SessionStore,
 };
 
 type OverlayPluginFactory = Arc<dyn Fn() -> Arc<dyn Plugin> + Send + Sync>;
@@ -111,7 +111,7 @@ pub struct SessionGenerationRequest {
     /// Complete initial state for a fresh runtime. Product factories must
     /// validate any product-specific policy; `SessionSlot` applies it
     /// before constructing the session so persistence and provider state agree.
-    pub initial_state: Option<AgentSessionInitialState>,
+    pub initial_state: Option<SessionInitialState>,
     /// Settled selection restored from the current conversation when the
     /// generation is being rebuilt for reload.
     pub reload_model: Option<ModelSelection>,
@@ -145,7 +145,7 @@ impl std::fmt::Debug for SessionPersistenceSnapshot {
 }
 
 /// Request passed to [`SessionGenerationFactory::allocate_new_session`] when a
-/// live session transitions to a fresh session via [`PiSession::new_session`].
+/// live session transitions to a fresh session via [`Session::new_session`].
 #[derive(Debug, Clone)]
 pub struct NewSessionAllocationRequest<'a> {
     pub current_store: &'a SessionStore,
@@ -180,33 +180,43 @@ pub trait SessionGenerationActivation: Send {
     }
 }
 
-pub(super) type SessionGenerationBinding = Box<dyn FnOnce(Arc<AgentSession>) + Send>;
+pub(super) type SessionGenerationBinding = Box<dyn FnOnce(GenerationHandle) + Send>;
 
 /// A complete runtime and session-plugin generation that has not yet been
 /// bound to storage or activated.
 #[must_use = "prepared generations must be bound to a session or dropped to roll back staged state"]
 pub struct PreparedSessionGeneration {
     pub(super) runtime: PiRuntime,
-    pub(super) options: AgentSessionOptions,
-    pub(super) session_bindings: Vec<SessionGenerationBinding>,
+    pub(super) options: SessionOptions,
+    pub(super) plugin_contexts: Vec<Arc<PiPluginContext>>,
+    pub(super) generation_bindings: Vec<SessionGenerationBinding>,
     pub(super) activations: Vec<Box<dyn SessionGenerationActivation>>,
 }
 
 impl PreparedSessionGeneration {
-    pub fn new(runtime: PiRuntime, options: AgentSessionOptions) -> Self {
+    pub fn new(runtime: PiRuntime, options: SessionOptions) -> Self {
         Self {
             runtime,
             options,
-            session_bindings: Vec::new(),
+            plugin_contexts: Vec::new(),
+            generation_bindings: Vec::new(),
             activations: Vec::new(),
         }
     }
 
-    pub fn bind_session(
+    /// Binds a generation-scoped [`PiPluginContext`] before `session_start` hooks run.
+    pub fn bind_plugin_context(mut self, context: Arc<PiPluginContext>) -> Self {
+        self.plugin_contexts.push(context);
+        self
+    }
+
+    /// Registers a read-only pre-activation observer binding receiving a [`GenerationHandle`]
+    /// before `session_start` hooks run.
+    pub fn bind_generation(
         mut self,
-        binding: impl FnOnce(Arc<AgentSession>) + Send + 'static,
+        binding: impl FnOnce(GenerationHandle) + Send + 'static,
     ) -> Self {
-        self.session_bindings.push(Box::new(binding));
+        self.generation_bindings.push(Box::new(binding));
         self
     }
 
@@ -239,7 +249,7 @@ pub trait SessionGenerationFactory: Send + Sync {
     ) -> Result<PreparedSessionGeneration, SessionError>;
 
     /// Allocate persistence target, header metadata, and top-level wire fields
-    /// when transitioning to a fresh session via [`PiSession::new_session`].
+    /// when transitioning to a fresh session via [`Session::new_session`].
     async fn allocate_new_session(
         &self,
         request: NewSessionAllocationRequest<'_>,
@@ -250,8 +260,8 @@ pub trait SessionGenerationFactory: Send + Sync {
     /// Opens a persisted session identified by a storage locator (for example a
     /// `.jsonl` file path, SQLite session ID, or in-memory repository key).
     ///
-    /// Called by [`crate::MultiSessionManager::open_session`] for locator sources
-    /// and by [`PiSession::resume_session`].
+    /// Called by [`crate::SessionManager::open_session`] for locator sources
+    /// and by [`Session::resume_session`].
     fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
         Err(SessionError::Runtime(format!(
             "no session storage opener configured for locator: {locator}"
@@ -268,9 +278,9 @@ pub trait SessionGenerationFactory: Send + Sync {
         Ok(self.open_session_store(locator)?.id().to_owned())
     }
 
-    /// Observe a stable frontend handle after the multi-session manager has
+    /// Observe a stable frontend handle after the session manager has
     /// registered it and after each replacement has been published.
-    fn session_registered(&self, _session: &PiSession) {}
+    fn session_registered(&self, _session: &Session) {}
 }
 
 /// Default domain-neutral allocation strategy used by
@@ -370,7 +380,7 @@ where
         Ok(self.repository.read_document(locator)?.header.id)
     }
 
-    fn session_registered(&self, session: &PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.inner.session_registered(session);
     }
 }

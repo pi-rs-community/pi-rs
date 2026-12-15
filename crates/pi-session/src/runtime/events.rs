@@ -41,12 +41,12 @@ pub enum QueueUpdateOrigin {
     Retimed,
 }
 
-/// Product events emitted by an [`crate::AgentSession`].
+/// Product events emitted by one running session generation.
 ///
 /// This is the Rust counterpart of Pi's `AgentSessionEvent`: core agent
 /// lifecycle events are combined with session-owned queue, compaction,
 /// persistence, and configuration events. Runtime replacement remains a
-/// separate concern of [`crate::PiSession`].
+/// separate concern of the managed session handle.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AgentSessionEvent {
@@ -216,7 +216,7 @@ pub struct RevisionedAgentSessionEvent {
 /// A race-free initial snapshot plus the subsequent ordered event stream.
 ///
 /// Receivers that observe `RecvError::Lagged` must call
-/// [`crate::AgentSession::snapshot`] and resume after that revision.
+/// a fresh snapshot and resume after that revision.
 pub struct AgentSessionSubscription {
     pub snapshot: AgentSessionSnapshot,
     pub events: broadcast::Receiver<RevisionedAgentSessionEvent>,
@@ -574,6 +574,7 @@ impl AgentSessionEventHub {
         );
     }
 
+    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_start(
         &self,
         id: String,
@@ -597,6 +598,7 @@ impl AgentSessionEventHub {
         );
     }
 
+    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_update(
         &self,
         id: String,
@@ -628,6 +630,7 @@ impl AgentSessionEventHub {
         );
     }
 
+    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_end(
         &self,
         id: String,

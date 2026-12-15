@@ -36,7 +36,7 @@ impl Plugin for TreeHook {
     }
 }
 
-async fn tree_fixture(block: bool) -> (Arc<AgentSession>, Arc<tokio::sync::Notify>, String) {
+async fn tree_fixture(block: bool) -> (Arc<Generation>, Arc<tokio::sync::Notify>, String) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let runtime = PiRuntime::builder()
         .plugin(TreeHook {
@@ -50,7 +50,7 @@ async fn tree_fixture(block: bool) -> (Arc<AgentSession>, Arc<tokio::sync::Notif
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     session.prompt("first").await.unwrap();

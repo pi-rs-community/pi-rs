@@ -16,9 +16,9 @@ use pi_plugin::{
 };
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
-use super::WeakPiSession;
+use super::WeakSession;
 use crate::{
-    AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, PiSession, QueueKind,
+    AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, QueueKind, Session,
     SessionError, aggregate_document_usage, current_session_context_tokens, now_ms,
 };
 
@@ -27,11 +27,11 @@ type IsolatedResult = Result<IsolatedSessionOutcome, String>;
 /// A read-only view of one live isolated session.
 ///
 /// Product frontends can use this to project a child agent's semantic event
-/// stream without promoting the child to a frontend-owned [`PiSession`].
+/// stream without promoting the child to a frontend-owned [`Session`].
 #[derive(Clone)]
 pub struct IsolatedSessionObservation {
     id: IsolatedSessionId,
-    session: PiSession,
+    session: Session,
 }
 
 /// Product-facing usage snapshot for one managed isolated session.
@@ -102,7 +102,7 @@ pub(crate) struct IsolatedSessionRegistry {
 
 struct IsolatedSessionRun {
     owner_registration_id: String,
-    session: PiSession,
+    session: Session,
     turns: Mutex<IsolatedTurnState>,
 }
 
@@ -232,7 +232,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn begin_launch(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
         input: CustomMessageContent,
     ) -> PendingIsolatedLaunch {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
@@ -274,7 +274,7 @@ impl IsolatedSessionRegistry {
     pub(crate) async fn launch(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
         input: CustomMessageContent,
     ) -> IsolatedSessionId {
         self.begin_launch(owner_registration_id, session, input)
@@ -287,7 +287,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn restore(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
     ) -> IsolatedSessionId {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         let run = Arc::new(IsolatedSessionRun {
@@ -305,7 +305,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn restored_id(
         &self,
         owner_registration_id: &str,
-        session: &PiSession,
+        session: &Session,
     ) -> Option<IsolatedSessionId> {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         self.sessions
@@ -472,7 +472,7 @@ impl IsolatedSessionRegistry {
         })
     }
 
-    pub(crate) fn owned_sessions(&self, owner_registration_id: &str) -> Vec<PiSession> {
+    pub(crate) fn owned_sessions(&self, owner_registration_id: &str) -> Vec<Session> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -493,7 +493,7 @@ impl IsolatedSessionRegistry {
         drain_runs(runs).await;
     }
 
-    pub(crate) async fn drain_sessions(&self, sessions: &[PiSession]) {
+    pub(crate) async fn drain_sessions(&self, sessions: &[Session]) {
         let runs = {
             let runs = self
                 .sessions
@@ -680,7 +680,7 @@ async fn wait_until_turn_admitted(
 }
 
 async fn run_prompt(
-    session: PiSession,
+    session: Session,
     session_id: String,
     input: Vec<Message>,
     admitted: watch::Sender<bool>,
@@ -690,13 +690,13 @@ async fn run_prompt(
     if launch_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return Err("isolated session launch was cancelled".to_string());
     }
-    let initial = session.current();
-    let before = initial
+    let before = session
+        .current()
         .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
-    let mut prompt = std::pin::pin!(initial.run_messages_with_receipt(input, move || {
+    let mut prompt = std::pin::pin!(session.run_messages_with_receipt(input, move || {
         admitted.send_replace(true);
     }));
     let (result, launch_cancelled) = if let Some(launch_signal) = launch_signal {
@@ -771,7 +771,7 @@ fn usage_delta(after: &Usage, before: &Usage) -> Usage {
 }
 
 async fn finish_cancelled_prompt<F: Future>(
-    session: &PiSession,
+    session: &Session,
     mut prompt: std::pin::Pin<&mut F>,
 ) -> F::Output {
     poll_fn(|context| {
@@ -786,13 +786,13 @@ async fn finish_cancelled_prompt<F: Future>(
 const MAX_SNAPSHOT_PROGRESS_STEPS: usize = 32;
 
 pub(crate) fn spawn_progress_subscription(
-    parent: WeakPiSession,
+    parent: WeakSession,
     observation: IsolatedSessionObservation,
     isolated_id: IsolatedSessionId,
 ) -> IsolatedSessionProgressSubscription {
     // Capture initial snapshot & broadcast receiver BEFORE spawning so the
     // background bridge task holds zero strong references to either the parent
-    // or child `PiSession` / `AgentSession` (preventing shutdown/drop cycles).
+    // or child `Session` / `Generation` (preventing shutdown/drop cycles).
     let initial_sub = observation.subscribe();
     let mut initial_snapshot = progress_snapshot_from_agent(&initial_sub.snapshot.agent);
     if let Some(usage) = observation.usage_snapshot() {

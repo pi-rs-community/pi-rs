@@ -68,7 +68,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
         .provider(scripted)
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let generation = session.runtime().generation();
@@ -256,7 +256,7 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
         ]
     );
     inputs.lock().unwrap().clear();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     session.prompt("/order-extension session").await.unwrap();
@@ -349,7 +349,7 @@ async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_reje
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let mut events = session.subscribe();
@@ -459,7 +459,7 @@ async fn abort_waits_for_settled_callbacks_before_acknowledging_idle() {
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let (sender, started) = tokio::sync::oneshot::channel();
@@ -497,9 +497,9 @@ async fn summarization_retries_publish_progress_and_use_the_current_session_poli
             ScriptedTurn::Text("summary recovered".into()),
             ScriptedTurn::Text("retained turn summary".into()),
         ]);
-        let session = AgentSession::create_ephemeral(
+        let session = Generation::create_ephemeral(
             runtime,
-            AgentSessionOptions::default()
+            SessionOptions::default()
                 .compaction(CompactionSettings {
                     keep_recent_tokens: 1,
                     ..Default::default()
@@ -569,12 +569,12 @@ async fn summarization_retries_publish_progress_and_use_the_current_session_poli
 
 #[tokio::test]
 async fn aborting_summarization_backoff_finishes_retry_progress_without_another_attempt() {
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Error("Connection closed.".into()),
         ]),
-        AgentSessionOptions::default()
+        SessionOptions::default()
             .compaction(CompactionSettings {
                 keep_recent_tokens: 1,
                 ..Default::default()
@@ -636,14 +636,14 @@ async fn aborting_summarization_backoff_finishes_retry_progress_without_another_
 
 #[tokio::test]
 async fn manual_compaction_aborts_the_active_turn_before_summarizing() {
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("saved answer".into()),
             ScriptedTurn::WaitForAbort,
             ScriptedTurn::Text("summary".into()),
             ScriptedTurn::Text("turn summary".into()),
         ]),
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..Default::default()
         }),
@@ -691,7 +691,7 @@ async fn manual_compaction_aborts_the_active_turn_before_summarizing() {
 
 #[tokio::test]
 async fn manual_compaction_reports_empty_and_already_compacted_with_terminal_events() {
-    let session = AgentSession::create_ephemeral(scripted_runtime([]), Default::default())
+    let session = Generation::create_ephemeral(scripted_runtime([]), Default::default())
         .await
         .unwrap();
     for (already, expected) in [
@@ -760,7 +760,7 @@ async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -798,7 +798,7 @@ async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
 #[tokio::test]
 async fn prompt_receipt_reports_handled_input_and_omits_failed_preparation() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::WaitForAbort),
         Default::default(),
     )

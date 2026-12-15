@@ -34,7 +34,7 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
         .build()
         .unwrap();
 
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let state = session.runtime().agent().state();
@@ -76,7 +76,7 @@ async fn active_context_window_tracks_catalog_model_switches() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
 
@@ -127,7 +127,7 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
 

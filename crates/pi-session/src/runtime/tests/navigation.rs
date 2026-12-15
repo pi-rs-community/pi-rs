@@ -17,7 +17,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Generation::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     session.prompt("root").await.unwrap();
@@ -64,7 +64,7 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
             *reason = StopReason::Length;
         }
     }
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("root answer".to_string()),
             ScriptedTurn::Text("branch answer".to_string()),
@@ -191,7 +191,7 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_spec(
         runtime,
         repo.create_backend_spec("session").unwrap(),
         Default::default(),
@@ -244,7 +244,7 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .build()
         .unwrap();
     let reopened =
-        AgentSession::open_store(runtime, repo.open("session").unwrap(), Default::default())
+        Generation::open_store(runtime, repo.open("session").unwrap(), Default::default())
             .await
             .unwrap();
     assert_eq!(reopened.runtime().agent().state().messages.len(), 3);

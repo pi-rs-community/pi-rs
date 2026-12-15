@@ -43,6 +43,37 @@ impl IntoJournalMessage for Message {
     }
 }
 
+/// Storage location and persistence classification of a session journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionLocation {
+    Ephemeral,
+    Memory { key: String },
+    File { key: String, path: PathBuf },
+    Opaque { key: String },
+}
+
+impl SessionLocation {
+    pub fn storage_key(&self) -> Option<&str> {
+        match self {
+            Self::Ephemeral => None,
+            Self::Memory { key } | Self::File { key, .. } | Self::Opaque { key } => {
+                (!key.is_empty()).then_some(key.as_str())
+            }
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path.as_path()),
+            Self::Ephemeral | Self::Memory { .. } | Self::Opaque { .. } => None,
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        !matches!(self, Self::Ephemeral)
+    }
+}
+
 /// Shared owner of one session's history and its validated, durable mutations.
 /// Clones continue the same history and mutation sequence.
 #[derive(Clone)]
@@ -226,6 +257,33 @@ impl SessionStore {
     /// Optional local filesystem path for file-backed journals (whether deferred or materialized).
     pub fn session_file(&self) -> Option<&Path> {
         self.inner.session_file.as_deref()
+    }
+
+    /// Typed storage location describing whether and where this session is persisted.
+    pub fn location(&self) -> SessionLocation {
+        if !self.is_persistent() {
+            return SessionLocation::Ephemeral;
+        }
+        if let Some(path) = self.session_file() {
+            return SessionLocation::File {
+                key: self
+                    .storage_key()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                path: path.to_path_buf(),
+            };
+        }
+        if let Some(key) = self.storage_key() {
+            if key.starts_with("memory://") {
+                return SessionLocation::Memory {
+                    key: key.to_owned(),
+                };
+            }
+            return SessionLocation::Opaque {
+                key: key.to_owned(),
+            };
+        }
+        SessionLocation::Opaque { key: String::new() }
     }
 
     /// Returns the materialized local file path when backed by a materialized filesystem journal.
@@ -1733,5 +1791,132 @@ mod tests {
         let store = SessionStore::from_decoded(decoded, 1.0, None).unwrap();
         let entries = store.branch_entries().unwrap();
         assert_eq!(entries.len(), 2_048);
+    }
+
+    #[test]
+    fn session_location_classifies_ephemeral_memory_file_and_opaque_stores() {
+        struct StubBackend {
+            key: Option<String>,
+            file: Option<PathBuf>,
+        }
+
+        impl SessionJournalBackend for StubBackend {
+            fn append_mutations(
+                &mut self,
+                _mutations: &[SessionMutation],
+            ) -> Result<(), HistoryError> {
+                Ok(())
+            }
+
+            fn storage_key(&self) -> Option<String> {
+                self.key.clone()
+            }
+
+            fn session_file(&self) -> Option<&Path> {
+                self.file.as_deref()
+            }
+        }
+
+        let ephemeral = SessionStore::ephemeral(header()).unwrap();
+        assert_eq!(ephemeral.location(), SessionLocation::Ephemeral);
+        assert_eq!(ephemeral.location().storage_key(), None);
+        assert_eq!(ephemeral.location().file_path(), None);
+        assert!(!ephemeral.location().is_persistent());
+
+        let repo = crate::InMemorySessionRepository::new();
+        let memory = repo.create_store(SessionHeader::new("mem-1")).unwrap();
+        assert_eq!(
+            memory.location(),
+            SessionLocation::Memory {
+                key: "memory://mem-1".to_string(),
+            }
+        );
+        assert_eq!(memory.location().storage_key(), Some("memory://mem-1"));
+        assert_eq!(memory.location().file_path(), None);
+        assert!(memory.location().is_persistent());
+
+        let file_path = PathBuf::from("/tmp/sessions/file-1.jsonl");
+        let file = SessionStore::with_backend(
+            SessionHeader::new("file-1"),
+            Box::new(StubBackend {
+                key: None,
+                file: Some(file_path.clone()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            file.location(),
+            SessionLocation::File {
+                key: file_path.to_string_lossy().into_owned(),
+                path: file_path.clone(),
+            }
+        );
+        assert_eq!(
+            file.location().storage_key(),
+            Some(file_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(file.location().file_path(), Some(file_path.as_path()));
+        assert!(file.location().is_persistent());
+
+        let file_with_key = SessionStore::with_backend(
+            SessionHeader::new("file-2"),
+            Box::new(StubBackend {
+                key: Some("canonical:/tmp/sessions/file-2.jsonl".to_string()),
+                file: Some(file_path.clone()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            file_with_key.location(),
+            SessionLocation::File {
+                key: "canonical:/tmp/sessions/file-2.jsonl".to_string(),
+                path: file_path.clone(),
+            }
+        );
+        assert_eq!(
+            file_with_key.location().storage_key(),
+            Some("canonical:/tmp/sessions/file-2.jsonl")
+        );
+        assert_eq!(
+            file_with_key.location().file_path(),
+            Some(file_path.as_path())
+        );
+
+        let opaque = SessionStore::with_backend(
+            SessionHeader::new("opaque-1"),
+            Box::new(StubBackend {
+                key: Some("sqlite://sessions/opaque-1".to_string()),
+                file: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            opaque.location(),
+            SessionLocation::Opaque {
+                key: "sqlite://sessions/opaque-1".to_string(),
+            }
+        );
+        assert_eq!(
+            opaque.location().storage_key(),
+            Some("sqlite://sessions/opaque-1")
+        );
+        assert_eq!(opaque.location().file_path(), None);
+        assert!(opaque.location().is_persistent());
+
+        let keyless_opaque = SessionStore::with_backend(
+            SessionHeader::new("opaque-2"),
+            Box::new(StubBackend {
+                key: None,
+                file: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            keyless_opaque.location(),
+            SessionLocation::Opaque { key: String::new() }
+        );
+        assert_eq!(keyless_opaque.location().storage_key(), None);
+        assert_eq!(keyless_opaque.location().file_path(), None);
+        assert!(keyless_opaque.location().is_persistent());
     }
 }

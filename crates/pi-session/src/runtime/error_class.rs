@@ -5,9 +5,9 @@
 use pi_core::{AssistantMessage, StopReason};
 use pi_plugin::{ProviderError, ProviderErrorClass, classify_provider_error_message};
 
-use super::AgentSession;
+use super::Generation;
 
-impl AgentSession {
+impl Generation {
     /// Classifies a failed assistant message through the current generation's
     /// `Provider::classify_error` for `message.provider`, falling back to Pi's
     /// provider-neutral tables when that provider is not registered.
