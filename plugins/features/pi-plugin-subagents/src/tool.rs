@@ -219,10 +219,10 @@ impl Tool for AgentTool {
                 self.spawn(context, tool_call_id, parse(input)?, updates)
                     .await
             }
-            AgentToolKind::SendMessage => self.send(context, parse(input)?),
+            AgentToolKind::SendMessage => self.send(context, parse(input)?).await,
             AgentToolKind::FollowUp => self.follow_up(context, parse(input)?).await,
             AgentToolKind::Wait => self.wait(context, parse(input)?).await,
-            AgentToolKind::Interrupt => self.interrupt(context, parse(input)?),
+            AgentToolKind::Interrupt => self.interrupt(context, parse(input)?).await,
             AgentToolKind::List => self.list(context, parse(input)?),
         }
     }
@@ -249,22 +249,25 @@ impl AgentTool {
         let ticket = self
             .runtime
             .begin_launch(&owner, profile.clone(), self.max_depth, input.detached)
+            .await
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         let mut guard = SpawnGuard {
             runtime: self.runtime.clone(),
             id: ticket.id().to_string(),
             committed: false,
         };
-        self.runtime
-            .set_task(ticket.id(), task)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        if let Err(error) = self.runtime.set_task(ticket.id(), task).await {
+            guard.cancel().await;
+            return Err(ToolError::Execution(error.to_string()));
+        }
         self.runtime
             .set_spawn_tool_call_id(ticket.id(), tool_call_id);
         let request =
             IsolatedSessionRequest::new(CustomMessageContent::Text(ticket.child_prompt(task)))
                 .options(options);
         if ticket.is_queued() {
-            self.runtime
+            if let Err(error) = self
+                .runtime
                 .spawn_queued_launch(
                     owner,
                     ticket.id().to_string(),
@@ -272,7 +275,11 @@ impl AgentTool {
                     request,
                     profile.timeout,
                 )
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .await
+            {
+                guard.cancel().await;
+                return Err(ToolError::Execution(error.to_string()));
+            }
             guard.committed = true;
             let _ = updates.send(ToolUpdate {
                 content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(
@@ -298,21 +305,32 @@ impl AgentTool {
                 }),
             ));
         }
-        let handle = context.session.launch_isolated_session(request).await?;
+        let handle = match context.session.launch_isolated_session(request).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                guard.cancel().await;
+                return Err(error.into());
+            }
+        };
         let turn = match self
             .runtime
             .attach_handle(&owner, ticket.id(), handle.clone())
+            .await
         {
             Ok(turn) => turn,
             Err(error) => {
                 let _ = handle.abort();
+                guard.cancel().await;
                 return Err(ToolError::Execution(error.to_string()));
             }
         };
-        let child_session_id = self
-            .runtime
-            .child_session_id(&owner, ticket.id())
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let child_session_id = match self.runtime.child_session_id(&owner, ticket.id()) {
+            Ok(child_session_id) => child_session_id,
+            Err(error) => {
+                guard.cancel().await;
+                return Err(ToolError::Execution(error.to_string()));
+            }
+        };
         self.runtime.spawn_monitor(
             owner.clone(),
             ticket.id().to_string(),
@@ -352,12 +370,17 @@ impl AgentTool {
         ))
     }
 
-    fn send(&self, context: ToolContext, input: SendMessageInput) -> Result<ToolResult, ToolError> {
+    async fn send(
+        &self,
+        context: ToolContext,
+        input: SendMessageInput,
+    ) -> Result<ToolResult, ToolError> {
         let target = non_empty(&input.target, "target")?;
         let message = non_empty(&input.message, "message")?;
         let details = self
             .runtime
             .send_message(&context.session.id()?, target, message.to_string())
+            .await
             .map_err(ToolError::Execution)?;
         Ok(result_with_details(message_receipt_text(&details), details))
     }
@@ -469,11 +492,16 @@ impl AgentTool {
         }
     }
 
-    fn interrupt(&self, context: ToolContext, input: TargetInput) -> Result<ToolResult, ToolError> {
+    async fn interrupt(
+        &self,
+        context: ToolContext,
+        input: TargetInput,
+    ) -> Result<ToolResult, ToolError> {
         let target = non_empty(&input.target, "target")?;
         let snapshot = self
             .runtime
             .interrupt(&context.session.id()?, target)
+            .await
             .map_err(ToolError::Execution)?;
         Ok(result_with_details(
             format!(
@@ -501,10 +529,19 @@ struct SpawnGuard {
     committed: bool,
 }
 
+impl SpawnGuard {
+    async fn cancel(&mut self) {
+        if !self.committed {
+            self.committed = true;
+            self.runtime.cancel_launch(&self.id).await;
+        }
+    }
+}
+
 impl Drop for SpawnGuard {
     fn drop(&mut self) {
         if !self.committed {
-            self.runtime.cancel_launch(&self.id);
+            self.runtime.cancel_launch_in_drop(&self.id);
         }
     }
 }

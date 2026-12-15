@@ -8,13 +8,15 @@ use pi_core::{
 };
 use pi_session::{
     AgentMessage, EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent,
-    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation,
+    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionLog, SessionMutation,
+    SessionState,
 };
 use pi_test_support::raw_json_value;
 use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
     let config = BenchConfig::from_env(3, 20)?;
+    let executor = tokio::runtime::Runtime::new()?;
     let mut report = BenchmarkReport::new("session_resume");
 
     for (name, turns, payload_bytes) in [
@@ -22,8 +24,8 @@ fn main() -> BenchResult<()> {
         ("medium", 1_024, 512),
         ("large", 4_096, 512),
     ] {
-        let fixture = SessionFixture::create(name, turns, payload_bytes)?;
-        fixture.verify()?;
+        let fixture = SessionFixture::create(&executor, name, turns, payload_bytes)?;
+        fixture.verify(&executor)?;
         let parameters = parameter_map(&[
             ("turns", turns.to_string()),
             ("entries", fixture.expected_entries.to_string()),
@@ -36,15 +38,15 @@ fn main() -> BenchResult<()> {
             config,
             fixture_hash(identity),
             parameters.clone(),
-            || fixture.verify(),
+            || fixture.verify(&executor),
         )?);
         if name == "large" {
-            fixture.measure_phases(&mut report, config, &parameters)?;
+            fixture.measure_phases(&executor, &mut report, config, &parameters)?;
         }
     }
 
-    let mixed = SessionFixture::create_mixed("mixed-large", 2_048, 256)?;
-    mixed.verify()?;
+    let mixed = SessionFixture::create_mixed(&executor, "mixed-large", 2_048, 256)?;
+    mixed.verify(&executor)?;
     let mixed_parameters = parameter_map(&[
         ("turns", "2048".to_string()),
         ("entries", mixed.expected_entries.to_string()),
@@ -57,9 +59,10 @@ fn main() -> BenchResult<()> {
         config,
         fixture_hash("session-mixed:v1:2048:256"),
         mixed_parameters.clone(),
-        || mixed.verify(),
+        || mixed.verify(&executor),
     )?);
     mixed.measure_settled_recovery_scan(
+        &executor,
         &mut report,
         config,
         &mixed_parameters,
@@ -78,11 +81,20 @@ struct SessionFixture {
 }
 
 impl SessionFixture {
-    fn create(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
+    fn create(
+        executor: &tokio::runtime::Runtime,
+        name: &str,
+        turns: usize,
+        payload_bytes: usize,
+    ) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log =
-            pi_session_jsonl::create_jsonl(&path, SessionHeader::new(format!("bench-{name}")))?;
+        let opened = executor.block_on(pi_session_jsonl::create_jsonl_journal(
+            &path,
+            SessionHeader::new(format!("bench-{name}")),
+            &[],
+        ))?;
+        let log = SessionLog::from_opened(opened, executor.handle().clone())?;
         let payload = "x".repeat(payload_bytes);
         let mut entries = Vec::with_capacity(turns * 3);
         for turn in 0..turns {
@@ -134,7 +146,7 @@ impl SessionFixture {
             })));
         }
         let expected_entries = entries.len();
-        log.append_batch(entries)?;
+        executor.block_on(log.append_batch(entries))?;
         drop(log);
         let file_bytes = std::fs::metadata(&path)?.len();
         Ok(Self {
@@ -146,18 +158,25 @@ impl SessionFixture {
         })
     }
 
-    fn create_mixed(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
+    fn create_mixed(
+        executor: &tokio::runtime::Runtime,
+        name: &str,
+        turns: usize,
+        payload_bytes: usize,
+    ) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log = pi_session_jsonl::create_deferred_jsonl(
-            &path,
+        let journal = pi_session_jsonl::JsonlJournal::deferred(&path)?;
+        let log = SessionLog::deferred(
             SessionHeader::new(format!("bench-{name}")),
+            Box::new(journal),
+            executor.handle().clone(),
         )?;
         let payload = "x".repeat(payload_bytes);
         for turn in 0..turns {
             let source_leaf_id = log.leaf_id();
             let run_id = format!("run-{turn}");
-            log.append_record(NewLaneRecord {
+            executor.block_on(log.append_record(NewLaneRecord {
                 id: run_id.clone(),
                 lane: MAIN_LANE.to_string(),
                 record: std::sync::Arc::new(LaneRecordEntry::OperationStarted {
@@ -169,11 +188,11 @@ impl SessionFixture {
                         resume_data: None,
                     },
                 }),
-            })?;
+            }))?;
 
             let timestamp = i64::try_from(turn).unwrap_or(i64::MAX);
             let call_id = ToolCallId::new(format!("mixed-call-{turn}"));
-            log.append_batch([
+            executor.block_on(log.append_batch([
                 session_entry(Message::User(UserMessage::text(
                     format!("request-{turn}:{payload}"),
                     timestamp,
@@ -218,8 +237,8 @@ impl SessionFixture {
                     is_error: false,
                     timestamp_ms: timestamp,
                 })),
-            ])?;
-            log.append_record(NewLaneRecord {
+            ]))?;
+            executor.block_on(log.append_record(NewLaneRecord {
                 id: format!("finish-{turn}"),
                 lane: MAIN_LANE.to_string(),
                 record: std::sync::Arc::new(LaneRecordEntry::OperationFinished {
@@ -227,9 +246,9 @@ impl SessionFixture {
                     outcome: OperationOutcome::Completed,
                     error: None,
                 }),
-            })?;
+            }))?;
         }
-        log.materialize()?;
+        executor.block_on(log.materialize())?;
         drop(log);
         let file_bytes = std::fs::metadata(&path)?.len();
         Ok(Self {
@@ -241,9 +260,12 @@ impl SessionFixture {
         })
     }
 
-    fn verify(&self) -> Result<(), String> {
-        let (_, document) =
-            pi_session_jsonl::open_jsonl(&self.path).map_err(|error| error.to_string())?;
+    fn verify(&self, executor: &tokio::runtime::Runtime) -> Result<(), String> {
+        let opened = executor
+            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .map_err(|error| error.to_string())?;
+        let state = SessionState::from_loaded(&opened.loaded).map_err(|error| error.to_string())?;
+        let document = state.document(&opened.loaded.header);
         let branch = document.branch().map_err(|error| error.to_string())?;
         if branch.len() != self.expected_entries {
             return Err(format!(
@@ -279,6 +301,7 @@ impl SessionFixture {
 
     fn measure_phases(
         &self,
+        executor: &tokio::runtime::Runtime,
         report: &mut BenchmarkReport,
         config: BenchConfig,
         parameters: &std::collections::BTreeMap<String, String>,
@@ -293,7 +316,10 @@ impl SessionFixture {
             fixture_identity.clone(),
             parameters.clone(),
             || {
-                let log = pi_session_jsonl::open_jsonl_handle(&self.path)
+                let opened = executor
+                    .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+                    .map_err(|error| error.to_string())?;
+                let log = SessionLog::from_opened(opened, executor.handle().clone())
                     .map_err(|error| error.to_string())?;
                 black_box(log);
                 Ok::<(), String>(())
@@ -318,9 +344,13 @@ impl SessionFixture {
             },
         )?);
 
-        let log =
-            pi_session_jsonl::open_jsonl_handle(&self.path).map_err(|error| error.to_string())?;
+        let opened = executor
+            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .map_err(|error| error.to_string())?;
+        let log = SessionLog::from_opened(opened, executor.handle().clone())
+            .map_err(|error| error.to_string())?;
         self.measure_settled_recovery_scan(
+            executor,
             report,
             config,
             parameters,
@@ -415,6 +445,7 @@ impl SessionFixture {
 
     fn measure_settled_recovery_scan(
         &self,
+        executor: &tokio::runtime::Runtime,
         report: &mut BenchmarkReport,
         config: BenchConfig,
         parameters: &std::collections::BTreeMap<String, String>,
@@ -424,8 +455,11 @@ impl SessionFixture {
             "session-recovery:v1:{}:{}:{}",
             self.expected_entries, self.expected_records, self.file_bytes
         ));
-        let log =
-            pi_session_jsonl::open_jsonl_handle(&self.path).map_err(|error| error.to_string())?;
+        let opened = executor
+            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .map_err(|error| error.to_string())?;
+        let log = SessionLog::from_opened(opened, executor.handle().clone())
+            .map_err(|error| error.to_string())?;
         report.push(measure(
             name,
             config,

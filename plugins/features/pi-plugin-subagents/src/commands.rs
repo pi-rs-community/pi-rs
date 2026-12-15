@@ -90,6 +90,7 @@ impl Command for SubagentCommand {
                 required(&input.target, "target")?;
                 self.runtime
                     .interrupt(&owner, &input.target)
+                    .await
                     .map_err(CommandError::Execution)?;
                 "Agent interruption requested."
             }

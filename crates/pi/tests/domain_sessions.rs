@@ -196,17 +196,16 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     let session = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::backend_spec(
-                fixture.repo.create_backend_spec(session_key).unwrap(),
-            )
-            .metadata_entry(ORDER_DOMAIN_KEY, &domain)
-            .unwrap(),
+            CreateSessionOptions::repository()
+                .session_id(session_key.to_string())
+                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+                .unwrap(),
         )
         .await
         .unwrap();
     let id = session.history().id().to_owned();
     assert!(!session.history().is_materialized());
-    assert!(fixture.repo.open(session_key).is_err());
+    assert!(fixture.repo.open(session_key).await.is_err());
     assert!(
         session
             .execute_shell("printf unexpected", Default::default())
@@ -218,7 +217,7 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     assert!(!session.history().is_materialized());
     session.prompt("Where is ORD-42?").await.unwrap();
     assert!(session.history().is_materialized());
-    assert!(fixture.repo.open(session_key).is_ok());
+    assert!(fixture.repo.open(session_key).await.is_ok());
     let requests = fixture.provider(0).requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
@@ -271,11 +270,10 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
     let session = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::backend_spec(
-                fixture.repo.create_backend_spec("reload-session").unwrap(),
-            )
-            .metadata_entry(ORDER_DOMAIN_KEY, &domain)
-            .unwrap(),
+            CreateSessionOptions::repository()
+                .session_id("reload-session".to_string())
+                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -338,7 +336,8 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     let first = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::backend_spec(fixture.repo.create_backend_spec("first").unwrap())
+            CreateSessionOptions::repository()
+                .session_id("first".to_string())
                 .metadata_entry(ORDER_DOMAIN_KEY, &first_domain)
                 .unwrap(),
         )
@@ -347,12 +346,13 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     let id = first.history().id().to_owned();
     first.reload().await.unwrap();
     assert!(!first.history().is_materialized());
-    assert!(fixture.repo.open("first").is_err());
+    assert!(fixture.repo.open("first").await.is_err());
     assert_eq!(first.history().id(), id);
     let second = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::backend_spec(fixture.repo.create_backend_spec("second").unwrap())
+            CreateSessionOptions::repository()
+                .session_id("second".to_string())
                 .metadata_entry(ORDER_DOMAIN_KEY, &second_domain)
                 .unwrap(),
         )
@@ -376,9 +376,7 @@ async fn missing_provider_fails_before_creating_a_resume_entry() {
         .build();
     let result = harness
         .sessions()
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("never-created").unwrap(),
-        ))
+        .create_session(CreateSessionOptions::repository().session_id("never-created".to_string()))
         .await;
     assert!(
         result
@@ -387,7 +385,7 @@ async fn missing_provider_fails_before_creating_a_resume_entry() {
             .to_string()
             .contains("provider missing is not registered")
     );
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     assert!(harness.sessions().sessions().is_empty());
 }
 
@@ -437,14 +435,12 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
         .build();
     let session = harness
         .sessions()
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("requested").unwrap(),
-        ))
+        .create_session(CreateSessionOptions::repository().session_id("requested".to_string()))
         .await
         .unwrap();
     assert_eq!(session.snapshot().agent.model_id.as_str(), "requested");
     assert!(!session.history().is_materialized());
-    assert!(repo.open("requested").is_err());
+    assert!(repo.open("requested").await.is_err());
     session.prompt("first turn").await.unwrap();
     assert_eq!(
         providers.lock().unwrap()[0].requests()[0].model.as_str(),

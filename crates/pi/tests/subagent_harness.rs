@@ -71,13 +71,12 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     })
     .build();
 
-    let root_spec = pi::SessionRepository::create_backend_spec(&repo, "sdk-root").unwrap();
-    let parent_key = root_spec.storage_key().unwrap().to_string();
     let root = harness
         .sessions()
-        .create_session(CreateSessionOptions::backend_spec(root_spec))
+        .create_session(CreateSessionOptions::repository().session_id("sdk-root".to_string()))
         .await
         .unwrap();
+    let parent_key = root.location().storage_key().unwrap().to_string();
     root.prompt("seed sdk parent").await.unwrap();
 
     let probe_runtime = PiRuntime::builder()

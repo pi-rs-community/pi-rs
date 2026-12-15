@@ -7,7 +7,8 @@ use pi_core::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionOptions,
+    AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionLog,
+    SessionOptions,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -65,14 +66,19 @@ impl Fixture {
     async fn new(history_messages: usize, delta_count: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session.jsonl");
-        let log = pi_session_jsonl::create_jsonl(&path, SessionHeader::new("bench-stream"))?;
+        let opened =
+            pi_session_jsonl::create_jsonl_journal(&path, SessionHeader::new("bench-stream"), &[])
+                .await?;
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())?;
         let payload = "x".repeat(PAYLOAD_BYTES);
         log.append_batch((0..history_messages).map(|index| {
             session_entry(Message::User(UserMessage::text(
                 format!("history-{index}:{payload}"),
                 index as i64,
             )))
-        }))?;
+        }))
+        .await?;
+        drop(log);
         let mut events = vec![
             StreamEvent::Start {
                 metadata: ResponseMetadata::new(
@@ -106,7 +112,7 @@ impl Fixture {
             .build()?;
         let session = Session::open_standalone(
             runtime,
-            pi_session_jsonl::open_jsonl_handle(&path)?,
+            pi_session_jsonl::open_jsonl_journal(&path).await?,
             SessionOptions::default().compaction(CompactionSettings {
                 enabled: false,
                 ..CompactionSettings::default()

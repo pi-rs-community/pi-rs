@@ -419,22 +419,29 @@ impl AcpState {
         let observation_sync: ObservationSyncSlot = Arc::default();
         let overlay = attach_observation_sync(overlay, &observation_sync);
         let session_id = uuid::Uuid::now_v7().to_string();
-        let spec = self
-            .options
-            .session_repository
-            .create_backend_spec(&session_id)
-            .map_err(internal_error)?;
-        let session = match self
-            .manager
-            .create_session(
-                pi_session::CreateSessionOptions::backend_spec(spec)
-                    .session_id(session_id)
-                    .wire_field("cwd", &cwd)
-                    .map_err(internal_error)?
-                    .overlay(overlay),
-            )
-            .await
+        let mut header = SessionHeader::new(&session_id);
+        if let Err(error) = header.set_wire_field_value("cwd", Some(&cwd)) {
+            shutdown_mcp(&mcp).await;
+            return Err(internal_error(error));
+        }
+        let journal = match self.options.session_repository.create(&header).await {
+            Ok(journal) => journal,
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
+        let options = match pi_session::CreateSessionOptions::journal(journal)
+            .session_id(session_id)
+            .wire_field("cwd", &cwd)
         {
+            Ok(options) => options.overlay(overlay),
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
+        let session = match self.manager.create_session(options).await {
             Ok(session) => session,
             Err(error) => {
                 shutdown_mcp(&mcp).await;
@@ -524,16 +531,22 @@ impl AcpState {
             PermissionGate::attach(overlay, self.options.tool_permission_timeout);
         let observation_sync: ObservationSyncSlot = Arc::default();
         let overlay = attach_observation_sync(overlay, &observation_sync);
-        let repository = Arc::clone(&self.options.session_repository);
-        let locator = stored.storage_key.clone();
-        let store = tokio::task::spawn_blocking(move || repository.open(&locator))
+        let opened = match self
+            .options
+            .session_repository
+            .open(&stored.storage_key)
             .await
-            .map_err(internal_error)?
-            .map_err(internal_error)?;
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
         let session = match self
             .manager
             .open_session(
-                SessionSource::Store(store),
+                SessionSource::Opened(opened),
                 pi_session::OpenSessionOptions {
                     generation_overlay: overlay,
                 },
@@ -832,10 +845,11 @@ impl AcpState {
     }
 
     async fn scan_sessions(&self) -> agent_client_protocol::Result<HashMap<String, StoredSession>> {
-        let repository = Arc::clone(&self.options.session_repository);
-        let summaries = tokio::task::spawn_blocking(move || repository.list())
+        let summaries = self
+            .options
+            .session_repository
+            .list()
             .await
-            .map_err(internal_error)?
             .map_err(internal_error)?;
         let mut sessions = HashMap::with_capacity(summaries.len());
         for summary in summaries {

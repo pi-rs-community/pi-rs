@@ -7,8 +7,7 @@ use pi_core::{
 use pi_plugin::{Plugin, ProviderPlugin, Tool};
 use pi_runtime::SystemPrompt;
 use pi_session::{
-    CreateSessionOptions, HistoryError, Session, SessionInput, SessionJournalBackend,
-    SessionOptions,
+    CreateSessionOptions, Session, SessionInput, SessionJournal, SessionOptions, SessionRepository,
 };
 
 use crate::error::PiError;
@@ -141,6 +140,14 @@ impl AgentBuilder {
     pub fn session_options(mut self, options: SessionOptions) -> Self {
         self.session_options = options;
         self
+    }
+
+    /// Attaches a [`SessionRepository`] to the underlying harness for persistent sessions.
+    pub fn session_repository<R>(self, repository: R) -> Self
+    where
+        R: SessionRepository + 'static,
+    {
+        self.with_harness_transform(move |builder| builder.session_repository(repository))
     }
 
     /// Registers a `#[pi::tool]` item, [`crate::ToolFn`], or `Clone` [`Tool`] implementation.
@@ -336,7 +343,7 @@ impl Agent {
     }
 
     /// Configures and opens a multi-turn [`AgentSessionHandle`] (ephemeral in-memory by default,
-    /// or backed by a custom [`SessionJournalBackend`] / [`pi_session::SessionBackendSpec`]).
+    /// or backed by a custom async [`SessionJournal`] or configured [`SessionRepository`]).
     pub fn session(&self) -> SessionBuilder<'_> {
         SessionBuilder {
             agent: self,
@@ -363,18 +370,24 @@ pub struct SessionBuilder<'a> {
 }
 
 impl<'a> SessionBuilder<'a> {
-    /// Attaches a custom [`SessionJournalBackend`] (e.g. SQLite, Postgres, Redis, or S3).
-    pub fn journal<F, B>(self, factory: F) -> Self
+    /// Attaches a custom async [`SessionJournal`] (e.g. SQLite, Postgres, Redis, or S3).
+    pub fn journal<J>(mut self, journal: J) -> Self
     where
-        F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
-        B: SessionJournalBackend + 'static,
+        J: SessionJournal + 'static,
     {
-        self.journal_spec(pi_session::SessionBackendSpec::new(factory))
+        self.options = self.options.with_journal(Box::new(journal));
+        self
     }
 
-    /// Attaches a preconfigured [`pi_session::SessionBackendSpec`].
-    pub fn journal_spec(mut self, spec: pi_session::SessionBackendSpec) -> Self {
-        self.options = self.options.with_backend_spec(spec);
+    /// Attaches a boxed async [`SessionJournal`].
+    pub fn boxed_journal(mut self, journal: Box<dyn SessionJournal>) -> Self {
+        self.options = self.options.with_journal(journal);
+        self
+    }
+
+    /// Allocates persistence from the agent harness's configured [`SessionRepository`].
+    pub fn repository(mut self) -> Self {
+        self.options = self.options.persistent(true);
         self
     }
 

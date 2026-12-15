@@ -2,15 +2,16 @@ use std::hint::black_box;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{Message, UserMessage};
-use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionStore};
+use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionLog};
 use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
     let config = BenchConfig::from_env(5, 50)?;
+    let executor = tokio::runtime::Runtime::new()?;
     let mut report = BenchmarkReport::new("session_commit");
 
     for initial_entries in [64, 1_024, 4_096, 16_384] {
-        let mut fixture = DeferredCommitFixture::create(initial_entries, 128)?;
+        let mut fixture = DeferredCommitFixture::create(&executor, initial_entries, 128)?;
         let parameters = parameter_map(&[
             ("initial_entries", initial_entries.to_string()),
             ("payload_bytes", fixture.payload_bytes.to_string()),
@@ -55,7 +56,7 @@ fn main() -> BenchResult<()> {
             ]),
             || fixture.shared_snapshot(),
         )?);
-        let mut refresh_fixture = DeferredCommitFixture::create(initial_entries, 128)?;
+        let mut refresh_fixture = DeferredCommitFixture::create(&executor, initial_entries, 128)?;
         report.push(measure(
             format!("refresh_shared_snapshot_after_{initial_entries}_entries"),
             config,
@@ -75,30 +76,39 @@ fn main() -> BenchResult<()> {
     report.finish()
 }
 
-struct DeferredCommitFixture {
+struct DeferredCommitFixture<'a> {
+    executor: &'a tokio::runtime::Runtime,
     _directory: TempDir,
-    log: SessionStore,
+    log: SessionLog,
     initial_entries: usize,
     appended_entries: usize,
     payload: String,
     payload_bytes: usize,
 }
 
-impl DeferredCommitFixture {
-    fn create(initial_entries: usize, payload_bytes: usize) -> BenchResult<Self> {
+impl<'a> DeferredCommitFixture<'a> {
+    fn create(
+        executor: &'a tokio::runtime::Runtime,
+        initial_entries: usize,
+        payload_bytes: usize,
+    ) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
-        let log = pi_session_jsonl::create_deferred_jsonl(
-            directory.path().join("session.jsonl"),
+        let journal =
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))?;
+        let log = SessionLog::deferred(
             SessionHeader::new("bench-commit"),
+            Box::new(journal),
+            executor.handle().clone(),
         )?;
         let payload = "x".repeat(payload_bytes);
-        log.append_batch((0..initial_entries).map(|index| {
+        executor.block_on(log.append_batch((0..initial_entries).map(|index| {
             session_entry(Message::User(UserMessage::text(
                 format!("seed-{index}:{payload}"),
                 i64::try_from(index).unwrap_or(i64::MAX),
             )))
-        }))?;
+        })))?;
         Ok(Self {
+            executor,
             _directory: directory,
             log,
             initial_entries,
@@ -111,11 +121,11 @@ impl DeferredCommitFixture {
     fn append(&mut self) -> Result<(), String> {
         let index = self.appended_entries;
         let id = self
-            .log
-            .append_message(Message::User(UserMessage::text(
+            .executor
+            .block_on(self.log.append_message(Message::User(UserMessage::text(
                 format!("append-{index}:{}", self.payload),
                 i64::try_from(self.initial_entries + index).unwrap_or(i64::MAX),
-            )))
+            ))))
             .map_err(|error| error.to_string())?;
         self.appended_entries += 1;
         black_box(id);

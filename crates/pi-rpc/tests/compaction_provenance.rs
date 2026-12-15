@@ -5,7 +5,7 @@ use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSessionEvent, ForkOptions, InMemorySessionRepository, Session, SessionEntry,
-    SessionHeader, SessionOptions, SessionRecord, SessionRepository,
+    SessionHeader, SessionLog, SessionOptions, SessionRecord, SessionRepository, SessionState,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
@@ -37,7 +37,10 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         let boundary = summary["firstKeptEntryId"].as_str().unwrap();
         assert_eq!(summary["persistedFirstKeptEntryId"], boundary);
         let repo = InMemorySessionRepository::new();
-        let store = repo.create_store(SessionHeader::new(name)).unwrap();
+        let header = SessionHeader::new(name);
+        let journal = repo.create(&header).await.unwrap();
+        let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+        log.materialize().await.unwrap();
         let records: Vec<SessionRecord> =
             serde_json::from_str(&serde_json::to_string(&case["rustEntries"]).unwrap()).unwrap();
         for mut record in records {
@@ -49,11 +52,11 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
                 value["model"] = json!("test");
                 message.message = AgentMessage::custom(raw_json_value(&value)).unwrap();
             }
-            store
-                .append_entry(record.provisioned(), pi_session::MAIN_LANE)
+            log.append_entry(record.provisioned(), pi_session::MAIN_LANE)
+                .await
                 .unwrap();
         }
-        drop(store);
+        drop(log);
         let plugin = ScriptedProviderPlugin::scripted(
             summary["requests"]
                 .as_array()
@@ -72,7 +75,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             .unwrap();
         let session = Session::open_standalone(
             runtime,
-            repo.open(name).unwrap(),
+            repo.open(name).await.unwrap(),
             SessionOptions::default()
                 .compaction(serde_json::from_value(case["settings"].clone()).unwrap()),
         )
@@ -113,9 +116,13 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         );
         session.close().await.unwrap();
 
-        let replayed = repo.open(name).unwrap();
-        let document = replayed.load().unwrap();
-        assert_eq!(replayed.context().unwrap().messages, live_context);
+        let opened = repo.open(name).await.unwrap();
+        let replayed = SessionState::from_loaded(&opened.loaded).unwrap();
+        let document = replayed.document(&opened.loaded.header);
+        assert_eq!(
+            replayed.context(&opened.loaded.header).unwrap().messages,
+            live_context
+        );
         assert_eq!(
             session_document_entries_json(&document)
                 .unwrap()
@@ -134,11 +141,18 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         .into_iter()
         .enumerate()
         {
-            let fork = replayed
-                .fork(SessionHeader::new(format!("fork-{index}")), &options)
+            let (fork_header, _, fork_state) = replayed
+                .prepare_fork(
+                    &opened.loaded.header,
+                    SessionHeader::new(format!("fork-{index}")),
+                    &options,
+                )
                 .unwrap();
-            let document = fork.load().unwrap();
-            assert_eq!(fork.context().unwrap().messages, live_context);
+            let document = fork_state.document(&fork_header);
+            assert_eq!(
+                fork_state.context(&fork_header).unwrap().messages,
+                live_context
+            );
             assert!(document.entries.iter().any(|record| record.id == boundary));
             assert_eq!(
                 session_document_entries_json(&document)

@@ -12,7 +12,7 @@ use pi_session::{
     InitialModelRequest, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
     RestoredToolSelection, Session, SessionError, SessionGenerationFactory,
     SessionGenerationOverlay, SessionGenerationRequest, SessionManager, SessionOptions,
-    SessionRepository, SessionStore,
+    SessionRepository,
 };
 
 type PluginFactory = Arc<dyn Fn() -> Result<Arc<dyn Plugin>, String> + Send + Sync>;
@@ -296,29 +296,8 @@ impl SessionGenerationFactory for AgentHarnessBuilder {
         self.binding.bind(session.clone());
     }
 
-    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
-        let Some(repository) = &self.session_repository else {
-            return Err(SessionError::Runtime(format!(
-                "no session repository configured on AgentHarness to open locator: {locator}"
-            )));
-        };
-        repository.open(locator).map_err(Into::into)
-    }
-
-    fn normalize_storage_key(&self, locator: &str) -> String {
-        self.session_repository.as_ref().map_or_else(
-            || locator.to_string(),
-            |repo| repo.normalize_locator(locator),
-        )
-    }
-
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
-        let Some(repository) = &self.session_repository else {
-            return Err(SessionError::Runtime(format!(
-                "no session repository configured on AgentHarness to resolve parent: {locator}"
-            )));
-        };
-        Ok(repository.read_document(locator)?.header.id)
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        self.session_repository.clone()
     }
 
     async fn prepare_generation(
