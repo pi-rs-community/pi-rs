@@ -376,9 +376,10 @@ mod tests {
             pi_test_support::ScriptedTurn::Text("ok".into()),
         ]);
         let provider = scripted.provider();
+        let binding = pi_session::PluginContextBinding::new();
         let access = Arc::new(pi_session::PiPluginContext::new(
             pi_plugin::PresentationMode::Print,
-            pi_session::PluginContextBinding::new(),
+            binding.clone(),
         ));
         let runtime = pi_runtime::PiRuntime::builder()
             .system_prompt(pi_runtime::SystemPrompt::dynamic(
@@ -403,18 +404,16 @@ mod tests {
             })
             .build()
             .unwrap();
-        let session = pi_session::AgentSession::create_ephemeral(
-            runtime,
-            pi_session::AgentSessionOptions::default(),
-        )
-        .await
-        .unwrap();
-        access.bind_generation_session(session.clone());
+        let session =
+            pi_session::Session::ephemeral(runtime, pi_session::SessionOptions::default())
+                .await
+                .unwrap();
+        binding.bind(session.clone());
 
         session.prompt("hello").await.unwrap();
         let request = &provider.requests()[0];
         assert_eq!(request.system_prompt, "base");
         assert!(!request.system_prompt.contains("Agent collaboration:"));
-        session.shutdown().await;
+        session.close().await.unwrap();
     }
 }
