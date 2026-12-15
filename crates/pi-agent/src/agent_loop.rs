@@ -242,9 +242,10 @@ impl AgentTurnControl for FnTurnControl {
     }
 }
 
+#[async_trait]
 pub trait AgentMessageQueues: Send + Sync {
-    fn drain_steering(&self) -> Vec<Message>;
-    fn drain_follow_up(&self) -> Vec<Message>;
+    async fn drain_steering(&self) -> Vec<Message>;
+    async fn drain_follow_up(&self) -> Vec<Message>;
 }
 
 pub struct NoopMessageQueues;
@@ -273,12 +274,13 @@ struct AssistantResponseServices {
     events: Arc<dyn AgentEventSink>,
 }
 
+#[async_trait]
 impl AgentMessageQueues for NoopMessageQueues {
-    fn drain_steering(&self) -> Vec<Message> {
+    async fn drain_steering(&self) -> Vec<Message> {
         Vec::new()
     }
 
-    fn drain_follow_up(&self) -> Vec<Message> {
+    async fn drain_follow_up(&self) -> Vec<Message> {
         Vec::new()
     }
 }
@@ -472,7 +474,7 @@ async fn run_loop(
         telemetry,
         events: Arc::clone(&events),
     };
-    let mut pending = queues.drain_steering();
+    let mut pending = queues.drain_steering().await;
     let mut tool_iterations = 0usize;
     let mut stop = AgentLoopStop::Completed;
     let mut last_batch_terminated = false;
@@ -510,7 +512,7 @@ async fn run_loop(
                 // Preparation can queue new steering. Preserve an already
                 // drained batch so one-at-a-time delivery stays one-at-a-time.
                 if pending.is_empty() {
-                    pending = queues.drain_steering();
+                    pending = queues.drain_steering().await;
                 }
                 emit(&events, AgentEvent::TurnStart, &signal).await?;
             }
@@ -580,7 +582,7 @@ async fn run_loop(
                     .should_continue_after_turn(completed_turn.clone(), signal.clone())
                     .await?;
                 last_completed_turn = Some(completed_turn);
-                pending = queues.drain_steering();
+                pending = queues.drain_steering().await;
                 continue;
             }
 
@@ -830,13 +832,13 @@ async fn run_loop(
             // Steering is polled after every completed turn, including a final
             // text-only turn and a terminating tool batch. This matches Pi's
             // contract: steering may keep an otherwise settled run alive.
-            pending = queues.drain_steering();
+            pending = queues.drain_steering().await;
         }
 
         if stop != AgentLoopStop::Completed {
             break;
         }
-        let follow_up = queues.drain_follow_up();
+        let follow_up = queues.drain_follow_up().await;
         if follow_up.is_empty() {
             if last_batch_terminated {
                 stop = AgentLoopStop::TerminatedByTools;

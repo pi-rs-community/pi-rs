@@ -28,10 +28,8 @@ pub(super) fn attach(session: &Arc<Generation>) {
                 let Some(state) = agent.state() else {
                     return Ok(());
                 };
-                if let AgentEvent::MessageStart { message } = &event
-                    && let Some(queue) = activity.message_started(message, &agent)
-                {
-                    events.publish_queue(queue);
+                if let AgentEvent::MessageStart { message } = &event {
+                    activity.message_started(message, &agent).await;
                 }
                 let display = activity.display_text(&event);
                 let committed = if let AgentEvent::MessageEnd { message } = &event {

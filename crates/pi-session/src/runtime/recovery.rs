@@ -734,7 +734,8 @@ impl Generation {
         }
 
         self.activity
-            .resume_existing_run(&op, self.runtime.generation(), self.runtime.agent())?;
+            .resume_existing_run(&op, self.runtime.generation(), self.runtime.agent())
+            .await?;
 
         let recorded: Result<AgentLoopOutcome, SessionError> = if let Some(handle) = op.deferred {
             self.runtime

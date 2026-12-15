@@ -368,6 +368,7 @@ struct AgentInner {
     active_run: Mutex<Option<ActiveRun>>,
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     listeners: Arc<RwLock<RegisteredListeners>>,
     next_subscription: AtomicU64,
     runtime: RwLock<Arc<AgentRuntime>>,
@@ -383,18 +384,22 @@ struct AgentInner {
 struct QueueAdapter {
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     skip_next_steering_poll: AtomicBool,
 }
 
+#[async_trait::async_trait]
 impl AgentMessageQueues for QueueAdapter {
-    fn drain_steering(&self) -> Vec<Message> {
+    async fn drain_steering(&self) -> Vec<Message> {
+        let _edit_gate = self.queue_edit_gate.lock().await;
         if self.skip_next_steering_poll.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
         self.steering.drain()
     }
 
-    fn drain_follow_up(&self) -> Vec<Message> {
+    async fn drain_follow_up(&self) -> Vec<Message> {
+        let _edit_gate = self.queue_edit_gate.lock().await;
         self.follow_up.drain()
     }
 }
@@ -484,6 +489,7 @@ impl Agent {
                 active_run: Mutex::new(None),
                 steering: Arc::new(PendingMessageQueue::new(options.steering_mode)),
                 follow_up: Arc::new(PendingMessageQueue::new(options.follow_up_mode)),
+                queue_edit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 listeners: Arc::new(RwLock::new(Vec::new())),
                 next_subscription: AtomicU64::new(1),
                 runtime: RwLock::new(runtime),
@@ -621,20 +627,57 @@ impl Agent {
         queue.enqueue_with_id(Some(id), message);
     }
 
-    /// Commits an owner transaction while excluding consumption of this queue.
-    /// Returns false if any expected item has already been consumed or replaced.
-    pub fn replace_identified_queue<E>(
+    /// Commits an owner transaction while excluding queue draining across `.await`.
+    /// Returns `Ok(false)` without running `commit` if any expected item has
+    /// already been consumed or replaced. On `Err`, the queue is untouched.
+    pub async fn replace_identified_queue<E, F, Fut>(
         &self,
         destination: crate::QueueDestination,
         expected: &[String],
         replacement: Vec<(String, Message)>,
-        commit: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
+        commit: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let _edit_gate = self.inner.queue_edit_gate.lock().await;
         let queue = match destination {
             crate::QueueDestination::Steering => &self.inner.steering,
             crate::QueueDestination::FollowUp => &self.inner.follow_up,
         };
-        queue.replace_identified(expected, replacement, commit)
+        if !queue.matches_identities(expected) {
+            return Ok(false);
+        }
+        commit().await?;
+        queue.replace_all_identified(replacement);
+        Ok(true)
+    }
+
+    /// Atomically clears both identified queues after an owner commit while
+    /// excluding queue draining across `.await`. Returns `Ok(false)` without
+    /// running `commit` if either queue no longer matches its expected
+    /// identities. On `Err`, both queues remain untouched.
+    pub async fn clear_identified_queues<E, F, Fut>(
+        &self,
+        expected_steering: &[String],
+        expected_follow_up: &[String],
+        commit: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let _edit_gate = self.inner.queue_edit_gate.lock().await;
+        if !self.inner.steering.matches_identities(expected_steering)
+            || !self.inner.follow_up.matches_identities(expected_follow_up)
+        {
+            return Ok(false);
+        }
+        commit().await?;
+        self.inner.steering.clear();
+        self.inner.follow_up.clear();
+        Ok(true)
     }
 
     /// Inspect pending steering followed by follow-up messages without consuming them.
@@ -1258,6 +1301,7 @@ impl Agent {
         let queue_adapter: Arc<dyn AgentMessageQueues> = Arc::new(QueueAdapter {
             steering: Arc::clone(&self.inner.steering),
             follow_up: Arc::clone(&self.inner.follow_up),
+            queue_edit_gate: Arc::clone(&self.inner.queue_edit_gate),
             skip_next_steering_poll: AtomicBool::new(matches!(
                 &kind,
                 RunKind::Prompt {
@@ -1439,4 +1483,150 @@ enum RunKind {
     RecoverDeferred {
         handle: Box<pi_core::DeferredHandle>,
     },
+}
+
+#[cfg(test)]
+mod queue_edit_tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    fn test_agent() -> Agent {
+        Agent::new(
+            AgentOptions::default(),
+            Arc::new(pi_plugin::RegistriesBuilder::default().freeze()),
+            Arc::new(PluginDriver::new(Vec::new()).unwrap()),
+        )
+    }
+
+    fn user(text: &str, ts: i64) -> Message {
+        Message::User(UserMessage::text(text, ts))
+    }
+
+    #[tokio::test]
+    async fn replace_and_clear_identified_queues_preserve_items_on_error_or_stale_ids() {
+        let agent = test_agent();
+        agent.enqueue_identified(
+            "s1".into(),
+            user("first", 1),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "s2".into(),
+            user("second", 2),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "f1".into(),
+            user("follow", 3),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let err = agent
+            .replace_identified_queue(
+                crate::QueueDestination::Steering,
+                &["s1".into(), "s2".into()],
+                Vec::new(),
+                || async { Err::<(), &str>("journal error") },
+            )
+            .await;
+        assert_eq!(err, Err("journal error"));
+        assert_eq!(
+            agent.peek_queued_messages(),
+            vec![user("first", 1), user("second", 2), user("follow", 3)]
+        );
+
+        let mut called = false;
+        let stale = agent
+            .replace_identified_queue(
+                crate::QueueDestination::Steering,
+                &["wrong".into()],
+                Vec::new(),
+                || {
+                    called = true;
+                    async { Ok::<(), ()>(()) }
+                },
+            )
+            .await;
+        assert_eq!(stale, Ok(false));
+        assert!(!called);
+
+        let cleared_err = agent
+            .clear_identified_queues(&["s1".into(), "s2".into()], &["f1".into()], || async {
+                Err::<(), &str>("clear failed")
+            })
+            .await;
+        assert_eq!(cleared_err, Err("clear failed"));
+        assert_eq!(agent.peek_queued_messages().len(), 3);
+
+        assert_eq!(
+            agent
+                .clear_identified_queues(&["s1".into(), "s2".into()], &["f1".into()], || async {
+                    Ok::<(), ()>(())
+                })
+                .await,
+            Ok(true)
+        );
+        assert!(!agent.has_queued_messages());
+    }
+
+    #[tokio::test]
+    async fn queue_adapter_drain_waits_for_in_flight_replace_without_observing_empty() {
+        let agent = test_agent();
+        agent.enqueue_identified(
+            "f1".into(),
+            user("one", 1),
+            crate::QueueDestination::FollowUp,
+        );
+        agent.enqueue_identified(
+            "f2".into(),
+            user("two", 2),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let adapter = QueueAdapter {
+            steering: Arc::clone(&agent.inner.steering),
+            follow_up: Arc::clone(&agent.inner.follow_up),
+            queue_edit_gate: Arc::clone(&agent.inner.queue_edit_gate),
+            skip_next_steering_poll: AtomicBool::new(false),
+        };
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let edit_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .replace_identified_queue(
+                        crate::QueueDestination::FollowUp,
+                        &["f1".into(), "f2".into()],
+                        vec![
+                            ("f2-new".into(), user("two", 2)),
+                            ("f1-new".into(), user("one", 1)),
+                        ],
+                        || async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok::<(), ()>(())
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let drain_task = tokio::spawn(async move { adapter.drain_follow_up().await });
+        tokio::task::yield_now().await;
+        assert!(
+            !drain_task.is_finished(),
+            "drain must wait for in-flight queue edit commit"
+        );
+
+        release.notify_one();
+        assert!(edit_task.await.unwrap());
+        let drained = drain_task.await.unwrap();
+        assert_eq!(drained, vec![user("two", 2)]);
+    }
 }

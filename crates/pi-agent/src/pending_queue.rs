@@ -55,32 +55,29 @@ impl PendingMessageQueue {
             .push_back((id, message));
     }
 
-    /// Exclude draining while the owner commits and replaces a known queue.
-    /// A stale identity list never invokes the commit callback.
-    pub(crate) fn replace_identified<E>(
-        &self,
-        expected: &[String],
-        replacement: Vec<(String, Message)>,
-        commit: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
+    /// Returns whether the queue's current entries match the expected identity sequence.
+    pub(crate) fn matches_identities(&self, expected: &[String]) -> bool {
+        let messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        messages.len() == expected.len()
+            && messages
+                .iter()
+                .zip(expected)
+                .all(|((id, _), expected)| id.as_ref() == Some(expected))
+    }
+
+    /// Replaces the entire queue with a new sequence of identified messages.
+    pub(crate) fn replace_all_identified(&self, replacement: Vec<(String, Message)>) {
         let mut messages = self
             .messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if messages.len() != expected.len()
-            || !messages
-                .iter()
-                .zip(expected)
-                .all(|((id, _), expected)| id.as_ref() == Some(expected))
-        {
-            return Ok(false);
-        }
-        commit()?;
         *messages = replacement
             .into_iter()
             .map(|(id, message)| (Some(id), message))
             .collect();
-        Ok(true)
     }
 
     pub fn drain(&self) -> Vec<Message> {
@@ -180,24 +177,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_or_stale_owner_transactions_never_replace_live_input() {
+    fn identity_checks_detect_drained_items_and_preserve_order_on_replace() {
         let queue = PendingMessageQueue::default();
         queue.enqueue_with_id(Some("first".into()), user("identical", 1));
         queue.enqueue_with_id(Some("second".into()), user("identical", 1));
         let ids = vec!["first".into(), "second".into()];
-        assert_eq!(
-            queue.replace_identified(&ids, Vec::new(), || Err("persistence failed")),
-            Err("persistence failed")
-        );
-        assert_eq!(queue.peek().len(), 2);
+        assert!(queue.matches_identities(&ids));
         queue.drain();
-        let mut committed = false;
-        let result = queue.replace_identified(&ids, Vec::new(), || {
-            committed = true;
-            Ok::<_, ()>(())
-        });
-        assert_eq!(result, Ok(false));
-        assert!(!committed);
-        assert_eq!(queue.peek(), vec![user("identical", 1)]);
+        assert!(!queue.matches_identities(&ids));
+        assert!(queue.matches_identities(&["second".into()]));
+        queue.replace_all_identified(vec![("third".into(), user("replaced", 2))]);
+        assert!(queue.matches_identities(&["third".into()]));
+        assert_eq!(queue.peek(), vec![user("replaced", 2)]);
     }
 }

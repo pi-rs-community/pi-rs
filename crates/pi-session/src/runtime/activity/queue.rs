@@ -81,163 +81,171 @@ impl SessionActivity {
     /// `before` is None for cancellation, Some(None) for move-to-end, or
     /// Some(Some(id)) to move immediately before another item in the same queue.
     pub(in crate::runtime) async fn edit_queue(
-        &self,
+        self: &Arc<Self>,
         agent: &Agent,
         entry_id: &str,
         before: Option<Option<&str>>,
     ) -> Result<(), SessionError> {
-        let _queue = self.queue_gate.lock().await;
-        let (recovered, kind, original, replacement, records) = {
-            let state = self.lock();
-            let recovered = state
-                .recovered_queue
-                .iter()
-                .any(|item| item.target.id == entry_id);
-            let kind = if recovered {
-                QueueKind::NextRun
-            } else {
-                state
-                    .active_run
-                    .as_ref()
-                    .and_then(|run| {
-                        run.pending
-                            .iter()
-                            .find(|item| {
-                                !item.started && item.target.id == entry_id && item.run_id.is_some()
-                            })
-                            .and_then(|item| item.kind)
-                    })
-                    .ok_or_else(|| {
-                        SessionError::InvalidPayload(
-                            "Queued input has already been consumed or changed".into(),
-                        )
-                    })?
-            };
-            let pending = if recovered {
-                &state.recovered_queue
-            } else {
-                &state
-                    .active_run
-                    .as_ref()
-                    .expect("live queued input")
-                    .pending
-            };
-            let original = pending
-                .iter()
-                .filter(|item| !item.started && (recovered || item.kind == Some(kind)))
-                .map(PendingSessionMessage::try_clone)
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut replacement = original
-                .iter()
-                .map(PendingSessionMessage::try_clone)
-                .collect::<Result<Vec<_>, _>>()?;
-            let index = replacement
-                .iter()
-                .position(|item| item.target.id == entry_id)
-                .expect("selected queued input");
-            let item = replacement.remove(index);
-            let mut records = Vec::new();
-            match before {
-                None => records.push(cancel_record(&item)),
-                Some(before) => {
-                    if before == Some(entry_id) {
-                        return Ok(());
-                    }
-                    let index = match before {
-                        Some(id) => replacement
-                            .iter()
-                            .position(|item| item.target.id == id)
-                            .ok_or_else(|| {
-                                SessionError::InvalidPayload(
-                                    "Queue destination has changed or belongs to another delivery mode"
-                                        .into(),
-                                )
-                            })?,
-                        None => replacement.len(),
-                    };
-                    replacement.insert(index, item);
-                    if original
-                        .iter()
-                        .map(|item| &item.target.id)
-                        .eq(replacement.iter().map(|item| &item.target.id))
-                    {
-                        return Ok(());
-                    }
-                    // Preserve v4: one validated/synchronized batch of ordinary
-                    // cancellations and enqueues, with the existing prefix recovery rule.
-                    records.extend(original.iter().map(cancel_record));
-                    for item in &mut replacement {
-                        item.target.id = next_unique_id("entry");
-                        if recovered {
-                            if !item.deliver_on_prompt {
-                                item.kind = Some(QueueKind::NextRun);
-                            }
-                            item.run_id = None;
+        let activity = Arc::clone(self);
+        let agent = agent.clone();
+        let entry_id = entry_id.to_owned();
+        let before = before.map(|opt| opt.map(str::to_owned));
+        let handle = self.log.executor().spawn(async move {
+            let _queue = activity.queue_gate.lock().await;
+            let (recovered, kind, original, replacement, records) = {
+                let state = activity.lock();
+                let recovered = state
+                    .recovered_queue
+                    .iter()
+                    .any(|item| item.target.id == entry_id);
+                let kind = if recovered {
+                    QueueKind::NextRun
+                } else {
+                    state
+                        .active_run
+                        .as_ref()
+                        .and_then(|run| {
+                            run.pending
+                                .iter()
+                                .find(|item| {
+                                    !item.started
+                                        && item.target.id == entry_id
+                                        && item.run_id.is_some()
+                                })
+                                .and_then(|item| item.kind)
+                        })
+                        .ok_or_else(|| {
+                            SessionError::InvalidPayload(
+                                "Queued input has already been consumed or changed".into(),
+                            )
+                        })?
+                };
+                let pending = if recovered {
+                    &state.recovered_queue
+                } else {
+                    &state
+                        .active_run
+                        .as_ref()
+                        .expect("live queued input")
+                        .pending
+                };
+                let original = pending
+                    .iter()
+                    .filter(|item| !item.started && (recovered || item.kind == Some(kind)))
+                    .map(PendingSessionMessage::try_clone)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut replacement = original
+                    .iter()
+                    .map(PendingSessionMessage::try_clone)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let index = replacement
+                    .iter()
+                    .position(|item| item.target.id == entry_id)
+                    .expect("selected queued input");
+                let item = replacement.remove(index);
+                let mut records = Vec::new();
+                match before.as_ref() {
+                    None => records.push(cancel_record(&item)),
+                    Some(before) => {
+                        if before.as_deref() == Some(entry_id.as_str()) {
+                            return Ok(());
                         }
-                        records.push(NewLaneRecord {
-                            id: next_unique_id("queue"),
-                            lane: MAIN_LANE.into(),
-                            record: Arc::new(LaneRecordEntry::QueueEnqueued {
-                                queue: kind,
-                                run_id: item.run_id.clone(),
-                                target: item.target.clone(),
-                            }),
-                        });
+                        let index = match before.as_deref() {
+                            Some(id) => replacement
+                                .iter()
+                                .position(|item| item.target.id == id)
+                                .ok_or_else(|| {
+                                    SessionError::InvalidPayload(
+                                        "Queue destination has changed or belongs to another delivery mode"
+                                            .into(),
+                                    )
+                                })?,
+                            None => replacement.len(),
+                        };
+                        replacement.insert(index, item);
+                        if original
+                            .iter()
+                            .map(|item| &item.target.id)
+                            .eq(replacement.iter().map(|item| &item.target.id))
+                        {
+                            return Ok(());
+                        }
+                        // Preserve v4: one validated/synchronized batch of ordinary
+                        // cancellations and enqueues, with the existing prefix recovery rule.
+                        records.extend(original.iter().map(cancel_record));
+                        for item in &mut replacement {
+                            item.target.id = next_unique_id("entry");
+                            if recovered {
+                                if !item.deliver_on_prompt {
+                                    item.kind = Some(QueueKind::NextRun);
+                                }
+                                item.run_id = None;
+                            }
+                            records.push(NewLaneRecord {
+                                id: next_unique_id("queue"),
+                                lane: MAIN_LANE.into(),
+                                record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                                    queue: kind,
+                                    run_id: item.run_id.clone(),
+                                    target: item.target.clone(),
+                                }),
+                            });
+                        }
                     }
                 }
-            }
-            (recovered, kind, original, replacement, records)
-        };
-
-        if recovered {
-            self.log.append_records_batch(records).await?;
-            let _dispatch = self.events.defer_observers();
-            let mut state = self.lock();
-            state.recovered_queue = replacement;
-            self.events.publish_queue(state.queue_snapshot());
-        } else {
-            let destination = match kind {
-                QueueKind::Steer => pi_agent::QueueDestination::Steering,
-                QueueKind::FollowUp => pi_agent::QueueDestination::FollowUp,
-                QueueKind::NextRun => return Err(SessionError::Busy),
+                (recovered, kind, original, replacement, records)
             };
-            let expected = original
-                .iter()
-                .map(|item| item.target.id.clone())
-                .collect::<Vec<_>>();
-            let original_messages = original
-                .iter()
-                .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
-                .collect::<Result<Vec<_>, SessionError>>()?;
-            let messages = replacement
-                .iter()
-                .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
-                .collect::<Result<Vec<_>, SessionError>>()?;
-            if !agent.replace_identified_queue(destination, &expected, Vec::new(), || {
-                Ok::<_, SessionError>(())
-            })? {
-                return Err(SessionError::Busy);
+
+            if recovered {
+                activity.log.append_records_batch(records).await?;
+                let _dispatch = activity.events.defer_observers();
+                let mut state = activity.lock();
+                state.recovered_queue = replacement;
+                activity.events.publish_queue(state.queue_snapshot());
+            } else {
+                let destination = match kind {
+                    QueueKind::Steer => pi_agent::QueueDestination::Steering,
+                    QueueKind::FollowUp => pi_agent::QueueDestination::FollowUp,
+                    QueueKind::NextRun => return Err(SessionError::Busy),
+                };
+                let expected = original
+                    .iter()
+                    .map(|item| item.target.id.clone())
+                    .collect::<Vec<_>>();
+                let messages = replacement
+                    .iter()
+                    .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
+                    .collect::<Result<Vec<_>, SessionError>>()?;
+                let claimed = agent
+                    .replace_identified_queue(destination, &expected, messages, || {
+                        let log = activity.log.clone();
+                        async move {
+                            log.append_records_batch(records)
+                                .await
+                                .map(|_| ())
+                                .map_err(SessionError::from)
+                        }
+                    })
+                    .await?;
+                if !claimed {
+                    return Err(SessionError::Busy);
+                }
+                let _dispatch = activity.events.defer_observers();
+                let mut state = activity.lock();
+                let pending = &mut state
+                    .active_run
+                    .as_mut()
+                    .expect("live queued input")
+                    .pending;
+                pending.retain(|item| item.started || item.kind != Some(kind));
+                pending.extend(replacement);
+                activity.events.publish_queue(state.queue_snapshot());
             }
-            if let Err(error) = self.log.append_records_batch(records).await {
-                let _ = agent.replace_identified_queue(destination, &[], original_messages, || {
-                    Ok::<_, SessionError>(())
-                });
-                return Err(error.into());
-            }
-            let _ = agent
-                .replace_identified_queue(destination, &[], messages, || Ok::<_, SessionError>(()));
-            let _dispatch = self.events.defer_observers();
-            let mut state = self.lock();
-            let pending = &mut state
-                .active_run
-                .as_mut()
-                .expect("live queued input")
-                .pending;
-            pending.retain(|item| item.started || item.kind != Some(kind));
-            pending.extend(replacement);
-            self.events.publish_queue(state.queue_snapshot());
-        }
-        Ok(())
+            Ok(())
+        });
+        handle
+            .await
+            .map_err(|err| SessionError::Runtime(format!("session queue task failed: {err}")))?
     }
 }
 
