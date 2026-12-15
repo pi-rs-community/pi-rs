@@ -1683,6 +1683,92 @@ fn ratatui_builtin_tidy_and_starline_yield_to_js_commands_when_disabled() {
         .find(|cmd| cmd.name == "starline")
         .expect("JS /starline command should be registered");
     assert_eq!(starline_cmd.description, "JS starline");
+
+    // Global starline.json omitting "enabled" must still stay disabled and yield to JS /starline,
+    // while explicit "enabled": true in global tidy.json activates built-in tidy and collides with JS /tidy.
+    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    std::fs::write(
+        config.agent_dir.join("starline.json"),
+        r#"{"icons": {"mode": "ascii"}}"#,
+    )
+    .unwrap();
+    let still_yields = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        Some(&js_generation),
+        None,
+    )
+    .expect("starline.json without enabled=true must still yield to JS /starline");
+    assert_eq!(
+        still_yields
+            .command_specs()
+            .into_iter()
+            .find(|cmd| cmd.name == "starline")
+            .unwrap()
+            .description,
+        "JS starline"
+    );
+
+    // Untrusted .pi/tidy.json enabling tidy must be ignored (still yields to JS /tidy),
+    // while trusted .pi/tidy.json enabling tidy activates built-in tidy and stops yielding.
+    std::fs::create_dir_all(config.cwd.join(".pi")).unwrap();
+    std::fs::write(
+        config.cwd.join(".pi").join("tidy.json"),
+        r#"{"enabled": true}"#,
+    )
+    .unwrap();
+    let untrusted = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        Some(&js_generation),
+        None,
+    )
+    .expect("untrusted .pi/tidy.json must not enable built-in tidy");
+    assert_eq!(
+        untrusted
+            .command_specs()
+            .into_iter()
+            .find(|cmd| cmd.name == "tidy")
+            .unwrap()
+            .description,
+        "JS tidy"
+    );
+    let trusted_collision = build_test_runtime(
+        &config,
+        &settings,
+        true,
+        &NativePlugins::default(),
+        Some(&js_generation),
+        None,
+    );
+    assert!(
+        trusted_collision.is_err(),
+        "trusted .pi/tidy.json enabling built-in tidy must stop yielding and collide with JS /tidy"
+    );
+
+    // Explicitly enabling global starline.json also stops yielding to JS /starline.
+    std::fs::remove_file(config.cwd.join(".pi").join("tidy.json")).unwrap();
+    std::fs::write(
+        config.agent_dir.join("starline.json"),
+        r#"{"enabled": true, "icons": {"mode": "ascii"}}"#,
+    )
+    .unwrap();
+    let enabled_starline_collision = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        Some(&js_generation),
+        None,
+    );
+    assert!(
+        enabled_starline_collision.is_err(),
+        "global starline.json with enabled=true must activate built-in starline and collide with JS /starline"
+    );
 }
 
 #[cfg(feature = "ratatui")]

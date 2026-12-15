@@ -30,8 +30,9 @@ use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, MessageEndEvent, MessageEndPatch,
     ModelSelectEvent, Plugin, PluginError, PluginId, PrepareContext, PrepareResult,
     RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
-    SessionCompactFailedEvent, SessionInfoChangedEvent, SessionPluginContext, SessionShutdownEvent,
-    SessionStartEvent, SessionTreeEvent, ThinkingLevelSelectEvent, ToolExecutionEndEvent,
+    SessionCompactFailedEvent, SessionExecutionOrigin, SessionInfoChangedEvent,
+    SessionPluginContext, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent,
+    ThinkingLevelSelectEvent, ToolExecutionEndEvent,
 };
 
 /// Canonical plugin identity for first-party and external native starline plugins.
@@ -117,6 +118,20 @@ impl StarlinePlugin {
             self.config.clone()
         }
     }
+
+    pub(crate) fn probes_allowed(&self, origin: Option<SessionExecutionOrigin>) -> bool {
+        if matches!(origin, Some(SessionExecutionOrigin::Subagent)) {
+            return false;
+        }
+        #[cfg(feature = "ratatui")]
+        {
+            self.ui_state.is_tui_active()
+        }
+        #[cfg(not(feature = "ratatui"))]
+        {
+            true
+        }
+    }
 }
 
 #[pi_plugin::plugin]
@@ -188,11 +203,12 @@ impl Plugin for StarlinePlugin {
         _event: &SessionStartEvent,
     ) -> std::result::Result<(), PluginError> {
         let cfg = self.active_config();
+        let allow_probes = self.probes_allowed(context.session.execution_origin().ok());
         self.runtime_state.on_session_start(
             context.session.clone(),
             context.models.clone(),
-            cfg.git_probe_enabled(),
-            cfg.runtime_probe_enabled(),
+            allow_probes && cfg.git_probe_enabled(),
+            allow_probes && cfg.runtime_probe_enabled(),
         );
         Ok(())
     }
@@ -299,13 +315,14 @@ impl Plugin for StarlinePlugin {
         _event: ToolExecutionEndEvent,
     ) -> std::result::Result<(), PluginError> {
         let cfg = self.active_config();
+        let allow_probes = self.probes_allowed(context.session.execution_origin().ok());
         let cwd = context
             .session
             .directory()
             .ok()
             .map(|p| p.display().to_string());
         self.runtime_state
-            .on_tool_execution_end(cwd.as_deref(), cfg.git_probe_enabled());
+            .on_tool_execution_end(cwd.as_deref(), allow_probes && cfg.git_probe_enabled());
         Ok(())
     }
 
@@ -315,6 +332,7 @@ impl Plugin for StarlinePlugin {
         _event: AgentSettledEvent,
     ) -> std::result::Result<(), PluginError> {
         let cfg = self.active_config();
+        let allow_probes = self.probes_allowed(context.session.execution_origin().ok());
         let usage = context.session.context_usage().ok().flatten();
         let cwd = context
             .session
@@ -325,7 +343,7 @@ impl Plugin for StarlinePlugin {
             usage,
             runtime_state::now_epoch_ms(),
             cwd.as_deref(),
-            cfg.git_probe_enabled(),
+            allow_probes && cfg.git_probe_enabled(),
         );
         Ok(())
     }

@@ -1790,3 +1790,47 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
     );
     assert_eq!(railed_links[0].col_end, railed_links[0].col_start + 4);
 }
+
+#[test]
+fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() {
+    struct NoopOverlayHost;
+
+    impl pi_plugin::ratatui::TuiOverlayHost for NoopOverlayHost {
+        fn open_overlay(
+            &self,
+            mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
+            _signal: pi_plugin::AbortSignal,
+        ) -> pi_plugin::PluginContextResult<()> {
+            overlay.cancel();
+            Ok(())
+        }
+    }
+
+    let headless = TidyPlugin::new(TidyConfig::default());
+    let mut headless_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    headless_builder
+        .register_plugin(
+            pi_plugin::PluginId::new("tidy"),
+            &headless,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+    assert!(
+        !headless.ui_state.is_tui_active(),
+        "unavailable overlay launcher (print/rpc/daemon/subagent) must not mark TUI active"
+    );
+
+    let interactive = TidyPlugin::new(TidyConfig::default());
+    let mut interactive_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    interactive_builder
+        .register_plugin(
+            pi_plugin::PluginId::new("tidy"),
+            &interactive,
+            pi_plugin::ratatui::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
+        )
+        .unwrap();
+    assert!(
+        interactive.ui_state.is_tui_active(),
+        "available interactive overlay launcher must mark TUI active"
+    );
+}

@@ -51,8 +51,11 @@ impl TuiCopyFilter for TidyCopyFilter {
 
 impl TuiPlugin for TidyPlugin {
     fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
-        self.ui_state.mark_tui_active();
-        self.ui_state.set_launcher(ctx.overlay_launcher());
+        let launcher = ctx.overlay_launcher();
+        if launcher.is_available() {
+            self.ui_state.mark_tui_active();
+        }
+        self.ui_state.set_launcher(launcher);
         ctx.register_transcript_middleware(Arc::new(TidyTranscriptMiddleware::new(Arc::clone(
             &self.ui_state,
         ))));
