@@ -107,7 +107,7 @@ async fn curator_is_private_bounded_and_rolls_back_receipt_backed_changes() {
     curator.rollback(None).unwrap();
     assert_eq!(fs::read(&skill.path).unwrap(), before);
     assert!(!created.exists());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -139,7 +139,7 @@ async fn model_preview_cannot_write_provenance_packages_reports_or_scheduler_sta
     ));
     assert!(session.snapshot().agent.messages.is_empty());
     assert!(!root.path().join("session.jsonl").exists());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -207,7 +207,7 @@ async fn curator_rejects_project_access_and_preserves_uncopied_supporting_files(
         [0, 255, 128]
     );
     assert!(curator.archives().unwrap().is_empty());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -298,7 +298,7 @@ async fn project_curator_reads_writes_and_rolls_back_only_its_bound_scope() {
     assert_eq!(fs::read(&project_skill.path).unwrap(), original);
     assert!(!created.exists());
     assert_eq!(tree(&global.root), global_before_run);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -362,7 +362,7 @@ async fn project_consolidation_resolves_the_destination_in_its_own_scope() {
         [0, 128, 255]
     );
     assert_eq!(tree(&global.root), global_before);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -413,7 +413,7 @@ async fn automatic_worker_maintains_project_when_global_is_paused() {
     assert_eq!(project.archives().unwrap().len(), 1);
     assert_eq!(global.state().unwrap().run_count, 0);
     assert!(provider.requests().is_empty());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -437,7 +437,7 @@ async fn normal_read_activity_is_observed_without_transferring_ownership() {
     let meta = Metadata::read(directory).unwrap();
     assert_eq!(meta.view_count, 1);
     assert!(!meta.curator_managed);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -452,7 +452,7 @@ async fn curator_stops_at_the_iteration_budget() {
     assert_eq!(provider.requests().len(), 8);
     assert_eq!(curator.state().unwrap().run_count, 1);
     assert!(session.snapshot().agent.messages.is_empty());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -464,5 +464,5 @@ async fn empty_library_never_invokes_the_provider() {
     session.prompt("/curator run --consolidate").await.unwrap();
     assert!(provider.requests().is_empty());
     assert_eq!(curator.state().unwrap().run_count, 1);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }

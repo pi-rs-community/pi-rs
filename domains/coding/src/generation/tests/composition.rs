@@ -3,8 +3,8 @@ use std::sync::Arc;
 use pi::SubagentRuntime;
 use pi::runtime::{PiRuntime, QueueMode, RuntimeError};
 use pi::session::{
-    self as pi_session, AgentSession, AgentSessionOptions,
-    CompactionSettings as SessionCompactionSettings, SessionGenerationOverlay,
+    self as pi_session, CompactionSettings as SessionCompactionSettings, Session,
+    SessionGenerationOverlay, SessionOptions,
 };
 use pi_core::{ModelId, ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_js_plugin::JsPluginGeneration;
@@ -1047,7 +1047,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
         .unwrap(),
     )
     .unwrap();
-    let original = AgentSession::open_store(
+    let original = Session::open_standalone(
         build_test_runtime(
             &app_config(directory.path(), None),
             &settings,
@@ -1063,12 +1063,14 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     .await
     .unwrap();
     original
+        .config()
         .set_model(ProviderId::new("catalog-provider"), ModelId::new("beta"))
+        .await
         .unwrap();
-    original.shutdown().await;
+    original.close().await.unwrap();
 
     let config = app_config(directory.path(), Some("alpha"));
-    let resumed = AgentSession::open_store(
+    let resumed = Session::open_standalone(
         build_test_runtime(
             &config,
             &settings,
@@ -1079,7 +1081,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
         )
         .unwrap(),
         pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
-        AgentSessionOptions::default().initial_model(initial_model_request(
+        SessionOptions::default().initial_model(initial_model_request(
             config.requested_provider.as_deref(),
             config.model.as_deref(),
             &settings.values,
@@ -1091,7 +1093,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
 
     assert_eq!(state.provider_id.as_str(), "catalog-provider");
     assert_eq!(state.model_id.as_str(), "alpha");
-    resumed.shutdown().await;
+    resumed.close().await.unwrap();
 }
 
 #[tokio::test]

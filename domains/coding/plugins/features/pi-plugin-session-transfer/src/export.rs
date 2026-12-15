@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pi_core::{ContentBlock, CustomMessageContent, Message};
 use pi_session::{
-    AgentMessage, AgentSession, SessionDocument, SessionEntry, SessionError, SessionStore,
+    AgentMessage, Session, SessionDocument, SessionEntry, SessionError, SessionStore,
 };
 use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
@@ -53,10 +53,7 @@ pub fn resolve_user_path(cwd: &Path, input: &str) -> PathBuf {
     }
 }
 
-pub fn export_jsonl(
-    session: &AgentSession,
-    requested_path: Option<&str>,
-) -> Result<PathBuf, String> {
+pub fn export_jsonl(session: &Session, requested_path: Option<&str>) -> Result<PathBuf, String> {
     let cwd = session
         .catalog()
         .env()
@@ -92,7 +89,7 @@ pub fn export_branch(store: &SessionStore, destination: &Path) -> Result<PathBuf
 }
 
 fn export_history(
-    history: pi_session::SessionHistory<'_>,
+    history: pi_session::SessionHistory,
     destination: &Path,
 ) -> Result<PathBuf, SessionError> {
     export_snapshot(
@@ -140,10 +137,7 @@ fn export_snapshot(
     Ok(destination.to_path_buf())
 }
 
-pub fn export_html(
-    session: &AgentSession,
-    requested_path: Option<&str>,
-) -> Result<PathBuf, String> {
+pub fn export_html(session: &Session, requested_path: Option<&str>) -> Result<PathBuf, String> {
     let cwd = session
         .catalog()
         .env()
@@ -161,7 +155,7 @@ pub fn export_html(
     export_html_to(session, &destination)
 }
 
-pub fn export_html_to(session: &AgentSession, destination: &Path) -> Result<PathBuf, String> {
+pub fn export_html_to(session: &Session, destination: &Path) -> Result<PathBuf, String> {
     if !session.history().is_materialized() {
         return Err("nothing to export yet; start a conversation first".to_string());
     }

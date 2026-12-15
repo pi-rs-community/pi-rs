@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
 use pi_core::{AbortHandle, ContentBlock, CustomMessage, CustomMessageContent, TextContent};
 use pi_plugin::{ContextParts, EphemeralSessionRequest, PluginContextScope};
-use pi_session::PiSession;
+use pi_session::Session;
 use serde_json::{Value, json};
 
 // A deterministic local provider drives the public Session tool-execution capability.
@@ -64,7 +64,7 @@ struct DiscoveryCounts {
 struct McpFixture {
     directory: tempfile::TempDir,
     pi: Pi,
-    session: PiSession,
+    session: Session,
     url: String,
     tool_name: Arc<RwLock<String>>,
     tool_calls: Arc<RwLock<Vec<String>>>,
@@ -245,7 +245,7 @@ impl McpFixture {
     }
 
     fn assert_tool(&self, name: &str, expected: bool) {
-        let session = self.session.current();
+        let session = &self.session;
         assert_eq!(
             session
                 .catalog()
@@ -268,8 +268,7 @@ impl McpFixture {
     }
 
     async fn invoke(&self, name: &str, expected: &str) {
-        let session = self.session.current();
-        let context = ContextParts::new(session.plugin_context(PluginContextScope::Base));
+        let context = ContextParts::new(self.session.plugin_context(PluginContextScope::Base));
         let outcome = context
             .session
             .run_ephemeral(Self::invocation_request(name), AbortHandle::new().1)
@@ -297,8 +296,7 @@ impl McpFixture {
     async fn assert_unavailable(&self, name: &str) {
         let before_calls = self.tool_calls.read().unwrap().len();
         let before_requests = self.requests.read().unwrap().len();
-        let session = self.session.current();
-        let context = ContextParts::new(session.plugin_context(PluginContextScope::Base));
+        let context = ContextParts::new(self.session.plugin_context(PluginContextScope::Base));
         let error = context
             .session
             .run_ephemeral(Self::invocation_request(name), AbortHandle::new().1)
@@ -362,7 +360,6 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
         assert!(!prompt.contains("namespace `mcp__fixture`"));
         let cached = fixture
             .session
-            .current()
             .catalog()
             .tool_infos()
             .into_iter()
@@ -379,7 +376,6 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
 
     let pi_session::PromptOutcome::Agent(outcome) = fixture
         .session
-        .current()
         .prompt("Call the fixture MCP tool.")
         .await
         .unwrap()
@@ -392,14 +388,13 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
     assert_guidance(Some("Fixture guidance for echo."));
 
     *fixture.tool_name.write().unwrap() = "renamed".into();
-    fixture.session.current().prompt("Continue.").await.unwrap();
+    fixture.session.prompt("Continue.").await.unwrap();
     // Instructions are a generation snapshot and do not accumulate between runs.
     assert_guidance(Some("Fixture guidance for echo."));
 
     fixture.session.reload().await.unwrap();
     fixture
         .session
-        .current()
         .prompt("Continue after reload.")
         .await
         .unwrap();
@@ -408,13 +403,11 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
 
     fixture
         .session
-        .current()
         .prompt("/mcp reconnect fixture")
         .await
         .unwrap();
     fixture
         .session
-        .current()
         .prompt("Continue after reconnect.")
         .await
         .unwrap();
@@ -426,7 +419,6 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
     fixture.session.reload().await.unwrap();
     fixture
         .session
-        .current()
         .prompt("Continue after connection-input change.")
         .await
         .unwrap();
@@ -437,7 +429,6 @@ async fn mcp_guidance_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpr
     fixture.session.reload().await.unwrap();
     fixture
         .session
-        .current()
         .prompt("Continue without MCP.")
         .await
         .unwrap();
@@ -450,16 +441,11 @@ async fn mcp_reload_activates_a_newly_enabled_server() {
     let fixture = McpFixture::new(false).await;
     fixture.assert_tool("mcp__fixture__echo", false);
     fixture.set_enabled(true);
-    fixture
-        .session
-        .current()
-        .prompt("/mcp reload")
-        .await
-        .unwrap();
+    fixture.session.prompt("/mcp reload").await.unwrap();
     fixture.assert_tool("mcp__fixture__echo", true);
     fixture
         .session
-        .current()
+        .navigation()
         .append_custom_message(CustomMessage {
             custom_type: "reload-fixture".into(),
             content: CustomMessageContent::Text("Refresh session context".into()),
@@ -467,6 +453,7 @@ async fn mcp_reload_activates_a_newly_enabled_server() {
             details: None,
             timestamp_ms: 1,
         })
+        .await
         .unwrap();
     fixture.assert_tool("mcp__fixture__echo", true);
     fixture.invoke("mcp__fixture__echo", "echo").await;
@@ -501,7 +488,6 @@ async fn mcp_exact_direct_override_and_hidden_reload_preserve_session_usability(
     // Persist a real turn so the subsequent reload exercises restored tool selection too.
     fixture
         .session
-        .current()
         .prompt("Call the explicitly exposed fixture tool.")
         .await
         .unwrap();
@@ -513,7 +499,6 @@ async fn mcp_exact_direct_override_and_hidden_reload_preserve_session_usability(
     fixture.assert_unavailable("mcp__fixture__echo").await;
     fixture
         .session
-        .current()
         .prompt("Continue after hiding the MCP tool.")
         .await
         .unwrap();
@@ -534,13 +519,13 @@ async fn mcp_exact_direct_override_and_hidden_reload_preserve_session_usability(
 #[tokio::test]
 async fn invalid_mcp_exposure_reload_preserves_the_previous_connection() {
     let fixture = McpFixture::new(true).await;
-    let before = fixture.session.current();
+    let before = fixture.session.current_generation();
     fixture.set_policy(json!({"exposure": "invalid-exposure"}));
     let Err(error) = fixture.session.reload().await else {
         panic!("invalid exposure must reject reload");
     };
     assert!(error.to_string().contains("exposure"), "{error}");
-    assert!(Arc::ptr_eq(&before, &fixture.session.current()));
+    assert!(before.ptr_eq(&fixture.session.current_generation()));
     fixture.assert_tool("mcp__fixture__echo", true);
     fixture.invoke("mcp__fixture__echo", "echo").await;
     assert_eq!(fixture.tool_calls.read().unwrap().as_slice(), ["echo"]);
@@ -576,7 +561,6 @@ async fn mcp_catalog_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpri
 
     fixture
         .session
-        .current()
         .prompt("/mcp reconnect fixture")
         .await
         .unwrap();
@@ -600,10 +584,10 @@ async fn mcp_catalog_is_cached_on_reload_and_refreshed_on_reconnect_or_fingerpri
 #[tokio::test]
 async fn mcp_reload_failure_keeps_the_previous_connection_usable() {
     let fixture = McpFixture::new(true).await;
-    let before = fixture.session.current();
+    let before = fixture.session.current_generation();
     fs::write(fixture.config_path(), "invalid").unwrap();
     assert!(fixture.session.reload().await.is_err());
-    assert!(Arc::ptr_eq(&before, &fixture.session.current()));
+    assert!(before.ptr_eq(&fixture.session.current_generation()));
     fixture.assert_tool("mcp__fixture__echo", true);
     fixture.invoke("mcp__fixture__echo", "echo").await;
     fixture.shutdown().await;
@@ -612,7 +596,7 @@ async fn mcp_reload_failure_keeps_the_previous_connection_usable() {
 #[tokio::test]
 async fn mcp_reload_isolates_an_unavailable_sibling_and_reuses_the_healthy_connection() {
     let fixture = McpFixture::new(true).await;
-    let before = fixture.session.current();
+    let before = fixture.session.current_generation();
     fs::write(
         fixture.config_path(),
         json!({"version": 1, "mcpServers": {
@@ -623,7 +607,7 @@ async fn mcp_reload_isolates_an_unavailable_sibling_and_reuses_the_healthy_conne
     )
     .unwrap();
     fixture.session.reload().await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &fixture.session.current()));
+    assert!(!before.ptr_eq(&fixture.session.current_generation()));
     let status =
         super::mcp_test_support::wait_for_status(&fixture.session, "unavailable", "failed").await;
     assert!(
@@ -636,14 +620,13 @@ async fn mcp_reload_isolates_an_unavailable_sibling_and_reuses_the_healthy_conne
     assert!(
         !fixture
             .session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
             .any(|tool| tool.name.starts_with("mcp__unavailable__"))
     );
     assert!(fixture.requests.read().unwrap().is_empty());
-    assert!(!fixture.session.session_file().unwrap().exists());
+    assert!(!fixture.session.location().file_path().unwrap().exists());
     fixture.invoke("mcp__fixture__echo", "echo").await;
     fixture.assert_discoveries(1);
     fixture.shutdown().await;
@@ -655,7 +638,6 @@ async fn mcp_removal_allows_resuming_a_session_that_used_the_old_tool() {
     fixture.assert_tool("mcp__fixture__echo", true);
     let path = fixture
         .session
-        .current()
         .history()
         .session_file()
         .unwrap()
@@ -663,7 +645,6 @@ async fn mcp_removal_allows_resuming_a_session_that_used_the_old_tool() {
     // Persist a real local-provider turn using the MCP tool before removing it.
     let pi_session::PromptOutcome::Agent(outcome) = fixture
         .session
-        .current()
         .prompt("initialize persisted session")
         .await
         .unwrap()

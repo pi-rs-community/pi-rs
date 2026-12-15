@@ -19,12 +19,12 @@ use pi::providers::catalog::{
 };
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
-    AgentSession, AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
-    PiPluginContext, PiSession, PluginContextBinding, PluginMcpMutationAccess,
-    PluginProviderMutationAccess, PluginUiBridge, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionPersistenceConfig,
-    SessionPersistenceSnapshot, SessionRuntimeInventory, SessionStartReason, SessionStore,
-    default_allocate_new_session, validate_initial_model_scope,
+    AllocatedSessionTarget, GenerationHandle, LiveRuntimeScopeId, NewSessionAllocationRequest,
+    PiPluginContext, PluginContextBinding, PluginMcpMutationAccess, PluginProviderMutationAccess,
+    PluginUiBridge, PreparedSessionGeneration, Session, SessionError, SessionGenerationFactory,
+    SessionGenerationRequest, SessionPersistenceConfig, SessionPersistenceSnapshot,
+    SessionRuntimeInventory, SessionStartReason, SessionStore, default_allocate_new_session,
+    validate_initial_model_scope,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
@@ -54,7 +54,7 @@ use composition::{
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
-type SessionBinding = Arc<dyn Fn(&Arc<AgentSession>) + Send + Sync>;
+type GenerationBinding = Arc<dyn Fn(&GenerationHandle) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProductSessionFactory {
@@ -67,7 +67,7 @@ pub struct ProductSessionFactory {
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     mcp_auth: pi_plugin_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
-    session_bindings: Vec<SessionBinding>,
+    generation_bindings: Vec<GenerationBinding>,
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
     dynamic_mcp: DynamicMcpRegistry,
@@ -99,7 +99,7 @@ impl ProductSessionFactory {
             mcp_oauth_host: None,
             mcp_auth,
             mcp_sessions: McpSessionCache::default(),
-            session_bindings: Vec::new(),
+            generation_bindings: Vec::new(),
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
             dynamic_mcp: DynamicMcpRegistry::default(),
@@ -145,11 +145,11 @@ impl ProductSessionFactory {
     /// Bind frontend observers to every prepared generation before session_start.
     /// Core plugin capabilities are already bound; activation/rollback stays owned
     /// by the existing session-generation transaction.
-    pub fn with_session_binding(
+    pub fn with_generation_binding(
         mut self,
-        binding: impl Fn(&Arc<AgentSession>) + Send + Sync + 'static,
+        binding: impl Fn(&GenerationHandle) + Send + Sync + 'static,
     ) -> Self {
-        self.session_bindings.push(Arc::new(binding));
+        self.generation_bindings.push(Arc::new(binding));
         self
     }
 
@@ -190,7 +190,7 @@ struct PreparedJavaScriptPhase {
 
 #[async_trait]
 impl SessionGenerationFactory for ProductSessionFactory {
-    fn session_registered(&self, session: &PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.plugin_context_binding.bind(session.clone());
     }
 
@@ -560,19 +560,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
             base_tool_candidate,
             package_reconciliations,
         };
-        let bindings = self.session_bindings.clone();
+        let bindings = self.generation_bindings.clone();
         let selection_binding = mcp_phase.selection_binding;
         Ok(PreparedSessionGeneration::new(runtime, session_options)
-            .bind_session(move |session| {
+            .bind_plugin_context(plugin_context)
+            .bind_generation(move |generation| {
                 if let Some(gate) = &telemetry_gate
-                    && (session.history().is_persistent() || telemetry_override == Some(true))
+                    && (generation.history().is_persistent() || telemetry_override == Some(true))
                 {
                     gate.set_enabled(true);
                 }
-                selection_binding.bind(&session);
-                plugin_context.bind_generation_session(session.clone());
+                selection_binding.bind(&generation);
                 for binding in bindings {
-                    binding(&session);
+                    binding(&generation);
                 }
             })
             .with_activation(activation))

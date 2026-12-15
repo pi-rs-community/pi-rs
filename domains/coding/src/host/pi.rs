@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use pi::plugin::PresentationMode;
 use pi::session::{PluginContextBinding, PluginUiBridge};
-use pi::{AgentHarness, MultiSessionManager};
+use pi::{AgentHarness, SessionManager};
 use pi_js_plugin::JsPluginHost;
 use pi_settings::SettingsManager;
 use tokio::sync::mpsc;
@@ -43,7 +43,7 @@ impl Pi {
         &self.harness
     }
 
-    pub fn sessions(&self) -> &MultiSessionManager {
+    pub fn sessions(&self) -> &SessionManager {
         self.harness.sessions()
     }
 
@@ -218,13 +218,12 @@ mod tests {
 
         assert!(
             !handle
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
                 .any(|command| command.name.contains("desktop-probe"))
         );
-        assert!(!handle.session_file().unwrap().exists());
+        assert!(!handle.location().file_path().unwrap().exists());
         host.sessions().shutdown().await.unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! Settings -> Coding options -> public AgentSession compaction conformance.
+//! Settings -> Coding options -> public Session compaction conformance.
 //! Oracle: current legacy settings-manager-compaction and model-overrides suite.
 
 use std::path::Path;
@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use pi::runtime::{AgentOptions, PiRuntime};
 use pi::session::{
-    AgentSession, CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry,
-    SessionEntry, SessionHeader,
+    CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry, Session, SessionEntry,
+    SessionHeader,
 };
 use pi_core::{
     AssistantMessage, Message, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata,
@@ -21,7 +21,7 @@ use pi_settings::{SettingsContext, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{Value, json};
 
-use super::{AgentSessionOptions, InitialModelRequest, session_options};
+use super::{InitialModelRequest, SessionOptions, session_options};
 
 type Preparations = Arc<Mutex<Vec<SessionBeforeCompactEvent>>>;
 
@@ -91,7 +91,7 @@ fn runtime(cwd: &Path, turns: Vec<ScriptedTurn>, preparations: Preparations) -> 
         .unwrap()
 }
 
-fn options(root: &Path, compaction: Value) -> AgentSessionOptions {
+fn options(root: &Path, compaction: Value) -> SessionOptions {
     std::fs::write(
         root.join("settings.json"),
         json!({"compaction":compaction}).to_string(),
@@ -181,7 +181,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
             "post-run" => vec![answer(&"z".repeat(8000), 2500)],
             _ => vec![answer("done", 10)],
         };
-        let session = AgentSession::open_store(
+        let session = Session::open_standalone(
             runtime(root.path(), turns, preparations.clone()),
             pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
             options(
@@ -195,7 +195,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
         .await
         .unwrap();
         if path_kind == "manual" {
-            session.compact(None).await.unwrap();
+            session.compaction().compact(None).await.unwrap();
         } else {
             session.prompt("continue").await.unwrap();
         }
@@ -223,7 +223,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
             assert!(matches!(first.as_standard(), Some(Message::User(user))
                 if matches!(user.content.first(), Some(pi_core::ContentBlock::Text(text)) if text.text.starts_with("recent"))));
         }
-        session.shutdown().await;
+        session.close().await.unwrap();
     }
 }
 
@@ -238,7 +238,7 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
         json!({"reserveTokens":10, "keepRecentTokens":20000,
         "modelOverrides":{"scripted/family/big":{"reserveTokens":8000,"keepRecentTokens":150}}}),
     );
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         runtime(
             root.path(),
             vec![
@@ -257,7 +257,9 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
     assert!(preparations.lock().unwrap().is_empty());
     assert_eq!(session.context_budget().unwrap().reserve_tokens, 10);
     session
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("family/big"))
+        .await
         .unwrap();
     // Model changes invalidate the last request snapshot, not its settings.
     assert!(session.context_budget().is_none());
@@ -274,13 +276,15 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
         150
     );
     session
+        .config()
         .set_model("scripted".into(), "small".into())
+        .await
         .unwrap();
     assert!(session.context_budget().is_none());
     session.prompt("continue back on small").await.unwrap();
     assert_eq!(session.context_budget().unwrap().reserve_tokens, 10);
     assert_eq!(options.compaction.reserve_tokens, 10);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -289,7 +293,7 @@ async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
     let path = root.path().join("session.jsonl");
     seed(&path, 2500, "family/big");
     let preparations: Preparations = Arc::default();
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
         pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options(
@@ -301,11 +305,11 @@ async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
     .await
     .unwrap();
     assert_eq!(session.snapshot().agent.model_id.as_str(), "family/big");
-    session.compact(None).await.unwrap();
+    session.compaction().compact(None).await.unwrap();
     let events = preparations.lock().unwrap().clone();
     assert_eq!(events[0].preparation.settings.reserve_tokens, 8000);
     assert_eq!(events[0].preparation.settings.keep_recent_tokens, 150);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -314,7 +318,7 @@ async fn invalid_selected_model_settings_fail_lazily_and_toggles_still_work() {
     let path = root.path().join("session.jsonl");
     seed(&path, 650, "small");
     let preparations: Preparations = Arc::default();
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
         pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options(
@@ -325,19 +329,21 @@ async fn invalid_selected_model_settings_fail_lazily_and_toggles_still_work() {
     )
     .await
     .unwrap();
-    session.set_auto_compaction_enabled(false);
-    session.compact(None).await.unwrap();
+    session.config().set_auto_compaction_enabled(false).await;
+    session.compaction().compact(None).await.unwrap();
     session
+        .config()
         .set_model("scripted".into(), "family/big".into())
+        .await
         .unwrap();
-    session.set_auto_compaction_enabled(true);
-    assert!(session.auto_compaction_enabled());
-    let error = session.compact(None).await.unwrap_err();
+    session.config().set_auto_compaction_enabled(true).await;
+    assert!(session.config().auto_compaction_enabled());
+    let error = session.compaction().compact(None).await.unwrap_err();
     assert!(
         error
             .to_string()
             .contains("compaction.modelOverrides[\"scripted/family/big\"].reserveTokens")
     );
     assert_eq!(preparations.lock().unwrap().len(), 1);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }

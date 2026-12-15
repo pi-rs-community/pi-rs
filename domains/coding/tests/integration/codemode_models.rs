@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use pi_coding::{Config, Features, Pi};
 use pi_core::{ContentBlock, Message, ToolResultMessage};
-use pi_session::{PiSession, PromptOutcome, SessionEntry};
+use pi_session::{PromptOutcome, Session, SessionEntry};
 use serde_json::{Value, json};
 
 const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -216,7 +216,7 @@ struct Fixture {
     directory: tempfile::TempDir,
     base: String,
     pi: Pi,
-    session: PiSession,
+    session: Session,
     state: Arc<ServerState>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -293,12 +293,8 @@ impl Fixture {
             script.code = Some(code.into());
             script.requests.clear();
         }
-        let PromptOutcome::Agent(outcome) = self
-            .session
-            .current()
-            .prompt("Run the model script.")
-            .await
-            .unwrap()
+        let PromptOutcome::Agent(outcome) =
+            self.session.prompt("Run the model script.").await.unwrap()
         else {
             panic!("expected agent run");
         };
@@ -710,11 +706,8 @@ async fn typed_catalog_classification_and_usage_use_registered_routing() {
     assert_eq!(usage.input, 200);
     assert_eq!(usage.output, 40);
     assert_cost(usage.cost.total, 0.00028);
-    assert_cost(
-        fixture.session.current().history().stats().cost_total,
-        0.00028,
-    );
-    let history = fixture.session.current().history().load().unwrap();
+    assert_cost(fixture.session.history().stats().cost_total, 0.00028);
+    let history = fixture.session.history().load().unwrap();
     let tool_results = history
         .entries
         .iter()
@@ -904,7 +897,7 @@ async fn abort_preserves_completed_usage_and_cancels_queued_model_calls() {
             result = &mut run => panic!("script completed before abort: {}", output(&result)),
             () = fixture.state.wait_for_requests(5) => {}
         }
-        fixture.session.current().abort();
+        fixture.session.abort();
         run.await
     })
     .await
@@ -919,10 +912,7 @@ async fn abort_preserves_completed_usage_and_cancels_queued_model_calls() {
         .expect("completed model usage must survive parent cancellation");
     assert_eq!(usage.input, 100);
     assert_cost(usage.cost.total, 0.00014);
-    assert_cost(
-        fixture.session.current().history().stats().cost_total,
-        0.00014,
-    );
+    assert_cost(fixture.session.history().stats().cost_total, 0.00014);
     assert_eq!(
         fixture.state.requests.lock().unwrap().len(),
         5,
@@ -959,10 +949,7 @@ async fn returning_or_exiting_cancels_started_unawaited_model_calls() {
             .collect::<Vec<_>>();
         assert_eq!(statuses, ["cancelled", "ok"]);
         assert_cost(result.usage.as_ref().unwrap().cost.total, 0.00014);
-        assert_cost(
-            fixture.session.current().history().stats().cost_total,
-            0.00014,
-        );
+        assert_cost(fixture.session.history().stats().cost_total, 0.00014);
         fixture.shutdown().await;
     }
 }

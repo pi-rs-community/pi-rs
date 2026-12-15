@@ -167,11 +167,8 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
         )
         .await
         .unwrap();
-    let pi_session::PromptOutcome::Agent(outcome) = session
-        .current()
-        .prompt("Read the fixture guide.")
-        .await
-        .unwrap()
+    let pi_session::PromptOutcome::Agent(outcome) =
+        session.prompt("Read the fixture guide.").await.unwrap()
     else {
         panic!("expected agent turn")
     };
@@ -185,7 +182,6 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
     assert!(session_path.exists());
     assert!(
         session
-            .current()
             .catalog()
             .tool_infos()
             .into_iter()
@@ -206,7 +202,6 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
     for name in RESOURCE_TOOLS {
         assert!(
             !session
-                .current()
                 .catalog()
                 .tool_specs()
                 .iter()
@@ -214,7 +209,6 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
         );
         assert!(
             !session
-                .current()
                 .snapshot()
                 .agent
                 .active_tools
@@ -228,7 +222,6 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
         .await
         .unwrap();
     session
-        .current()
         .prompt("Continue after hiding the server.")
         .await
         .unwrap();

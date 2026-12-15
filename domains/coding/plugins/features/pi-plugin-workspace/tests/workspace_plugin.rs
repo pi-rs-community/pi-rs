@@ -84,7 +84,6 @@ async fn session_scoped_readonly_workspace_binds_tools_discovers_agents_md_and_b
 
     let registered_tools: Vec<String> = session
         .raw()
-        .current()
         .catalog()
         .tool_specs()
         .into_iter()

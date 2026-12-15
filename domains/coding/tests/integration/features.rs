@@ -7,7 +7,7 @@ use crate::{json_value, raw_json};
 use pi_coding::{Config, Features, Pi};
 use pi_core::PluginId;
 use pi_plugin::BeforeAgentStartEvent;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 use serde_json::json;
 
 mod command;
@@ -105,7 +105,7 @@ fn fixture_config(root: &Path) -> Config {
     config
 }
 
-async fn create_session(config: Config) -> (Pi, PiSession) {
+async fn create_session(config: Config) -> (Pi, Session) {
     let cwd = config.cwd.clone();
     let path = config.session_path.clone();
     let pi = Pi::builder(config).build().unwrap();
@@ -122,11 +122,11 @@ async fn create_session(config: Config) -> (Pi, PiSession) {
         })
         .await
         .unwrap();
-    assert!(!session.current().history().is_materialized());
+    assert!(!session.history().is_materialized());
     (pi, session)
 }
 
-fn assert_feature_registrations(session: &AgentSession, features: &Features) {
+fn assert_feature_registrations(session: &Session, features: &Features) {
     let catalog = session.catalog();
     let tools = catalog
         .tool_specs()
@@ -240,7 +240,7 @@ impl pi_plugin::Plugin for PromptProbe {
     }
 }
 
-async fn projected_prompt(session: &AgentSession) -> String {
+async fn projected_prompt(session: &Session) -> String {
     session
         .prompt("Inspect assembled prompt without provider I/O")
         .await
@@ -281,9 +281,8 @@ fn features_default_and_all_enable_every_feature_and_none_disables_every_feature
 async fn explicitly_enabled_features_retain_registrations_and_skill_prompt() {
     let root = tempfile::tempdir().unwrap();
     let (pi, session) = create_session(fixture_config(root.path())).await;
-    assert_feature_registrations(&session.current(), &Features::all());
+    assert_feature_registrations(&session, &Features::all());
     let initial_prompt = session
-        .current()
         .plugin_context(pi_plugin::PluginContextScope::Command)
         .access_for_adapter()
         .unwrap()
@@ -291,15 +290,11 @@ async fn explicitly_enabled_features_retain_registrations_and_skill_prompt() {
         .unwrap();
     assert!(initial_prompt.contains("<skills>\n"));
     assert!(initial_prompt.contains(SKILL_NAME));
-    assert!(
-        projected_prompt(&session.current())
-            .await
-            .contains(SKILL_NAME)
-    );
-    assert!(session.current().history().is_materialized());
+    assert!(projected_prompt(&session).await.contains(SKILL_NAME));
+    assert!(session.history().is_materialized());
     session.reload().await.unwrap();
-    assert_feature_registrations(&session.current(), &Features::all());
-    assert!(session.current().history().is_materialized());
+    assert_feature_registrations(&session, &Features::all());
+    assert!(session.history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -309,14 +304,13 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
     let mut config = fixture_config(root.path());
     config.features = Features::none();
     let (pi, session) = create_session(config).await;
-    assert_feature_registrations(&session.current(), &Features::none());
+    assert_feature_registrations(&session, &Features::none());
     #[cfg(feature = "ratatui")]
     let expected_commands = ["budget", "features", "starline", "tidy", "workspace"];
     #[cfg(not(feature = "ratatui"))]
     let expected_commands = ["budget", "features", "workspace"];
     assert_eq!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -324,13 +318,9 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
             .collect::<Vec<_>>(),
         expected_commands
     );
-    assert!(
-        !projected_prompt(&session.current())
-            .await
-            .contains(SKILL_NAME)
-    );
+    assert!(!projected_prompt(&session).await.contains(SKILL_NAME));
     assert!(!pi.agent_dir().join("memory/hermes").exists());
-    assert!(session.current().history().is_materialized());
+    assert!(session.history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -367,10 +357,9 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         let mut config = fixture_config(root.path());
         config.features = features;
         let (pi, session) = create_session(config).await;
-        assert_feature_registrations(&session.current(), &features);
+        assert_feature_registrations(&session, &features);
         assert_eq!(
             session
-                .current()
                 .plugin_context(pi_plugin::PluginContextScope::Command)
                 .access_for_adapter()
                 .unwrap()
@@ -381,9 +370,7 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
             "initial skills section with selection {features:?}",
         );
         assert_eq!(
-            projected_prompt(&session.current())
-                .await
-                .contains(SKILL_NAME),
+            projected_prompt(&session).await.contains(SKILL_NAME),
             features.skills,
             "skills prompt with selection {features:?}",
         );
@@ -403,9 +390,9 @@ async fn disabled_memory_skips_invalid_configuration_on_create_and_reload() {
             ..config.clone()
         };
         let (pi, session) = create_session(config.clone()).await;
-        assert_feature_registrations(&session.current(), &config.features);
+        assert_feature_registrations(&session, &config.features);
         session.reload().await.unwrap();
-        assert_feature_registrations(&session.current(), &config.features);
+        assert_feature_registrations(&session, &config.features);
         assert!(!pi.agent_dir().join("memory/hermes").exists());
         pi.sessions().shutdown().await.unwrap();
 
@@ -446,12 +433,12 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     let memory_path = memory_dir.join("MEMORY.md");
     fs::write(&memory_path, "Prefers concise responses.").unwrap();
     let (pi, session) = create_session(config).await;
-    assert_feature_registrations(&session.current(), &enabled_features);
-    let prompt = projected_prompt(&session.current()).await;
+    assert_feature_registrations(&session, &enabled_features);
+    let prompt = projected_prompt(&session).await;
     assert!(prompt.contains("Prefers concise responses."));
     assert!(prompt.contains("memory-managed-skill"));
 
-    let original = session.current();
+    let original = session.current_generation();
     fs::write(&memory_path, "Prefers source-backed responses.").unwrap();
     for invalid in [
         "not json",
@@ -461,23 +448,23 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     ] {
         fs::write(&profile_path, invalid).unwrap();
         assert!(session.reload().await.is_err());
-        assert!(Arc::ptr_eq(&original, &session.current()));
+        assert!(original.ptr_eq(&session.current_generation()));
         assert!(!original.is_closed());
-        assert_feature_registrations(&session.current(), &enabled_features);
-        assert_eq!(projected_prompt(&session.current()).await, prompt);
+        assert_feature_registrations(&session, &enabled_features);
+        assert_eq!(projected_prompt(&session).await, prompt);
     }
 
     fs::write(&profile_path, r#"{"enabled":false}"#).unwrap();
     session.reload().await.unwrap();
     assert!(original.is_closed());
     assert_feature_registrations(
-        &session.current(),
+        &session,
         &Features {
             memory: false,
             ..enabled_features
         },
     );
-    let disabled_prompt = projected_prompt(&session.current()).await;
+    let disabled_prompt = projected_prompt(&session).await;
     assert!(!disabled_prompt.contains("Prefers concise responses."));
     assert!(!disabled_prompt.contains("Prefers source-backed responses."));
     assert!(!disabled_prompt.contains("memory-managed-skill"));
@@ -488,8 +475,8 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
 
     fs::write(&profile_path, profile).unwrap();
     session.reload().await.unwrap();
-    assert_feature_registrations(&session.current(), &enabled_features);
-    let refreshed = projected_prompt(&session.current()).await;
+    assert_feature_registrations(&session, &enabled_features);
+    let refreshed = projected_prompt(&session).await;
     assert!(refreshed.contains("Prefers source-backed responses."));
     assert!(refreshed.contains("memory-managed-skill"));
     assert!(!refreshed.contains("Prefers concise responses."));
@@ -507,7 +494,7 @@ async fn reload_preserves_feature_selection_while_refreshing_enabled_resources()
         };
         let features = config.features;
         let (pi, session) = create_session(config).await;
-        let original = session.current();
+        let original = session.current_generation();
         write_skill(pi.agent_dir(), "sdk-feature-added");
         fs::write(
             pi.agent_dir().join("prompts/sdk-feature-added.md"),
@@ -520,11 +507,11 @@ async fn reload_preserves_feature_selection_while_refreshing_enabled_resources()
 
         session.reload().await.unwrap();
 
-        let reloaded = session.current();
-        assert!(!Arc::ptr_eq(&original, &reloaded));
+        let reloaded = session.current_generation();
+        assert!(!original.ptr_eq(&reloaded));
         assert!(original.is_closed());
-        assert_feature_registrations(&reloaded, &features);
-        let commands = reloaded.catalog().command_specs();
+        assert_feature_registrations(&session, &features);
+        let commands = session.catalog().command_specs();
         assert_eq!(
             commands
                 .iter()
@@ -532,9 +519,9 @@ async fn reload_preserves_feature_selection_while_refreshing_enabled_resources()
             skills,
         );
         assert!(!commands.iter().any(|spec| spec.name == "sdk-feature-added"));
-        assert!(!reloaded.history().is_materialized());
+        assert!(!session.history().is_materialized());
         assert_eq!(
-            projected_prompt(&reloaded)
+            projected_prompt(&session)
                 .await
                 .contains("sdk-feature-added"),
             skills
@@ -577,15 +564,13 @@ async fn settings_features_apply_project_trust_and_the_host_ceiling() {
             skills: trusted,
             ..Features::none()
         };
-        assert_feature_registrations(&session.current(), &expected);
+        assert_feature_registrations(&session, &expected);
         assert_eq!(
-            projected_prompt(&session.current())
-                .await
-                .contains(SKILL_NAME),
+            projected_prompt(&session).await.contains(SKILL_NAME),
             trusted
         );
         session.reload().await.unwrap();
-        assert_feature_registrations(&session.current(), &expected);
+        assert_feature_registrations(&session, &expected);
         assert!(!pi.agent_dir().join("memory/hermes").exists());
         pi.sessions().shutdown().await.unwrap();
     }
@@ -614,12 +599,12 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         )
         .await
         .unwrap();
-    assert_feature_registrations(&session.current(), &Features::none());
+    assert_feature_registrations(&session, &Features::none());
     assert!(!pi.agent_dir().join("memory/hermes").exists());
     fs::write(&memory_path, &memory_config).unwrap();
 
     for enabled in [true, false, true] {
-        let previous = session.current();
+        let previous = session.current_generation();
         let previous_plugins = previous.catalog().plugin_order();
         let expected = if enabled {
             Features::all()
@@ -628,19 +613,17 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         };
         // Rust feature extensions require an explicit opt-in even after reload.
         write_features(&settings_path, expected);
-        assert_eq!(session.current().catalog().plugin_order(), previous_plugins);
+        assert_eq!(session.catalog().plugin_order(), previous_plugins);
         session.reload().await.unwrap();
-        assert!(!Arc::ptr_eq(&previous, &session.current()));
+        assert!(!previous.ptr_eq(&session.current_generation()));
         assert!(previous.is_closed());
-        assert_feature_registrations(&session.current(), &expected);
-        assert_feature_registrations(&other.current(), &Features::none());
+        assert_feature_registrations(&session, &expected);
+        assert_feature_registrations(&other, &Features::none());
         assert_eq!(
-            projected_prompt(&session.current())
-                .await
-                .contains(SKILL_NAME),
+            projected_prompt(&session).await.contains(SKILL_NAME),
             enabled
         );
-        assert!(session.current().history().is_materialized());
+        assert!(session.history().is_materialized());
         assert_eq!(fs::read(&memory_path).unwrap(), memory_config);
         assert!(
             pi.agent_dir()
@@ -662,7 +645,7 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         )
         .await
         .unwrap();
-    assert_feature_registrations(&fresh.current(), &Features::all());
+    assert_feature_registrations(&fresh, &Features::all());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -680,7 +663,7 @@ async fn failed_feature_activation_preserves_the_previous_generation() {
     write_features(&path, original_features);
     fs::write(&memory_path, "not json").unwrap();
     let (pi, session) = create_session(config).await;
-    let original = session.current();
+    let original = session.current_generation();
     let requested = Features {
         memory: true,
         ..Features::none()
@@ -689,14 +672,14 @@ async fn failed_feature_activation_preserves_the_previous_generation() {
 
     let error = session.reload().await.unwrap_err();
     assert!(error.to_string().contains("memory"), "{error}");
-    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert!(original.ptr_eq(&session.current_generation()));
     assert!(!original.is_closed());
-    assert_feature_registrations(&session.current(), &original_features);
+    assert_feature_registrations(&session, &original_features);
     assert!(!pi.agent_dir().join("memory/hermes").exists());
 
     fs::write(&memory_path, memory_config).unwrap();
     session.reload().await.unwrap();
-    assert_feature_registrations(&session.current(), &requested);
+    assert_feature_registrations(&session, &requested);
     assert!(original.is_closed());
     pi.sessions().shutdown().await.unwrap();
 }
@@ -747,10 +730,9 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
     let (pi, session) = create_session(config.clone()).await;
     // Untrusted project settings are ignored: only global `grep` is active (no `bash` added back,
     // and `spawn_agent` is unavailable while subagents are off).
-    assert_eq!(session.current().snapshot().agent.active_tools, ["grep"]);
+    assert_eq!(session.snapshot().agent.active_tools, ["grep"]);
     assert!(
         !session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -762,14 +744,14 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
     pi.project_trust().save_decision(&config.cwd, true).unwrap();
     fs::write(&memory_path, "not json").unwrap();
     assert!(session.reload().await.is_err());
-    assert_eq!(session.current().snapshot().agent.active_tools, ["grep"]);
+    assert_eq!(session.snapshot().agent.active_tools, ["grep"]);
 
     // Restore valid `memory.json`: reload must still detect `find` as newly added to `defaultTools`
     // alongside newly enabled `hashline`, `subagents`, and `memory` tools, without adding `bash`.
     fs::write(&memory_path, &valid_memory).unwrap();
     session.reload().await.unwrap();
     assert_eq!(
-        session.current().snapshot().agent.active_tools,
+        session.snapshot().agent.active_tools,
         [
             "grep",
             "find",
@@ -815,7 +797,7 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
         .await
         .unwrap();
     assert_eq!(
-        empty_base.current().snapshot().agent.active_tools,
+        empty_base.snapshot().agent.active_tools,
         [
             "hashline_edit",
             "spawn_agent",
@@ -1041,7 +1023,7 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     };
 
     // Turn 1: parent session gets structured sections + transient Hermes memory; `.jsonl` omits Hermes memory.
-    session.current().prompt("Turn one").await.unwrap();
+    session.prompt("Turn one").await.unwrap();
     let turn1_prompt = extract_system(&requests.lock().unwrap()[0]);
     assert!(turn1_prompt.contains("<subagents>\nAgent collaboration: spawn_agent"));
     assert!(
@@ -1055,7 +1037,7 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
 
     let raw_jsonl = fs::read_to_string(&session_path).unwrap();
     assert!(!raw_jsonl.contains("DURABLE_HERMES_FACT"));
-    let snapshot_msgs = session.current().snapshot().agent.messages;
+    let snapshot_msgs = session.snapshot().agent.messages;
     let head_system = snapshot_msgs
         .iter()
         .find_map(|m| match m {
@@ -1075,7 +1057,6 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
 
     // Turn 2: deselecting `spawn_agent` emits a `("subagents", None)` removal delta.
     let without_spawn = session
-        .current()
         .snapshot()
         .agent
         .active_tools
@@ -1083,16 +1064,19 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
         .filter(|name| name.as_str() != "spawn_agent")
         .cloned()
         .collect::<Vec<_>>();
-    session.current().set_active_tools(without_spawn).unwrap();
+    session
+        .config()
+        .set_active_tools(without_spawn)
+        .await
+        .unwrap();
     requests.lock().unwrap().clear();
-    session.current().prompt("Turn two").await.unwrap();
+    session.prompt("Turn two").await.unwrap();
     let turn2_prompt = extract_system(&requests.lock().unwrap()[0]);
     assert!(!turn2_prompt.contains("Agent collaboration: spawn_agent"));
     assert!(turn2_prompt.contains("<mcp_servers>"));
     assert!(turn2_prompt.contains("<workspace>"));
     assert!(turn2_prompt.contains("DURABLE_HERMES_FACT"));
     let latest_system = session
-        .current()
         .snapshot()
         .agent
         .messages
@@ -1110,15 +1094,11 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     );
 
     // Turn 3: re-activate `spawn_agent` and spawn `isolated-scout` child subagent.
-    let mut with_spawn = session.current().snapshot().agent.active_tools.to_vec();
+    let mut with_spawn = session.snapshot().agent.active_tools.to_vec();
     with_spawn.push("spawn_agent".into());
-    session.current().set_active_tools(with_spawn).unwrap();
+    session.config().set_active_tools(with_spawn).await.unwrap();
     requests.lock().unwrap().clear();
-    session
-        .current()
-        .prompt("DELEGATE_SCOUT_TURN")
-        .await
-        .unwrap();
+    session.prompt("DELEGATE_SCOUT_TURN").await.unwrap();
     let child_prompt = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(found) = requests.lock().unwrap().iter().find_map(|req| {
@@ -1186,7 +1166,7 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     // must deliver `"EXACT_FORCED_OVERRIDE"` verbatim while keeping `"workspace"` intact in transcript sections.
     force_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     requests.lock().unwrap().clear();
-    session.current().prompt("Turn four forced").await.unwrap();
+    session.prompt("Turn four forced").await.unwrap();
     let turn4_prompt = extract_system(&requests.lock().unwrap()[0]);
     assert_eq!(turn4_prompt, "EXACT_FORCED_OVERRIDE");
     assert!(
@@ -1195,16 +1175,10 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
             .contains("EXACT_FORCED_OVERRIDE")
     );
     assert!(
-        !session
-            .current()
-            .snapshot()
-            .agent
-            .messages
-            .iter()
-            .any(|m| matches!(
-                m,
-                Message::System(s) if s.sections.contains(&("workspace".to_string(), None))
-            )),
+        !session.snapshot().agent.messages.iter().any(|m| matches!(
+            m,
+            Message::System(s) if s.sections.contains(&("workspace".to_string(), None))
+        )),
         "explicit mid-chain force must not drop downstream WorkspacePlugin from transcript_sections"
     );
     force_flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1241,7 +1215,6 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     super::mcp_test_support::wait_for_tools(&resumed_single, &["mcp__docs__lookup"]).await;
     requests.lock().unwrap().clear();
     resumed_single
-        .current()
         .prompt("Turn five single root")
         .await
         .unwrap();
@@ -1249,7 +1222,6 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     assert!(!turn5_prompt.contains("<workspace>"));
     assert!(
         resumed_single
-            .current()
             .snapshot()
             .agent
             .messages
