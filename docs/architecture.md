@@ -5002,10 +5002,11 @@ from first-class Rust Ratatui TUI plugins:
   maintain their own session/model/thinking/compaction/usage state directly through standard
   `Plugin` lifecycle hooks. Plugins that support persistent preferences (such as `pi-plugin-tidy`'s
   optional `TidySettingsStore` and `pi-plugin-starline`'s optional `StarlineSettingsStore`) define
-  their own domain-neutral port and work purely in memory when no store is injected; Coding attaches
-  thin host adapters (`CodingTidySettingsStore`, `CodingStarlineSettingsStore`) onto
-  `pi-settings::SettingsManager`, enforcing `Global < Project (trusted) < Workspace` boundaries
-  without leaking settings concepts into `pi-plugin`.
+  their own domain-neutral port and work purely in memory when no store is injected; built-in
+  `pi-coding` (`ratatui` feature) and standalone `cdylib` builds both attach standalone file-backed
+  stores (`FileTidySettingsStore`, `FileStarlineSettingsStore`) persisting to
+  `<agent_dir>/{tidy,starline}.json` and trusted `<cwd>/.pi/{tidy,starline}.json` without leaking
+  settings concepts into `pi-plugin` or `pi-settings`.
 - **Native `cdylib` Ratatui Plugins (ABI 44 / Ratatui ABI 2):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
   `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v44` (headless fallback)
@@ -5047,13 +5048,17 @@ from first-class Rust Ratatui TUI plugins:
   `Presentation` IR rendering, `TuiHost` / `TuiOverlayHost` / `TuiEffect` execution, and generic
   `BottomPaneView::PluginOverlay` hosting—with zero plugin-specific (`tidy_*`, subagent, etc.)
   rendering code in `apps/pi-cli`.
-- **Self-contained Tidy plugin (`plugins/features/pi-plugin-tidy`):** First-party Ratatui plugin
-  unconditionally registered in `pi-coding` (default `enabled: false` in `settings.json -> "tidy"`,
-  toggled via `/tidy on|off` or `/tidy` interactive settings overlay, with zero tidy schema in
-  `pi-settings` and zero tidy code in `apps/pi-cli`). Under default features (`#![forbid(unsafe_code)]`,
-  zero `ratatui-core`), it exposes pure config/icons/clean-copy/highlighting/diff/nested-call
-  helpers and headless `/tidy` commands. Under `features = ["ratatui"]` (enabled by `apps/pi-cli`
-  via `pi-coding/ratatui`), `TidyPlugin` implements `TuiPlugin` to own all `rail`/`frame` chrome,
+- **Self-contained Tidy plugin (`plugins/tui/pi-plugin-tidy`):** First-party Ratatui plugin
+  wired into `pi-coding` strictly behind `features = ["ratatui"]` (default `enabled: false` in
+  `<agent_dir>/tidy.json` + trusted `<cwd>/.pi/tidy.json`, toggled via `/tidy on|off` or `/tidy`
+  interactive settings overlay; yields automatically to an external native `"tidy"` plugin or a JS
+  extension claiming `/tidy` while disabled, with zero tidy schema in `pi-settings`, zero tidy code
+  in `apps/pi-cli`, and zero dependency in headless `pi-coding` / `pi-eval` / `pi-daemon`). Under
+  default features (zero `ratatui-core`), it exposes pure config/icons/clean-copy/highlighting/diff/
+  nested-call helpers and headless `/tidy` commands; an optional `tidy-cdylib` example
+  (`features = ["native"]`) preserves native `cdylib` export parity. Under `features = ["ratatui"]`
+  (enabled by `apps/pi-cli` and `bindings/pi-napi` via `pi-coding/ratatui`), `TidyPlugin`
+  implements `TuiPlugin` to own all `rail`/`frame` chrome,
   vertical rhythm, side-by-side split diffs, Markdown/LaTeX transforms, inline hex color swatches,
   ruled code blocks and blockquote copy chips, 3-level tool & carrier-thinking groups with pinned
   tools and background job status, whole-turn folding (`collapseTurns`) with continuous open-turn
@@ -5061,18 +5066,20 @@ from first-class Rust Ratatui TUI plugins:
   `TuiSpot`s (OSC 22 pointer), full-buffer `TuiCopyFilter`, `/tidy turn [number|last]`, scoped
   `/tidy [global|project] ...` subcommands with smart project-override default resolution, and the
   live-preview 29-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
-- **Self-contained Starline plugin (`plugins/features/pi-plugin-starline`):** First-party Ratatui
-  plugin unconditionally registered in `pi-coding` alongside `pi-plugin-tidy` (default
-  `enabled: false` in `settings.json -> "starline"`, with read-only fallback merging legacy
-  `<agent_dir>/starline.json` underneath `settings.json`; toggled via `/starline on|off` or
-  `/starline` interactive settings overlay, with zero Starline code in `apps/pi-cli`). Under
-  default features (`#![forbid(unsafe_code)]`, zero `ratatui-core`), it owns config decoding,
-  `StarlineSettingsStore`, self-contained session/model/thinking/compaction/usage/TPS state
-  tracking via standard `Plugin` lifecycle hooks (`session_start`, `model_select`,
-  `thinking_level_select`, `session_info_changed`, `session_*compact*`, `session_tree`,
-  `agent_start`, `message_end`, `tool_execution_end`, `agent_settled`), fast `.git/HEAD` +
-  debounced non-blocking Git/runtime background probes, and `/starline` commands. Under
-  `features = ["ratatui"]`, `StarlinePlugin` implements `TuiPlugin` on the same shared `Arc<Self>`
+- **Self-contained Starline plugin (`plugins/tui/pi-plugin-starline`):** First-party Ratatui
+  plugin wired into `pi-coding` behind `features = ["ratatui"]` alongside `pi-plugin-tidy` (default
+  `enabled: false` in `<agent_dir>/starline.json` + trusted `<cwd>/.pi/starline.json`; toggled via
+  `/starline on|off` or `/starline` interactive settings overlay; yields automatically to an
+  external native `"starline"` plugin or a JS extension claiming `/starline` while disabled, with
+  zero Starline code in `apps/pi-cli` and zero dependency in headless `pi-coding` / `pi-eval` /
+  `pi-daemon`). Under default features (zero `ratatui-core`), it owns config decoding,
+  `StarlineSettingsStore` / `FileStarlineSettingsStore`, self-contained session/model/thinking/
+  compaction/usage/TPS state tracking via standard `Plugin` lifecycle hooks (`session_start`,
+  `model_select`, `thinking_level_select`, `session_info_changed`, `session_*compact*`,
+  `session_tree`, `agent_start`, `message_end`, `tool_execution_end`, `agent_settled`), fast
+  `.git/HEAD` + debounced non-blocking Git/runtime background probes, and `/starline` commands; an
+  optional `starline-cdylib` example (`features = ["native"]`) preserves native `cdylib` export
+  parity. Under `features = ["ratatui"]`, `StarlinePlugin` implements `TuiPlugin` on the same shared `Arc<Self>`
   to render a Starship-style clickable pill `Footer` (`model`, `thinking`, `cwd`, `git`, `runtime`,
   `context`, `cost`, `queue`, `subagents`, `tps`, `tree`, `session`, `duration`,
   `extension_statuses`) with OSC 22 hover pointers, `TuiEffect::RunCommand` navigation, anchored
