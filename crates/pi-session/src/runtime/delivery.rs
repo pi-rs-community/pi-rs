@@ -20,7 +20,7 @@ pub(crate) enum SessionDelivery {
     },
 }
 
-enum DeliveryPlan {
+pub(crate) enum DeliveryPlan {
     Enqueue { message: Message, kind: QueueKind },
     Run(Message),
     Submit(SessionInput),
@@ -62,7 +62,10 @@ impl Generation {
         self.execute_delivery(self.plan_delivery(delivery)?).await
     }
 
-    fn plan_delivery(&self, delivery: SessionDelivery) -> Result<DeliveryPlan, SessionError> {
+    pub(crate) fn plan_delivery(
+        &self,
+        delivery: SessionDelivery,
+    ) -> Result<DeliveryPlan, SessionError> {
         let running = self.accepts_live_messages();
         Ok(match delivery {
             SessionDelivery::Custom {
@@ -126,7 +129,7 @@ impl Generation {
         })
     }
 
-    async fn execute_delivery(&self, plan: DeliveryPlan) -> Result<(), SessionError> {
+    pub(crate) async fn execute_delivery(&self, plan: DeliveryPlan) -> Result<(), SessionError> {
         match plan {
             DeliveryPlan::Enqueue { message, kind } => {
                 self.abandon_interrupted().await?;

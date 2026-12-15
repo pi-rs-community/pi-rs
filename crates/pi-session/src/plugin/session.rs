@@ -299,7 +299,13 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn abort(&self) -> Result<(), PluginContextError> {
-        self.session()?.abort();
+        let generation = self.session()?;
+        if let Ok(owner) = self.managed_session()
+            && Arc::ptr_eq(&owner.current(), &generation)
+        {
+            owner.bump_submission_abort_epoch();
+        }
+        generation.abort();
         Ok(())
     }
 
@@ -326,9 +332,19 @@ impl SessionContextAccess for PiPluginContext {
         message: CustomMessageInput,
         options: SendMessageOptions,
     ) -> Result<(), PluginContextError> {
-        self.session()?
-            .dispatch_message(custom_delivery(message, options), &self.runtime)
-            .map_err(delivery_failed)
+        let generation = self.session()?;
+        let delivery = custom_delivery(message, options);
+        if let Ok(owner) = self.managed_session()
+            && Arc::ptr_eq(&owner.current(), &generation)
+        {
+            owner
+                .dispatch_message(generation, delivery, &self.runtime)
+                .map_err(delivery_failed)
+        } else {
+            generation
+                .dispatch_message(delivery, &self.runtime)
+                .map_err(delivery_failed)
+        }
     }
 
     fn send_user_message(
@@ -336,11 +352,18 @@ impl SessionContextAccess for PiPluginContext {
         content: CustomMessageContent,
         options: SendUserMessageOptions,
     ) -> Result<(), PluginContextError> {
-        let session = self.session()?;
-        match Arc::clone(&session).dispatch_message(user_delivery(content, options), &self.runtime)
+        let generation = self.session()?;
+        let delivery = user_delivery(content, options);
+        let result = if let Ok(owner) = self.managed_session()
+            && Arc::ptr_eq(&owner.current(), &generation)
         {
+            owner.dispatch_message(Arc::clone(&generation), delivery, &self.runtime)
+        } else {
+            Arc::clone(&generation).dispatch_message(delivery, &self.runtime)
+        };
+        match result {
             Err(crate::SessionError::InvalidPayload(message)) => {
-                session.notify_plugin(message, NoticeLevel::Error);
+                generation.notify_plugin(message, NoticeLevel::Error);
                 Ok(())
             }
             result => result.map_err(delivery_failed),
@@ -413,10 +436,21 @@ impl SessionContextAccess for PiPluginContext {
         options: SendMessageOptions,
     ) -> Result<(), PluginContextError> {
         require_command(scope, "sendMessage")?;
-        self.session()?
-            .deliver_message(custom_delivery(message, options))
-            .await
-            .map_err(delivery_failed)
+        let generation = self.session()?;
+        let delivery = custom_delivery(message, options);
+        if let Ok(owner) = self.managed_session()
+            && Arc::ptr_eq(&owner.current(), &generation)
+        {
+            owner
+                .deliver_message(generation, delivery)
+                .await
+                .map_err(delivery_failed)
+        } else {
+            generation
+                .deliver_message(delivery)
+                .await
+                .map_err(delivery_failed)
+        }
     }
 
     async fn send_user_message_and_wait(
@@ -426,10 +460,21 @@ impl SessionContextAccess for PiPluginContext {
         options: SendUserMessageOptions,
     ) -> Result<(), PluginContextError> {
         require_command(scope, "sendUserMessage")?;
-        self.session()?
-            .deliver_message(user_delivery(content, options))
-            .await
-            .map_err(delivery_failed)
+        let generation = self.session()?;
+        let delivery = user_delivery(content, options);
+        if let Ok(owner) = self.managed_session()
+            && Arc::ptr_eq(&owner.current(), &generation)
+        {
+            owner
+                .deliver_message(generation, delivery)
+                .await
+                .map_err(delivery_failed)
+        } else {
+            generation
+                .deliver_message(delivery)
+                .await
+                .map_err(delivery_failed)
+        }
     }
 
     async fn complete(

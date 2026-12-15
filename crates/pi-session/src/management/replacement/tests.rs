@@ -1904,3 +1904,937 @@ async fn generation_handle_exposes_read_only_identity_location_and_observers() {
     drop(session);
     assert!(weak.upgrade().is_none());
 }
+
+#[tokio::test]
+async fn explicit_replacement_cancels_submission_waiting_on_activity_gate() {
+    use pi_test_support::ScriptedTurn;
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let manager = SessionManager::new({
+        let builds = Arc::clone(&builds);
+        move |_request: SessionGenerationRequest| {
+            let builds = Arc::clone(&builds);
+            async move {
+                let build_index = builds.fetch_add(1, Ordering::AcqRel);
+                let turns = if build_index == 0 {
+                    vec![ScriptedTurn::WaitForAbort]
+                } else {
+                    vec![ScriptedTurn::Text("unexpected gen2 reply".into())]
+                };
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted(turns))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let gen1 = session.current_generation();
+    let started = Arc::new(tokio::sync::Notify::new());
+    struct AgentStartObserver(Arc<tokio::sync::Notify>);
+    impl crate::SessionEventObserver for AgentStartObserver {
+        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
+            if matches!(
+                &event.event,
+                crate::AgentSessionEvent::Agent(agent)
+                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+            ) {
+                self.0.notify_one();
+            }
+            Ok(())
+        }
+    }
+    let _observer = gen1.observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+
+    let active_run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("hold gen1 busy").await }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("gen1 started active run");
+
+    let waiting_submission = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .run_messages(vec![Message::User(UserMessage::text(
+                    "stale-conversation-message",
+                    2,
+                ))])
+                .await
+        }
+    });
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !waiting_submission.is_finished(),
+        "submission must be waiting on gen1's activity gate before replacement"
+    );
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.replace_session(pi_session::CreateSessionOptions::ephemeral()),
+    )
+    .await
+    .expect("replacement completed")
+    .unwrap();
+    assert_eq!(outcome, SessionReplacement::Replaced);
+    assert!(!gen1.ptr_eq(&session.current_generation()));
+
+    let waiting_result =
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting_submission)
+            .await
+            .expect("waiting submission completed")
+            .unwrap();
+    assert!(
+        matches!(waiting_result, Err(SessionError::Cancelled(_))),
+        "expected waiting submission to be cancelled across explicit replacement, got {waiting_result:?}"
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), active_run)
+        .await
+        .expect("aborted active run finished");
+
+    assert!(
+        session
+            .current_generation()
+            .history()
+            .load()
+            .unwrap()
+            .messages()
+            .is_empty(),
+        "aborted pre-replacement submission must never execute against the new generation"
+    );
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_submission_waiting_on_activity_gate() {
+    use pi_test_support::ScriptedTurn;
+
+    let manager = SessionManager::new(|_request: SessionGenerationRequest| async {
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::scripted([
+                ScriptedTurn::WaitForAbort,
+            ]))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()?;
+        Ok(PreparedSessionGeneration::new(
+            runtime,
+            SessionOptions::default(),
+        ))
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    struct AgentStartObserver(Arc<tokio::sync::Notify>);
+    impl crate::SessionEventObserver for AgentStartObserver {
+        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
+            if matches!(
+                &event.event,
+                crate::AgentSessionEvent::Agent(agent)
+                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+            ) {
+                self.0.notify_one();
+            }
+            Ok(())
+        }
+    }
+    let _observer = session
+        .current_generation()
+        .observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+
+    let active_run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("hold busy until shutdown").await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("active run started");
+
+    let waiting_submission = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .run_messages(vec![Message::User(UserMessage::text(
+                    "cancelled-by-shutdown",
+                    2,
+                ))])
+                .await
+        }
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting_submission.is_finished());
+
+    manager.close_session(&session).await.unwrap();
+    let waiting_result =
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting_submission)
+            .await
+            .expect("waiting submission completed after shutdown")
+            .unwrap();
+    assert!(
+        matches!(waiting_result, Err(SessionError::Cancelled(_))),
+        "expected waiting submission to be cancelled by shutdown, got {waiting_result:?}"
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), active_run)
+        .await
+        .expect("aborted active run finished");
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_switching_session_and_transforming_input_is_not_cancelled() {
+    use pi_plugin::{Command, CommandContext, CommandError, CommandOutcome, CommandSpec};
+    use pi_test_support::ScriptedTurn;
+
+    struct SwitchAndTransformCommand;
+
+    #[async_trait]
+    impl Command for SwitchAndTransformCommand {
+        fn spec(&self) -> CommandSpec {
+            CommandSpec {
+                name: "switch-run".into(),
+                description: "Reload session then transform input".into(),
+                argument_hint: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: CommandContext,
+            _arguments: String,
+        ) -> Result<CommandOutcome, CommandError> {
+            context.session.reload().await?;
+            Ok(CommandOutcome::TransformInput(
+                "transformed after reload".into(),
+            ))
+        }
+    }
+
+    struct SwitchCommandPlugin;
+
+    #[pi_plugin::plugin]
+    impl Plugin for SwitchCommandPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("switch-command-plugin")
+        }
+
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_command(Arc::new(SwitchAndTransformCommand))?;
+            Ok(())
+        }
+    }
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let binding = crate::PluginContextBinding::new();
+    let manager = SessionManager::new({
+        let builds = Arc::clone(&builds);
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let builds = Arc::clone(&builds);
+            let binding = binding.clone();
+            async move {
+                let build_index = builds.fetch_add(1, Ordering::AcqRel);
+                let access = Arc::new(crate::PiPluginContext::new(
+                    pi_plugin::PresentationMode::Print,
+                    binding,
+                ));
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin(SwitchCommandPlugin)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        format!("reply-from-gen-{build_index}"),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(
+                    PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                        .bind_plugin_context(access),
+                )
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let gen0 = session.current_generation();
+
+    let outcome = session
+        .prompt("/switch-run")
+        .await
+        .expect("command switching session and transforming input must not self-cancel");
+    assert!(matches!(outcome, crate::PromptOutcome::Agent(_)));
+    assert!(!gen0.ptr_eq(&session.current_generation()));
+    assert_eq!(builds.load(Ordering::Acquire), 2);
+
+    let messages = session
+        .current_generation()
+        .history()
+        .load()
+        .unwrap()
+        .messages();
+    let serialized = serde_json::to_string(&messages).unwrap();
+    assert!(serialized.contains("transformed after reload"));
+    assert!(serialized.contains("reply-from-gen-1"));
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_epoch() {
+    use pi_core::{CustomMessageContent, CustomMessageInput};
+    use pi_plugin::{
+        PluginContextScope, PresentationMode, SendMessageOptions, SendUserMessageOptions,
+        SessionContextAccess,
+    };
+    use pi_test_support::ScriptedTurn;
+
+    struct AgentEndNotifyPlugin(tokio::sync::watch::Sender<usize>);
+
+    #[pi_plugin::plugin]
+    impl Plugin for AgentEndNotifyPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("agent-end-notify")
+        }
+
+        async fn agent_end(
+            &self,
+            _context: pi_plugin::AgentPluginContext,
+            _event: pi_plugin::AgentEndEvent,
+        ) -> Result<(), PluginError> {
+            self.0.send_modify(|count| *count += 1);
+            Ok(())
+        }
+    }
+
+    struct ErrorNoticeObserver(tokio::sync::watch::Sender<usize>);
+
+    impl crate::SessionEventObserver for ErrorNoticeObserver {
+        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
+            if matches!(
+                event.event,
+                crate::AgentSessionEvent::PluginNotice {
+                    level: crate::NoticeLevel::Error,
+                    ..
+                }
+            ) {
+                self.0.send_modify(|count| *count += 1);
+            }
+            Ok(())
+        }
+    }
+
+    let revision = Arc::new(AtomicUsize::new(0));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let pause_next = Arc::new(AtomicBool::new(false));
+    let entered_refresh = Arc::new(tokio::sync::Notify::new());
+    let release_refresh = Arc::new(tokio::sync::Notify::new());
+    let (agent_end_tx, mut agent_end_rx) = tokio::sync::watch::channel(0usize);
+    let (error_notice_tx, mut error_notice_rx) = tokio::sync::watch::channel(0usize);
+    let observer_guards = Arc::new(StdMutex::new(Vec::<crate::SessionEventObserverGuard>::new()));
+    let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
+    let binding = crate::PluginContextBinding::new();
+
+    let manager = SessionManager::new({
+        let revision = Arc::clone(&revision);
+        let builds = Arc::clone(&builds);
+        let pause_next = Arc::clone(&pause_next);
+        let entered_refresh = Arc::clone(&entered_refresh);
+        let release_refresh = Arc::clone(&release_refresh);
+        let agent_end_tx = agent_end_tx.clone();
+        let error_notice_tx = error_notice_tx.clone();
+        let observer_guards = Arc::clone(&observer_guards);
+        let contexts = Arc::clone(&contexts);
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let revision = Arc::clone(&revision);
+            let builds = Arc::clone(&builds);
+            let pause_next = Arc::clone(&pause_next);
+            let entered_refresh = Arc::clone(&entered_refresh);
+            let release_refresh = Arc::clone(&release_refresh);
+            let agent_end_tx = agent_end_tx.clone();
+            let error_notice_tx = error_notice_tx.clone();
+            let observer_guards = Arc::clone(&observer_guards);
+            let contexts = Arc::clone(&contexts);
+            let binding = binding.clone();
+            async move {
+                let build_index = builds.fetch_add(1, Ordering::AcqRel);
+                if build_index > 0 && pause_next.swap(false, Ordering::AcqRel) {
+                    entered_refresh.notify_one();
+                    release_refresh.notified().await;
+                }
+                let baseline = revision.load(Ordering::Acquire);
+                let access = Arc::new(crate::PiPluginContext::new(
+                    PresentationMode::Print,
+                    binding,
+                ));
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin(AgentEndNotifyPlugin(agent_end_tx))
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        format!("delivered-rev-{baseline}"),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                contexts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::clone(&access));
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default().generation_freshness(Arc::new(move || {
+                        Ok(revision.load(Ordering::Acquire) != baseline)
+                    })),
+                )
+                .bind_plugin_context(access)
+                .bind_generation(move |handle| {
+                    let guard =
+                        handle.observe_events(Arc::new(ErrorNoticeObserver(error_notice_tx)));
+                    observer_guards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(guard);
+                }))
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let ctx = || {
+        Arc::clone(
+            contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last()
+                .expect("latest context"),
+        )
+    };
+
+    // 1. send_message_and_wait refreshes stale generation before running (DeliveryPlan::Run).
+    let gen0 = session.current_generation();
+    revision.store(1, Ordering::Release);
+    ctx()
+        .send_message_and_wait(
+            PluginContextScope::Command,
+            CustomMessageInput {
+                custom_type: "note".into(),
+                content: CustomMessageContent::Text("trigger-custom".into()),
+                display: true,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: None,
+            },
+        )
+        .await
+        .unwrap();
+    let gen1 = session.current_generation();
+    assert!(!gen0.ptr_eq(&gen1));
+    let serialized = serde_json::to_string(&gen1.history().load().unwrap().messages()).unwrap();
+    assert!(serialized.contains("delivered-rev-1"));
+
+    // 2. send_user_message_and_wait with expand_prompt_templates refreshes stale generation (DeliveryPlan::Submit).
+    revision.store(2, Ordering::Release);
+    ctx()
+        .send_user_message_and_wait(
+            PluginContextScope::Command,
+            CustomMessageContent::Text("trigger-user".into()),
+            SendUserMessageOptions {
+                deliver_as: None,
+                expand_prompt_templates: true,
+            },
+        )
+        .await
+        .unwrap();
+    let gen2 = session.current_generation();
+    assert!(!gen1.ptr_eq(&gen2));
+    let serialized = serde_json::to_string(&gen2.history().load().unwrap().messages()).unwrap();
+    assert!(serialized.contains("delivered-rev-2"));
+    assert_eq!(*agent_end_rx.borrow(), 2);
+
+    // 3. Async send_message respects submission_abort_epoch when aborted mid-refresh.
+    revision.store(3, Ordering::Release);
+    pause_next.store(true, Ordering::Release);
+    ctx()
+        .send_message(
+            CustomMessageInput {
+                custom_type: "aborted".into(),
+                content: CustomMessageContent::Text("cancelled-async".into()),
+                display: true,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: None,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        entered_refresh.notified(),
+    )
+    .await
+    .expect("async send_message entered stale refresh");
+    session.abort();
+    release_refresh.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        error_notice_rx.wait_for(|count| *count >= 1),
+    )
+    .await
+    .expect("aborted async send_message reported cancellation error notice")
+    .unwrap();
+    let gen3 = session.current_generation();
+    assert!(!gen2.ptr_eq(&gen3));
+    assert_eq!(*agent_end_rx.borrow(), 2);
+    let serialized = serde_json::to_string(&gen3.history().load().unwrap().messages()).unwrap();
+    assert!(!serialized.contains("delivered-rev-3"));
+    assert!(!serialized.contains("cancelled-async"));
+
+    // 4. Async send_user_message refreshes stale generation and executes on the fresh generation.
+    revision.store(4, Ordering::Release);
+    ctx()
+        .send_user_message(
+            CustomMessageContent::Text("async-user-fresh".into()),
+            SendUserMessageOptions {
+                deliver_as: None,
+                expand_prompt_templates: false,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent_end_rx.wait_for(|count| *count >= 3),
+    )
+    .await
+    .expect("async send_user_message ran on refreshed generation")
+    .unwrap();
+    let gen4 = session.current_generation();
+    assert!(!gen3.ptr_eq(&gen4));
+    let serialized = serde_json::to_string(&gen4.history().load().unwrap().messages()).unwrap();
+    assert!(serialized.contains("delivered-rev-4"));
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_abort_cancels_submission_waiting_on_stale_refresh() {
+    use pi_plugin::{PresentationMode, SessionContextAccess};
+    use pi_test_support::ScriptedTurn;
+
+    let revision = Arc::new(AtomicUsize::new(0));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let pause_next = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
+    let binding = crate::PluginContextBinding::new();
+
+    let manager = SessionManager::new({
+        let revision = Arc::clone(&revision);
+        let builds = Arc::clone(&builds);
+        let pause_next = Arc::clone(&pause_next);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let contexts = Arc::clone(&contexts);
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let revision = Arc::clone(&revision);
+            let builds = Arc::clone(&builds);
+            let pause_next = Arc::clone(&pause_next);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let contexts = Arc::clone(&contexts);
+            let binding = binding.clone();
+            async move {
+                let build_index = builds.fetch_add(1, Ordering::AcqRel);
+                if build_index > 0 && pause_next.swap(false, Ordering::AcqRel) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let baseline = revision.load(Ordering::Acquire);
+                let access = Arc::new(crate::PiPluginContext::new(
+                    PresentationMode::Print,
+                    binding,
+                ));
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        format!("rev-{baseline}"),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                contexts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::clone(&access));
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default().generation_freshness(Arc::new(move || {
+                        Ok(revision.load(Ordering::Acquire) != baseline)
+                    })),
+                )
+                .bind_plugin_context(access))
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let gen0_ctx = Arc::clone(
+        &contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0],
+    );
+
+    revision.store(1, Ordering::Release);
+    pause_next.store(true, Ordering::Release);
+    let waiting_prompt = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("cancel via plugin abort").await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("refresh entered");
+
+    gen0_ctx.abort().expect("plugin abort succeeded");
+    release.notify_one();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), waiting_prompt)
+        .await
+        .expect("prompt finished after plugin abort")
+        .unwrap();
+    assert!(matches!(result, Err(SessionError::Cancelled(_))));
+    assert!(
+        session
+            .current_generation()
+            .history()
+            .load()
+            .unwrap()
+            .messages()
+            .is_empty(),
+        "prompt cancelled by PiPluginContext::abort must not execute on refreshed generation"
+    );
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared_binding() {
+    use pi_core::CustomMessageContent;
+    use pi_plugin::{
+        CustomEntryInput, IsolatedSessionOptions, IsolatedSessionRequest, PluginContextScope,
+        PresentationMode, SessionContextAccess,
+    };
+    use pi_test_support::ScriptedTurn;
+
+    struct StartupWaitLaunchPlugin {
+        access: Arc<crate::PiPluginContext>,
+        entered_start: Arc<tokio::sync::Notify>,
+        release_start: Arc<tokio::sync::Notify>,
+        launched: Arc<
+            StdMutex<
+                Option<
+                    tokio::task::JoinHandle<
+                        Result<pi_plugin::IsolatedSessionId, PluginContextError>,
+                    >,
+                >,
+            >,
+        >,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for StartupWaitLaunchPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("startup-wait-launch-shared-binding")
+        }
+
+        async fn session_start(
+            &self,
+            _context: &SessionPluginContext,
+            event: &SessionStartEvent,
+        ) -> Result<(), PluginError> {
+            if event.reason != SessionStartReason::Startup {
+                return Ok(());
+            }
+            let access = Arc::clone(&self.access);
+            let task = tokio::spawn(async move {
+                access
+                    .launch_isolated_session(
+                        PluginContextScope::Base,
+                        IsolatedSessionRequest {
+                            input: CustomMessageContent::Text("child of session2".into()),
+                            options: IsolatedSessionOptions::default(),
+                        },
+                    )
+                    .await
+            });
+            *self
+                .launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+            self.entered_start.notify_one();
+            self.release_start.notified().await;
+            Ok(())
+        }
+    }
+
+    let binding = crate::PluginContextBinding::new();
+    let user_session_count = Arc::new(AtomicUsize::new(0));
+    let entered_start = Arc::new(tokio::sync::Notify::new());
+    let release_start = Arc::new(tokio::sync::Notify::new());
+    let launched = Arc::new(StdMutex::new(None));
+    let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
+
+    let manager = SessionManager::new({
+        let binding = binding.clone();
+        let user_session_count = Arc::clone(&user_session_count);
+        let entered_start = Arc::clone(&entered_start);
+        let release_start = Arc::clone(&release_start);
+        let launched = Arc::clone(&launched);
+        let contexts = Arc::clone(&contexts);
+        move |request: SessionGenerationRequest| {
+            let binding = binding.clone();
+            let user_session_count = Arc::clone(&user_session_count);
+            let entered_start = Arc::clone(&entered_start);
+            let release_start = Arc::clone(&release_start);
+            let launched = Arc::clone(&launched);
+            let contexts = Arc::clone(&contexts);
+            async move {
+                let access = Arc::new(crate::PiPluginContext::new(
+                    PresentationMode::Print,
+                    binding,
+                ));
+                let mut builder = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "ok".into(),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    });
+                if request.generation_overlay.execution_origin()
+                    == pi_plugin::SessionExecutionOrigin::User
+                {
+                    let ordinal = user_session_count.fetch_add(1, Ordering::AcqRel);
+                    contexts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Arc::clone(&access));
+                    if ordinal == 1 {
+                        builder = builder.plugin(StartupWaitLaunchPlugin {
+                            access: Arc::clone(&access),
+                            entered_start,
+                            release_start,
+                            launched,
+                        });
+                    }
+                }
+                let runtime = builder.build()?;
+                Ok(
+                    PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                        .bind_plugin_context(access),
+                )
+            }
+        }
+    });
+
+    // Keep session1 registered as the sole live session in the shared PluginContextBinding.
+    let session1 = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    binding.bind(session1.clone());
+
+    // 1. Pending owner_latch on session2 must wait for session2 publication, NOT fall through to session1.
+    let create_session2 = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .create_session(pi_session::CreateSessionOptions::ephemeral())
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_start.notified())
+        .await
+        .expect("session2 entered session_start");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    {
+        let guard = launched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !guard.as_ref().expect("launch task spawned").is_finished(),
+            "session2's pending owner_latch must not fall through to session1 in shared binding"
+        );
+    }
+
+    release_start.notify_one();
+    let session2 = tokio::time::timeout(std::time::Duration::from_secs(2), create_session2)
+        .await
+        .expect("session2 created")
+        .unwrap()
+        .unwrap();
+    let launch_task = launched
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("launch task");
+    let child_id = tokio::time::timeout(std::time::Duration::from_secs(2), launch_task)
+        .await
+        .expect("launch completed after session2 published")
+        .unwrap()
+        .expect("child launched on session2");
+
+    // Child must belong to session2, not session1.
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session2.wait_for_isolated_session(&child_id),
+    )
+    .await
+    .expect("session2 owns isolated child")
+    .unwrap();
+    assert!(!outcome.aborted);
+    assert!(session1.wait_for_isolated_session(&child_id).await.is_err());
+
+    // 2. Dropped pending OwnerLatchGuard with session1 live in shared binding must return Unbound.
+    let failed_ctx = Arc::new(crate::PiPluginContext::new(
+        PresentationMode::Print,
+        binding.clone(),
+    ));
+    let failed_runtime = PiRuntime::builder()
+        .plugin_context(Arc::clone(&failed_ctx) as Arc<dyn pi_plugin::PluginContext>)
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let failed_gen = Generation::create_ephemeral(failed_runtime, SessionOptions::default())
+        .await
+        .unwrap();
+    let (failed_latch, failed_guard) = crate::management::OwnerLatchGuard::new();
+    failed_ctx.bind_generation(Arc::clone(&failed_gen), Some(failed_latch));
+    drop(failed_guard);
+    let failed_launch = failed_ctx
+        .launch_isolated_session(
+            PluginContextScope::Base,
+            IsolatedSessionRequest {
+                input: CustomMessageContent::Text("must fail unbound".into()),
+                options: IsolatedSessionOptions::default(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(failed_launch, Err(PluginContextError::Unbound)),
+        "dropped OwnerLatchGuard must return Unbound instead of targeting session1, got {failed_launch:?}"
+    );
+    failed_gen.shutdown().await;
+
+    // 3. Closed session2 must return Retired / Unbound instead of falling through to session1.
+    let session2_ctx = Arc::clone(
+        &contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[1],
+    );
+    let session1_entries_before = session1
+        .current_generation()
+        .history()
+        .load()
+        .unwrap()
+        .entries
+        .len();
+    manager.close_session(&session2).await.unwrap();
+
+    assert!(matches!(
+        session2_ctx.append_entry_with_receipt(CustomEntryInput {
+            custom_type: "closed-write".into(),
+            data: None,
+        }),
+        Err(PluginContextError::Retired)
+    ));
+    drop(session2);
+    assert!(matches!(
+        session2_ctx.append_entry_with_receipt(CustomEntryInput {
+            custom_type: "dropped-write".into(),
+            data: None,
+        }),
+        Err(PluginContextError::Retired)
+    ));
+    assert!(matches!(
+        session2_ctx.abort_isolated_session(PluginContextScope::Base, child_id),
+        Err(PluginContextError::Unbound)
+    ));
+    assert_eq!(
+        session1
+            .current_generation()
+            .history()
+            .load()
+            .unwrap()
+            .entries
+            .len(),
+        session1_entries_before,
+        "closed session2 context must never write into session1"
+    );
+
+    manager.shutdown().await.unwrap();
+}

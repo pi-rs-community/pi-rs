@@ -370,7 +370,10 @@ impl PiPluginContext {
         {
             return Ok(Arc::clone(session));
         }
-        if let Some(owner) = owner_latch.as_ref().and_then(|latch| latch.owner()) {
+        if let Some(latch) = owner_latch {
+            let Some(owner) = latch.owner() else {
+                return Err(PluginContextError::Retired);
+            };
             let current = owner.current();
             return if !current.is_closed() {
                 Ok(current)
@@ -400,8 +403,8 @@ impl PiPluginContext {
 
     pub(super) fn managed_session(&self) -> Result<Session, PluginContextError> {
         let (generation, owner_latch) = self.bound_state();
-        if let Some(owner) = owner_latch.as_ref().and_then(|latch| latch.owner()) {
-            return Ok(owner);
+        if let Some(latch) = owner_latch {
+            return latch.owner().ok_or(PluginContextError::Unbound);
         }
         let generation_session_id = generation.map(|session| session.store().id().to_owned());
         self.binding
