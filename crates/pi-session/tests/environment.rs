@@ -222,34 +222,40 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     };
     let first = manager
         .create_session(
-            CreateSessionOptions::backend_spec(repo.create_backend_spec("env-session").unwrap())
-                .session_id("env-session".to_string())
-                .metadata_entry(TENANT_METADATA_KEY, &tenant_a)
-                .unwrap()
-                .metadata_entry("unrelated", &json!({"preserve": true}))
-                .unwrap()
-                .wire_field(WIRE_ROUTING_KEY, &"shard-a")
-                .unwrap()
-                .overlay(
-                    pi_session::SessionGenerationOverlay::new()
-                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
-                ),
+            CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("env-session"))
+                    .await
+                    .unwrap(),
+            )
+            .session_id("env-session".to_string())
+            .metadata_entry(TENANT_METADATA_KEY, &tenant_a)
+            .unwrap()
+            .metadata_entry("unrelated", &json!({"preserve": true}))
+            .unwrap()
+            .wire_field(WIRE_ROUTING_KEY, &"shard-a")
+            .unwrap()
+            .overlay(
+                pi_session::SessionGenerationOverlay::new()
+                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
+            ),
         )
         .await
         .unwrap();
     let second = manager
         .create_session(
-            CreateSessionOptions::backend_spec(repo.create_backend_spec("second").unwrap())
-                .metadata_entry(TENANT_METADATA_KEY, &tenant_b)
-                .unwrap()
-                .wire_field(WIRE_ROUTING_KEY, &"shard-b")
-                .unwrap(),
+            CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("second")).await.unwrap(),
+            )
+            .metadata_entry(TENANT_METADATA_KEY, &tenant_b)
+            .unwrap()
+            .wire_field(WIRE_ROUTING_KEY, &"shard-b")
+            .unwrap(),
         )
         .await
         .unwrap();
 
     assert!(!first.history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
     assert_eq!(
         first.catalog().execution_origin(),
@@ -257,7 +263,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     );
     first.reload().await.unwrap();
     assert!(!first.history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
 
     let (a, b) = tokio::join!(first.prompt("a"), second.prompt("b"));
@@ -265,7 +271,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     b.unwrap();
     assert!(first.history().is_materialized());
 
-    let persisted_header = repo.read_document("env-session").unwrap().header;
+    let persisted_header = repo.read_document("env-session").await.unwrap().header;
     assert_eq!(
         persisted_header
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
@@ -406,7 +412,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
 
     let session = manager
         .create_session(
-            CreateSessionOptions::backend_spec(repo.create_backend_spec("a").unwrap())
+            CreateSessionOptions::journal(repo.create(&SessionHeader::new("a")).await.unwrap())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_a)
                 .unwrap()
                 .metadata_entry("oldOnly", &true)
@@ -443,7 +449,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
     // replace_session swaps metadata and wire fields cleanly without leaking old keys.
     session
         .replace_session(
-            CreateSessionOptions::backend_spec(repo.create_backend_spec("b").unwrap())
+            CreateSessionOptions::journal(repo.create(&SessionHeader::new("b")).await.unwrap())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_b)
                 .unwrap()
                 .wire_field(WIRE_ROUTING_KEY, &"shard-b")
@@ -458,17 +464,18 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
     session.prompt("hello b").await.unwrap();
     assert!(session.history().is_materialized());
 
-    let reopened = repo.open("b").unwrap();
+    let reopened = repo.open("b").await.unwrap();
     assert_eq!(
         reopened
-            .header()
+            .loaded
+            .header
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
             .unwrap()
             .as_deref(),
         Some("shard-b")
     );
     let reopened_meta: serde_json::Value =
-        serde_json::from_str(reopened.header().metadata.as_ref().unwrap().get()).unwrap();
+        serde_json::from_str(reopened.loaded.header.metadata.as_ref().unwrap().get()).unwrap();
     assert!(reopened_meta.get("oldOnly").is_none());
     assert!(reopened_meta.get("extraFlag").is_none());
 

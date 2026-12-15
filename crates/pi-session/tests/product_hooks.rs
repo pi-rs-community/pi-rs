@@ -1,6 +1,5 @@
 //! Product hooks execute at the session mutation boundary used by RPC and embedded clients.
 
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use pi_plugin::{
 };
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_session::{
-    AgentSessionEvent, InMemorySessionRepository, Session, SessionOptions,
+    AgentSessionEvent, InMemorySessionRepository, Session, SessionHeader, SessionOptions,
     SessionPersistenceConfig, SessionRepository, ShellExecutionOptions, WeakSession,
 };
 use pi_test_support::ScriptedProviderPlugin;
@@ -93,7 +92,9 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
     }
     let session = Session::create_standalone(
         builder.build().unwrap(),
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
+        ),
         SessionOptions::default(),
     )
     .await
@@ -113,7 +114,7 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
     assert_eq!(result.full_output_path, complete.full_output_path);
     assert!(result.truncated);
     assert!(!session.history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     assert!(session.snapshot().bash.is_none());
     assert!(session.snapshot().agent.messages.is_empty());
     let document = session.history().shared_document().unwrap();
@@ -418,19 +419,13 @@ async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_cl
     let session = Session::ephemeral(runtime, Default::default())
         .await
         .unwrap();
-    // Native notifications can call setters from a thread without a Tokio runtime without blocking on observers.
-    let setter = session.clone();
-    std::thread::spawn(move || {
-        let config = setter.config();
-        let mut fut = std::pin::pin!(config.set_thinking_level(ThinkingLevel::Low));
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(result) => result.unwrap(),
-            std::task::Poll::Pending => panic!("set_thinking_level must not block on observers"),
-        }
-    })
-    .join()
+    // Async durable commit completes promptly without blocking on slow observers.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.config().set_thinking_level(ThinkingLevel::Low),
+    )
+    .await
+    .expect("set_thinking_level must not block on observers")
     .unwrap();
     assert_eq!(session.snapshot().agent.thinking_level, ThinkingLevel::Low);
     let event = tokio::time::timeout(Duration::from_secs(2), observed.recv())

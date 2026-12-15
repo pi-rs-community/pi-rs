@@ -142,6 +142,7 @@ pub(super) struct SessionConfigState {
     pub(super) branch_summary_reserve_tokens: u64,
     pub(super) retry_settings: Arc<RwLock<AutoRetrySettings>>,
     pub(super) shell_executor: Option<Arc<dyn SessionShellExecutor>>,
+    pub(super) model_config_gate: tokio::sync::Mutex<()>,
 }
 
 #[cfg(test)]

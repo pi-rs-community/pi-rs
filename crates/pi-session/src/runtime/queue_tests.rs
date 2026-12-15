@@ -17,6 +17,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     let run = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
+        .await
         .unwrap();
     let arguments = (0..512).fold(serde_json::Value::Null, |value, _| {
         serde_json::Value::Array(vec![value])
@@ -32,6 +33,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     let PromptOutcome::Queued { entry_id, .. } = session
         .activity
         .enqueue_message(agent, deep, QueueKind::FollowUp)
+        .await
         .unwrap()
     else {
         panic!("expected queued input")
@@ -40,9 +42,10 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     session
         .activity
         .edit_queue(agent, &entry_id, Some(Some(&entry_id)))
+        .await
         .unwrap();
 
-    session.clear_queue().unwrap();
+    session.clear_queue().await.unwrap();
     drop(run);
     drop(operation);
     session.shutdown().await;
@@ -53,9 +56,9 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
 {
     for commit in [false, true] {
         let repo = InMemorySessionRepository::new();
-        let session = Generation::create_with_spec(
+        let session = Generation::create_with_journal(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
-            repo.create_backend_spec("in-flight").unwrap(),
+            repo.create(&SessionHeader::new("in-flight")).await.unwrap(),
             Default::default(),
         )
         .await
@@ -71,14 +74,16 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         let run = session
             .activity
             .begin_messages(1, std::slice::from_ref(&input))
+            .await
             .unwrap();
         session.activity.message_started(&input, &agent.downgrade());
-        session.activity.message_ended(&input, None).unwrap();
+        session.activity.message_ended(&input, None).await.unwrap();
         let queued = Message::User(UserMessage::text("queued", 2));
         let other = Message::User(UserMessage::text("other", 3));
         let PromptOutcome::Queued { entry_id: id, .. } = session
             .activity
             .enqueue_message(agent, queued.clone(), QueueKind::FollowUp)
+            .await
             .unwrap()
         else {
             panic!("queued")
@@ -88,6 +93,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         } = session
             .activity
             .enqueue_message(agent, other.clone(), QueueKind::FollowUp)
+            .await
             .unwrap()
         else {
             panic!("queued")
@@ -113,11 +119,15 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
             session.history().get_entry(&id).is_none(),
             "start must not persist an unpatched input"
         );
-        session.clear_queue().unwrap();
+        session.clear_queue().await.unwrap();
         assert!(session.snapshot().queue.items.is_empty());
         if commit {
             let patched = Message::User(UserMessage::text("hook-patched delivery", 2));
-            let result = session.activity.message_ended(&patched, None).unwrap();
+            let result = session
+                .activity
+                .message_ended(&patched, None)
+                .await
+                .unwrap();
             assert_eq!(result.entry.id, id);
             assert!(
                 result.queue.is_none(),
@@ -135,6 +145,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
                 &run,
                 &Err(SessionError::Runtime("delivery interrupted".into())),
             )
+            .await
             .unwrap();
         drop(guard);
         let expected = if commit {
@@ -157,9 +168,9 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         }
         session.shutdown().await;
         drop(session);
-        let reopened = Generation::open_store(
+        let reopened = Generation::open_log(
             scripted_runtime([]),
-            repo.open("in-flight").unwrap(),
+            open_repo_log(&repo, "in-flight").await,
             Default::default(),
         )
         .await
@@ -186,9 +197,11 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder().provider(plugin).build().unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("aborted-follow-up").unwrap(),
+        repo.create(&SessionHeader::new("aborted-follow-up"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -309,9 +322,9 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     );
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("aborted-follow-up").unwrap(),
+        open_repo_log(&repo, "aborted-follow-up").await,
         Default::default(),
     )
     .await
@@ -332,9 +345,11 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
             ScriptedTurn::Text("follow-up answer".into()),
         ]);
         let provider = plugin.provider();
-        let session = Generation::create_with_spec(
+        let session = Generation::create_with_journal(
             PiRuntime::builder().provider(plugin).build().unwrap(),
-            repo.create_backend_spec("aborted-mixed-queue").unwrap(),
+            repo.create(&SessionHeader::new("aborted-mixed-queue"))
+                .await
+                .unwrap(),
             Default::default(),
         )
         .await
@@ -424,12 +439,12 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         drop(session);
         let replay_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("fresh".into())]);
         let replay_provider = replay_plugin.provider();
-        let reopened = Generation::open_store(
+        let reopened = Generation::open_log(
             PiRuntime::builder()
                 .provider(replay_plugin)
                 .build()
                 .unwrap(),
-            repo.open("aborted-mixed-queue").unwrap(),
+            open_repo_log(&repo, "aborted-mixed-queue").await,
             Default::default(),
         )
         .await
@@ -445,12 +460,14 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
 async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Text("follow-up answer".into()),
         ]),
-        repo.create_backend_spec("idle-queue").unwrap(),
+        repo.create(&SessionHeader::new("idle-queue"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -484,12 +501,12 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
         "idle queue does not materialize a session"
     );
     assert!(
-        repo.open("idle-queue").is_err(),
+        repo.open("idle-queue").await.is_err(),
         "idle queue does not materialize a session"
     );
     session.prompt("start explicitly").await.unwrap();
     assert!(session.history().is_materialized());
-    assert!(repo.open("idle-queue").is_ok());
+    assert!(repo.open("idle-queue").await.is_ok());
     assert!(session.snapshot().queue.items.is_empty());
     let user_texts = session
         .snapshot()
@@ -514,9 +531,9 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
     assert_eq!(settled, [false]);
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("idle-queue").unwrap(),
+        open_repo_log(&repo, "idle-queue").await,
         Default::default(),
     )
     .await
@@ -531,9 +548,11 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
 async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        repo.create_backend_spec("idle-recovery").unwrap(),
+        repo.create(&SessionHeader::new("idle-recovery"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -547,7 +566,7 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .queue_user_input("follow-up", InputStreamingBehavior::FollowUp)
         .await
         .unwrap();
-    let cleared = session.clear_queue().unwrap();
+    let cleared = session.clear_queue().await.unwrap();
     assert_eq!(cleared.steering, ["steering"]);
     assert_eq!(cleared.follow_up, ["follow-up"]);
     session
@@ -556,9 +575,9 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("idle-recovery").unwrap(),
+        open_repo_log(&repo, "idle-recovery").await,
         Default::default(),
     )
     .await
@@ -588,9 +607,9 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
 #[tokio::test]
 async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     let repo = InMemorySessionRepository::new();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        repo.create_backend_spec("queue").unwrap(),
+        repo.create(&SessionHeader::new("queue")).await.unwrap(),
         Default::default(),
     )
     .await
@@ -602,12 +621,13 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     let items = session.snapshot().queue.items;
     assert!(items.iter().all(|item| item.kind == QueueKind::NextRun));
     assert_ne!(items[0].entry_id, items[1].entry_id);
-    session.cancel_queued(&items[0].entry_id).unwrap();
+    session.cancel_queued(&items[0].entry_id).await.unwrap();
     session
         .move_queued(&items[2].entry_id, Some(&items[1].entry_id))
+        .await
         .unwrap();
     assert!(
-        session.cancel_queued(&items[1].entry_id).is_err(),
+        session.cancel_queued(&items[1].entry_id).await.is_err(),
         "reordered identities cannot cancel a newer queue"
     );
     let expected = session.snapshot().queue.items;
@@ -620,9 +640,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     let history_len = session.history().load().unwrap().entries.len();
     drop(session);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([ScriptedTurn::Text("explicit queued response".into())]),
-        repo.open("queue").unwrap(),
+        open_repo_log(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -642,9 +662,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     assert_eq!(reopened.snapshot().queue.items, expected[1..]);
     drop(reopened);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("queue").unwrap(),
+        open_repo_log(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -660,12 +680,12 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
 async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence() {
     let repo = InMemorySessionRepository::new();
     let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([
             ScriptedTurn::Text("saved".into()),
             ScriptedTurn::WaitForAbort,
         ]),
-        fail_toggle_backend_spec(&repo, "live", Arc::clone(&fail_writes)),
+        fail_toggle_journal(&repo, "live", Arc::clone(&fail_writes)).await,
         Default::default(),
     )
     .await
@@ -686,9 +706,10 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         session.follow_up(text).await.unwrap();
     }
     let items = session.snapshot().queue.items;
-    session.cancel_queued(&items[0].entry_id).unwrap();
+    session.cancel_queued(&items[0].entry_id).await.unwrap();
     session
         .move_queued(&items[2].entry_id, Some(&items[1].entry_id))
+        .await
         .unwrap();
     assert_eq!(session.snapshot().queue.follow_up, ["last", "same"]);
     let agent_queue = session.runtime().agent().peek_queued_messages();
@@ -700,6 +721,7 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
     assert!(
         session
             .cancel_queued(&before.queue.items[0].entry_id)
+            .await
             .is_err()
     );
     assert_eq!(session.snapshot().revision, before.revision);
@@ -721,9 +743,9 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         "the live queue retains its mode for the next explicit prompt"
     );
     drop(session);
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("live").unwrap(),
+        open_repo_log(&repo, "live").await,
         Default::default(),
     )
     .await

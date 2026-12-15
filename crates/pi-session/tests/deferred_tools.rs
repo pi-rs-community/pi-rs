@@ -14,8 +14,8 @@ use pi_plugin::{
 };
 use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
 use pi_session::{
-    CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionBackendSpec,
-    SessionEntry, SessionHeader, SessionJournalBackend, SessionMutation, SessionOptions,
+    CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionEntry,
+    SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionOptions,
     SessionPersistenceConfig, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -255,7 +255,9 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     let built = runtime(plugin, provider);
     let session = Session::create_standalone(
         built,
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("discovery").unwrap()),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("discovery")).await.unwrap(),
+        ),
         options(),
     )
     .await
@@ -297,7 +299,7 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
 
     let reopened = Session::open_standalone(
         runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
-        repo.open("discovery").unwrap(),
+        repo.open("discovery").await.unwrap(),
         options(),
     )
     .await
@@ -311,7 +313,7 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     reopened.close().await.unwrap();
     let reopened = Session::open_standalone(
         runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
-        repo.open("discovery").unwrap(),
+        repo.open("discovery").await.unwrap(),
         options(),
     )
     .await
@@ -389,22 +391,27 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
     );
 }
 
-struct FaultyJournalBackend {
+struct FaultyJournal {
+    location: SessionLocation,
     fail_writes: Arc<AtomicBool>,
     materialized: bool,
 }
 
-impl SessionJournalBackend for FaultyJournalBackend {
-    fn append_mutations(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
-        if self.fail_writes.load(Ordering::SeqCst) {
-            return Err(HistoryError::Io(std::io::Error::other(
-                "simulated journal write failure",
-            )));
-        }
-        Ok(())
+#[async_trait]
+impl SessionJournal for FaultyJournal {
+    fn location(&self) -> &SessionLocation {
+        &self.location
     }
 
-    fn materialize(&mut self, _header: &SessionHeader) -> Result<bool, HistoryError> {
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    async fn materialize(
+        &mut self,
+        _header: &SessionHeader,
+        _mutations: &[SessionMutation],
+    ) -> Result<bool, HistoryError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(HistoryError::Io(std::io::Error::other(
                 "simulated journal materialize failure",
@@ -415,8 +422,17 @@ impl SessionJournalBackend for FaultyJournalBackend {
         Ok(newly_materialized)
     }
 
-    fn is_materialized(&self) -> bool {
-        self.materialized
+    async fn append(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal write failure",
+            )));
+        }
+        Ok(())
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, HistoryError> {
+        Ok(None)
     }
 }
 
@@ -468,11 +484,12 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(SessionBackendSpec::new(move || {
-            Ok(FaultyJournalBackend {
-                fail_writes: Arc::clone(&fail_writes),
-                materialized: false,
-            })
+        SessionPersistenceConfig::Journal(Box::new(FaultyJournal {
+            location: SessionLocation::Opaque {
+                key: "faulty://discovery".into(),
+            },
+            fail_writes: Arc::clone(&fail_writes),
+            materialized: false,
         })),
         options(),
     )

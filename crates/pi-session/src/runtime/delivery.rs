@@ -28,8 +28,8 @@ pub(crate) enum DeliveryPlan {
 }
 
 impl Generation {
-    /// Immediate delivery stays synchronous; admitted background work pins this generation.
-    pub(crate) fn dispatch_message(
+    /// Immediate delivery awaits durable queueing/append; background work pins this generation.
+    pub(crate) async fn dispatch_message(
         self: Arc<Self>,
         delivery: SessionDelivery,
         executor: &tokio::runtime::Handle,
@@ -37,12 +37,12 @@ impl Generation {
         self.ensure_open()?;
         match self.plan_delivery(delivery)? {
             DeliveryPlan::Enqueue { message, kind } => {
-                self.enqueue_message(message, kind).map(|_| ())
+                self.enqueue_message(message, kind).await.map(|_| ())
             }
             DeliveryPlan::Append {
                 message,
                 wait: false,
-            } => self.append_custom_message(message).map(|_| ()),
+            } => self.append_custom_message(message).await.map(|_| ()),
             plan => {
                 executor.spawn(async move {
                     if let Err(error) = self.execute_delivery(plan).await {
@@ -133,7 +133,7 @@ impl Generation {
         match plan {
             DeliveryPlan::Enqueue { message, kind } => {
                 self.abandon_interrupted().await?;
-                self.enqueue_message(message, kind).map(|_| ())
+                self.enqueue_message(message, kind).await.map(|_| ())
             }
             DeliveryPlan::Run(message) => self.run_messages(vec![message]).await.map(|_| ()),
             DeliveryPlan::Submit(input) => self.prompt(input).await.map(|_| ()),
@@ -142,7 +142,7 @@ impl Generation {
                 wait: false,
             } => {
                 self.abandon_interrupted().await?;
-                self.append_custom_message(message).map(|_| ())
+                self.append_custom_message(message).await.map(|_| ())
             }
             DeliveryPlan::Append {
                 message,
@@ -153,7 +153,7 @@ impl Generation {
                 let _operation = self.activity.begin(ActivityPhase::Updating).await;
                 self.ensure_open()?;
                 self.abandon_interrupted_locked().await?;
-                self.append_custom_message_locked(message)?;
+                self.append_custom_message_locked(message).await?;
                 Ok(())
             }
         }

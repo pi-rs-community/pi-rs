@@ -19,8 +19,8 @@ pub use handles::{
 pub(crate) use latch::{ManagedOwnerLatch, OwnerLatchGuard};
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use options::{
-    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, SessionBackendFactory,
-    SessionBackendSpec, SessionPersistenceConfig, SessionSource,
+    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, SessionPersistenceConfig,
+    SessionSource,
 };
 pub use runtime_scope::LiveRuntimeScopeId;
 mod isolated;
@@ -35,7 +35,7 @@ use std::task::{Context, Poll};
 
 use crate::SessionHeader;
 
-use crate::{ForkPosition, SessionError, SessionInitialState, SessionStore};
+use crate::{ForkPosition, SessionError, SessionInitialState, SessionLog};
 use isolated::IsolatedSessionRegistry;
 use pi_core::{AbortHandle, AbortSignal};
 use replacement::{
@@ -115,7 +115,7 @@ enum SessionReplacementRequest {
     },
     Resume {
         locator: String,
-        store: Option<SessionStore>,
+        log: Option<SessionLog>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
@@ -135,53 +135,64 @@ impl SessionReplacementRequest {
         match self {
             Self::New { options } => {
                 let current = owner.current();
-                let header = current.store().header();
+                let header = current.log().header();
                 let allocated = manager
                     .factory
                     .allocate_new_session(NewSessionAllocationRequest {
-                        current_store: current.store(),
+                        current_log: current.log(),
                         current_header: &header,
                         current_env: current.runtime().env(),
                         current_persistence: owner.slot.persistence_snapshot(),
                         requested_metadata: options.metadata.as_ref(),
+                        has_repository: manager.factory.session_repository().is_some(),
                     })
                     .await?;
-                if let Some(key) = allocated.storage_key() {
+                let (persistence, session_id, created_at) = manager
+                    .resolve_create_persistence(
+                        allocated.persistence,
+                        allocated.session_id,
+                        &allocated.metadata,
+                        &allocated.wire_fields,
+                    )
+                    .await?;
+                if let Some(key) = persistence.storage_key() {
                     manager.ensure_storage_key_available(owner, key)?;
                 }
-                let parent_session_id = options
-                    .parent_session
-                    .as_deref()
-                    .map(|locator| manager.resolve_parent_session_id(locator))
-                    .transpose()?;
+                let parent_session_id = match options.parent_session.as_deref() {
+                    Some(locator) => Some(manager.resolve_parent_session_id(locator).await?),
+                    None => None,
+                };
                 Ok(ResolvedSessionTransition::New {
                     target: SessionTarget::Create {
-                        persistence: allocated.persistence,
+                        persistence,
                         metadata: allocated.metadata,
                         wire_fields: allocated.wire_fields,
                         parent_session_id,
-                        session_id: allocated.session_id,
+                        session_id,
+                        created_at,
                     },
                 })
             }
             Self::Replace { options } => {
-                let target = manager.create_target_from_options(Some(owner), *options)?;
+                let target = manager
+                    .create_target_from_options(Some(owner), *options)
+                    .await?;
                 Ok(ResolvedSessionTransition::New { target })
             }
             Self::Resume {
                 locator,
-                store,
+                log,
                 publication,
             } => {
-                let storage_key = store
+                let storage_key = log
                     .as_ref()
-                    .and_then(|store| store.storage_key().map(str::to_owned))
+                    .and_then(|log| log.storage_key().map(str::to_owned))
                     .unwrap_or_else(|| manager.factory.normalize_storage_key(&locator));
                 manager.ensure_storage_key_available(owner, &storage_key)?;
                 Ok(ResolvedSessionTransition::Resume {
                     locator,
                     storage_key,
-                    store,
+                    log,
                     publication,
                 })
             }
@@ -333,19 +344,19 @@ impl SessionManager {
         }
     }
 
-    /// Creates and activates a new session, rejecting already-active file paths.
+    /// Creates and activates a new session, rejecting already-active storage keys.
     pub async fn create_session(
         &self,
         options: CreateSessionOptions,
     ) -> Result<Session, SessionManagerError> {
         let overlay = options.generation_overlay.clone();
-        let target = self.inner.create_target_from_options(None, options)?;
+        let target = self.inner.create_target_from_options(None, options).await?;
         self.acquire(target, ExistingSessionPolicy::Reject, overlay)
             .await
     }
 
-    /// Opens a storage locator or preloaded store, reusing its handle if it is already active.
-    /// Options apply only when constructing a new handle.
+    /// Opens a storage locator, opened journal, or preloaded log, reusing its handle
+    /// if it is already active. Options apply only when constructing a new handle.
     pub async fn open_session(
         &self,
         source: impl Into<SessionSource>,
@@ -356,7 +367,12 @@ impl SessionManager {
                 let storage_key = self.inner.factory.normalize_storage_key(&locator);
                 SessionTarget::open(locator, storage_key)
             }
-            SessionSource::Store(store) => SessionTarget::Reuse { store },
+            SessionSource::Log(log) => SessionTarget::Reuse { log },
+            SessionSource::Opened(opened) => {
+                let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                    .map_err(SessionError::from)?;
+                SessionTarget::Reuse { log }
+            }
         };
         self.acquire(
             target,
@@ -653,7 +669,42 @@ impl SessionManagerInner {
             .cloned()
     }
 
-    fn create_target_from_options(
+    async fn resolve_create_persistence(
+        &self,
+        persistence: SessionPersistenceConfig,
+        session_id: Option<String>,
+        metadata: &Option<Arc<serde_json::value::RawValue>>,
+        wire_fields: &std::collections::BTreeMap<String, Arc<serde_json::value::RawValue>>,
+    ) -> Result<(SessionPersistenceConfig, Option<String>, Option<i64>), SessionManagerError> {
+        if !matches!(persistence, SessionPersistenceConfig::Repository) {
+            return Ok((persistence, session_id, None));
+        }
+        let Some(repo) = self.factory.session_repository() else {
+            return Err(SessionError::Storage(
+                "no session repository configured for persistent session creation".to_string(),
+            )
+            .into());
+        };
+        if let Some(id) = &session_id {
+            crate::history::validate_session_id(id).map_err(SessionError::from)?;
+        }
+        let resolved_id = session_id.unwrap_or_else(|| crate::next_unique_id("session"));
+        let mut header = SessionHeader::new(resolved_id.clone());
+        header.metadata = metadata.clone();
+        for (key, value) in wire_fields {
+            header
+                .set_wire_field(key.clone(), Some(Arc::clone(value)))
+                .map_err(SessionError::from)?;
+        }
+        let journal = repo.create(&header).await.map_err(SessionError::from)?;
+        Ok((
+            SessionPersistenceConfig::Journal(journal),
+            Some(resolved_id),
+            Some(header.created_at),
+        ))
+    }
+
+    async fn create_target_from_options(
         &self,
         owner: Option<&Session>,
         options: CreateSessionOptions,
@@ -670,15 +721,24 @@ impl SessionManagerInner {
         }
         let parent_session_id = match (options.parent_session_id, options.parent_locator) {
             (Some(id), _) => Some(id),
-            (None, Some(locator)) => Some(self.resolve_parent_session_id(&locator)?),
+            (None, Some(locator)) => Some(self.resolve_parent_session_id(&locator).await?),
             (None, None) => None,
         };
+        let (persistence, session_id, created_at) = self
+            .resolve_create_persistence(
+                options.persistence,
+                options.session_id,
+                &metadata,
+                &options.wire_fields,
+            )
+            .await?;
         let target = SessionTarget::Create {
-            persistence: options.persistence,
+            persistence,
             metadata,
             wire_fields: options.wire_fields,
             parent_session_id,
-            session_id: options.session_id,
+            session_id,
+            created_at,
         };
         if let Some(owner) = owner
             && let Some(key) = target.storage_key()
@@ -688,12 +748,15 @@ impl SessionManagerInner {
         Ok(target)
     }
 
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionManagerError> {
+    async fn resolve_parent_session_id(
+        &self,
+        locator: &str,
+    ) -> Result<String, SessionManagerError> {
         let normalized = self.factory.normalize_storage_key(locator);
         if let Some(session) = self.session_by_storage_key(&normalized) {
             return Ok(session.id());
         }
-        Ok(self.factory.resolve_parent_session_id(locator)?)
+        Ok(self.factory.resolve_parent_session_id(locator).await?)
     }
 
     fn ensure_managed(&self, session: &Session) -> Result<(), SessionManagerError> {

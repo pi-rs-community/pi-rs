@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_core::{
     Environment, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata, StopReason,
@@ -13,11 +14,11 @@ use pi_runtime::{
 };
 use pi_session::{
     ActiveToolsEntry, AgentSessionEvent, AgentSessionSnapshot, CompactionSettings, HistoryError,
-    InMemorySessionRepository, LoadedSessionJournal, ModelChangeEntry, PreparedSessionGeneration,
-    RepositorySessionFactory, Session, SessionDocument, SessionEntry, SessionError,
-    SessionGenerationRequest, SessionHeader, SessionJournalBackend, SessionManager,
-    SessionMutation, SessionOptions, SessionPersistenceConfig, SessionRepository, SessionStore,
-    ThinkingLevelEntry, encode_session_jsonl,
+    InMemorySessionRepository, LoadedSessionJournal, ModelChangeEntry, OpenedJournal,
+    PreparedSessionGeneration, RepositorySessionFactory, Session, SessionDocument, SessionEntry,
+    SessionError, SessionGenerationRequest, SessionHeader, SessionJournal, SessionLocation,
+    SessionLog, SessionManager, SessionMutation, SessionOptions, SessionPersistenceConfig,
+    SessionRepository, ThinkingLevelEntry, encode_session_jsonl,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -77,8 +78,10 @@ fn options() -> SessionOptions {
     })
 }
 
-fn saved_log(repo: &InMemorySessionRepository, id: &str) {
-    let log = repo.create_store(SessionHeader::new(id)).unwrap();
+async fn saved_log(repo: &InMemorySessionRepository, id: &str) {
+    let header = SessionHeader::new(id);
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: ProviderId::new("scripted"),
@@ -91,7 +94,9 @@ fn saved_log(repo: &InMemorySessionRepository, id: &str) {
             active_tool_names: vec!["echo".into()],
         }),
     ])
+    .await
     .unwrap();
+    log.materialize().await.unwrap();
 }
 
 #[tokio::test]
@@ -128,7 +133,9 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
         runtime.set_active_tools(selected.clone()).unwrap();
         let session = Session::create_standalone(
             runtime,
-            SessionPersistenceConfig::Backend(repo.create_backend_spec(name).unwrap()),
+            SessionPersistenceConfig::Journal(
+                repo.create(&SessionHeader::new(name)).await.unwrap(),
+            ),
             options(),
         )
         .await
@@ -161,7 +168,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
             .build()
             .unwrap();
         assert_eq!(runtime.active_tools(), ["echo"]);
-        let resumed = Session::open_standalone(runtime, repo.open(name).unwrap(), options())
+        let resumed = Session::open_standalone(runtime, repo.open(name).await.unwrap(), options())
             .await
             .unwrap();
         assert_eq!(resumed.snapshot().agent.active_tools, selected);
@@ -233,7 +240,9 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
+        ),
         options(),
     )
     .await
@@ -285,14 +294,74 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     );
 }
 
-struct FaultyInMemoryBackend {
+struct FaultyInMemoryJournal {
     header: SessionHeader,
+    location: SessionLocation,
+    materialized: bool,
     mutations: Arc<Mutex<Vec<SessionMutation>>>,
     fail_writes: Arc<AtomicBool>,
 }
 
-impl SessionJournalBackend for FaultyInMemoryBackend {
-    fn append_mutations(&mut self, mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+impl FaultyInMemoryJournal {
+    fn new(
+        header: SessionHeader,
+        materialized: bool,
+        mutations: Arc<Mutex<Vec<SessionMutation>>>,
+        fail_writes: Arc<AtomicBool>,
+    ) -> Self {
+        let location = SessionLocation::Memory {
+            key: format!("memory://faulty/{}", header.id),
+        };
+        Self {
+            header,
+            location,
+            materialized,
+            mutations,
+            fail_writes,
+        }
+    }
+
+    fn loaded(&self) -> LoadedSessionJournal {
+        LoadedSessionJournal {
+            header: self.header.clone(),
+            mutations: self.mutations.lock().unwrap().clone(),
+            modified_at_ms: Some(self.header.created_at as f64),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionJournal for FaultyInMemoryJournal {
+    fn location(&self) -> &SessionLocation {
+        &self.location
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    async fn materialize(
+        &mut self,
+        _header: &SessionHeader,
+        mutations: &[SessionMutation],
+    ) -> Result<bool, HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal write failure",
+            )));
+        }
+        if self.materialized {
+            return Ok(false);
+        }
+        self.materialized = true;
+        self.mutations
+            .lock()
+            .unwrap()
+            .extend(mutations.iter().cloned());
+        Ok(true)
+    }
+
+    async fn append(&mut self, mutations: &[SessionMutation]) -> Result<(), HistoryError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(HistoryError::Io(std::io::Error::other(
                 "simulated journal write failure",
@@ -305,16 +374,8 @@ impl SessionJournalBackend for FaultyInMemoryBackend {
         Ok(())
     }
 
-    fn load(&mut self) -> Result<LoadedSessionJournal, HistoryError> {
-        Ok(LoadedSessionJournal {
-            header: self.header.clone(),
-            mutations: self.mutations.lock().unwrap().clone(),
-            modified_at_ms: Some(self.header.created_at as f64),
-        })
-    }
-
-    fn storage_key(&self) -> Option<String> {
-        Some(format!("memory://faulty/{}", self.header.id))
+    async fn modified_at_ms(&self) -> Result<Option<f64>, HistoryError> {
+        Ok(Some(self.header.created_at as f64))
     }
 }
 
@@ -323,16 +384,18 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
     let header = SessionHeader::new("configuration-write");
     let mutations = Arc::new(Mutex::new(Vec::new()));
     let fail_writes = Arc::new(AtomicBool::new(false));
-    let seed_store = SessionStore::with_backend(
+    let seed_log = SessionLog::deferred(
         header.clone(),
-        Box::new(FaultyInMemoryBackend {
-            header: header.clone(),
-            mutations: Arc::clone(&mutations),
-            fail_writes: Arc::clone(&fail_writes),
-        }),
+        Box::new(FaultyInMemoryJournal::new(
+            header.clone(),
+            true,
+            Arc::clone(&mutations),
+            Arc::clone(&fail_writes),
+        )),
+        tokio::runtime::Handle::current(),
     )
     .unwrap();
-    seed_store
+    seed_log
         .append_batch([
             SessionEntry::ModelChange(ModelChangeEntry {
                 provider: ProviderId::new("scripted"),
@@ -345,19 +408,24 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
                 active_tool_names: vec!["echo".into()],
             }),
         ])
+        .await
         .unwrap();
-    drop(seed_store);
+    drop(seed_log);
 
     let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let store = SessionStore::open_backend(Box::new(FaultyInMemoryBackend {
-        header: header.clone(),
-        mutations: Arc::clone(&mutations),
-        fail_writes: Arc::clone(&fail_writes),
-    }))
-    .unwrap();
-    let session = Session::open_standalone(runtime, store, options())
+    let journal = FaultyInMemoryJournal::new(
+        header.clone(),
+        true,
+        Arc::clone(&mutations),
+        Arc::clone(&fail_writes),
+    );
+    let opened = OpenedJournal {
+        loaded: journal.loaded(),
+        journal: Box::new(journal),
+    };
+    let session = Session::open_standalone(runtime, opened, options())
         .await
         .unwrap();
     let before = Observation::capture(&session);
@@ -406,11 +474,14 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
         session.history().load().unwrap().entries.len(),
         before.document.entries.len() + 2
     );
-    let reopened = SessionStore::open_backend(Box::new(FaultyInMemoryBackend {
-        header,
-        mutations,
-        fail_writes,
-    }))
+    let reopen_journal = FaultyInMemoryJournal::new(header, true, mutations, fail_writes);
+    let reopened = SessionLog::from_opened(
+        OpenedJournal {
+            loaded: reopen_journal.loaded(),
+            journal: Box::new(reopen_journal),
+        },
+        tokio::runtime::Handle::current(),
+    )
     .unwrap();
     assert_eq!(
         reopened.load().unwrap().entries.len(),
@@ -421,7 +492,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
 #[tokio::test]
 async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_resume() {
     let repo = InMemorySessionRepository::new();
-    saved_log(&repo, "configuration-reload");
+    saved_log(&repo, "configuration-reload").await;
     let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         |_request: SessionGenerationRequest| async move {
@@ -522,7 +593,7 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
         .unwrap();
     let resumed = Session::open_standalone(
         runtime,
-        repo.open("configuration-reload").unwrap(),
+        repo.open("configuration-reload").await.unwrap(),
         options(),
     )
     .await

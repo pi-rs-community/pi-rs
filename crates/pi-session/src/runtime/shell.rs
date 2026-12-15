@@ -138,11 +138,15 @@ impl Generation {
             .map_err(SessionError::InvalidPayload)?,
         )?;
         let entry = SessionEntry::message(message);
-        if let Err(error) = self.context_updates.append_from(
-            entry,
-            ContextActivation::Restore,
-            crate::EntryAppendOrigin::Shell,
-        ) {
+        if let Err(error) = self
+            .context_updates
+            .append_from(
+                entry,
+                ContextActivation::Restore,
+                crate::EntryAppendOrigin::Shell,
+            )
+            .await
+        {
             self.events
                 .publish_bash_end(id, Some(result), Some(error.to_string()));
             return Err(error);

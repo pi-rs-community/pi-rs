@@ -102,7 +102,7 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
             let repo = repo.clone();
             async move {
                 prepare_calls.fetch_add(1, Ordering::SeqCst);
-                let document = repo.read_document("session").unwrap();
+                let document = repo.read_document("session").await.unwrap();
                 assert!(document.entries.iter().any(|record| {
                     matches!(record.entry.as_ref(), SessionEntry::Compaction(_))
                 }));
@@ -131,7 +131,11 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+        SessionPersistenceConfig::Journal(
+            repo.create(&pi_session::SessionHeader::new("session"))
+                .await
+                .unwrap(),
+        ),
         SessionOptions::default()
             .compaction(CompactionSettings {
                 reserve_tokens: 100,

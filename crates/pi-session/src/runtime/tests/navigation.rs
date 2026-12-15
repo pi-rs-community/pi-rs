@@ -21,7 +21,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         .await
         .unwrap();
     session.prompt("root").await.unwrap();
-    let target = session.store().leaf_id().unwrap();
+    let target = session.log().leaf_id().unwrap();
     session.prompt("branch work").await.unwrap();
 
     let summary_id = session
@@ -40,7 +40,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         if matches!(&user.content[..], [ContentBlock::Text(text)]
             if text.text.starts_with("<conversation>\n[User]: branch work\n\n[Assistant]: branch answer\n</conversation>\n\n")
                 && text.text.ends_with("Additional focus: Focus on decisions"))));
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     assert_eq!(
         document.labels.get(&summary_id).map(String::as_str),
         Some("abandoned work")
@@ -75,9 +75,9 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
     .await
     .unwrap();
     session.prompt("root").await.unwrap();
-    let target = session.store().leaf_id().unwrap();
+    let target = session.log().leaf_id().unwrap();
     session.prompt("branch work").await.unwrap();
-    let previous_leaf = session.store().leaf_id();
+    let previous_leaf = session.log().leaf_id();
     let error = session
         .summarize_branch_and_checkout(&target, None, false, None)
         .await
@@ -85,10 +85,10 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
     assert!(error.to_string().contains(
         "Branch summarization failed: generation hit the token cap and the summary is incomplete"
     ));
-    assert_eq!(session.store().leaf_id(), previous_leaf);
+    assert_eq!(session.log().leaf_id(), previous_leaf);
     assert!(
         !session
-            .store()
+            .log()
             .load()
             .unwrap()
             .entries
@@ -97,33 +97,36 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
     );
     session.shutdown().await;
 }
-#[test]
-fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() {
+#[tokio::test]
+async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() {
     let repo = InMemorySessionRepository::new();
-    let store = repo.create_store(SessionHeader::new("session")).unwrap();
-    let root = store
+    let log = create_repo_log(&repo, SessionHeader::new("session")).await;
+    let root = log
         .append_message(Message::User(UserMessage::text("root", 1)))
+        .await
         .unwrap();
-    let common = store
+    let common = log
         .append_message(Message::User(UserMessage::text("common", 2)))
+        .await
         .unwrap();
     let abandoned = [
-        store
-            .append_message(Message::User(UserMessage::text("abandoned one", 3)))
+        log.append_message(Message::User(UserMessage::text("abandoned one", 3)))
+            .await
             .unwrap(),
-        store
-            .append_message(Message::User(UserMessage::text("abandoned two", 4)))
+        log.append_message(Message::User(UserMessage::text("abandoned two", 4)))
+            .await
             .unwrap(),
     ];
-    store.create_lane("target", Some(&common)).unwrap();
-    let target = store
+    log.create_lane("target", Some(&common)).await.unwrap();
+    let target = log
         .append_to_lane(
             message_entry(Message::User(UserMessage::text("target", 5))),
             "target",
         )
+        .await
         .unwrap();
 
-    let preparation = tree_preparation(&store.load().unwrap(), Some(&target), true).unwrap();
+    let preparation = tree_preparation(&log.load().unwrap(), Some(&target), true).unwrap();
     assert_eq!(
         preparation.common_ancestor_id.as_deref(),
         Some(common.as_str())
@@ -144,13 +147,14 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
     );
     assert!(preparation.user_wants_summary);
 
-    let empty_log = repo.create_store(SessionHeader::new("empty")).unwrap();
-    empty_log.create_lane("target", None).unwrap();
+    let empty_log = create_repo_log(&repo, SessionHeader::new("empty")).await;
+    empty_log.create_lane("target", None).await.unwrap();
     let only_target = empty_log
         .append_to_lane(
             message_entry(Message::User(UserMessage::text("target", 1))),
             "target",
         )
+        .await
         .unwrap();
     let empty = tree_preparation(&empty_log.load().unwrap(), Some(&only_target), true).unwrap();
     assert!(empty.entries_to_summarize.is_empty());
@@ -191,16 +195,16 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("session").unwrap(),
+        repo.create(&SessionHeader::new("session")).await.unwrap(),
         Default::default(),
     )
     .await
     .unwrap();
     session.prompt("first").await.unwrap();
     let first_assistant = session
-        .store()
+        .log()
         .find_entries(&EntryQuery {
             entry_type: Some(SessionEntryType::Message),
             order: EntryOrder::OldestFirst,
@@ -243,13 +247,16 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let reopened =
-        Generation::open_store(runtime, repo.open("session").unwrap(), Default::default())
-            .await
-            .unwrap();
+    let reopened = Generation::open_log(
+        runtime,
+        open_repo_log(&repo, "session").await,
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.runtime().agent().state().messages.len(), 3);
     assert_eq!(
-        reopened.store().leaf_id().as_deref(),
+        reopened.log().leaf_id().as_deref(),
         Some(first_assistant.as_str())
     );
 }

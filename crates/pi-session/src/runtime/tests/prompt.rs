@@ -16,9 +16,11 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("before-start").unwrap(),
+        repo.create(&SessionHeader::new("before-start"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -35,7 +37,7 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
                 && matches!(&injected.content[0], ContentBlock::Text(text) if text.text == "injected context")
     ));
 
-    let document = repo.read_document("before-start").unwrap();
+    let document = repo.read_document("before-start").await.unwrap();
     let branch = document.branch().unwrap();
     let conversation = branch
         .into_iter()
@@ -80,9 +82,11 @@ async fn session_input_images_reach_the_provider_and_persist() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("multimodal").unwrap(),
+        repo.create(&SessionHeader::new("multimodal"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -103,7 +107,7 @@ async fn session_input_images_reach_the_provider_and_persist() {
             if matches!(&user.content[..], [ContentBlock::Text(text), ContentBlock::Image(actual)]
                 if text.text == "inspect" && actual == &image)
     ));
-    let document = repo.read_document("multimodal").unwrap();
+    let document = repo.read_document("multimodal").await.unwrap();
     assert!(matches!(
         document.messages()[0].as_standard(),
         Some(Message::User(user))
@@ -128,9 +132,9 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("session").unwrap(),
+        repo.create(&SessionHeader::new("session")).await.unwrap(),
         Default::default(),
     )
     .await
@@ -139,7 +143,7 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
     session.prompt("submitted user").await.unwrap();
     drop(session);
 
-    let document = repo.read_document("session").unwrap();
+    let document = repo.read_document("session").await.unwrap();
     let messages = document.context().unwrap().runtime_messages();
     assert!(matches!(&messages[0], Message::User(user)
         if matches!(&user.content[0], ContentBlock::Text(text)
@@ -148,9 +152,9 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         if matches!(&assistant.content[0], ContentBlock::Text(text)
             if text.text == "persisted assistant")));
 
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("session").unwrap(),
+        open_repo_log(&repo, "session").await,
         Default::default(),
     )
     .await
@@ -220,9 +224,9 @@ async fn explicit_commands_run_immediately_during_active_turn_without_queuing_or
 async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_model_input() {
     let repo = InMemorySessionRepository::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::Text("done".into())),
-        repo.create_backend_spec("session").unwrap(),
+        repo.create(&SessionHeader::new("session")).await.unwrap(),
         Default::default(),
     )
     .await
@@ -235,15 +239,15 @@ async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_mo
     );
     assert!(session.snapshot().agent.messages.is_empty());
     assert!(!session.history().is_materialized());
-    assert!(repo.open("session").is_err());
+    assert!(repo.open("session").await.is_err());
     session
         .invoke_command("ui-action", "transform")
         .await
         .unwrap();
     assert!(session.history().is_materialized());
-    assert!(repo.open("session").is_ok());
+    assert!(repo.open("session").await.is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     let user = document
         .messages()
         .into_iter()
@@ -270,9 +274,9 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("session").unwrap(),
+        repo.create(&SessionHeader::new("session")).await.unwrap(),
         Default::default(),
     )
     .await
@@ -280,7 +284,7 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
 
     session.prompt("/review accessibility").await.unwrap();
 
-    let document = repo.read_document("session").unwrap();
+    let document = repo.read_document("session").await.unwrap();
     let user = document
         .messages()
         .into_iter()
@@ -334,7 +338,7 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
         !matches!(message, Message::Assistant(assistant) if assistant.stop_reason == StopReason::Error)
     }));
     let messages = session
-        .store()
+        .log()
         .load()
         .unwrap()
         .entries
@@ -514,7 +518,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     struct SafeInspectTool {
         observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
-        shared_store: Arc<Mutex<Option<SessionStore>>>,
+        shared_log: Arc<Mutex<Option<SessionLog>>>,
     }
 
     #[async_trait::async_trait]
@@ -544,13 +548,13 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
             input: Arc<serde_json::value::RawValue>,
             _updates: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
-            let store = self
-                .shared_store
+            let log = self
+                .shared_log
                 .lock()
                 .unwrap()
                 .clone()
-                .expect("store attached");
-            let records = store.find_records(&Default::default()).unwrap();
+                .expect("log attached");
+            let records = log.find_records(&Default::default()).unwrap();
             let started = records
                 .iter()
                 .find_map(|record| match record.record.as_ref() {
@@ -562,7 +566,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
                         ..
                     } if id == tool_call_id.as_str() => {
                         assert!(
-                            store.get_entry(result_entry_id).is_none(),
+                            log.get_entry(result_entry_id).is_none(),
                             "ToolStarted must be durable before ToolResult entry commits"
                         );
                         Some((id.clone(), effective_args.get().to_string(), *replay))
@@ -606,7 +610,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     struct IntentProbePlugin {
         observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
-        shared_store: Arc<Mutex<Option<SessionStore>>>,
+        shared_log: Arc<Mutex<Option<SessionLog>>>,
     }
 
     #[pi_plugin::plugin]
@@ -618,7 +622,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(SafeInspectTool {
                 observed_in_flight: Arc::clone(&self.observed_in_flight),
-                shared_store: Arc::clone(&self.shared_store),
+                shared_log: Arc::clone(&self.shared_log),
             }))?;
             context.register_tool(Arc::new(PlainTool("blocked_tool")))?;
             context.register_tool(Arc::new(PlainTool("never_mutate")))?;
@@ -652,7 +656,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
     }
 
     let observed_in_flight = Arc::new(Mutex::new(Vec::new()));
-    let shared_store = Arc::new(Mutex::new(None));
+    let shared_log = Arc::new(Mutex::new(None));
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![
             ToolCall::new(
@@ -678,7 +682,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
     let runtime = PiRuntime::builder()
         .plugin(IntentProbePlugin {
             observed_in_flight: Arc::clone(&observed_in_flight),
-            shared_store: Arc::clone(&shared_store),
+            shared_log: Arc::clone(&shared_log),
         })
         .provider(provider_plugin)
         .agent_options(AgentOptions {
@@ -704,7 +708,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
     )
     .await
     .unwrap();
-    *shared_store.lock().unwrap() = Some(session.store().clone());
+    *shared_log.lock().unwrap() = Some(session.log().clone());
 
     session.prompt("run tools").await.unwrap();
 
@@ -717,7 +721,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         )]
     );
 
-    let document = session.store().shared_document().unwrap();
+    let document = session.log().shared_document().unwrap();
     let step_attempts: Vec<_> = document
         .records
         .iter()
@@ -736,7 +740,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         assert_eq!(*step, crate::StepKind::Assistant);
         assert_eq!(*attempt, 1);
         let assistant_entry = session
-            .store()
+            .log()
             .get_entry(result_entry_id)
             .expect("StepAttempt result_entry_id must commit as an entry");
         assert!(
@@ -784,7 +788,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     for (start_seq, _, tool_call_id, _, _, result_entry_id, _) in &tool_starts {
         let result_entry = session
-            .store()
+            .log()
             .get_entry(result_entry_id)
             .expect("ToolStarted result_entry_id must commit as a ToolResult entry");
         assert!(
@@ -815,7 +819,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         .await
         .unwrap();
 
-    let document = session.store().shared_document().unwrap();
+    let document = session.log().shared_document().unwrap();
     assert!(
         document.records.iter().any(|record| matches!(
             record.record.as_ref(),
@@ -823,7 +827,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
                 step: crate::StepKind::Compaction,
                 result_entry_id,
                 ..
-            } if session.store().get_entry(result_entry_id).is_some()
+            } if session.log().get_entry(result_entry_id).is_some()
         )),
         "standalone compaction must record StepAttempt matching committed CompactionEntry"
     );
@@ -834,13 +838,13 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
                 step: crate::StepKind::BranchSummary,
                 result_entry_id,
                 ..
-            } if session.store().get_entry(result_entry_id).is_some()
+            } if session.log().get_entry(result_entry_id).is_some()
         )),
         "branch summarization must record StepAttempt matching committed BranchSummaryEntry"
     );
 
     // Verify validate_record_log passes at EVERY prefix cut point of the session mutation log!
-    let max_seq = session.store().sequence();
+    let max_seq = session.log().sequence();
     for cut_seq in 1..=max_seq {
         let prefix_records: Vec<_> = document
             .records

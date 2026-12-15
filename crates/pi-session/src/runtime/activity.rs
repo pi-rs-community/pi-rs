@@ -9,7 +9,7 @@ use super::state::RunFlags;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     AgentMessage, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationIntent,
-    OperationOutcome, SessionEntry, SessionStore, SharedLaneRecord, SharedSessionEntry,
+    OperationOutcome, SessionEntry, SessionLog, SharedLaneRecord, SharedSessionEntry,
     SharedSessionRecord, next_unique_id, now_ms,
 };
 use pi_runtime::QueuedTextOutcome;
@@ -119,9 +119,10 @@ impl Cancellation {
 /// separate fact: a settling activity is busy but no longer accepts run input.
 pub(super) struct SessionActivity {
     pub(super) tool_selection: Arc<ToolSelection>,
-    store: SessionStore,
+    log: SessionLog,
     events: Arc<AgentSessionEventHub>,
     gate: tokio::sync::Mutex<()>,
+    queue_gate: tokio::sync::Mutex<()>,
     phase: watch::Sender<ActivityPhase>,
     state: Mutex<ActivityState>,
     cancellation: Mutex<Cancellation>,
@@ -130,7 +131,7 @@ pub(super) struct SessionActivity {
 
 impl SessionActivity {
     pub(super) fn new(
-        store: SessionStore,
+        log: SessionLog,
         events: Arc<AgentSessionEventHub>,
         recovered_queue: RecoveredQueue,
         tool_selection: Arc<ToolSelection>,
@@ -138,9 +139,10 @@ impl SessionActivity {
         let (phase, _) = watch::channel(ActivityPhase::Idle);
         Self {
             tool_selection,
-            store,
+            log,
             events,
             gate: tokio::sync::Mutex::new(()),
+            queue_gate: tokio::sync::Mutex::new(()),
             phase,
             state: Mutex::new(ActivityState {
                 active_run: None,
@@ -170,7 +172,7 @@ impl SessionActivity {
         })
     }
 
-    pub(super) fn begin_text(
+    pub(super) async fn begin_text(
         &self,
         generation: u64,
         display: &str,
@@ -184,9 +186,10 @@ impl SessionActivity {
             AgentMessage::with_display_text(clone_message(&message)?, display)?
         };
         self.begin_run(generation, vec![(message, wire, display.to_owned())])
+            .await
     }
 
-    pub(super) fn begin_messages(
+    pub(super) async fn begin_messages(
         &self,
         generation: u64,
         messages: &[Message],
@@ -196,32 +199,30 @@ impl SessionActivity {
                 "structured session prompt must contain at least one message".into(),
             ));
         }
-        self.begin_run(
-            generation,
-            messages
-                .iter()
-                .map(|message| {
-                    Ok((
-                        clone_message(message)?,
-                        agent_message(clone_message(message)?)?,
-                        message_display_text(message),
-                    ))
-                })
-                .collect::<Result<Vec<_>, SessionError>>()?,
-        )
+        let input = messages
+            .iter()
+            .map(|message| {
+                Ok((
+                    clone_message(message)?,
+                    agent_message(clone_message(message)?)?,
+                    message_display_text(message),
+                ))
+            })
+            .collect::<Result<Vec<_>, SessionError>>()?;
+        self.begin_run(generation, input).await
     }
 
-    pub(super) fn begin_continuation(&self, generation: u64) -> Result<String, SessionError> {
-        self.begin_run(generation, Vec::new())
+    pub(super) async fn begin_continuation(&self, generation: u64) -> Result<String, SessionError> {
+        self.begin_run(generation, Vec::new()).await
     }
 
-    fn begin_run(
+    async fn begin_run(
         &self,
         generation: u64,
         input: Vec<(Message, AgentMessage, String)>,
     ) -> Result<String, SessionError> {
-        let mut state = self.lock();
-        if state.active_run.is_some() {
+        let _queue = self.queue_gate.lock().await;
+        if self.lock().active_run.is_some() {
             return Err(SessionError::Busy);
         }
         let run_id = next_unique_id("run");
@@ -241,32 +242,37 @@ impl SessionActivity {
                 started: false,
             })
             .collect::<Vec<_>>();
-        self.store.append_record(NewLaneRecord {
-            id: run_id.clone(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: self.store.leaf_id(),
-                intent: OperationIntent::Run {
-                    original_prompt,
-                    initial_messages: pending.iter().map(|item| item.target.clone()).collect(),
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })?;
-        state.active_run = Some(ActiveSessionRun {
-            id: run_id.clone(),
-            generation,
-            pending,
-            provisioned_assistant_entry_id: None,
-            last_assistant_entry_id: None,
-            provisioned_tool_results: Vec::new(),
-        });
-        self.phase.send_replace(ActivityPhase::Running);
+        self.log
+            .append_record(NewLaneRecord {
+                id: run_id.clone(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationStarted {
+                    source_leaf_id: self.log.leaf_id(),
+                    intent: OperationIntent::Run {
+                        original_prompt,
+                        initial_messages: pending.iter().map(|item| item.target.clone()).collect(),
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                }),
+            })
+            .await?;
+        {
+            let mut state = self.lock();
+            state.active_run = Some(ActiveSessionRun {
+                id: run_id.clone(),
+                generation,
+                pending,
+                provisioned_assistant_entry_id: None,
+                last_assistant_entry_id: None,
+                provisioned_tool_results: Vec::new(),
+            });
+            self.phase.send_replace(ActivityPhase::Running);
+        }
         Ok(run_id)
     }
 
-    pub(super) fn enqueue_message(
+    pub(super) async fn enqueue_message(
         &self,
         agent: &Agent,
         message: Message,
@@ -284,9 +290,10 @@ impl SessionActivity {
                 entry,
             },
         )
+        .await
     }
 
-    pub(super) fn enqueue_text(
+    pub(super) async fn enqueue_text(
         &self,
         agent: &Agent,
         target: Option<LiveDelivery>,
@@ -324,35 +331,41 @@ impl SessionActivity {
                 entry: Arc::new(SessionEntry::message(wire)),
             },
         )
+        .await
     }
 
-    fn enqueue(
+    async fn enqueue(
         &self,
         agent: &Agent,
         expected: Option<LiveDelivery>,
         input: QueuedInput,
     ) -> Result<PromptOutcome, SessionError> {
-        let _dispatch = self.events.defer_observers();
-        let mut state = self.lock();
-        let idle_delivery =
-            input.kind != QueueKind::NextRun && state.active_run.is_none() && expected.is_none();
-        let (pending, run_id) = if input.kind == QueueKind::NextRun || idle_delivery {
-            (&mut state.recovered_queue, None)
-        } else {
-            let run = state.active_run.as_mut().ok_or(SessionError::Busy)?;
-            if expected.is_some_and(|expected| {
-                expected.run_id != run.id || expected.generation != run.generation
-            }) {
-                return Err(SessionError::Busy);
-            }
-            (&mut run.pending, Some(run.id.clone()))
+        let _queue = self.queue_gate.lock().await;
+        let (idle_delivery, run_id) = {
+            let state = self.lock();
+            let idle_delivery = input.kind != QueueKind::NextRun
+                && state.active_run.is_none()
+                && expected.is_none();
+            let run_id = if input.kind == QueueKind::NextRun || idle_delivery {
+                None
+            } else {
+                let run = state.active_run.as_ref().ok_or(SessionError::Busy)?;
+                if expected.as_ref().is_some_and(|expected| {
+                    expected.run_id != run.id || expected.generation != run.generation
+                }) {
+                    return Err(SessionError::Busy);
+                }
+                Some(run.id.clone())
+            };
+            (idle_delivery, run_id)
         };
         let target = ProvisionedEntry {
             id: next_unique_id("entry"),
             entry: input.entry,
         };
+        let cloned_message = clone_message(&input.message)?;
         append_queue_enqueued(
-            &self.store,
+            &self.log,
             if idle_delivery {
                 QueueKind::NextRun
             } else {
@@ -360,33 +373,47 @@ impl SessionActivity {
             },
             run_id.clone(),
             &target,
-        )?;
+        )
+        .await?;
         let entry_id = target.id.clone();
-        pending.push(PendingSessionMessage {
-            kind: Some(input.kind),
-            run_id,
-            display_text: input.display_text,
-            message: clone_message(&input.message)?,
-            target,
-            deliver_on_prompt: input.kind != QueueKind::NextRun,
-            started: false,
-        });
-        // Keep closing/clearing delivery excluded until the Agent has received
-        // this already-durable item. Product queue state precedes consumption.
-        self.events.publish_queue(state.queue_snapshot());
-        match input.kind {
-            _ if idle_delivery => {}
-            QueueKind::Steer => agent.enqueue_identified(
-                entry_id.clone(),
-                input.message,
-                pi_agent::QueueDestination::Steering,
-            ),
-            QueueKind::FollowUp => agent.enqueue_identified(
-                entry_id.clone(),
-                input.message,
-                pi_agent::QueueDestination::FollowUp,
-            ),
-            QueueKind::NextRun => {}
+        {
+            let _dispatch = self.events.defer_observers();
+            let mut state = self.lock();
+            let pending = if input.kind == QueueKind::NextRun || idle_delivery {
+                &mut state.recovered_queue
+            } else {
+                &mut state
+                    .active_run
+                    .as_mut()
+                    .expect("queue_gate preserves active run during enqueue")
+                    .pending
+            };
+            pending.push(PendingSessionMessage {
+                kind: Some(input.kind),
+                run_id,
+                display_text: input.display_text,
+                message: cloned_message,
+                target,
+                deliver_on_prompt: input.kind != QueueKind::NextRun,
+                started: false,
+            });
+            // Keep closing/clearing delivery excluded until the Agent has received
+            // this already-durable item. Product queue state precedes consumption.
+            self.events.publish_queue(state.queue_snapshot());
+            match input.kind {
+                _ if idle_delivery => {}
+                QueueKind::Steer => agent.enqueue_identified(
+                    entry_id.clone(),
+                    input.message,
+                    pi_agent::QueueDestination::Steering,
+                ),
+                QueueKind::FollowUp => agent.enqueue_identified(
+                    entry_id.clone(),
+                    input.message,
+                    pi_agent::QueueDestination::FollowUp,
+                ),
+                QueueKind::NextRun => {}
+            }
         }
         Ok(PromptOutcome::Queued {
             kind: input.kind,
@@ -395,70 +422,79 @@ impl SessionActivity {
     }
 
     /// Binds idle queued input to the newly admitted run before the Agent can consume it.
-    pub(super) fn activate_idle_queue(&self, agent: &Agent) -> Result<(), SessionError> {
-        let _dispatch = self.events.defer_observers();
-        let mut state = self.lock();
-        let run_id = state
-            .active_run
-            .as_ref()
-            .ok_or(SessionError::Busy)?
-            .id
-            .clone();
-        let mut entries = Vec::new();
-        let mut pending = Vec::new();
-        for item in state
-            .recovered_queue
-            .iter()
-            .filter(|item| item.deliver_on_prompt)
-        {
-            entries.push(NewLaneRecord {
-                id: next_unique_id("queue-cancel"),
-                lane: MAIN_LANE.into(),
-                record: Arc::new(LaneRecordEntry::QueueCancelled {
-                    run_id: None,
-                    entry_id: item.target.id.clone(),
-                }),
-            });
-            let mut item = item.try_clone()?;
-            item.target.id = next_unique_id("entry");
-            item.run_id = Some(run_id.clone());
-            entries.push(NewLaneRecord {
-                id: next_unique_id("queue"),
-                lane: MAIN_LANE.into(),
-                record: Arc::new(LaneRecordEntry::QueueEnqueued {
-                    queue: item.kind.expect("idle input has a queue"),
-                    run_id: Some(run_id.clone()),
-                    target: item.target.clone(),
-                }),
-            });
-            pending.push(item);
-        }
+    pub(super) async fn activate_idle_queue(&self, agent: &Agent) -> Result<(), SessionError> {
+        let _queue = self.queue_gate.lock().await;
+        let (entries, pending) = {
+            let state = self.lock();
+            let run_id = state
+                .active_run
+                .as_ref()
+                .ok_or(SessionError::Busy)?
+                .id
+                .clone();
+            let mut entries = Vec::new();
+            let mut pending = Vec::new();
+            for item in state
+                .recovered_queue
+                .iter()
+                .filter(|item| item.deliver_on_prompt)
+            {
+                entries.push(NewLaneRecord {
+                    id: next_unique_id("queue-cancel"),
+                    lane: MAIN_LANE.into(),
+                    record: Arc::new(LaneRecordEntry::QueueCancelled {
+                        run_id: None,
+                        entry_id: item.target.id.clone(),
+                    }),
+                });
+                let mut item = item.try_clone()?;
+                item.target.id = next_unique_id("entry");
+                item.run_id = Some(run_id.clone());
+                entries.push(NewLaneRecord {
+                    id: next_unique_id("queue"),
+                    lane: MAIN_LANE.into(),
+                    record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                        queue: item.kind.expect("idle input has a queue"),
+                        run_id: Some(run_id.clone()),
+                        target: item.target.clone(),
+                    }),
+                });
+                pending.push(item);
+            }
+            (entries, pending)
+        };
         if pending.is_empty() {
             return Ok(());
         }
-        self.store.append_records_batch(entries)?;
-        state.recovered_queue.retain(|item| !item.deliver_on_prompt);
         let retained = pending
             .iter()
             .map(PendingSessionMessage::try_clone)
             .collect::<Result<Vec<_>, _>>()?;
-        state
-            .active_run
-            .as_mut()
-            .expect("admitted run")
-            .pending
-            .extend(retained);
-        // Only the journal identities/run association changed; the ordered
-        // steering/follow-up lists are still the same pending input.
-        self.events
-            .publish_queue_with_origin(state.queue_snapshot(), crate::QueueUpdateOrigin::Retimed);
-        for item in pending {
-            let destination = match item.kind {
-                Some(QueueKind::Steer) => pi_agent::QueueDestination::Steering,
-                Some(QueueKind::FollowUp) => pi_agent::QueueDestination::FollowUp,
-                _ => unreachable!("idle live delivery is steer or follow-up"),
-            };
-            agent.enqueue_identified(item.target.id, item.message, destination);
+        self.log.append_records_batch(entries).await?;
+        {
+            let _dispatch = self.events.defer_observers();
+            let mut state = self.lock();
+            state.recovered_queue.retain(|item| !item.deliver_on_prompt);
+            state
+                .active_run
+                .as_mut()
+                .expect("admitted run")
+                .pending
+                .extend(retained);
+            // Only the journal identities/run association changed; the ordered
+            // steering/follow-up lists are still the same pending input.
+            self.events.publish_queue_with_origin(
+                state.queue_snapshot(),
+                crate::QueueUpdateOrigin::Retimed,
+            );
+            for item in pending {
+                let destination = match item.kind {
+                    Some(QueueKind::Steer) => pi_agent::QueueDestination::Steering,
+                    Some(QueueKind::FollowUp) => pi_agent::QueueDestination::FollowUp,
+                    _ => unreachable!("idle live delivery is steer or follow-up"),
+                };
+                agent.enqueue_identified(item.target.id, item.message, destination);
+            }
         }
         Ok(())
     }
@@ -515,15 +551,15 @@ impl SessionActivity {
 
     /// A pending item is acknowledged only after its final hook-patched message
     /// has committed. Provisioned identities and lazy materialization stay here.
-    pub(super) fn message_ended(
+    pub(super) async fn message_ended(
         &self,
         message: &Message,
         active_tools: Option<&[String]>,
     ) -> Result<MessageCommit, SessionError> {
-        let mut state = self.lock();
+        let _queue = self.queue_gate.lock().await;
         let selection = active_tools
             .map(|tools| {
-                let previous = self.store.selected_active_tools()?;
+                let previous = self.log.selected_active_tools()?;
                 let desired = self.tool_selection.capture(previous.as_deref(), tools);
                 let unchanged = previous.as_ref() == Some(&desired);
                 Ok::<_, SessionError>((!unchanged).then(|| {
@@ -535,98 +571,170 @@ impl SessionActivity {
             .transpose()?
             .flatten();
         let mut configuration = None;
-        let matched = state.active_run.as_ref().and_then(|run| {
-            run.pending
-                .iter()
-                .position(|pending| pending.started && pending_message_matches(pending, message))
-                .or_else(|| {
-                    run.pending
-                        .iter()
-                        .position(|pending| pending_message_matches(pending, message))
-                })
-        });
-        let (entry, queue) =
+
+        enum MessagePlan {
+            Matched {
+                run_id: String,
+                target: ProvisionedEntry,
+                replacement_needed: bool,
+            },
+            Unmatched {
+                entry_id: String,
+            },
+        }
+
+        let plan = {
+            let state = self.lock();
+            let matched = state.active_run.as_ref().and_then(|run| {
+                run.pending
+                    .iter()
+                    .position(|pending| {
+                        pending.started && pending_message_matches(pending, message)
+                    })
+                    .or_else(|| {
+                        run.pending
+                            .iter()
+                            .position(|pending| pending_message_matches(pending, message))
+                    })
+            });
             if let Some(index) = matched {
                 let run = state
                     .active_run
-                    .as_mut()
+                    .as_ref()
                     .expect("matched input has an active run");
                 let pending = &run.pending[index];
                 let mut target = pending.target.clone();
-                if !pending_message_equivalent(pending, message) {
+                let replacement_needed = !pending_message_equivalent(pending, message);
+                if replacement_needed {
                     target.entry = shared_entry_for_message(message)?;
-                    {
-                        self.store.append_record(NewLaneRecord {
-                            id: next_unique_id("message-replacement"),
-                            lane: MAIN_LANE.to_string(),
-                            record: Arc::new(LaneRecordEntry::WriteDeferred {
-                                run_id: run.id.clone(),
-                                target: target.clone(),
-                            }),
-                        })?;
-                    }
                 }
-                let record = self.store.append_entry(target, MAIN_LANE)?;
-                let pending = run.pending.remove(index);
-                (
-                    record,
-                    (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot()),
-                )
+                MessagePlan::Matched {
+                    run_id: run.id.clone(),
+                    target,
+                    replacement_needed,
+                }
             } else {
-                let entry_id =
-                    match message {
-                        Message::Assistant(_) => state
-                            .active_run
-                            .as_mut()
-                            .and_then(|run| run.provisioned_assistant_entry_id.take())
-                            .unwrap_or_else(|| next_unique_id("entry")),
-                        Message::ToolResult(tool_result) => state
-                            .active_run
-                            .as_mut()
-                            .and_then(|run| {
-                                let pos = run.provisioned_tool_results.iter().position(
-                                    |(call_id, _)| call_id == tool_result.tool_call_id.as_str(),
-                                )?;
-                                Some(run.provisioned_tool_results.remove(pos).1)
-                            })
-                            .unwrap_or_else(|| next_unique_id("entry")),
-                        _ => next_unique_id("entry"),
-                    };
-                let entry = shared_entry_for_message(message)?;
-                let record = if let Some(selection) = selection {
-                    // The tool result and loadout share the normal journal batch.
-                    // A resumed or branched session restores the selection record,
-                    // never an inferred union of historical tool-result metadata.
-                    let mut records = self.store.append_provisioned_batch_records([
-                        ProvisionedEntry {
-                            id: entry_id,
-                            entry,
-                        },
-                        ProvisionedEntry {
-                            id: next_unique_id("entry"),
-                            entry: Arc::new(selection),
-                        },
-                    ])?;
-                    configuration = records.pop();
-                    records.pop().expect("message batch has a result")
-                } else {
-                    self.store.append_entry(
-                        ProvisionedEntry {
-                            id: entry_id,
-                            entry,
-                        },
-                        MAIN_LANE,
-                    )?
+                let entry_id = match message {
+                    Message::Assistant(_) => state
+                        .active_run
+                        .as_ref()
+                        .and_then(|run| run.provisioned_assistant_entry_id.clone())
+                        .unwrap_or_else(|| next_unique_id("entry")),
+                    Message::ToolResult(tool_result) => state
+                        .active_run
+                        .as_ref()
+                        .and_then(|run| {
+                            run.provisioned_tool_results
+                                .iter()
+                                .find(|(call_id, _)| call_id == tool_result.tool_call_id.as_str())
+                                .map(|(_, id)| id.clone())
+                        })
+                        .unwrap_or_else(|| next_unique_id("entry")),
+                    _ => next_unique_id("entry"),
                 };
-                if matches!(message, Message::Assistant(_))
-                    && let Some(run) = state.active_run.as_mut()
-                {
-                    run.last_assistant_entry_id = Some(record.id.clone());
+                MessagePlan::Unmatched { entry_id }
+            }
+        };
+
+        let (entry, queue) =
+            match plan {
+                MessagePlan::Matched {
+                    run_id,
+                    target,
+                    replacement_needed,
+                } => {
+                    if replacement_needed {
+                        self.log
+                            .append_record(NewLaneRecord {
+                                id: next_unique_id("message-replacement"),
+                                lane: MAIN_LANE.to_string(),
+                                record: Arc::new(LaneRecordEntry::WriteDeferred {
+                                    run_id,
+                                    target: target.clone(),
+                                }),
+                            })
+                            .await?;
+                    }
+                    let target_id = target.id.clone();
+                    let record = self.log.append_entry(target, MAIN_LANE).await?;
+                    let queue = {
+                        let mut state = self.lock();
+                        let run = state
+                            .active_run
+                            .as_mut()
+                            .expect("matched input has an active run");
+                        let pos = run
+                            .pending
+                            .iter()
+                            .position(|item| item.target.id == target_id)
+                            .expect("queue_gate preserves matched pending item");
+                        let pending = run.pending.remove(pos);
+                        (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot())
+                    };
+                    (record, queue)
                 }
-                (record, None)
+                MessagePlan::Unmatched { entry_id } => {
+                    let entry = shared_entry_for_message(message)?;
+                    let record = if let Some(selection) = selection {
+                        // The tool result and loadout share the normal journal batch.
+                        // A resumed or branched session restores the selection record,
+                        // never an inferred union of historical tool-result metadata.
+                        let mut records = self
+                            .log
+                            .append_provisioned_batch_records([
+                                ProvisionedEntry {
+                                    id: entry_id.clone(),
+                                    entry,
+                                },
+                                ProvisionedEntry {
+                                    id: next_unique_id("entry"),
+                                    entry: Arc::new(selection),
+                                },
+                            ])
+                            .await?;
+                        configuration = records.pop();
+                        records.pop().expect("message batch has a result")
+                    } else {
+                        self.log
+                            .append_entry(
+                                ProvisionedEntry {
+                                    id: entry_id.clone(),
+                                    entry,
+                                },
+                                MAIN_LANE,
+                            )
+                            .await?
+                    };
+                    {
+                        let mut state = self.lock();
+                        if let Some(run) = state.active_run.as_mut() {
+                            match message {
+                                Message::Assistant(_) => {
+                                    if run.provisioned_assistant_entry_id.as_deref()
+                                        == Some(entry_id.as_str())
+                                    {
+                                        run.provisioned_assistant_entry_id = None;
+                                    }
+                                    run.last_assistant_entry_id = Some(record.id.clone());
+                                }
+                                Message::ToolResult(tool_result) => {
+                                    if let Some(pos) = run.provisioned_tool_results.iter().position(
+                                        |(call_id, _)| call_id == tool_result.tool_call_id.as_str(),
+                                    ) {
+                                        run.provisioned_tool_results.remove(pos);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    (record, None)
+                }
             };
-        if matches!(message, Message::User(_) | Message::Assistant(_)) {
-            self.store.materialize()?;
+        if matches!(message, Message::User(_) | Message::Assistant(_))
+            && !self.log.is_materialized()
+        {
+            self.log.materialize().await?;
         }
         if let Message::Assistant(message) = message
             && !matches!(
@@ -642,92 +750,116 @@ impl SessionActivity {
             configuration,
         })
     }
+
     /// Clears queued messages and returns their editor-ready text. The
     /// cancellation records make the same result survive process recovery.
-    pub(super) fn clear_queue(&self, agent: &Agent) -> Result<QueueSnapshot, SessionError> {
-        let _dispatch = self.events.defer_observers();
-        let mut activity = self.lock();
-        if activity.active_run.as_ref().is_some_and(|run| {
-            run.pending
+    pub(super) async fn clear_queue(&self, agent: &Agent) -> Result<QueueSnapshot, SessionError> {
+        let _queue = self.queue_gate.lock().await;
+        let (cleared, cancellations, steering, follow_up) = {
+            let activity = self.lock();
+            if activity.active_run.as_ref().is_some_and(|run| {
+                run.pending
+                    .iter()
+                    .any(|item| !item.started && item.kind == Some(QueueKind::NextRun))
+            }) {
+                return Err(SessionError::Busy);
+            }
+            let cleared = activity.queue_snapshot();
+            let cancellations = activity
+                .recovered_queue
                 .iter()
-                .any(|item| !item.started && item.kind == Some(QueueKind::NextRun))
-        }) {
-            return Err(SessionError::Busy);
-        }
-        let cleared = activity.queue_snapshot();
-        let cancellations = activity
-            .recovered_queue
-            .iter()
-            .chain(
+                .chain(
+                    activity
+                        .active_run
+                        .iter()
+                        .flat_map(|run| run.pending.iter()),
+                )
+                .filter(|item| !item.started && item.kind.is_some())
+                .map(|item| NewLaneRecord {
+                    id: next_unique_id("queue-cancel"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::QueueCancelled {
+                        run_id: item.run_id.clone(),
+                        entry_id: item.target.id.clone(),
+                    }),
+                })
+                .collect::<Vec<_>>();
+            let live_items = |kind| -> Result<Vec<(String, Message)>, SessionError> {
                 activity
                     .active_run
                     .iter()
-                    .flat_map(|run| run.pending.iter()),
+                    .flat_map(|run| &run.pending)
+                    .filter(|item| !item.started && item.kind == Some(kind))
+                    .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
+                    .collect()
+            };
+            (
+                cleared,
+                cancellations,
+                live_items(QueueKind::Steer)?,
+                live_items(QueueKind::FollowUp)?,
             )
-            .filter(|item| !item.started && item.kind.is_some())
-            .map(|item| NewLaneRecord {
-                id: next_unique_id("queue-cancel"),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::QueueCancelled {
-                    run_id: item.run_id.clone(),
-                    entry_id: item.target.id.clone(),
-                }),
-            });
-        let ids = |kind| {
-            activity
-                .active_run
-                .iter()
-                .flat_map(|run| &run.pending)
-                .filter(|item| !item.started && item.kind == Some(kind))
-                .map(|item| item.target.id.clone())
-                .collect::<Vec<_>>()
         };
-        let steering = ids(QueueKind::Steer);
-        let follow_up = ids(QueueKind::FollowUp);
-        let committed = agent.replace_identified_queue(
+
+        let steering_ids: Vec<String> = steering.iter().map(|(id, _)| id.clone()).collect();
+        let follow_up_ids: Vec<String> = follow_up.iter().map(|(id, _)| id.clone()).collect();
+        let claimed = agent.replace_identified_queue(
             pi_agent::QueueDestination::Steering,
-            &steering,
+            &steering_ids,
             Vec::new(),
             || {
-                let committed = agent.replace_identified_queue(
+                let ok = agent.replace_identified_queue(
                     pi_agent::QueueDestination::FollowUp,
-                    &follow_up,
+                    &follow_up_ids,
                     Vec::new(),
-                    || {
-                        self.store
-                            .append_records_batch(cancellations)
-                            .map(|_| ())
-                            .map_err(SessionError::from)
-                    },
+                    || Ok::<_, SessionError>(()),
                 )?;
-                if committed {
-                    Ok(())
-                } else {
-                    Err(SessionError::Busy)
-                }
+                if ok { Ok(()) } else { Err(SessionError::Busy) }
             },
         )?;
-        if !committed {
+        if !claimed {
             return Err(SessionError::Busy);
         }
-        activity.recovered_queue.clear();
-        if let Some(run) = &mut activity.active_run {
-            run.pending
-                .retain(|item| item.started || item.kind.is_none());
+
+        if let Err(error) = self.log.append_records_batch(cancellations).await {
+            let _ = agent.replace_identified_queue(
+                pi_agent::QueueDestination::Steering,
+                &[],
+                steering,
+                || Ok::<_, SessionError>(()),
+            );
+            let _ = agent.replace_identified_queue(
+                pi_agent::QueueDestination::FollowUp,
+                &[],
+                follow_up,
+                || Ok::<_, SessionError>(()),
+            );
+            return Err(error.into());
         }
-        let snapshot = activity.queue_snapshot();
-        self.events.publish_queue(snapshot);
+
+        {
+            let _dispatch = self.events.defer_observers();
+            let mut activity = self.lock();
+            activity.recovered_queue.clear();
+            if let Some(run) = &mut activity.active_run {
+                run.pending
+                    .retain(|item| item.started || item.kind.is_none());
+            }
+            let snapshot = activity.queue_snapshot();
+            self.events.publish_queue(snapshot);
+        }
         Ok(cleared)
     }
 
-    pub(super) fn finish_run(
+    pub(super) async fn finish_run(
         &self,
         agent: &Agent,
         run_id: &str,
         result: &Result<AgentLoopOutcome, SessionError>,
     ) -> Result<(), SessionError> {
         self.phase.send_replace(ActivityPhase::Settling);
-        let snapshot = {
+        let _queue = self.queue_gate.lock().await;
+        let (before, run) = {
             let mut activity = self.lock();
             let before = activity.queue_snapshot();
             let Some(run) = activity.active_run.take() else {
@@ -741,14 +873,45 @@ impl SessionActivity {
                     "active session operation id changed before completion".to_string(),
                 ));
             }
-            let mut restored_uncommitted_delivery = false;
-            for mut item in run.pending.into_iter().filter(|item| item.kind.is_some()) {
-                restored_uncommitted_delivery |= item.started;
-                requeue_for_next_run(&self.store, &mut item)?;
-                item.started = false;
-                activity.recovered_queue.push(item);
-            }
             agent.clear_all_queues();
+            (before, run)
+        };
+
+        let mut restored_uncommitted_delivery = false;
+        let mut requeued_items = Vec::new();
+        let mut requeue_records = Vec::new();
+        for mut item in run.pending.into_iter().filter(|item| item.kind.is_some()) {
+            restored_uncommitted_delivery |= item.started;
+            requeue_records.push(NewLaneRecord {
+                id: next_unique_id("queue-cancel"),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::QueueCancelled {
+                    run_id: item.run_id.clone(),
+                    entry_id: item.target.id.clone(),
+                }),
+            });
+            item.target.id = next_unique_id("entry");
+            item.run_id = None;
+            item.started = false;
+            requeue_records.push(NewLaneRecord {
+                id: next_unique_id("queue"),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                    queue: QueueKind::NextRun,
+                    run_id: None,
+                    target: item.target.clone(),
+                }),
+            });
+            requeued_items.push(item);
+        }
+
+        if !requeue_records.is_empty() {
+            self.log.append_records_batch(requeue_records).await?;
+        }
+
+        let snapshot = {
+            let mut activity = self.lock();
+            activity.recovered_queue.extend(requeued_items);
             let after = activity.queue_snapshot();
             let origin = if restored_uncommitted_delivery {
                 // A failed delivery becomes visible again; this is not only an
@@ -786,35 +949,41 @@ impl SessionActivity {
                 }),
             ),
         };
-        self.store.append_record(NewLaneRecord {
-            id: next_unique_id("run-finish"),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationFinished {
-                run_id: run_id.to_string(),
-                outcome,
-                error,
-            }),
-        })?;
+        self.log
+            .append_record(NewLaneRecord {
+                id: next_unique_id("run-finish"),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::OperationFinished {
+                    run_id: run_id.to_string(),
+                    outcome,
+                    error,
+                }),
+            })
+            .await?;
         Ok(())
     }
 
-    pub(super) fn absorb_abandoned_operation_queues(
+    pub(super) async fn absorb_abandoned_operation_queues(
         &self,
         missing_initial_messages: Vec<ProvisionedEntry>,
     ) -> Result<(), SessionError> {
-        let _dispatch = self.events.defer_observers();
-        let mut activity = self.lock();
-        let before = activity.queue_snapshot();
-        let records = self.store.find_records(&crate::RecordQuery {
+        let _queue = self.queue_gate.lock().await;
+        let records = self.log.find_records(&crate::RecordQuery {
             order: crate::EntryOrder::OldestFirst,
             ..Default::default()
         })?;
-        let recovered = RecoveredQueue::recover(&self.store, &records, missing_initial_messages)?;
-        activity.recovered_queue = recovered.0;
-        let after = activity.queue_snapshot();
-        if after != before {
-            self.events
-                .publish_queue_with_origin(after, crate::QueueUpdateOrigin::Mutation);
+        let recovered =
+            RecoveredQueue::recover(&self.log, &records, missing_initial_messages).await?;
+        {
+            let _dispatch = self.events.defer_observers();
+            let mut activity = self.lock();
+            let before = activity.queue_snapshot();
+            activity.recovered_queue = recovered.0;
+            let after = activity.queue_snapshot();
+            if after != before {
+                self.events
+                    .publish_queue_with_origin(after, crate::QueueUpdateOrigin::Mutation);
+            }
         }
         Ok(())
     }
@@ -898,13 +1067,13 @@ impl SessionActivity {
         Ok(())
     }
 
-    pub(super) fn record_step_attempt_for_run(
+    pub(super) async fn record_step_attempt_for_run(
         &self,
         run_id: &str,
         step: crate::StepKind,
         compaction_reason: Option<crate::CompactionReason>,
     ) -> Result<String, SessionError> {
-        let records = self.store.find_records(&crate::RecordQuery {
+        let records = self.log.find_records(&crate::RecordQuery {
             lane: Some(MAIN_LANE.to_string()),
             run_id: Some(run_id.to_string()),
             record_type: Some(crate::LaneRecordType::StepAttempt),
@@ -924,23 +1093,25 @@ impl SessionActivity {
             Some((*prev_step, *prev_attempt, prev_result_id.clone()))
         }) {
             Some((prev_step, prev_attempt, prev_result_id))
-                if prev_step == step && self.store.get_entry(&prev_result_id).is_none() =>
+                if prev_step == step && self.log.get_entry(&prev_result_id).is_none() =>
             {
                 (prev_attempt.saturating_add(1), prev_result_id)
             }
             _ => (1, next_unique_id("entry")),
         };
-        self.store.append_record(NewLaneRecord {
-            id: next_unique_id("step"),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::StepAttempt {
-                run_id: run_id.to_string(),
-                step,
-                attempt,
-                result_entry_id: result_entry_id.clone(),
-                compaction_reason,
-            }),
-        })?;
+        self.log
+            .append_record(NewLaneRecord {
+                id: next_unique_id("step"),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::StepAttempt {
+                    run_id: run_id.to_string(),
+                    step,
+                    attempt,
+                    result_entry_id: result_entry_id.clone(),
+                    compaction_reason,
+                }),
+            })
+            .await?;
         Ok(result_entry_id)
     }
 
@@ -1192,22 +1363,22 @@ impl RecoveredQueue {
         queue_snapshot(self.0.iter())
     }
 
-    pub(super) fn recover(
-        store: &SessionStore,
+    pub(super) async fn recover(
+        log: &SessionLog,
         records: &[SharedLaneRecord],
         missing: Vec<ProvisionedEntry>,
     ) -> Result<Self, SessionError> {
-        let mut recovered = recover_pending_queue(store, records)?;
+        let mut recovered = recover_pending_queue(log, records)?;
         for item in &mut recovered {
             if item.run_id.is_some() {
-                requeue_for_next_run(store, item)?;
+                requeue_for_next_run(log, item).await?;
             }
         }
         for target in missing {
             if recovered.iter().any(|item| item.target.id == target.id) {
                 continue;
             }
-            append_queue_enqueued(store, QueueKind::NextRun, None, &target)?;
+            append_queue_enqueued(log, QueueKind::NextRun, None, &target).await?;
             if let Some(item) = pending_session_message(QueueKind::NextRun, None, target, None)? {
                 recovered.push(item);
             }
@@ -1219,7 +1390,7 @@ impl RecoveredQueue {
     /// an open operation's live `Steer`/`FollowUp` and `missing_initial_messages`
     /// untouched on disk for Phase 2 (`resume_interrupted` or `abandon_interrupted`).
     pub(super) fn recover_idle_next_run(
-        store: &SessionStore,
+        log: &SessionLog,
         records: &[SharedLaneRecord],
         open_operation: &crate::LaneOperationState,
     ) -> Result<Self, SessionError> {
@@ -1229,7 +1400,7 @@ impl RecoveredQueue {
             } => initial_messages.iter().map(|t| t.id.as_str()).collect(),
             _ => std::collections::HashSet::new(),
         };
-        let recovered = recover_pending_queue(store, records)?
+        let recovered = recover_pending_queue(log, records)?
             .into_iter()
             .filter(|item| item.run_id.is_none() && !initial_ids.contains(item.target.id.as_str()))
             .collect();
@@ -1334,13 +1505,13 @@ fn pending_message_equivalent(pending: &PendingSessionMessage, message: &Message
     }
 }
 
-fn append_queue_enqueued(
-    store: &SessionStore,
+async fn append_queue_enqueued(
+    log: &SessionLog,
     kind: QueueKind,
     run_id: Option<String>,
     target: &ProvisionedEntry,
 ) -> Result<(), SessionError> {
-    store.append_record(NewLaneRecord {
+    log.append_record(NewLaneRecord {
         id: next_unique_id("queue"),
         lane: MAIN_LANE.to_string(),
         record: Arc::new(LaneRecordEntry::QueueEnqueued {
@@ -1348,25 +1519,39 @@ fn append_queue_enqueued(
             run_id,
             target: target.clone(),
         }),
-    })?;
+    })
+    .await?;
     Ok(())
 }
 
-fn requeue_for_next_run(
-    store: &SessionStore,
+async fn requeue_for_next_run(
+    log: &SessionLog,
     item: &mut PendingSessionMessage,
 ) -> Result<(), SessionError> {
-    store.append_record(NewLaneRecord {
+    let cancel = NewLaneRecord {
         id: next_unique_id("queue-cancel"),
         lane: MAIN_LANE.to_string(),
         record: Arc::new(LaneRecordEntry::QueueCancelled {
             run_id: item.run_id.clone(),
             entry_id: item.target.id.clone(),
         }),
-    })?;
-    item.target.id = next_unique_id("entry");
+    };
+    let next_id = next_unique_id("entry");
+    let mut next_target = item.target.clone();
+    next_target.id = next_id.clone();
+    let enqueue = NewLaneRecord {
+        id: next_unique_id("queue"),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::QueueEnqueued {
+            queue: QueueKind::NextRun,
+            run_id: None,
+            target: next_target,
+        }),
+    };
+    log.append_records_batch([cancel, enqueue]).await?;
+    item.target.id = next_id;
     item.run_id = None;
-    append_queue_enqueued(store, QueueKind::NextRun, None, &item.target)
+    Ok(())
 }
 
 fn pending_session_message(
@@ -1409,7 +1594,7 @@ fn pending_session_message(
 }
 
 fn recover_pending_queue(
-    store: &SessionStore,
+    log: &SessionLog,
     records: &[SharedLaneRecord],
 ) -> Result<Vec<PendingSessionMessage>, SessionError> {
     let cancelled = records
@@ -1430,7 +1615,7 @@ fn recover_pending_queue(
             else {
                 return None;
             };
-            if store.get_entry(&target.id).is_some() || cancelled.contains(target.id.as_str()) {
+            if log.get_entry(&target.id).is_some() || cancelled.contains(target.id.as_str()) {
                 return None;
             }
             pending_session_message(
@@ -1469,36 +1654,50 @@ fn queue_snapshot<'a>(items: impl IntoIterator<Item = &'a PendingSessionMessage>
     snapshot
 }
 
+#[async_trait::async_trait]
 impl pi_agent::ToolIntentSink for SessionActivity {
-    fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
-        let mut state = self.lock();
-        let Some(run) = state.active_run.as_ref() else {
+    async fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
+        let _queue = self.queue_gate.lock().await;
+        let run_id = {
+            let state = self.lock();
+            state.active_run.as_ref().map(|run| run.id.clone())
+        };
+        let Some(run_id) = run_id else {
             return Ok(None);
         };
-        let run_id = run.id.clone();
         let result_entry_id = self
             .record_step_attempt_for_run(&run_id, crate::StepKind::Assistant, None)
+            .await
             .map_err(|err| err.to_string())?;
-        let run = state
-            .active_run
-            .as_mut()
-            .expect("active run remains locked");
-        run.provisioned_assistant_entry_id = Some(result_entry_id.clone());
-        run.provisioned_tool_results.clear();
+        {
+            let mut state = self.lock();
+            if let Some(run) = state.active_run.as_mut()
+                && run.id == run_id
+            {
+                run.provisioned_assistant_entry_id = Some(result_entry_id.clone());
+                run.provisioned_tool_results.clear();
+            }
+        }
         Ok(Some(result_entry_id))
     }
 
-    fn record_tool_started(&self, intent: pi_agent::ToolExecutionIntent) -> Result<String, String> {
-        let mut state = self.lock();
-        let Some(run) = state.active_run.as_ref() else {
+    async fn record_tool_started(
+        &self,
+        intent: pi_agent::ToolExecutionIntent,
+    ) -> Result<String, String> {
+        let _queue = self.queue_gate.lock().await;
+        let active_info = {
+            let state = self.lock();
+            state.active_run.as_ref().and_then(|run| {
+                let assistant_entry_id = run.last_assistant_entry_id.clone()?;
+                Some((run.id.clone(), assistant_entry_id))
+            })
+        };
+        let Some((run_id, assistant_entry_id)) = active_info else {
             return Ok(next_unique_id("entry"));
         };
-        let Some(assistant_entry_id) = run.last_assistant_entry_id.clone() else {
-            return Ok(next_unique_id("entry"));
-        };
-        let run_id = run.id.clone();
         let existing = self
-            .store
+            .log
             .find_records(&crate::RecordQuery {
                 lane: Some(MAIN_LANE.to_string()),
                 run_id: Some(run_id.clone()),
@@ -1532,12 +1731,12 @@ impl pi_agent::ToolIntentSink for SessionActivity {
             } else {
                 pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
             };
-            self.store
+            self.log
                 .append_record(NewLaneRecord {
                     id: next_unique_id("tool-start"),
                     lane: MAIN_LANE.to_string(),
                     record: Arc::new(LaneRecordEntry::ToolStarted {
-                        run_id,
+                        run_id: run_id.clone(),
                         assistant_entry_id,
                         tool_index: intent.tool_index,
                         tool_call_id: intent.tool_call_id.as_str().to_owned(),
@@ -1547,22 +1746,26 @@ impl pi_agent::ToolIntentSink for SessionActivity {
                         replay: intent.replay,
                     }),
                 })
+                .await
                 .map_err(|err| err.to_string())?;
             id
         };
-        let active_run = state
-            .active_run
-            .as_mut()
-            .expect("active run remains locked");
-        if !active_run
-            .provisioned_tool_results
-            .iter()
-            .any(|(id, entry)| id == intent.tool_call_id.as_str() && entry == &result_entry_id)
         {
-            active_run.provisioned_tool_results.push((
-                intent.tool_call_id.as_str().to_owned(),
-                result_entry_id.clone(),
-            ));
+            let mut state = self.lock();
+            if let Some(active_run) = state.active_run.as_mut()
+                && active_run.id == run_id
+                && !active_run
+                    .provisioned_tool_results
+                    .iter()
+                    .any(|(id, entry)| {
+                        id == intent.tool_call_id.as_str() && entry == &result_entry_id
+                    })
+            {
+                active_run.provisioned_tool_results.push((
+                    intent.tool_call_id.as_str().to_owned(),
+                    result_entry_id.clone(),
+                ));
+            }
         }
         Ok(result_entry_id)
     }

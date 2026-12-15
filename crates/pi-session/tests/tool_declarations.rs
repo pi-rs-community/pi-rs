@@ -2,8 +2,8 @@ use pi_agent::AgentOptions;
 use pi_core::{Message, UserMessage};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    InMemorySessionRepository, LaneRecordEntry, OperationIntent, Session, SessionPersistenceConfig,
-    SessionRepository,
+    InMemorySessionRepository, LaneRecordEntry, OperationIntent, Session, SessionHeader,
+    SessionPersistenceConfig, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -24,7 +24,11 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("declarations").unwrap()),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("declarations"))
+                .await
+                .unwrap(),
+        ),
         Default::default(),
     )
     .await
@@ -68,7 +72,7 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
             .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
-        repo.open("declarations").unwrap(),
+        repo.open("declarations").await.unwrap(),
         Default::default(),
     )
     .await

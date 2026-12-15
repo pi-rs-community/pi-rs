@@ -18,12 +18,12 @@ use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase
 use super::selection_intent::ToolSelection;
 use super::{Generation, bridge};
 #[cfg(test)]
-use crate::SessionBackendSpec;
+use crate::SessionJournal;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
-    SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
-    SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
+    SessionHeader, SessionIdentity, SessionLog, SessionModel, SessionOptions, SessionStartEvent,
+    SessionStartReason, ThinkingLevelEntry, next_unique_id,
 };
 
 /// A fully constructed generation whose `session_start` lifecycle event has not
@@ -88,7 +88,8 @@ impl Generation {
             runtime,
             SessionPersistenceConfig::Ephemeral,
             options,
-        )?
+        )
+        .await?
         .activate(SessionStartEvent {
             reason: SessionStartReason::Startup,
             previous_session_file: None,
@@ -97,18 +98,19 @@ impl Generation {
         Ok(session)
     }
 
-    /// Creates and activates a generation backed by a [`SessionBackendSpec`].
+    /// Creates and activates a generation backed by a caller-provided [`SessionJournal`].
     #[cfg(test)]
-    pub(crate) async fn create_with_spec(
+    pub(crate) async fn create_with_journal(
         runtime: PiRuntime,
-        spec: SessionBackendSpec,
+        journal: Box<dyn SessionJournal>,
         options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
         let session = Self::prepare_create_with_persistence(
             runtime,
-            SessionPersistenceConfig::Backend(spec),
+            SessionPersistenceConfig::Journal(journal),
             options,
-        )?
+        )
+        .await?
         .activate(SessionStartEvent {
             reason: SessionStartReason::Startup,
             previous_session_file: None,
@@ -117,10 +119,19 @@ impl Generation {
         Ok(session)
     }
 
-    pub(crate) fn prepare_create_with_persistence(
+    pub(crate) async fn prepare_create_with_persistence(
+        runtime: PiRuntime,
+        persistence: SessionPersistenceConfig,
+        options: SessionOptions,
+    ) -> Result<PreparedGeneration, SessionError> {
+        Self::prepare_create_with_header(runtime, persistence, options, None).await
+    }
+
+    pub(crate) async fn prepare_create_with_header(
         runtime: PiRuntime,
         persistence: SessionPersistenceConfig,
         mut options: SessionOptions,
+        created_at: Option<i64>,
     ) -> Result<PreparedGeneration, SessionError> {
         default_configure_session_message_conversion(&runtime)?;
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
@@ -151,6 +162,9 @@ impl Generation {
                 .clone()
                 .unwrap_or_else(|| next_unique_id("session")),
         );
+        if let Some(created_at) = created_at {
+            header.created_at = created_at;
+        }
         header.metadata = options.header_metadata.take();
         for (key, value) in std::mem::take(&mut options.header_wire_fields) {
             header.set_wire_field(key, Some(value))?;
@@ -158,10 +172,17 @@ impl Generation {
         header.set_initial_active_tools(desired_tools)?;
         header.parent_session_id = options.parent_session_id.clone();
         runtime.agent().set_session_id(Some(header.id.clone()));
-        let store = match persistence {
-            SessionPersistenceConfig::Ephemeral => SessionStore::ephemeral(header)?,
-            SessionPersistenceConfig::Backend(spec) => {
-                SessionStore::with_backend(header, spec.build()?)?
+        let executor = tokio::runtime::Handle::current();
+        let log = match persistence {
+            SessionPersistenceConfig::Ephemeral => SessionLog::ephemeral(header, executor)?,
+            SessionPersistenceConfig::Journal(journal) => {
+                SessionLog::deferred(header, journal, executor)?
+            }
+            SessionPersistenceConfig::Repository => {
+                return Err(SessionError::Storage(
+                    "SessionPersistenceConfig::Repository requires a session repository to allocate a journal"
+                        .to_string(),
+                ));
             }
         };
 
@@ -174,8 +195,8 @@ impl Generation {
                 thinking_level: state.thinking_level.as_str().to_string(),
             }),
         ];
-        store.append_batch(initial_entries)?;
-        let context = store.context_with_options(&options.context)?;
+        log.append_batch(initial_entries).await?;
+        let context = log.context_with_options(&options.context)?;
         // A new session records the runtime's already-validated selection.
         // Preserve it even when the model is intentionally absent from the
         // catalog; catalog fallback applies only while restoring old state.
@@ -187,7 +208,7 @@ impl Generation {
         )?;
         let session = Self::assemble(
             runtime,
-            store,
+            log,
             options,
             RecoveredQueue::default(),
             None,
@@ -199,15 +220,16 @@ impl Generation {
         })
     }
 
-    /// Restores only data state from an already-opened [`SessionStore`].
+    /// Restores only data state from an already-opened [`SessionLog`].
     /// Plugin code, registries and resources always come from the supplied runtime.
-    pub(crate) async fn open_store(
+    pub(crate) async fn open_log(
         runtime: PiRuntime,
-        store: SessionStore,
+        log: SessionLog,
         options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
-        let recovery = SessionRecoveryPlan::prepare(&store)?;
-        let session = Self::prepare_loaded(runtime, store, options, recovery)?
+        let recovery = SessionRecoveryPlan::prepare(&log)?;
+        let session = Self::prepare_loaded(runtime, log, options, recovery)
+            .await?
             .activate(SessionStartEvent {
                 reason: SessionStartReason::Startup,
                 previous_session_file: None,
@@ -218,29 +240,29 @@ impl Generation {
 
     /// Reuses the in-memory log with recovery already prepared by the Manager,
     /// keeping an unmaterialized session lazy across reload.
-    pub(crate) fn prepare_reuse_with_recovery(
+    pub(crate) async fn prepare_reuse_with_recovery(
         runtime: PiRuntime,
-        store: SessionStore,
+        log: SessionLog,
         options: SessionOptions,
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedGeneration, SessionError> {
-        Self::prepare_loaded(runtime, store, options, recovery)
+        Self::prepare_loaded(runtime, log, options, recovery).await
     }
 
-    pub(super) fn prepare_loaded(
+    pub(super) async fn prepare_loaded(
         runtime: PiRuntime,
-        store: SessionStore,
+        log: SessionLog,
         mut options: SessionOptions,
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedGeneration, SessionError> {
-        let header = store.header();
+        let header = log.header();
         default_configure_session_message_conversion(&runtime)?;
         let (recovered_queue, pending_recovery) =
-            prepare_phase_one_recovery(&store, &runtime, recovery)?;
+            prepare_phase_one_recovery(&log, &runtime, recovery).await?;
         let has_pending_recovery = pending_recovery.is_some();
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
         runtime.agent().set_session_id(Some(header.id.clone()));
-        let mut context = store.context_with_options(&options.context)?;
+        let mut context = log.context_with_options(&options.context)?;
         let stored_model = context.model.clone();
         let stored_thinking_level = context.thinking_level.clone();
         let stored_active_tools = context.active_tool_names.clone();
@@ -256,7 +278,7 @@ impl Generation {
         )?;
         let session = Self::assemble(
             runtime,
-            store,
+            log,
             options,
             recovered_queue,
             pending_recovery,
@@ -292,7 +314,7 @@ impl Generation {
                     active_tool_names: desired_tools,
                 }));
             }
-            session.store.append_batch(configuration)?;
+            session.log.append_batch(configuration).await?;
         }
         Ok(PreparedGeneration {
             session,
@@ -302,7 +324,7 @@ impl Generation {
 
     pub(super) fn assemble(
         runtime: PiRuntime,
-        store: SessionStore,
+        log: SessionLog,
         options: SessionOptions,
         recovered_queue: RecoveredQueue,
         pending_recovery: Option<PendingSessionRecovery>,
@@ -310,7 +332,7 @@ impl Generation {
     ) -> Result<Arc<Self>, SessionError> {
         let events = AgentSessionEventHub::new(
             runtime.agent().state(),
-            store.name(),
+            log.name(),
             recovered_queue.snapshot(),
             pending_recovery.as_ref().map(|p| p.summary.clone()),
         );
@@ -322,20 +344,19 @@ impl Generation {
                 }
             }));
         let activity = Arc::new(SessionActivity::new(
-            store.clone(),
+            log.clone(),
             Arc::clone(&events),
             recovered_queue,
             Arc::clone(&tool_selection),
         ));
         let plugin_driver = runtime.plugin_driver();
-        let header = store.header();
+        let header = log.header();
         let session_dispatch_context = SessionDispatchContext {
             identity: session_identity(
                 &header,
-                store
-                    .session_file()
+                log.session_file()
                     .map(Path::to_path_buf)
-                    .or_else(|| store.storage_key().map(PathBuf::from))
+                    .or_else(|| log.storage_key().map(PathBuf::from))
                     .unwrap_or_default(),
             ),
             generation: runtime.generation(),
@@ -356,18 +377,19 @@ impl Generation {
             branch_summary_reserve_tokens: options.branch_summary_reserve_tokens.unwrap_or(16_384),
             retry_settings: Arc::new(RwLock::new(options.retry)),
             shell_executor: options.shell_executor,
+            model_config_gate: tokio::sync::Mutex::new(()),
         };
         let session = Arc::new(Self {
             config,
             context_updates: ContextUpdates::new(
                 runtime.clone(),
-                store.clone(),
+                log.clone(),
                 options.context,
                 Arc::clone(&events),
                 tool_selection,
             ),
             runtime,
-            store,
+            log,
             runtime_inventory: options.runtime_inventory,
             generation_freshness: options.generation_freshness,
             plugin_driver,

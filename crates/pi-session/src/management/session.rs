@@ -22,10 +22,10 @@ use super::{
 use crate::runtime::{ActivityPhase, DeliveryPlan, Generation, SessionDelivery, SessionSubmission};
 use crate::{
     AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, ForkPosition, GenerationHandle,
-    NoticeLevel, PendingRecoverySummary, PromptDisposition, PromptOutcome, ReplayOptions,
-    ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver, SessionEventObserverGuard,
-    SessionHistory, SessionInput, SessionLocation, SessionOptions, SessionRuntimeInventory,
-    SessionStore, ShellExecutionOptions,
+    NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition, PromptOutcome,
+    ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver,
+    SessionEventObserverGuard, SessionHistory, SessionInput, SessionLocation, SessionLog,
+    SessionOptions, SessionRuntimeInventory, ShellExecutionOptions,
 };
 
 impl Session {
@@ -47,13 +47,23 @@ impl Session {
         Ok(Self::from_standalone_slot(slot))
     }
 
-    /// Opens a standalone session from an already-opened [`SessionStore`].
+    /// Opens a standalone session from an already-opened [`OpenedJournal`].
     pub async fn open_standalone(
         runtime: PiRuntime,
-        store: SessionStore,
+        opened: OpenedJournal,
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
-        let slot = SessionSlot::open_standalone(runtime, store, options).await?;
+        let slot = SessionSlot::open_standalone(runtime, opened, options).await?;
+        Ok(Self::from_standalone_slot(slot))
+    }
+
+    /// Opens a standalone session from a preconstructed [`SessionLog`].
+    pub async fn open_log(
+        runtime: PiRuntime,
+        log: SessionLog,
+        options: SessionOptions,
+    ) -> Result<Self, SessionError> {
+        let slot = SessionSlot::open_log(runtime, log, options).await?;
         Ok(Self::from_standalone_slot(slot))
     }
 
@@ -122,12 +132,12 @@ impl Session {
     }
 
     pub fn id(&self) -> String {
-        self.current().store().id().to_owned()
+        self.current().log().id().to_owned()
     }
 
     /// Typed storage location of the current generation's journal.
     pub fn location(&self) -> SessionLocation {
-        self.current().store().location()
+        self.current().log().location()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -396,7 +406,7 @@ impl Session {
         self.current().notify_plugin(message, level);
     }
 
-    pub(crate) fn dispatch_message(
+    pub(crate) async fn dispatch_message(
         &self,
         generation: Arc<Generation>,
         delivery: SessionDelivery,
@@ -405,12 +415,12 @@ impl Session {
         generation.ensure_open()?;
         match generation.plan_delivery(delivery)? {
             DeliveryPlan::Enqueue { message, kind } => {
-                generation.enqueue_message(message, kind).map(|_| ())
+                generation.enqueue_message(message, kind).await.map(|_| ())
             }
             DeliveryPlan::Append {
                 message,
                 wait: false,
-            } => generation.append_custom_message(message).map(|_| ()),
+            } => generation.append_custom_message(message).await.map(|_| ()),
             plan => {
                 let session = self.clone();
                 executor.spawn(async move {
@@ -611,14 +621,17 @@ impl Session {
     /// Delivers a typed custom message to this session's active run, or starts
     /// a new run when it is idle.
     #[doc(hidden)]
-    pub fn send_custom_message(
+    pub async fn send_custom_message(
         &self,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
         let session = self.current();
         let message = Message::custom(message.into_message(crate::now_ms()));
         if session.accepts_live_messages() {
-            match session.enqueue_message(message.clone(), crate::QueueKind::Steer) {
+            match session
+                .enqueue_message(message.clone(), crate::QueueKind::Steer)
+                .await
+            {
                 Ok(crate::PromptOutcome::Queued { .. }) => {
                     return Ok(IsolatedMessageReceipt {
                         accepted_as: pi_plugin::IsolatedMessageDelivery::Steer,
@@ -667,7 +680,7 @@ impl Session {
     ) -> Result<SessionReplacement, SessionManagerError> {
         self.replace(SessionReplacementRequest::Resume {
             locator: locator.into_session_locator(),
-            store: None,
+            log: None,
             publication: None,
         })
         .await
@@ -678,24 +691,24 @@ impl Session {
         publication: Box<dyn pi_plugin::PreparedSessionSwitch>,
     ) -> Result<SessionReplacement, SessionManagerError> {
         let path = publication.path().to_path_buf();
-        let store = publication
+        let log = publication
             .prepared_session_resource()
-            .downcast_ref::<SessionStore>()
+            .downcast_ref::<SessionLog>()
             .ok_or_else(|| {
                 SessionError::Runtime(
-                    "prepared session switch did not provide a SessionStore".to_string(),
+                    "prepared session switch did not provide a SessionLog".to_string(),
                 )
             })?
             .clone();
-        if store.session_file() != Some(path.as_path()) {
+        if log.session_file() != Some(path.as_path()) {
             return Err(SessionError::Runtime(
-                "prepared session switch path does not match its SessionStore".to_string(),
+                "prepared session switch path does not match its SessionLog".to_string(),
             )
             .into());
         }
         self.replace(SessionReplacementRequest::Resume {
             locator: path.to_string_lossy().into_owned(),
-            store: Some(store),
+            log: Some(log),
             publication: Some(publication),
         })
         .await

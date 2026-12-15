@@ -34,8 +34,10 @@ async fn session(
         .plugin_context(context)
         .build()
         .unwrap();
-    let options = pi_session::CreateSessionOptions::backend_spec(
-        repo.create_backend_spec("session").unwrap(),
+    let options = pi_session::CreateSessionOptions::journal(
+        repo.create(&pi_session::SessionHeader::new("session"))
+            .await
+            .unwrap(),
     );
     let manager = SessionManager::new(move |_: SessionGenerationRequest| {
         let runtime = runtime.clone();
@@ -163,25 +165,29 @@ impl Plugin for BoundaryDelivery {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             let handle = context.plugin_context_handle();
             let access = handle.access_for_adapter()?;
-            access.send_message(
-                CustomMessageInput {
-                    custom_type: "follow-up".into(),
-                    content: CustomMessageContent::Text("custom continuation".into()),
-                    display: false,
-                    details: None,
-                },
-                SendMessageOptions {
-                    trigger_turn: Some(true),
-                    deliver_as: Some(MessageDelivery::FollowUp),
-                },
-            )?;
-            access.send_user_message(
-                CustomMessageContent::Text("user continuation".into()),
-                SendUserMessageOptions {
-                    deliver_as: Some(MessageDelivery::Steer),
-                    expand_prompt_templates: false,
-                },
-            )?;
+            access
+                .send_message(
+                    CustomMessageInput {
+                        custom_type: "follow-up".into(),
+                        content: CustomMessageContent::Text("custom continuation".into()),
+                        display: false,
+                        details: None,
+                    },
+                    SendMessageOptions {
+                        trigger_turn: Some(true),
+                        deliver_as: Some(MessageDelivery::FollowUp),
+                    },
+                )
+                .await?;
+            access
+                .send_user_message(
+                    CustomMessageContent::Text("user continuation".into()),
+                    SendUserMessageOptions {
+                        deliver_as: Some(MessageDelivery::Steer),
+                        expand_prompt_templates: false,
+                    },
+                )
+                .await?;
         }
         Ok(BoundaryResult::default())
     }
@@ -331,6 +337,7 @@ async fn background_delivery_reports_failure_when_its_generation_closes() {
                 deliver_as: None,
             },
         )
+        .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), manager.shutdown())
         .await

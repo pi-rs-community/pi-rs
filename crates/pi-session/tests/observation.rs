@@ -9,9 +9,9 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, InMemorySessionRepository, NoticeLevel,
     PreparedSessionGeneration, SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionObservation,
-    SessionOptions, SessionReplacement, SessionRepository, SessionResetReason, SessionStartEvent,
-    SessionStartReason, SessionUpdate,
+    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionManager,
+    SessionObservation, SessionOptions, SessionReplacement, SessionRepository, SessionResetReason,
+    SessionStartEvent, SessionStartReason, SessionUpdate,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use tokio::sync::Notify;
@@ -156,8 +156,8 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     let fixture = Arc::new(Fixture::default());
     let manager = SessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -169,8 +169,8 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     fixture.cancel.store(true, Ordering::Release);
     assert_eq!(
         handle
-            .replace_session(CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("cancelled").unwrap(),
+            .replace_session(CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("cancelled")).await.unwrap(),
             ))
             .await
             .unwrap(),
@@ -185,7 +185,7 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     );
     assert!(observation.current_generation().ptr_eq(&first));
     assert!(!first.is_closed());
-    assert!(repo.open("cancelled").is_err());
+    assert!(repo.open("cancelled").await.is_err());
     manager.shutdown().await.unwrap();
 }
 

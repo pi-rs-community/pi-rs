@@ -1,5 +1,5 @@
 use pi_core::{Message, SystemMessage, session::AgentMessage};
-use pi_session::{SessionHeader, SessionStore, decode_jsonl_bytes};
+use pi_session::{SessionHeader, SessionLog, decode_jsonl_bytes};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -7,19 +7,27 @@ fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
     Arc::from(serde_json::value::to_raw_value(&value).unwrap())
 }
 
-#[test]
-fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
-    let store = SessionStore::ephemeral(SessionHeader::new("history")).unwrap();
+#[tokio::test]
+async fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("history"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let assistant = json!({"role":"assistant","content":[{"type":"toolCall","id":"call|fc_1","name":"lookup","arguments":{}}],"provider":"openai","api":"openai-responses","model":"model","providerThinkingLevel":"high","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2,"futureField":{"keep":true}});
-    store
-        .append_message(AgentMessage::custom(raw_json(assistant.clone())).unwrap())
+    log.append_message(AgentMessage::custom(raw_json(assistant.clone())).unwrap())
+        .await
         .unwrap();
-    store
-        .append_message(Message::System(SystemMessage::text("after tools", 3)))
+    log.append_message(Message::System(SystemMessage::text("after tools", 3)))
+        .await
         .unwrap();
-    store.append_message(AgentMessage::custom(raw_json(json!({"role":"toolResult","toolCallId":"call|fc_1","toolName":"lookup","content":[],"isError":false,"timestamp":4}))).unwrap()).unwrap();
-    let encoded = store.encode_jsonl().unwrap();
-    drop(store);
+    log.append_message(
+        AgentMessage::custom(raw_json(json!({"role":"toolResult","toolCallId":"call|fc_1","toolName":"lookup","content":[],"isError":false,"timestamp":4}))).unwrap(),
+    )
+    .await
+    .unwrap();
+    let encoded = log.encode_jsonl().unwrap();
+    drop(log);
     let document = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
         .unwrap()
         .into_document();

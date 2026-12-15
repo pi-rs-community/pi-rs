@@ -8,10 +8,10 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 pub use crate::runtime::SessionPersistenceConfig;
-pub use pi_session_store::{SessionBackendFactory, SessionBackendSpec};
 
 use crate::{
-    HistoryError, SessionGenerationOverlay, SessionHeader, SessionJournalBackend, SessionStore,
+    HistoryError, OpenedJournal, SessionGenerationOverlay, SessionHeader, SessionJournal,
+    SessionLog,
 };
 
 /// Conversion into a session storage locator string (such as a file path,
@@ -57,7 +57,7 @@ impl IntoSessionLocator for &PathBuf {
 }
 
 /// Configuration for creating or explicitly replacing a managed session.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CreateSessionOptions {
     pub persistence: SessionPersistenceConfig,
     pub session_id: Option<String>,
@@ -92,36 +92,38 @@ impl CreateSessionOptions {
         }
     }
 
-    /// Creates a session backed by a caller-supplied [`SessionJournalBackend`] factory.
-    pub fn backend<F, B>(factory: F) -> Self
-    where
-        F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
-        B: SessionJournalBackend + 'static,
-    {
-        Self::backend_spec(SessionBackendSpec::new(factory))
-    }
-
-    /// Creates a session backed by a [`SessionBackendSpec`].
-    pub fn backend_spec(spec: SessionBackendSpec) -> Self {
+    /// Creates a persistent session allocated through the owning manager's [`crate::SessionRepository`].
+    pub fn repository() -> Self {
         Self {
-            persistence: SessionPersistenceConfig::Backend(spec),
+            persistence: SessionPersistenceConfig::Repository,
             ..Self::ephemeral()
         }
     }
 
-    pub fn with_backend_spec(mut self, spec: SessionBackendSpec) -> Self {
-        self.persistence = SessionPersistenceConfig::Backend(spec);
+    /// Creates a session backed by a caller-supplied [`SessionJournal`].
+    pub fn journal(journal: Box<dyn SessionJournal>) -> Self {
+        Self {
+            persistence: SessionPersistenceConfig::Journal(journal),
+            ..Self::ephemeral()
+        }
+    }
+
+    pub fn with_journal(mut self, journal: Box<dyn SessionJournal>) -> Self {
+        self.persistence = SessionPersistenceConfig::Journal(journal);
         self
     }
 
-    /// Drops any attached persistence backend so the session runs purely in memory.
+    /// Drops any attached persistence journal so the session runs purely in memory.
     pub fn without_persistence(mut self) -> Self {
         self.persistence = SessionPersistenceConfig::Ephemeral;
         self
     }
 
-    pub fn persistent(self, persistent: bool) -> Self {
+    pub fn persistent(mut self, persistent: bool) -> Self {
         if persistent {
+            if matches!(self.persistence, SessionPersistenceConfig::Ephemeral) {
+                self.persistence = SessionPersistenceConfig::Repository;
+            }
             self
         } else {
             self.without_persistence()
@@ -194,16 +196,23 @@ impl CreateSessionOptions {
     }
 }
 
-/// A storage locator or a history store the caller has already prepared and validated.
-#[derive(Debug, Clone)]
+/// A storage locator, already-opened journal, or preconstructed [`SessionLog`].
+#[derive(Debug)]
 pub enum SessionSource {
     Locator(String),
-    Store(SessionStore),
+    Log(SessionLog),
+    Opened(OpenedJournal),
 }
 
-impl From<SessionStore> for SessionSource {
-    fn from(store: SessionStore) -> Self {
-        Self::Store(store)
+impl From<SessionLog> for SessionSource {
+    fn from(log: SessionLog) -> Self {
+        Self::Log(log)
+    }
+}
+
+impl From<OpenedJournal> for SessionSource {
+    fn from(opened: OpenedJournal) -> Self {
+        Self::Opened(opened)
     }
 }
 

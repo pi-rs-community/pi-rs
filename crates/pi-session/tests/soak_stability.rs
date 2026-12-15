@@ -21,8 +21,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,
     InMemorySessionRepository, PluginError, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,
-    SessionRepository, decode_jsonl_bytes,
+    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionLog, SessionManager,
+    SessionOptions, SessionRepository, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -280,8 +280,8 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     });
 
     let session = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("soak").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("soak")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -317,7 +317,11 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     manager.close_session(&session).await.unwrap();
 
     // Reopen persisted journal and verify both repository state and JSONL replay have zero dangling tool calls.
-    let reopened = repo.open("soak").unwrap();
+    let reopened = SessionLog::from_opened(
+        repo.open("soak").await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let ctx = reopened.context().unwrap();
     assert_paired_messages(&ctx.provider_messages());
     assert_paired_messages(&ctx.runtime_messages());

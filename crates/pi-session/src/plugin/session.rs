@@ -41,7 +41,7 @@ impl SessionContextAccess for PiPluginContext {
     fn session_snapshot(&self) -> Result<SessionSnapshot, PluginContextError> {
         let session = self.session()?;
         let document = session
-            .store()
+            .log()
             .shared_document()
             .map_err(|error| PluginContextError::Failed(error.to_string()))?;
         let leaf_id = document
@@ -77,12 +77,12 @@ impl SessionContextAccess for PiPluginContext {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let path = session.store().session_file();
+        let path = session.log().session_file();
         let directory = path
             .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_path_buf();
-        let file = session.store().materialized_file_path();
+        let file = session.log().materialized_file_path();
         let raw_header = value(&document.header)?;
 
         Ok(SessionSnapshot::new(
@@ -135,7 +135,7 @@ impl SessionContextAccess for PiPluginContext {
         let session = self.session()?;
         let runtime = session.runtime();
         runtime.prompt_options().map(Ok).unwrap_or_else(|| {
-            if let Some(cwd) = session.store().header().wire_field("cwd") {
+            if let Some(cwd) = session.log().header().wire_field("cwd") {
                 value(json!({ "cwd": cwd }))
             } else {
                 value(json!({}))
@@ -154,7 +154,7 @@ impl SessionContextAccess for PiPluginContext {
     fn session_dir(&self) -> Result<PathBuf, PluginContextError> {
         Ok(self
             .session()?
-            .store()
+            .log()
             .session_file()
             .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
@@ -162,34 +162,34 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_id(&self) -> Result<String, PluginContextError> {
-        Ok(self.session()?.store().id().to_owned())
+        Ok(self.session()?.log().id().to_owned())
     }
 
     fn session_file(&self) -> Result<Option<PathBuf>, PluginContextError> {
         let session = self.session()?;
-        Ok(session.store().materialized_file_path())
+        Ok(session.log().materialized_file_path())
     }
 
     fn session_path(&self) -> Result<PathBuf, PluginContextError> {
         let session = self.session()?;
-        let store = session.store();
-        Ok(store
+        let log = session.log();
+        Ok(log
             .session_file()
             .map(std::path::Path::to_path_buf)
-            .or_else(|| store.storage_key().map(PathBuf::from))
+            .or_else(|| log.storage_key().map(PathBuf::from))
             .unwrap_or_default())
     }
 
     fn session_leaf_id(&self) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.store().leaf_id())
+        Ok(self.session()?.log().leaf_id())
     }
 
     fn session_leaf_entry(&self) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         let session = self.session()?;
         session
-            .store()
+            .log()
             .leaf_id()
-            .and_then(|id| session.store().get_entry(&id))
+            .and_then(|id| session.log().get_entry(&id))
             .as_ref()
             .map(value)
             .transpose()
@@ -197,7 +197,7 @@ impl SessionContextAccess for PiPluginContext {
 
     fn session_entry(&self, id: &str) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         self.session()?
-            .store()
+            .log()
             .get_entry(id)
             .as_ref()
             .map(value)
@@ -205,7 +205,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_label(&self, id: &str) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.store().label(id))
+        Ok(self.session()?.log().label(id))
     }
 
     fn session_branch(
@@ -229,7 +229,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_header(&self) -> Result<Arc<RawValue>, PluginContextError> {
-        let header = self.session()?.store().header();
+        let header = self.session()?.log().header();
         value(header)
     }
 
@@ -244,7 +244,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_name(&self) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.store().name())
+        Ok(self.session()?.log().name())
     }
 
     fn active_tools(&self) -> Result<Vec<String>, PluginContextError> {
@@ -327,7 +327,7 @@ impl SessionContextAccess for PiPluginContext {
         Ok(())
     }
 
-    fn send_message(
+    async fn send_message(
         &self,
         message: CustomMessageInput,
         options: SendMessageOptions,
@@ -339,15 +339,17 @@ impl SessionContextAccess for PiPluginContext {
         {
             owner
                 .dispatch_message(generation, delivery, &self.runtime)
+                .await
                 .map_err(delivery_failed)
         } else {
             generation
                 .dispatch_message(delivery, &self.runtime)
+                .await
                 .map_err(delivery_failed)
         }
     }
 
-    fn send_user_message(
+    async fn send_user_message(
         &self,
         content: CustomMessageContent,
         options: SendUserMessageOptions,
@@ -357,9 +359,13 @@ impl SessionContextAccess for PiPluginContext {
         let result = if let Ok(owner) = self.managed_session()
             && Arc::ptr_eq(&owner.current(), &generation)
         {
-            owner.dispatch_message(Arc::clone(&generation), delivery, &self.runtime)
+            owner
+                .dispatch_message(Arc::clone(&generation), delivery, &self.runtime)
+                .await
         } else {
-            Arc::clone(&generation).dispatch_message(delivery, &self.runtime)
+            Arc::clone(&generation)
+                .dispatch_message(delivery, &self.runtime)
+                .await
         };
         match result {
             Err(crate::SessionError::InvalidPayload(message)) => {
@@ -370,22 +376,24 @@ impl SessionContextAccess for PiPluginContext {
         }
     }
 
-    fn append_entries(
+    async fn append_entries(
         &self,
         entries: Vec<CustomEntryInput>,
     ) -> Result<Vec<String>, PluginContextError> {
         self.session()?
             .append_custom_records_from_plugin(entries)
+            .await
             .map_err(context_failed)
     }
 
-    fn append_entry_with_receipt(
+    async fn append_entry_with_receipt(
         &self,
         entry: CustomEntryInput,
     ) -> Result<CustomEntryReceipt, PluginContextError> {
         let record = self
             .session()?
             .append_custom_record_from_plugin(entry.custom_type, entry.data)
+            .await
             .map_err(context_failed)?;
         Ok(CustomEntryReceipt {
             id: record.id.clone(),
@@ -394,32 +402,40 @@ impl SessionContextAccess for PiPluginContext {
         })
     }
 
-    fn record_usage(
+    async fn record_usage(
         &self,
         usage: Usage,
         details: Option<Arc<RawValue>>,
     ) -> Result<(), PluginContextError> {
         self.session()?
             .record_usage(usage, details)
+            .await
             .map_err(context_failed)?;
         Ok(())
     }
 
-    fn set_session_name(&self, name: String) -> Result<(), PluginContextError> {
+    async fn set_session_name(&self, name: String) -> Result<(), PluginContextError> {
         self.session()?
             .set_session_name(Some(name))
+            .await
             .map_err(context_failed)
     }
 
-    fn set_label(&self, entry_id: String, label: Option<String>) -> Result<(), PluginContextError> {
+    async fn set_label(
+        &self,
+        entry_id: String,
+        label: Option<String>,
+    ) -> Result<(), PluginContextError> {
         self.session()?
             .set_label(&entry_id, label)
+            .await
             .map_err(context_failed)
     }
 
-    fn set_active_tools(&self, tool_names: Vec<String>) -> Result<(), PluginContextError> {
+    async fn set_active_tools(&self, tool_names: Vec<String>) -> Result<(), PluginContextError> {
         self.session()?
             .set_active_tools_from_plugin(tool_names)
+            .await
             .map_err(context_failed)
     }
 
@@ -549,22 +565,25 @@ impl SessionContextAccess for PiPluginContext {
         waiting.await
     }
 
-    fn send_to_isolated_session(
+    async fn send_to_isolated_session(
         &self,
         _scope: PluginContextScope,
         id: IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.managed_session()?.children().send(&id, content)
+        self.managed_session()?.children().send(&id, content).await
     }
 
-    fn send_custom_to_isolated_session(
+    async fn send_custom_to_isolated_session(
         &self,
         _scope: PluginContextScope,
         id: IsolatedSessionId,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
-        self.managed_session()?.children().send_custom(&id, message)
+        self.managed_session()?
+            .children()
+            .send_custom(&id, message)
+            .await
     }
 
     async fn restore_isolated_session(
@@ -688,6 +707,7 @@ impl SessionContextAccess for PiPluginContext {
             if let Some(label) = options.label {
                 session
                     .set_label(&target_id, Some(label))
+                    .await
                     .map_err(context_failed)?;
             }
         }

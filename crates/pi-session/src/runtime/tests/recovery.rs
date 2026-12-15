@@ -3,50 +3,49 @@ use super::*;
 #[tokio::test]
 async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_effects() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(SessionHeader::new("interrupted-session"))
-        .unwrap();
+    let log = create_repo_log(&repo, SessionHeader::new("interrupted-session")).await;
     let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
         entry: Arc::new(SessionEntry::message(user.clone())),
     };
-    store
-        .append_record(NewLaneRecord {
-            id: "interrupted-run".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user],
-                    initial_messages: vec![initial],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "accepted-write".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::WriteDeferred {
-                run_id: "interrupted-run".to_string(),
-                target: ProvisionedEntry {
-                    id: "accepted-entry".to_string(),
-                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
-                        custom_type: "accepted".to_string(),
-                        data: Some(crate::test_raw_json(serde_json::json!({ "value": true }))),
-                    })),
-                },
-            }),
-        })
-        .unwrap();
-    drop(store);
+    log.append_record(NewLaneRecord {
+        id: "interrupted-run".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: vec![user],
+                initial_messages: vec![initial],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "accepted-write".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::WriteDeferred {
+            run_id: "interrupted-run".to_string(),
+            target: ProvisionedEntry {
+                id: "accepted-entry".to_string(),
+                entry: Arc::new(SessionEntry::Custom(CustomEntry {
+                    custom_type: "accepted".to_string(),
+                    data: Some(crate::test_raw_json(serde_json::json!({ "value": true }))),
+                })),
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.materialize().await.unwrap();
+    drop(log);
 
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("interrupted-session").unwrap(),
+        open_repo_log(&repo, "interrupted-session").await,
         Default::default(),
     )
     .await
@@ -57,7 +56,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert!(reopened.pending_recovery().is_some());
     assert!(reopened.snapshot().pending_recovery.is_some());
-    let document = reopened.store().load().unwrap();
+    let document = reopened.log().load().unwrap();
     assert!(
         document
             .entries
@@ -66,7 +65,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert_eq!(
         reopened
-            .store()
+            .log()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
             .len(),
@@ -76,9 +75,9 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     reopened.shutdown().await;
     drop(reopened);
 
-    let reopened_again = Generation::open_store(
+    let reopened_again = Generation::open_log(
         scripted_runtime([]),
-        repo.open("interrupted-session").unwrap(),
+        open_repo_log(&repo, "interrupted-session").await,
         Default::default(),
     )
     .await
@@ -92,14 +91,14 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert!(
         reopened_again
-            .store()
+            .log()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         reopened_again
-            .store()
+            .log()
             .load()
             .unwrap()
             .records
@@ -119,15 +118,12 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
 #[tokio::test]
 async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_provider_request() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(SessionHeader::new("aborted-reopen"))
-        .unwrap();
-    store
-        .append_session_record(SessionEntry::message(
-            AgentMessage::from_message(Message::User(UserMessage::text("first question", 1)))
-                .unwrap(),
-        ))
-        .unwrap();
+    let log = create_repo_log(&repo, SessionHeader::new("aborted-reopen")).await;
+    log.append_session_record(SessionEntry::message(
+        AgentMessage::from_message(Message::User(UserMessage::text("first question", 1))).unwrap(),
+    ))
+    .await
+    .unwrap();
     let aborted = pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -149,11 +145,11 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         end_turn: None,
         timestamp_ms: 2,
     };
-    store
-        .append_session_record(SessionEntry::message(
-            AgentMessage::from_message(Message::assistant(aborted)).unwrap(),
-        ))
-        .unwrap();
+    log.append_session_record(SessionEntry::message(
+        AgentMessage::from_message(Message::assistant(aborted)).unwrap(),
+    ))
+    .await
+    .unwrap();
 
     let provider_plugin =
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("recovered".to_string())]);
@@ -167,9 +163,9 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         })
         .build()
         .unwrap();
-    let session = Generation::open_store(
+    let session = Generation::open_log(
         runtime,
-        repo.open("aborted-reopen").unwrap(),
+        open_repo_log(&repo, "aborted-reopen").await,
         SessionOptions::default(),
     )
     .await
@@ -184,7 +180,7 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         Message::Assistant(assistant)
             if matches!(assistant.stop_reason, StopReason::Aborted | StopReason::Error)
     )));
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     assert!(document.entries.iter().any(|record| matches!(
         &*record.entry,
         SessionEntry::Message(entry)
@@ -212,14 +208,14 @@ mod safe_replay_recovery_tests {
     use pi_runtime::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
+    use super::{create_repo_log, open_repo_log};
     use crate::runtime::Generation;
     use crate::{
         AgentMessage, CompactionSettings, CustomEntry, ForkPosition, InMemorySessionRepository,
         LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions, OperationError,
         OperationIntent, OperationKind, OperationOutcome, PendingRecoveryPhase, ProvisionedEntry,
         QueueKind, ReplayOptions, RepositorySessionFactory, ResumeOutcome, SessionEntry,
-        SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
-        StepKind,
+        SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, StepKind,
     };
 
     struct CountingTool {
@@ -350,12 +346,12 @@ mod safe_replay_recovery_tests {
         }
     }
 
-    fn seed_interrupted_tool_batch(
+    async fn seed_interrupted_tool_batch(
         repo: &InMemorySessionRepository,
         key: &str,
         include_settled_and_unstarted: bool,
     ) -> (String, String) {
-        let store = repo.create_store(SessionHeader::new(key)).unwrap();
+        let log = create_repo_log(repo, SessionHeader::new(key)).await;
         let user_msg =
             AgentMessage::from_message(Message::User(UserMessage::text("inspect repo", 1)))
                 .unwrap();
@@ -363,23 +359,23 @@ mod safe_replay_recovery_tests {
             id: "entry-user-1".to_string(),
             entry: Arc::new(SessionEntry::message(user_msg.clone())),
         };
-        store
-            .append_record(NewLaneRecord {
-                id: "run-interrupted".to_string(),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::OperationStarted {
-                    source_leaf_id: None,
-                    intent: OperationIntent::Run {
-                        original_prompt: vec![user_msg],
-                        initial_messages: vec![user_prov.clone()],
-                        system_prompt_override: None,
-                        resume_data: None,
-                    },
-                }),
-            })
-            .unwrap();
-        let user_record = store.append_entry(user_prov, MAIN_LANE).unwrap();
-        store.materialize().unwrap();
+        log.append_record(NewLaneRecord {
+            id: "run-interrupted".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: vec![user_msg],
+                    initial_messages: vec![user_prov.clone()],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            }),
+        })
+        .await
+        .unwrap();
+        let user_record = log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+        log.materialize().await.unwrap();
 
         let calls = if include_settled_and_unstarted {
             vec![
@@ -424,20 +420,20 @@ mod safe_replay_recovery_tests {
             ]
         };
 
-        store
-            .append_record(NewLaneRecord {
-                id: "step-1".to_string(),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::StepAttempt {
-                    run_id: "run-interrupted".to_string(),
-                    step: StepKind::Assistant,
-                    attempt: 1,
-                    result_entry_id: "entry-assistant-1".to_string(),
-                    compaction_reason: None,
-                }),
-            })
-            .unwrap();
-        let assistant_record = store
+        log.append_record(NewLaneRecord {
+            id: "step-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-interrupted".to_string(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "entry-assistant-1".to_string(),
+                compaction_reason: None,
+            }),
+        })
+        .await
+        .unwrap();
+        let assistant_record = log
             .append_entry(
                 ProvisionedEntry {
                     id: "entry-assistant-1".to_string(),
@@ -450,49 +446,50 @@ mod safe_replay_recovery_tests {
                 },
                 MAIN_LANE,
             )
+            .await
             .unwrap();
 
         if include_settled_and_unstarted {
-            store
-                .append_record(NewLaneRecord {
-                    id: "ts-0".to_string(),
-                    lane: MAIN_LANE.to_string(),
-                    record: Arc::new(LaneRecordEntry::ToolStarted {
-                        run_id: "run-interrupted".to_string(),
-                        assistant_entry_id: assistant_record.id.clone(),
-                        tool_index: 0,
-                        tool_call_id: "call-0".to_string(),
-                        tool_name: "already_settled".to_string(),
-                        effective_args: pi_core::json::parse_raw_value(br#"{"step":0}"#).unwrap(),
-                        result_entry_id: "entry-tool-0".to_string(),
-                        replay: ToolReplay::Never,
-                    }),
-                })
-                .unwrap();
-            store
-                .append_entry(
-                    ProvisionedEntry {
-                        id: "entry-tool-0".to_string(),
-                        entry: Arc::new(SessionEntry::message(
-                            AgentMessage::from_message(Message::tool_result(ToolResultMessage {
-                                duration_ms: Some(1),
-                                tool_call_id: ToolCallId::new("call-0"),
-                                tool_name: "already_settled".to_string(),
-                                content: vec![ContentBlock::Text(TextContent::new(
-                                    "pre-crash settled output",
-                                ))],
-                                details: None,
-                                usage: None,
-                                added_tool_names: None,
-                                is_error: false,
-                                timestamp_ms: 3,
-                            }))
-                            .unwrap(),
-                        )),
-                    },
-                    MAIN_LANE,
-                )
-                .unwrap();
+            log.append_record(NewLaneRecord {
+                id: "ts-0".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::ToolStarted {
+                    run_id: "run-interrupted".to_string(),
+                    assistant_entry_id: assistant_record.id.clone(),
+                    tool_index: 0,
+                    tool_call_id: "call-0".to_string(),
+                    tool_name: "already_settled".to_string(),
+                    effective_args: pi_core::json::parse_raw_value(br#"{"step":0}"#).unwrap(),
+                    result_entry_id: "entry-tool-0".to_string(),
+                    replay: ToolReplay::Never,
+                }),
+            })
+            .await
+            .unwrap();
+            log.append_entry(
+                ProvisionedEntry {
+                    id: "entry-tool-0".to_string(),
+                    entry: Arc::new(SessionEntry::message(
+                        AgentMessage::from_message(Message::tool_result(ToolResultMessage {
+                            duration_ms: Some(1),
+                            tool_call_id: ToolCallId::new("call-0"),
+                            tool_name: "already_settled".to_string(),
+                            content: vec![ContentBlock::Text(TextContent::new(
+                                "pre-crash settled output",
+                            ))],
+                            details: None,
+                            usage: None,
+                            added_tool_names: None,
+                            is_error: false,
+                            timestamp_ms: 3,
+                        }))
+                        .unwrap(),
+                    )),
+                },
+                MAIN_LANE,
+            )
+            .await
+            .unwrap();
 
             for (idx, call_id, name, args, replay) in [
                 (
@@ -517,74 +514,73 @@ mod safe_replay_recovery_tests {
                     ToolReplay::Never,
                 ),
             ] {
-                store
-                    .append_record(NewLaneRecord {
-                        id: format!("ts-{idx}"),
-                        lane: MAIN_LANE.to_string(),
-                        record: Arc::new(LaneRecordEntry::ToolStarted {
-                            run_id: "run-interrupted".to_string(),
-                            assistant_entry_id: assistant_record.id.clone(),
-                            tool_index: idx,
-                            tool_call_id: call_id.to_string(),
-                            tool_name: name.to_string(),
-                            effective_args: pi_core::json::parse_raw_value(args).unwrap(),
-                            result_entry_id: format!("entry-tool-{idx}"),
-                            replay,
-                        }),
-                    })
-                    .unwrap();
-            }
-        } else {
-            store
-                .append_record(NewLaneRecord {
-                    id: "ts-safe".to_string(),
+                log.append_record(NewLaneRecord {
+                    id: format!("ts-{idx}"),
                     lane: MAIN_LANE.to_string(),
                     record: Arc::new(LaneRecordEntry::ToolStarted {
                         run_id: "run-interrupted".to_string(),
                         assistant_entry_id: assistant_record.id.clone(),
-                        tool_index: 0,
-                        tool_call_id: "call-safe".to_string(),
-                        tool_name: "safe_read".to_string(),
-                        effective_args: pi_core::json::parse_raw_value(br#"{"path":"a.txt"}"#)
-                            .unwrap(),
-                        result_entry_id: "entry-tool-safe".to_string(),
-                        replay: ToolReplay::Safe,
+                        tool_index: idx,
+                        tool_call_id: call_id.to_string(),
+                        tool_name: name.to_string(),
+                        effective_args: pi_core::json::parse_raw_value(args).unwrap(),
+                        result_entry_id: format!("entry-tool-{idx}"),
+                        replay,
                     }),
                 })
+                .await
                 .unwrap();
-            store
-                .append_record(NewLaneRecord {
-                    id: "write-deferred-1".to_string(),
-                    lane: MAIN_LANE.to_string(),
-                    record: Arc::new(LaneRecordEntry::WriteDeferred {
-                        run_id: "run-interrupted".to_string(),
-                        target: ProvisionedEntry {
-                            id: "accepted-deferred-entry".to_string(),
-                            entry: Arc::new(SessionEntry::Custom(CustomEntry {
-                                custom_type: "accepted".to_string(),
-                                data: None,
-                            })),
-                        },
-                    }),
-                })
-                .unwrap();
+            }
+        } else {
+            log.append_record(NewLaneRecord {
+                id: "ts-safe".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::ToolStarted {
+                    run_id: "run-interrupted".to_string(),
+                    assistant_entry_id: assistant_record.id.clone(),
+                    tool_index: 0,
+                    tool_call_id: "call-safe".to_string(),
+                    tool_name: "safe_read".to_string(),
+                    effective_args: pi_core::json::parse_raw_value(br#"{"path":"a.txt"}"#).unwrap(),
+                    result_entry_id: "entry-tool-safe".to_string(),
+                    replay: ToolReplay::Safe,
+                }),
+            })
+            .await
+            .unwrap();
+            log.append_record(NewLaneRecord {
+                id: "write-deferred-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::WriteDeferred {
+                    run_id: "run-interrupted".to_string(),
+                    target: ProvisionedEntry {
+                        id: "accepted-deferred-entry".to_string(),
+                        entry: Arc::new(SessionEntry::Custom(CustomEntry {
+                            custom_type: "accepted".to_string(),
+                            data: None,
+                        })),
+                    },
+                }),
+            })
+            .await
+            .unwrap();
             let follow_up_msg =
                 AgentMessage::from_message(Message::User(UserMessage::text("queued follow-up", 4)))
                     .unwrap();
-            store
-                .append_record(NewLaneRecord {
-                    id: "queued-follow-up".to_string(),
-                    lane: MAIN_LANE.to_string(),
-                    record: Arc::new(LaneRecordEntry::QueueEnqueued {
-                        queue: QueueKind::FollowUp,
-                        run_id: Some("run-interrupted".to_string()),
-                        target: ProvisionedEntry {
-                            id: "entry-queued-followup".to_string(),
-                            entry: Arc::new(SessionEntry::message(follow_up_msg)),
-                        },
-                    }),
-                })
-                .unwrap();
+            log.append_record(NewLaneRecord {
+                id: "queued-follow-up".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                    queue: QueueKind::FollowUp,
+                    run_id: Some("run-interrupted".to_string()),
+                    target: ProvisionedEntry {
+                        id: "entry-queued-followup".to_string(),
+                        entry: Arc::new(SessionEntry::message(follow_up_msg)),
+                    },
+                }),
+            })
+            .await
+            .unwrap();
         }
         (user_record.id.clone(), assistant_record.id.clone())
     }
@@ -593,7 +589,7 @@ mod safe_replay_recovery_tests {
     async fn open_interrupted_session_performs_zero_io_and_preserves_pending_recovery_across_reload_and_reopen()
      {
         let repo = InMemorySessionRepository::new();
-        seed_interrupted_tool_batch(&repo, "zero-io-reload", false);
+        seed_interrupted_tool_batch(&repo, "zero-io-reload", false).await;
 
         let safe_calls = Arc::new(AtomicUsize::new(0));
         let unsafe_calls = Arc::new(AtomicUsize::new(0));
@@ -667,7 +663,7 @@ mod safe_replay_recovery_tests {
         assert!(
             pi_session
                 .current()
-                .store()
+                .log()
                 .get_entry("accepted-deferred-entry")
                 .is_some(),
             "pending_writes must commit idempotently on open"
@@ -675,7 +671,7 @@ mod safe_replay_recovery_tests {
         assert_eq!(
             pi_session
                 .current()
-                .store()
+                .log()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .len(),
@@ -720,7 +716,7 @@ mod safe_replay_recovery_tests {
         assert_eq!(
             reopened
                 .current()
-                .store()
+                .log()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .len(),
@@ -735,7 +731,7 @@ mod safe_replay_recovery_tests {
         for op in ["prompt", "compact", "tree", "fork"] {
             let repo = InMemorySessionRepository::new();
             let key = format!("auto-abandon-{op}");
-            let (user_entry_id, _) = seed_interrupted_tool_batch(&repo, &key, false);
+            let (user_entry_id, _) = seed_interrupted_tool_batch(&repo, &key, false).await;
 
             let manager = SessionManager::new(RepositorySessionFactory::new(
                 repo.clone(),
@@ -825,15 +821,15 @@ mod safe_replay_recovery_tests {
                 pi_session.current().pending_recovery().is_none(),
                 "{op} must clear pending_recovery"
             );
-            let source_store = repo.open(&key).unwrap();
+            let source_log = open_repo_log(&repo, &key).await;
             assert!(
-                source_store
+                source_log
                     .find_open_operations(MAIN_LANE, None)
                     .unwrap()
                     .is_empty(),
-                "{op} must close the interrupted operation in source store"
+                "{op} must close the interrupted operation in source log"
             );
-            let safe_err_entry = source_store.get_entry("entry-tool-safe").expect(
+            let safe_err_entry = source_log.get_entry("entry-tool-safe").expect(
                 "started tool call must persist interrupted ToolResult under result_entry_id",
             );
             let SessionEntry::Message(msg_entry) = safe_err_entry.entry.as_ref() else {
@@ -846,7 +842,7 @@ mod safe_replay_recovery_tests {
             assert_eq!(tr.tool_call_id.as_str(), "call-safe");
 
             // Also verify the unstarted tool call ("call-unsafe") received a persisted error ToolResult!
-            let doc = source_store.load().unwrap();
+            let doc = source_log.load().unwrap();
             assert!(
                 doc.entries.iter().any(|record| matches!(
                     record.entry.as_ref(),
@@ -887,7 +883,7 @@ mod safe_replay_recovery_tests {
         for mode in [ToolExecutionMode::Parallel, ToolExecutionMode::Sequential] {
             let repo = InMemorySessionRepository::new();
             let key = format!("resume-batch-{mode:?}");
-            seed_interrupted_tool_batch(&repo, &key, true);
+            seed_interrupted_tool_batch(&repo, &key, true).await;
 
             let settled_runs = Arc::new(AtomicUsize::new(0));
             let safe_runs = Arc::new(AtomicUsize::new(0));
@@ -958,9 +954,9 @@ mod safe_replay_recovery_tests {
                 .build()
                 .unwrap();
 
-            let session = Generation::open_store(
+            let session = Generation::open_log(
                 runtime,
-                repo.open(&key).unwrap(),
+                open_repo_log(&repo, &key).await,
                 SessionOptions::default(),
             )
             .await
@@ -1013,7 +1009,7 @@ mod safe_replay_recovery_tests {
                 "entry-tool-3",
             ] {
                 assert!(
-                    session.store().get_entry(id).is_some(),
+                    session.log().get_entry(id).is_some(),
                     "expected committed result entry {id}"
                 );
             }
@@ -1039,10 +1035,10 @@ mod safe_replay_recovery_tests {
             );
 
             // Validate full v4 record log integrity!
-            let doc = session.store().shared_document().unwrap();
+            let doc = session.log().shared_document().unwrap();
             assert!(
                 session
-                    .store()
+                    .log()
                     .find_open_operations(MAIN_LANE, None)
                     .unwrap()
                     .is_empty()
@@ -1063,30 +1059,30 @@ mod safe_replay_recovery_tests {
     async fn resume_interrupted_trips_circuit_breaker_at_restart_limit_without_invoking_tools_or_provider()
      {
         let repo = InMemorySessionRepository::new();
-        seed_interrupted_tool_batch(&repo, "circuit-breaker", false);
+        seed_interrupted_tool_batch(&repo, "circuit-breaker", false).await;
         let safe_runs = Arc::new(AtomicUsize::new(0));
 
         // Commit pending_writes first (as the first post-crash open_session does), then simulate 3 crashed resume attempts.
         {
-            let store = repo.open("circuit-breaker").unwrap();
-            store
-                .append_entry(
-                    ProvisionedEntry {
-                        id: "accepted-deferred-entry".to_string(),
-                        entry: Arc::new(SessionEntry::Custom(CustomEntry {
-                            custom_type: "accepted".to_string(),
-                            data: None,
-                        })),
-                    },
-                    MAIN_LANE,
-                )
-                .unwrap();
+            let log = open_repo_log(&repo, "circuit-breaker").await;
+            log.append_entry(
+                ProvisionedEntry {
+                    id: "accepted-deferred-entry".to_string(),
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
+                        custom_type: "accepted".to_string(),
+                        data: None,
+                    })),
+                },
+                MAIN_LANE,
+            )
+            .await
+            .unwrap();
         }
         for attempt_idx in 1..=3 {
-            let store = repo.open("circuit-breaker").unwrap();
-            let open = store.find_open_operations(MAIN_LANE, None).unwrap();
+            let log = open_repo_log(&repo, "circuit-breaker").await;
+            let open = log.find_open_operations(MAIN_LANE, None).unwrap();
             let started_seq = open[0].seq;
-            let anchor_seq = store
+            let anchor_seq = log
                 .branch_entries()
                 .unwrap()
                 .iter()
@@ -1094,8 +1090,8 @@ mod safe_replay_recovery_tests {
                 .max()
                 .unwrap_or(started_seq)
                 .max(started_seq);
-            store
-                .record_recovery_attempt(MAIN_LANE, "run-interrupted", anchor_seq, attempt_idx)
+            log.record_recovery_attempt(MAIN_LANE, "run-interrupted", anchor_seq, attempt_idx)
+                .await
                 .unwrap();
         }
 
@@ -1133,9 +1129,9 @@ mod safe_replay_recovery_tests {
             .build()
             .unwrap();
 
-        let session = Generation::open_store(
+        let session = Generation::open_log(
             runtime,
-            repo.open("circuit-breaker").unwrap(),
+            open_repo_log(&repo, "circuit-breaker").await,
             SessionOptions::default(),
         )
         .await
@@ -1164,12 +1160,12 @@ mod safe_replay_recovery_tests {
         assert!(session.pending_recovery().is_none());
         assert!(
             session
-                .store()
+                .log()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .is_empty()
         );
-        let doc = session.store().load().unwrap();
+        let doc = session.log().load().unwrap();
         assert!(doc.records.iter().any(|r| matches!(
             r.record.as_ref(),
             LaneRecordEntry::OperationFinished {
@@ -1178,7 +1174,7 @@ mod safe_replay_recovery_tests {
                 error: Some(OperationError { code, .. }),
             } if run_id == "run-interrupted" && code == "restart_limit"
         )));
-        assert!(session.store().get_entry("entry-tool-safe").is_some());
+        assert!(session.log().get_entry("entry-tool-safe").is_some());
         session.shutdown().await;
     }
 }
@@ -1200,8 +1196,12 @@ mod deferred_redemption_tests {
         }
     }
 
-    fn seed_interrupted_deferred_store(handle_id: &str) -> SessionStore {
-        let store = SessionStore::ephemeral(SessionHeader::new("deferred-crash")).unwrap();
+    async fn seed_interrupted_deferred_log(handle_id: &str) -> SessionLog {
+        let log = SessionLog::ephemeral(
+            SessionHeader::new("deferred-crash"),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         let user_msg =
             AgentMessage::from_message(Message::User(UserMessage::text("long background job", 1)))
                 .unwrap();
@@ -1209,35 +1209,35 @@ mod deferred_redemption_tests {
             id: "u-def-1".to_string(),
             entry: Arc::new(SessionEntry::message(user_msg.clone())),
         };
-        store
-            .append_record(NewLaneRecord {
-                id: "run-deferred-1".to_string(),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::OperationStarted {
-                    source_leaf_id: None,
-                    intent: OperationIntent::Run {
-                        original_prompt: vec![user_msg],
-                        initial_messages: vec![user_prov.clone()],
-                        system_prompt_override: None,
-                        resume_data: None,
-                    },
-                }),
-            })
-            .unwrap();
-        store.append_entry(user_prov, MAIN_LANE).unwrap();
-        store
-            .append_record(NewLaneRecord {
-                id: "step-def-1".to_string(),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::StepAttempt {
-                    run_id: "run-deferred-1".to_string(),
-                    step: StepKind::Assistant,
-                    attempt: 1,
-                    result_entry_id: "a-def-1".to_string(),
-                    compaction_reason: None,
-                }),
-            })
-            .unwrap();
+        log.append_record(NewLaneRecord {
+            id: "run-deferred-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: vec![user_msg],
+                    initial_messages: vec![user_prov.clone()],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            }),
+        })
+        .await
+        .unwrap();
+        log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+        log.append_record(NewLaneRecord {
+            id: "step-def-1".to_string(),
+            lane: MAIN_LANE.to_string(),
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-deferred-1".to_string(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "a-def-1".to_string(),
+                compaction_reason: None,
+            }),
+        })
+        .await
+        .unwrap();
         let placeholder = AssistantMessage {
             duration_ms: None,
             thinking_level: None,
@@ -1265,18 +1265,18 @@ mod deferred_redemption_tests {
             end_turn: None,
             timestamp_ms: 2,
         };
-        store
-            .append_entry(
-                ProvisionedEntry {
-                    id: "a-def-1".to_string(),
-                    entry: Arc::new(SessionEntry::message(
-                        AgentMessage::from_message(Message::assistant(placeholder)).unwrap(),
-                    )),
-                },
-                MAIN_LANE,
-            )
-            .unwrap();
-        store
+        log.append_entry(
+            ProvisionedEntry {
+                id: "a-def-1".to_string(),
+                entry: Arc::new(SessionEntry::message(
+                    AgentMessage::from_message(Message::assistant(placeholder)).unwrap(),
+                )),
+            },
+            MAIN_LANE,
+        )
+        .await
+        .unwrap();
+        log
     }
 
     #[tokio::test]
@@ -1401,7 +1401,7 @@ mod deferred_redemption_tests {
     #[tokio::test]
     async fn crashed_deferred_operation_redeems_existing_handle_on_resume_without_second_stream_request()
      {
-        let store = seed_interrupted_deferred_store("def-crash-1");
+        let log = seed_interrupted_deferred_log("def-crash-1").await;
         let provider = Arc::new(
             ScriptedProvider::new(ProviderId::new("scripted"), ModelId::new("test"), [])
                 .with_deferred_polls(
@@ -1421,7 +1421,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = Generation::open_store(runtime, store, SessionOptions::default())
+        let session = Generation::open_log(runtime, log, SessionOptions::default())
             .await
             .unwrap();
 
@@ -1447,7 +1447,7 @@ mod deferred_redemption_tests {
         assert!(session.pending_recovery().is_none());
         assert!(
             session
-                .store()
+                .log()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .is_empty()
@@ -1562,7 +1562,7 @@ mod deferred_redemption_tests {
 
         // Part B: Sending a new prompt on a reopened interrupted deferred session auto-abandons
         // and calls cancel_deferred on the orphaned handle before running the new prompt.
-        let crash_store = seed_interrupted_deferred_store("def-abandon-1");
+        let crash_log = seed_interrupted_deferred_log("def-abandon-1").await;
         let abandon_provider = Arc::new(ScriptedProvider::new(
             ProviderId::new("scripted"),
             ModelId::new("test"),
@@ -1580,7 +1580,7 @@ mod deferred_redemption_tests {
             .build()
             .unwrap();
         let abandon_session =
-            Generation::open_store(abandon_runtime, crash_store, SessionOptions::default())
+            Generation::open_log(abandon_runtime, crash_log, SessionOptions::default())
                 .await
                 .unwrap();
         assert!(abandon_provider.cancelled_deferred_handles().is_empty());
@@ -1656,9 +1656,7 @@ mod deferred_redemption_tests {
             ],
         ));
         let repo = InMemorySessionRepository::default();
-        let store = repo
-            .create_store(SessionHeader::new("manual-stop-stream"))
-            .unwrap();
+        let log = create_repo_log(&repo, SessionHeader::new("manual-stop-stream")).await;
         let runtime = PiRuntime::builder()
             .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
                 &stream_provider,
@@ -1670,7 +1668,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = Generation::open_store(runtime, store, SessionOptions::default())
+        let session = Generation::open_log(runtime, log, SessionOptions::default())
             .await
             .unwrap();
         assert!(!session.can_continue_stopped());
@@ -1758,9 +1756,9 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let reopened = Generation::open_store(
+        let reopened = Generation::open_log(
             reopen_runtime,
-            repo.open("manual-stop-stream").unwrap(),
+            open_repo_log(&repo, "manual-stop-stream").await,
             SessionOptions::default(),
         )
         .await

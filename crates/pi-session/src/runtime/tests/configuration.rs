@@ -83,6 +83,7 @@ async fn active_context_window_tracks_catalog_model_switches() {
     assert_eq!(session.active_context_window(), Some(100));
     session
         .set_model(ProviderId::new("scripted"), ModelId::new("large"))
+        .await
         .unwrap();
     assert_eq!(session.active_context_window(), Some(1_000));
 }
@@ -131,7 +132,10 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         .await
         .unwrap();
 
-    session.set_thinking_level(ThinkingLevel::Low).unwrap();
+    session
+        .set_thinking_level(ThinkingLevel::Low)
+        .await
+        .unwrap();
     assert_eq!(
         session.runtime().agent().state().thinking_level,
         ThinkingLevel::High
@@ -139,12 +143,13 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
 
     session
         .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+        .await
         .unwrap();
     assert_eq!(
         session.runtime().agent().state().thinking_level,
         ThinkingLevel::Off
     );
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     let thinking_entries = document
         .entries
         .iter()
