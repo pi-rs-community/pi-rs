@@ -2,7 +2,8 @@
 //!
 //! Callers hold Session operation admission and run policy hooks before entering
 //! here. The journal owns persistence; this module owns activation and publication.
-use super::{AgentSession, SESSION_CLOSED, SESSION_OPEN, SESSION_SHUTTING_DOWN};
+use super::AgentSession;
+use super::state::LifecyclePhase;
 use crate::{
     CustomEntry, LaneRecordEntry, MAIN_LANE, NewLaneRecord, SessionUsage, UsageAttribution,
     UsageRecord, next_unique_id,
@@ -537,10 +538,10 @@ impl AgentSession {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        match self.lifecycle_state.load(Ordering::Acquire) {
-            SESSION_OPEN | SESSION_SHUTTING_DOWN => {}
-            SESSION_CLOSED => return Err(SessionError::Closed),
-            _ => return Err(SessionError::Busy),
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
         }
         let records = self
             .store

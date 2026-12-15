@@ -342,7 +342,12 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
         budget.free_tokens,
         Some(93_000 - budget.request.estimated_tokens)
     );
-    session.compaction_settings.write().unwrap().reserve_tokens = 200_000;
+    session
+        .config
+        .compaction_settings
+        .write()
+        .unwrap()
+        .reserve_tokens = 200_000;
     assert_eq!(session.context_budget().unwrap().free_tokens, Some(0));
     session.set_auto_compaction_enabled(false);
     let unreserved = session.context_budget().unwrap();

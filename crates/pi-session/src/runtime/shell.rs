@@ -50,7 +50,8 @@ impl AgentSession {
         let events = Arc::clone(&self.events);
         let update_id = id.clone();
         let effective_cwd = options.cwd.clone().or_else(|| {
-            self.shell_executor
+            self.config
+                .shell_executor
                 .as_deref()
                 .and_then(|executor| executor.default_cwd().map(Path::to_path_buf))
         });
@@ -102,7 +103,7 @@ impl AgentSession {
                 .await
                 .map_err(|error| SessionError::Runtime(error.to_string()));
             }
-            let executor = self.shell_executor.as_ref().ok_or_else(|| {
+            let executor = self.config.shell_executor.as_ref().ok_or_else(|| {
                 SessionError::InvalidPayload(
                     "shell execution is not configured for this session".to_string(),
                 )

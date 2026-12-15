@@ -19,6 +19,7 @@ mod recovery;
 mod run;
 mod selection_intent;
 mod shell;
+mod state;
 mod views;
 pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
@@ -32,9 +33,10 @@ pub use recovery::{
     PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary, ReplayOptions, ResumeOutcome,
 };
 pub(crate) use recovery::{PendingSessionRecovery, SessionRecoveryPlan};
+use state::{SessionConfigState, SessionLifecycle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use pi_agent::AgentLoopOutcome;
 use pi_core::{ImageContent, Message};
@@ -45,12 +47,7 @@ use pi_runtime::{
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;
-use crate::{CompactionSettings, QueueKind, SessionCompactionPolicy, SessionContext, SessionStore};
-
-const SESSION_OPEN: u8 = 0;
-const SESSION_TRANSITIONING: u8 = 1;
-const SESSION_CLOSED: u8 = 2;
-const SESSION_SHUTTING_DOWN: u8 = 3;
+use crate::{QueueKind, SessionContext, SessionStore};
 
 #[derive(Debug, Clone)]
 pub struct ShellExecutionOptions {
@@ -157,9 +154,7 @@ pub struct AgentSession {
     runtime: PiRuntime,
     store: SessionStore,
     runtime_inventory: SessionRuntimeInventory,
-    model_switch: ModelSwitchPolicy,
-    scoped_models: Vec<pi_plugin::ScopedModel>,
-    settings_writer: Option<Arc<dyn SessionSettingsWriter>>,
+    config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
     managed_candidate: AtomicBool,
     generation_owner: std::sync::OnceLock<crate::WeakPiSession>,
@@ -170,17 +165,10 @@ pub struct AgentSession {
     diagnostic_subscriptions: Vec<pi_plugin::PluginDiagnosticSubscription>,
     executor: tokio::runtime::Handle,
     session_dispatch_context: SessionDispatchContext,
-    compaction_settings: Arc<RwLock<CompactionSettings>>,
-    compaction_settings_resolver: Option<Arc<dyn CompactionSettingsResolver>>,
-    context_window: Option<u64>,
-    branch_summary_reserve_tokens: u64,
-    lifecycle_state: Arc<AtomicU8>,
+    lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
     events: Arc<AgentSessionEventHub>,
     activity: Arc<SessionActivity>,
-    retry_settings: Arc<RwLock<AutoRetrySettings>>,
-    shell_executor: Option<Arc<dyn SessionShellExecutor>>,
-    compaction_policy: Arc<dyn SessionCompactionPolicy>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
     /// Memoized `(store_sequence, context_tokens)` for `AgentSession::context_usage()`.
@@ -264,7 +252,7 @@ impl AgentSession {
     /// Returns the context window used by compaction for the active model.
     pub fn active_context_window(&self) -> Option<u64> {
         let (provider_id, model_id) = self.runtime.agent().model_selection();
-        self.context_window.or_else(|| {
+        self.config.context_window.or_else(|| {
             self.runtime
                 .model(&provider_id, &model_id)
                 .map(|model| model.context_window)

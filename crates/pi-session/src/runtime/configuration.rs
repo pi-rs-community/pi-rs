@@ -12,7 +12,7 @@ use pi_runtime::{PiRuntime, PreparedRuntimeConfiguration, RuntimeConfigurationPa
 impl AgentSession {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {
         self.ensure_open()?;
-        if let Some(writer) = &self.settings_writer {
+        if let Some(writer) = &self.config.settings_writer {
             writer.write(setting).map_err(SessionError::Runtime)?;
         }
         match setting {
@@ -30,14 +30,16 @@ impl AgentSession {
     }
 
     pub fn set_auto_compaction_enabled(&self, enabled: bool) {
-        self.compaction_settings
+        self.config
+            .compaction_settings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .enabled = enabled;
     }
 
     pub fn set_auto_retry_enabled(&self, enabled: bool) {
-        self.retry_settings
+        self.config
+            .retry_settings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .enabled = enabled;
@@ -61,6 +63,7 @@ impl AgentSession {
 
     pub(super) fn compaction_settings(&self) -> CompactionSettings {
         *self
+            .config
             .compaction_settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -72,13 +75,15 @@ impl AgentSession {
         model: &ModelId,
     ) -> Result<CompactionSettings, SessionError> {
         let base = self.compaction_settings();
-        self.compaction_settings_resolver
+        self.config
+            .compaction_settings_resolver
             .as_ref()
             .map_or(Ok(base), |resolver| resolver.resolve(base, provider, model))
     }
 
     pub(super) fn retry_settings(&self) -> AutoRetrySettings {
         *self
+            .config
             .retry_settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -129,15 +134,16 @@ impl AgentSession {
     }
 
     pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
-        self.scoped_models.clone()
+        self.config.scoped_models.clone()
     }
 
     /// Cycles the product's scoped catalog, or all available models when no scope is configured.
     pub fn cycle_model(&self) -> Result<Option<crate::ModelCycleResult>, SessionError> {
         let available = self.runtime.available_models();
-        let is_scoped = !self.scoped_models.is_empty();
+        let is_scoped = !self.config.scoped_models.is_empty();
         let choices: Vec<_> = if is_scoped {
-            self.scoped_models
+            self.config
+                .scoped_models
                 .iter()
                 .filter(|scoped| {
                     available.iter().any(|model| {
@@ -190,12 +196,13 @@ impl AgentSession {
         let previous_thinking = self.runtime.agent().thinking_level();
         let requested_thinking = explicit
             .or_else(|| {
-                self.model_switch
+                self.config
+                    .model_switch
                     .model_thinking_levels
                     .get(&format!("{provider}/{model_id}"))
                     .copied()
             })
-            .or(self.model_switch.default_thinking_level)
+            .or(self.config.model_switch.default_thinking_level)
             .unwrap_or(previous_thinking);
         let thinking_level =
             clamp_thinking_for_model(&self.runtime, &provider, &model_id, requested_thinking);
