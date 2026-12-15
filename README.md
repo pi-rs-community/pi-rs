@@ -633,7 +633,8 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
   interrupted operation as aborted with paired interrupted tool results, while `/continue`,
   `--continue --resume-run`, or RPC `resume_interrupted` explicitly redeems `DeferredHandle`
   background responses and replays `ToolReplay::Safe` tools (including journaled `codemode` scripts)
-  without re-executing `ToolReplay::Never` side effects.
+  without re-executing `ToolReplay::Never` side effects, and also continues settled turns manually
+  stopped via `Esc` (`abort`) or halted by a provider error without requiring a new user prompt.
 
 ## Architecture
 

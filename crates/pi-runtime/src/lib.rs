@@ -198,6 +198,13 @@ pub struct PreparedRuntimeMessages {
     messages: Vec<Message>,
 }
 
+/// A transcript continuation prepared under one generation lease.
+pub struct PreparedRuntimeContinuation {
+    runtime: PiRuntime,
+    _reload_guard: tokio::sync::OwnedMutexGuard<()>,
+    generation: u64,
+}
+
 impl PreparedRuntimePrompt {
     pub fn generation(&self) -> u64 {
         self.generation
@@ -243,6 +250,16 @@ impl PreparedRuntimeMessages {
         self.runtime
             .prompt_locked(PromptInput::Messages(self.messages))
             .await
+    }
+}
+
+impl PreparedRuntimeContinuation {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub async fn run(self) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.runtime.continue_run_locked().await
     }
 }
 
@@ -932,6 +949,17 @@ impl PiRuntime {
         }
     }
 
+    /// Pins the current generation for continuing from an existing transcript tail.
+    pub async fn prepare_continuation_submission(&self) -> PreparedRuntimeContinuation {
+        let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
+        let runtime = self.agent.runtime();
+        PreparedRuntimeContinuation {
+            runtime: self.clone(),
+            _reload_guard: reload_guard,
+            generation: runtime.generation(),
+        }
+    }
+
     async fn prepare_submission_locked(
         &self,
         reload_guard: tokio::sync::OwnedMutexGuard<()>,
@@ -1060,6 +1088,10 @@ impl PiRuntime {
     /// compaction and transient provider failures.
     pub async fn continue_run(&self) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
+        self.continue_run_locked().await
+    }
+
+    async fn continue_run_locked(&self) -> Result<AgentLoopOutcome, RuntimeError> {
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self

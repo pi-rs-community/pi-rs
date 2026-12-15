@@ -1045,7 +1045,11 @@ pub(in crate::tui) fn spawn_effect(
         app.awaiting_assistant = true;
         app.working_started_at = Some(Instant::now());
         app.status = "Working...".to_string();
-    } else if is_continue && app.pending_recovery.is_some() {
+    } else if is_continue
+        && (app.pending_recovery.is_some()
+            || session.has_pending_messages()
+            || session.can_continue_stopped())
+    {
         app.awaiting_assistant = true;
         app.working_started_at = Some(Instant::now());
         app.status = "Resuming interrupted run...".to_string();
@@ -1115,7 +1119,10 @@ pub(in crate::tui) async fn run_effect(
                 .await
                 .map_err(|error| error.to_string())?
             {
-                pi_session::ResumeOutcome::Completed(_) => Ok("Ready".to_string()),
+                pi_session::ResumeOutcome::Completed(Some(outcome)) => {
+                    Ok(agent_stop_status(outcome.stop))
+                }
+                pi_session::ResumeOutcome::Completed(None) => Ok("Ready".to_string()),
                 pi_session::ResumeOutcome::NothingToResume => {
                     Ok("No interrupted run to continue".to_string())
                 }
@@ -1125,11 +1132,21 @@ pub(in crate::tui) async fn run_effect(
             };
         }
         if session.has_pending_messages() {
-            session
+            let outcome = session
                 .run_next_queued()
                 .await
                 .map_err(|error| error.to_string())?;
-            return Ok("Ready".to_string());
+            return Ok(prompt_outcome_status(outcome));
+        }
+        if session.can_continue_stopped() {
+            let outcome = session
+                .continue_stopped()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(match outcome {
+                PromptOutcome::Handled => "No interrupted run to continue".to_string(),
+                other => prompt_outcome_status(other),
+            });
         }
         return Ok("No interrupted run to continue".to_string());
     }
@@ -1344,18 +1361,26 @@ async fn submit_session_input(
         EffectMode::FollowUp => session.follow_up(input).await,
     }
     .map_err(|error| error.to_string())?;
-    Ok(match outcome {
-        PromptOutcome::Agent(outcome) => match outcome.stop {
-            AgentLoopStop::Completed => "Ready".to_string(),
-            AgentLoopStop::Aborted => "Stopped".to_string(),
-            AgentLoopStop::ProviderError => "Provider error".to_string(),
-            AgentLoopStop::MaxToolIterations => "Tool limit reached".to_string(),
-            AgentLoopStop::TerminatedByTools => "Stopped by tool".to_string(),
-        },
+    Ok(prompt_outcome_status(outcome))
+}
+
+fn agent_stop_status(stop: AgentLoopStop) -> String {
+    match stop {
+        AgentLoopStop::Completed => "Ready".to_string(),
+        AgentLoopStop::Aborted => "Stopped".to_string(),
+        AgentLoopStop::ProviderError => "Provider error".to_string(),
+        AgentLoopStop::MaxToolIterations => "Tool limit reached".to_string(),
+        AgentLoopStop::TerminatedByTools => "Stopped by tool".to_string(),
+    }
+}
+
+fn prompt_outcome_status(outcome: PromptOutcome) -> String {
+    match outcome {
+        PromptOutcome::Agent(outcome) => agent_stop_status(outcome.stop),
         PromptOutcome::Handled => "Ready".to_string(),
         PromptOutcome::Queued { kind, .. } => format!("Queued {kind:?}"),
         _ => "Ready".to_string(),
-    })
+    }
 }
 
 fn context_budget_text(budget: Option<&ContextBudget>) -> String {

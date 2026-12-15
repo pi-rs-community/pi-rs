@@ -291,7 +291,10 @@ async fn run_loop(
     let (preview_sender, mut preview_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (paste_sender, mut paste_receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut paste_pending = false;
-    if resume_run && app.pending_recovery.is_some() && initial_prompt.is_none() {
+    let can_resume_run = app.pending_recovery.is_some()
+        || session.has_pending_messages()
+        || session.can_continue_stopped();
+    if resume_run && can_resume_run && initial_prompt.is_none() {
         spawn_effect(
             &mut app,
             Arc::clone(&session),
@@ -302,7 +305,7 @@ async fn run_loop(
         );
     } else if let Some(prompt) = initial_prompt {
         app.input_history.record(prompt.text());
-        if resume_run && app.pending_recovery.is_some() {
+        if resume_run && can_resume_run {
             app.awaiting_assistant = true;
             app.working_started_at = Some(Instant::now());
             app.status = "Resuming interrupted run...".to_string();

@@ -496,7 +496,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
   出现 dangling tool call。
 - `/resume` 会恢复会话 cwd、模型、消息树、队列和压缩状态；插件代码与资源始终从当前
   generation 重新构建，不从会话文件反序列化。
-- 打开中断会话保持严格零副作用（不发起任何 Provider 或工具 I/O）并暴露待恢复状态：直接发送新消息或切分支会自动补齐中断 tool result 并将旧操作闭合为 aborted；显式执行 `/continue`、`--continue --resume-run` 或 RPC `resume_interrupted` 时，仅安全兑现 `DeferredHandle` 后台响应并重放 `ToolReplay::Safe` 工具（含带边界重放账本的 `codemode` 脚本），绝不盲目重跑 `ToolReplay::Never` 外部副作用工具。
+- 打开中断会话保持严格零副作用（不发起任何 Provider 或工具 I/O）并暴露待恢复状态：直接发送新消息或切分支会自动补齐中断 tool result 并将旧操作闭合为 aborted；显式执行 `/continue`、`--continue --resume-run` 或 RPC `resume_interrupted` 时，仅安全兑现 `DeferredHandle` 后台响应并重放 `ToolReplay::Safe` 工具（含带边界重放账本的 `codemode` 脚本），绝不盲目重跑 `ToolReplay::Never` 外部副作用工具，同时也支持对按 `Esc` 手动停止或因 Provider 报错中断的已结算轮次直接原地续跑而无需重新输入消息。
 
 ## 架构
 

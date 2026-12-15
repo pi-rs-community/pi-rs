@@ -39,7 +39,9 @@ use std::sync::{Arc, RwLock};
 use pi_agent::AgentLoopOutcome;
 use pi_core::{ImageContent, Message};
 use pi_plugin::{PluginDriver, SessionDispatchContext};
-use pi_runtime::{PiRuntime, PreparedRuntimeMessages, PreparedRuntimePrompt};
+use pi_runtime::{
+    PiRuntime, PreparedRuntimeContinuation, PreparedRuntimeMessages, PreparedRuntimePrompt,
+};
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;
@@ -198,11 +200,13 @@ enum SessionSubmission {
     },
     Messages(Vec<Message>),
     Queued,
+    ContinueStopped,
 }
 
 enum PreparedSessionPrompt {
     Text(PreparedRuntimePrompt),
     Messages(PreparedRuntimeMessages),
+    Continue(PreparedRuntimeContinuation),
 }
 
 /// A committed manual compaction and its estimate at the context cut point.

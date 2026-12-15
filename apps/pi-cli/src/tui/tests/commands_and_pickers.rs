@@ -2747,9 +2747,11 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
             let read_runs = Arc::clone(&read_runs_for_factory);
             async move {
                 let runtime = PiRuntime::builder()
-                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
-                        "TUI continued cleanly".to_string(),
-                    )]))
+                    .provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::Text("TUI continued cleanly".to_string()),
+                        ScriptedTurn::WaitForAbort,
+                        ScriptedTurn::Text("TUI continued after manual stop".to_string()),
+                    ]))
                     .provider(TuiModel)
                     .plugin(TuiTools(read_runs))
                     .agent_options(AgentOptions {
@@ -2794,6 +2796,46 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     assert!(
         !screen_after.contains("/continue to resume"),
         "pending-recovery banner should clear after /continue completes:\n{screen_after}"
+    );
+
+    // 4. Manual Esc/abort (`session.abort()`) settles the turn as Stopped (`pending_recovery == None`),
+    //    and `/continue` resumes the manually stopped turn in place.
+    let mut sub = session.subscribe().events;
+    let manual_prompt = tokio::spawn({
+        let handle = session_handle.clone();
+        let sess = Arc::clone(&session);
+        async move { run_effect(&handle, &sess, "follow up question", EffectMode::Submit).await }
+    });
+    loop {
+        let ev = sub.recv().await.unwrap();
+        if matches!(
+            ev.event,
+            AgentSessionEvent::Agent(ref inner) if matches!(inner.as_ref(), AgentEvent::TurnStart)
+        ) {
+            break;
+        }
+    }
+    tokio::task::yield_now().await;
+    session.abort();
+    let stopped_status = manual_prompt
+        .await
+        .unwrap()
+        .expect("aborted prompt settles");
+    assert_eq!(stopped_status, "Stopped");
+    assert!(session.pending_recovery().is_none());
+    assert!(session.can_continue_stopped());
+
+    let manual_continue_status =
+        run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
+            .await
+            .expect("/continue after manual stop should succeed");
+    assert_eq!(manual_continue_status, "Ready");
+    assert!(!session.can_continue_stopped());
+    assert_eq!(
+        run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
+            .await
+            .unwrap(),
+        "No interrupted run to continue"
     );
     manager.shutdown().await.unwrap();
 }

@@ -20,14 +20,20 @@ pub(crate) async fn run_json(
     let worker = {
         let session = Arc::clone(&session);
         tokio::spawn(async move {
-            if resume_run
-                && session.pending_recovery().is_some()
-                && let ResumeOutcome::CircuitBroken { attempts, .. } =
-                    session.resume_interrupted(ReplayOptions::default()).await?
-            {
-                return Err(SessionError::Runtime(format!(
-                    "Interrupted operation exceeded restart limit ({attempts} attempts)"
-                )));
+            if resume_run {
+                if session.pending_recovery().is_some() {
+                    if let ResumeOutcome::CircuitBroken { attempts, .. } =
+                        session.resume_interrupted(ReplayOptions::default()).await?
+                    {
+                        return Err(SessionError::Runtime(format!(
+                            "Interrupted operation exceeded restart limit ({attempts} attempts)"
+                        )));
+                    }
+                } else if session.has_pending_messages() {
+                    let _ = session.run_next_queued().await?;
+                } else if session.can_continue_stopped() {
+                    let _ = session.continue_stopped().await?;
+                }
             }
             let Some(input) = input else {
                 return Ok(());
