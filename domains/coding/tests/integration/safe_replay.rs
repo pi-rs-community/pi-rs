@@ -276,7 +276,7 @@ async fn safe_replay_resumes_deferred_and_codemode_across_crash_without_repeatin
             .await
             .unwrap();
 
-        let prompt_session = session1.current();
+        let prompt_session = session1.clone();
         let mut prompt_task =
             tokio::spawn(async move { prompt_session.prompt("Run full audit.").await });
         tokio::select! {
@@ -365,7 +365,6 @@ async fn safe_replay_resumes_deferred_and_codemode_across_crash_without_repeatin
     );
 
     let pending = reopened
-        .current()
         .pending_recovery()
         .expect("expected PendingSessionRecovery after crash");
     assert_eq!(pending.phase, PendingRecoveryPhase::ToolBatch);
@@ -375,7 +374,6 @@ async fn safe_replay_resumes_deferred_and_codemode_across_crash_without_repeatin
 
     // --- Process 2, Phase 2: `resume_interrupted` replays codemode + redeems Deferred Turn 2 ---
     let resumed = reopened
-        .current()
         .resume_interrupted(ReplayOptions::default())
         .await
         .unwrap();
@@ -428,8 +426,8 @@ async fn safe_replay_resumes_deferred_and_codemode_across_crash_without_repeatin
     assert_eq!(final_text.as_deref(), Some("All recovered cleanly!"));
 
     // `store("replay_summary", ...)` persisted to v4 session history and `.codemode-replay/` is cleaned up!
-    assert!(reopened.current().pending_recovery().is_none());
-    let doc = reopened.current().history().load().unwrap();
+    assert!(reopened.pending_recovery().is_none());
+    let doc = reopened.history().load().unwrap();
     let has_codemode_store = doc.entries.iter().any(|record| {
         if let SessionEntry::Custom(custom) = record.entry.as_ref()
             && custom.custom_type == "codemode-store"

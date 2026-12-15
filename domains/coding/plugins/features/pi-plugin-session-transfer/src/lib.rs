@@ -374,10 +374,11 @@ mod tests {
     use pi_plugin::{PluginContext, PresentationMode};
     use pi_runtime::{PiRuntime, SystemPrompt};
     use pi_session::{
-        AgentSessionOptions, MultiSessionManager, PiPluginContext, PiSession, PluginContextBinding,
-        PluginUiBridge, PreparedSessionGeneration, PromptOutcome, SessionBeforeSwitchEvent,
+        GenerationHandle, PiPluginContext, PluginContextBinding, PluginUiBridge,
+        PreparedSessionGeneration, PromptOutcome, Session, SessionBeforeSwitchEvent,
         SessionBeforeSwitchResult, SessionError, SessionGenerationFactory,
-        SessionGenerationRequest, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
+        SessionGenerationRequest, SessionManager, SessionOptions, SessionPluginContext,
+        SessionResetReason, SessionShutdownEvent, SessionStartEvent, SessionUpdate,
     };
     use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 
@@ -475,7 +476,7 @@ mod tests {
         prepare_release: tokio::sync::Notify,
         shutdown_entered: tokio::sync::Notify,
         shutdown_release: tokio::sync::Notify,
-        prepared_candidate: Mutex<Option<Arc<pi_session::AgentSession>>>,
+        prepared_candidate: Mutex<Option<(GenerationHandle, Arc<PiPluginContext>)>>,
     }
 
     impl RecordingLifecycle {
@@ -530,7 +531,7 @@ mod tests {
 
     #[async_trait]
     impl SessionGenerationFactory for TestFactory {
-        fn session_registered(&self, session: &PiSession) {
+        fn session_registered(&self, session: &Session) {
             self.binding.bind(session.clone());
         }
 
@@ -589,14 +590,15 @@ mod tests {
                 .system_prompt(SystemPrompt::Final("test".to_string()))
                 .build()?;
             let lifecycle = Arc::clone(&self.lifecycle);
+            let candidate_context = Arc::clone(&plugin_context);
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(plugin_context)
+                    .bind_generation(move |generation| {
                         if capture_prepared_candidate {
                             *lifecycle.prepared_candidate.lock().unwrap() =
-                                Some(Arc::clone(&session));
+                                Some((generation, candidate_context));
                         }
-                        plugin_context.bind_generation_session(session);
                     }),
             )
         }
@@ -642,7 +644,7 @@ mod tests {
         let ui = Arc::new(RecordingUi::default());
         let uploader = Arc::new(RecordingUploader::default());
         let lifecycle = Arc::new(RecordingLifecycle::default());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding,
             ui: ui.clone(),
             uploader: uploader.clone(),
@@ -664,9 +666,9 @@ mod tests {
             .open_session(&initial_path, Default::default())
             .await
             .unwrap();
-        let current = handle.current();
+        let initial_generation = handle.current_generation();
         assert_eq!(
-            current
+            handle
                 .catalog()
                 .command_specs()
                 .into_iter()
@@ -678,14 +680,14 @@ mod tests {
         let jsonl = export_directory.join("portable session.jsonl");
         let html = export_directory.join("portable session.html");
         assert!(matches!(
-            current
+            handle
                 .prompt(format!("/export \"{}\"", jsonl.display()))
                 .await
                 .unwrap(),
             PromptOutcome::Handled
         ));
         assert!(matches!(
-            current
+            handle
                 .prompt(format!("/export \"{}\"", html.display()))
                 .await
                 .unwrap(),
@@ -698,7 +700,7 @@ mod tests {
         );
 
         assert!(matches!(
-            current.prompt("/share").await.unwrap(),
+            handle.prompt("/share").await.unwrap(),
             PromptOutcome::Handled
         ));
         assert!(
@@ -711,24 +713,21 @@ mod tests {
                 .contains("portable conversation")
         );
 
-        let previous_path = handle.session_file().unwrap();
+        let previous_path = handle.location().file_path().unwrap().to_path_buf();
         let import = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            current.prompt(format!("/import \"{}\"", jsonl.display())),
+            handle.prompt(format!("/import \"{}\"", jsonl.display())),
         )
         .await
         .expect("plugin import should not deadlock")
         .unwrap();
         assert!(matches!(import, PromptOutcome::Handled));
-        let imported_path = handle.session_file().unwrap();
+        let imported_path = handle.location().file_path().unwrap().to_path_buf();
         assert_ne!(imported_path, previous_path);
         assert!(imported_path.starts_with(&session_directory));
         assert!(jsonl.exists(), "import keeps the portable source file");
-        assert_eq!(
-            handle.current().history().load().unwrap().messages().len(),
-            1
-        );
-        assert!(current.is_closed());
+        assert_eq!(handle.history().load().unwrap().messages().len(), 1);
+        assert!(initial_generation.is_closed());
         assert_eq!(
             *lifecycle.events.lock().unwrap(),
             [
@@ -780,7 +779,7 @@ mod tests {
             }
             let original_source = std::fs::read(&source).unwrap();
             let lifecycle = Arc::new(RecordingLifecycle::default());
-            let sessions = MultiSessionManager::new(TestFactory {
+            let sessions = SessionManager::new(TestFactory {
                 binding: PluginContextBinding::new(),
                 ui: Arc::new(RecordingUi::default()),
                 uploader: Arc::new(RecordingUploader::default()),
@@ -800,7 +799,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let current = handle.current();
+            let current = handle.current_generation();
             lifecycle
                 .cancel_switch
                 .store(cancel_switch, Ordering::Release);
@@ -808,16 +807,14 @@ mod tests {
                 .fail_prepare
                 .store(fail_prepare, Ordering::Release);
 
-            let result = current
-                .prompt(format!("/import {}", source.display()))
-                .await;
+            let result = handle.prompt(format!("/import {}", source.display())).await;
 
             if cancel_switch {
                 assert!(matches!(result.unwrap(), PromptOutcome::Handled));
             } else {
                 assert!(result.is_err());
             }
-            assert!(Arc::ptr_eq(&current, &handle.current()));
+            assert!(current.ptr_eq(&handle.current_generation()));
             assert!(!current.is_closed());
             assert_eq!(std::fs::read(&source).unwrap(), original_source);
             assert_eq!(std::fs::read_dir(&session_directory).unwrap().count(), 0);
@@ -843,7 +840,7 @@ mod tests {
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_prepare.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -863,15 +860,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut replacements = handle.subscribe();
+        let mut observation = handle.observe();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
 
         tokio::time::timeout(
@@ -897,14 +890,23 @@ mod tests {
         );
 
         lifecycle.prepare_release.notify_waiters();
-        tokio::time::timeout(std::time::Duration::from_secs(5), replacements.changed())
-            .await
-            .expect("detached replacement did not publish")
-            .unwrap();
-        assert_eq!(
-            handle.session_file().as_deref(),
-            Some(staged_path.as_path())
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(update) = observation.recv().await {
+                if matches!(
+                    update,
+                    SessionUpdate::Reset {
+                        reason: SessionResetReason::Replacement,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+            }
+            panic!("observation closed before detached replacement published");
+        })
+        .await
+        .expect("detached replacement did not publish");
+        assert_eq!(handle.location().file_path(), Some(staged_path.as_path()));
         assert!(staged_path.exists());
         pi_session_jsonl::open_jsonl_handle(&staged_path)
             .unwrap()
@@ -935,7 +937,7 @@ mod tests {
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_prepare.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -956,13 +958,9 @@ mod tests {
             .await
             .unwrap();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -986,7 +984,7 @@ mod tests {
             PromptOutcome::Handled
         ));
         handle
-            .current()
+            .config()
             .set_name(Some("continued".to_string()))
             .await
             .unwrap();
@@ -1022,7 +1020,7 @@ mod tests {
         std::fs::write(&source, &original).unwrap();
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1046,7 +1044,6 @@ mod tests {
 
         assert!(
             handle
-                .current()
                 .prompt(format!("/import {}", source.display()))
                 .await
                 .is_err()
@@ -1074,7 +1071,7 @@ mod tests {
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_shutdown.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1095,13 +1092,9 @@ mod tests {
             .await
             .unwrap();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1129,18 +1122,23 @@ mod tests {
         .unwrap();
         assert!(!staged_path.exists());
         std::fs::rename(&preserved_inode, &staged_path).unwrap();
-        let candidate = lifecycle
+        let (_candidate, candidate_context) = lifecycle
             .prepared_candidate
             .lock()
             .unwrap()
             .take()
             .expect("resume candidate was not retained by the generation binding");
-        let error = candidate
-            .set_name(Some("must stay retired".to_string()))
-            .await
-            .unwrap_err();
+        let error = pi_plugin::SessionContextAccess::set_session_name(
+            candidate_context.as_ref(),
+            "must stay retired".to_string(),
+        )
+        .unwrap_err();
         assert!(
-            matches!(&error, pi_session::SessionError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe),
+            matches!(
+                &error,
+                pi_plugin::PluginContextError::Failed(message)
+                    if message.contains("session journal writer is permanently closed")
+            ),
             "restoring the prepared inode must not revive its retained candidate: {error:?}"
         );
         assert!(command.await.unwrap().is_err());
@@ -1160,7 +1158,7 @@ mod tests {
 
         let binding = PluginContextBinding::new();
         let ui = Arc::new(RecordingUi::rejecting());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding,
             ui: ui.clone(),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1180,17 +1178,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let original = handle.session_file();
+        let original = handle.location();
 
         assert!(matches!(
             handle
-                .current()
                 .prompt(format!("/import {}", source.display()))
                 .await
                 .unwrap(),
             PromptOutcome::Handled
         ));
-        assert_eq!(handle.session_file(), original);
+        assert_eq!(handle.location(), original);
         assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
         assert_eq!(
             std::fs::read_dir(&session_directory)

@@ -52,7 +52,9 @@ impl SessionShellExecutor for CodingShellExecutor {
 mod tests {
     use crate::test_support::{json_value, raw_json};
     use pi::runtime::{AgentOptions, PiRuntime};
-    use pi::session::{AgentSession, InitialModelRequest, ShellExecutionOptions};
+    use pi::session::{
+        InitialModelRequest, Session, SessionPersistenceConfig, ShellExecutionOptions,
+    };
     use pi_core::{ModelId, ProviderId};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use pi_workspace::{WorkspaceSpec, standalone_tool_context, workspace_environment};
@@ -138,9 +140,11 @@ mod tests {
             shell_command_prefix: Some("configured_value=from-settings".to_string()),
             ..pi_settings::SettingsValues::default()
         };
-        let session = AgentSession::create_with_spec(
+        let session = Session::create_standalone(
             runtime(directory.path(), [ScriptedTurn::Text("done".to_string())]),
-            pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
+            SessionPersistenceConfig::Backend(
+                pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
+            ),
             crate::host::settings::session_options(
                 &settings,
                 InitialModelRequest::default(),
@@ -184,9 +188,9 @@ mod tests {
         );
 
         session.prompt("hello").await.unwrap();
-        session.shutdown().await;
+        session.close().await.unwrap();
         drop(session);
-        let reopened = AgentSession::open_store(
+        let reopened = Session::open_standalone(
             runtime(directory.path(), []),
             pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
             Default::default(),
@@ -206,6 +210,6 @@ mod tests {
                 .iter()
                 .any(|message| message.role() == "bashExecution")
         );
-        reopened.shutdown().await;
+        reopened.close().await.unwrap();
     }
 }

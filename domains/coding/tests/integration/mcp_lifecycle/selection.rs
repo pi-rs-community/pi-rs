@@ -35,18 +35,17 @@ fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
     path
 }
 
-fn selected(session: &PiSession) -> bool {
+fn selected(session: &Session) -> bool {
     session
-        .current()
+        .config()
         .desired_active_tools()
         .unwrap()
         .iter()
         .any(|name| name == SLOW_TOOL)
 }
 
-fn effective(session: &PiSession) -> bool {
+fn effective(session: &Session) -> bool {
     session
-        .current()
         .snapshot()
         .agent
         .active_tools
@@ -54,7 +53,7 @@ fn effective(session: &PiSession) -> bool {
         .any(|name| name == SLOW_TOOL)
 }
 
-async fn release_and_publish(fixture: &ProductFixture, session: &PiSession) {
+async fn release_and_publish(fixture: &ProductFixture, session: &Session) {
     fixture.http.slow_gate.add_permits(1);
     super::super::mcp_test_support::wait_for_tools(session, &[SLOW_TOOL]).await;
 }
@@ -72,9 +71,8 @@ async fn pending_resume_keeps_intent_through_passive_prompt_quit_and_reopen() {
     fixture.http.until(|trace| trace.slow_listing).await;
     assert!(selected(&session));
     assert!(!effective(&session));
-    assert!(!has_slow_tool(&session.current()));
+    assert!(!has_slow_tool(&session.current_generation()));
     session
-        .current()
         .prompt("continue without the pending tool")
         .await
         .unwrap();
@@ -107,7 +105,6 @@ async fn pending_resume_keeps_intent_through_passive_prompt_quit_and_reopen() {
     assert!(selected(&resumed));
     assert!(effective(&resumed));
     resumed
-        .current()
         .prompt("ready tool may now be declared")
         .await
         .unwrap();
@@ -139,15 +136,15 @@ async fn explicit_deselect_while_pending_survives_ready_publication() {
     fixture.http.until(|trace| trace.slow_listing).await;
     assert!(selected(&session));
     session
-        .current()
+        .config()
         .set_active_tools(Vec::<String>::new())
+        .await
         .unwrap();
     assert!(!selected(&session));
     release_and_publish(&fixture, &session).await;
     assert!(!selected(&session));
     assert!(!effective(&session));
     session
-        .current()
         .prompt("do not restore a deselected tool")
         .await
         .unwrap();
@@ -190,7 +187,7 @@ async fn historical_branch_intent_is_available_without_selecting_it_on_current_b
         "history candidates must not activate current intent"
     );
     session
-        .current()
+        .navigation()
         .checkout(Some(&selected_entry))
         .await
         .unwrap();
@@ -229,13 +226,9 @@ async fn removed_disabled_hidden_and_revoked_pending_selections_are_not_restored
         if scenario == "revoked" {
             fixture.http.slow_gate.add_permits(1);
             super::super::mcp_test_support::wait_for_status(&session, "slow", "connected").await;
-            assert!(!has_slow_tool(&session.current()));
+            assert!(!has_slow_tool(&session.current_generation()));
         }
-        session
-            .current()
-            .prompt("no denied tool declarations")
-            .await
-            .unwrap();
+        session.prompt("no denied tool declarations").await.unwrap();
         assert!(
             fixture
                 .http
@@ -285,13 +278,13 @@ async fn failed_candidate_does_not_commit_pending_intent_pruning() {
         .await
         .unwrap();
     fixture.http.until(|trace| trace.slow_listing).await;
-    let current = session.current();
+    let current = session.current_generation();
     let before = std::fs::read(&path).unwrap();
     configure(&fixture, None);
     fail.store(true, Ordering::Release);
     let error = session.reload().await.unwrap_err().to_string();
     assert!(error.contains("duplicate"), "{error}");
-    assert!(Arc::ptr_eq(&current, &session.current()));
+    assert!(current.ptr_eq(&session.current_generation()));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(selected(&session));
     configure(&fixture, Some(pending_entry(&fixture)));

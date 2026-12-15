@@ -158,7 +158,6 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
 
     // Command completions advertise configured workspaces from workspaces.json.
     let completions = session
-        .current()
         .catalog()
         .command_completions()
         .into_iter()
@@ -174,12 +173,11 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
 
     // 1. Bare `/workspace` opens the interactive selector and switches to `beta`.
     ui.push_choice(Some("beta"));
-    let outcome = session.current().prompt("/workspace").await.unwrap();
+    let outcome = session.prompt("/workspace").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
 
-    let beta_session = session.current();
     assert_eq!(
-        beta_session.catalog().env().cwd().as_deref(),
+        session.catalog().env().cwd().as_deref(),
         Some(ws_b.as_path())
     );
     // Switching workspaces allocates the new session file under the target workspace's preset bucket.
@@ -191,19 +189,19 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
         .unwrap()
         .to_path_buf();
     assert_eq!(
-        beta_session.history().session_file().unwrap().parent(),
+        session.history().session_file().unwrap().parent(),
         Some(expected_beta_dir.as_path()),
         "switched session should allocate in target workspace preset's session bucket"
     );
     // Durable header carries Pi v4 cwd + workspace metadata, never runtime-only host facts.
-    let beta_header = beta_session.history().header();
+    let beta_header = session.history().header();
     assert_eq!(beta_header.cwd().unwrap().as_deref(), Some(ws_b.as_path()));
     assert_eq!(beta_header.workspace().unwrap().unwrap().roots().len(), 2);
     let beta_header_json = serde_json::to_string(&beta_header).unwrap();
     assert!(!beta_header_json.contains(AGENT_DIR_ENV_KEY));
     assert!(!beta_header_json.contains(PROJECT_TRUSTED_ENV_KEY));
 
-    let beta_roots: Vec<std::path::PathBuf> = beta_session
+    let beta_roots: Vec<std::path::PathBuf> = session
         .catalog()
         .env()
         .require_workspace()
@@ -220,8 +218,8 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
     );
 
     // 2. Confined workspace `beta` reports its preset name, roots, and confinement via `/workspace status`.
-    let mut events = beta_session.subscribe();
-    let outcome = beta_session.prompt("/workspace status").await.unwrap();
+    let mut events = session.subscribe_run();
+    let outcome = session.prompt("/workspace status").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     let status_notice = collect_last_notice(&mut events);
     assert!(status_notice.contains("Workspace: beta"), "{status_notice}");
@@ -246,13 +244,12 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
     )
     .unwrap();
     session.reload().await.unwrap();
-    let reloaded_beta = session.current();
     assert_eq!(
-        reloaded_beta.catalog().env().cwd().as_deref(),
+        session.catalog().env().cwd().as_deref(),
         Some(ws_b.as_path())
     );
     assert_eq!(
-        reloaded_beta
+        session
             .catalog()
             .env()
             .require_workspace()
@@ -261,15 +258,15 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
             .len(),
         2
     );
-    let mut reloaded_events = reloaded_beta.subscribe();
-    reloaded_beta.prompt("/workspace status").await.unwrap();
+    let mut reloaded_events = session.subscribe_run();
+    session.prompt("/workspace status").await.unwrap();
     let reloaded_notice = collect_last_notice(&mut reloaded_events);
     assert!(
         reloaded_notice.contains("Path confinement: confined to workspace roots"),
         "{reloaded_notice}"
     );
     assert!(
-        reloaded_beta
+        session
             .runtime_inventory()
             .diagnostics()
             .iter()
@@ -278,15 +275,14 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
     );
 
     // 4. Newly added `gamma` in workspaces.json can be switched to directly via `/workspace gamma`.
-    let outcome = session.current().prompt("/workspace gamma").await.unwrap();
+    let outcome = session.prompt("/workspace gamma").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().catalog().env().cwd().as_deref(),
+        session.catalog().env().cwd().as_deref(),
         Some(ws_c.as_path())
     );
     assert_eq!(
         session
-            .current()
             .catalog()
             .env()
             .require_workspace()
@@ -297,14 +293,10 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
     );
 
     // 5. Direct switch with `/workspace switch alpha` works as well.
-    let outcome = session
-        .current()
-        .prompt("/workspace switch alpha")
-        .await
-        .unwrap();
+    let outcome = session.prompt("/workspace switch alpha").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().catalog().env().cwd().as_deref(),
+        session.catalog().env().cwd().as_deref(),
         Some(ws_a.as_path())
     );
 
@@ -423,7 +415,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
 
     // 1. `review` preset skips `.pi/settings.json` (`features.hashline: true` from project does not leak)
     // and applies Global + `review` settings (`defaultTools`, `defaultThinkingLevel`, `skills`).
-    let review_snap = session.current().snapshot();
+    let review_snap = session.snapshot();
     assert_eq!(
         review_snap.agent.thinking_level,
         pi_core::ThinkingLevel::High
@@ -431,7 +423,6 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     assert_eq!(review_snap.agent.active_tools, vec!["read", "grep"]);
     assert!(
         !session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -440,7 +431,6 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     );
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -450,19 +440,18 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
 
     // 2. Switching to `plain` (no inline `settings`) still skips `.pi/settings.json`
     // and uses Global defaults (`defaultThinkingLevel: low`, `defaultTools: ["read", "ls"]`, no `hashline_edit`).
-    let outcome = session.current().prompt("/workspace plain").await.unwrap();
+    let outcome = session.prompt("/workspace plain").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().session_file().unwrap().parent(),
+        session.history().session_file().unwrap().parent(),
         Some(agent_dir.join("sessions/--workspace-plain--").as_path()),
         "switching to workspace preset `plain` should allocate inside --workspace-plain--"
     );
-    let plain_snap = session.current().snapshot();
+    let plain_snap = session.snapshot();
     assert_eq!(plain_snap.agent.thinking_level, pi_core::ThinkingLevel::Low);
     assert_eq!(plain_snap.agent.active_tools, vec!["read", "ls"]);
     assert!(
         !session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -471,33 +460,25 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     );
 
     // 2b. Switching to `custom-dir` honors relative `settings.sessionDir` resolved against `cwd`.
-    let outcome = session
-        .current()
-        .prompt("/workspace custom-dir")
-        .await
-        .unwrap();
+    let outcome = session.prompt("/workspace custom-dir").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().session_file().unwrap().parent(),
+        session.history().session_file().unwrap().parent(),
         Some(repo.join("custom-ws-sessions").as_path()),
         "switching to workspace preset with settings.sessionDir should allocate directly in that directory"
     );
 
     // 3. Switching to `implement` on the SAME repo applies `implement` preset settings
     // and allocates inside its own `--workspace-implement--` bucket.
-    let outcome = session
-        .current()
-        .prompt("/workspace implement")
-        .await
-        .unwrap();
+    let outcome = session.prompt("/workspace implement").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().session_file().unwrap().parent(),
+        session.history().session_file().unwrap().parent(),
         Some(agent_dir.join("sessions/--workspace-implement--").as_path()),
         "same-repo preset `implement` should isolate sessions in --workspace-implement--"
     );
 
-    let impl_snap = session.current().snapshot();
+    let impl_snap = session.snapshot();
     assert_eq!(
         impl_snap.agent.thinking_level,
         pi_core::ThinkingLevel::Minimal
@@ -508,7 +489,6 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     );
     assert!(
         session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -541,7 +521,6 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     session.reload().await.unwrap();
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -550,7 +529,6 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     );
     assert!(
         !session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -558,7 +536,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         "reloading session should pick up updated preset features.hashline=false"
     );
     assert_eq!(
-        session.current().snapshot().agent.active_tools,
+        session.snapshot().agent.active_tools,
         vec!["read", "write", "edit", "ls"]
     );
 
@@ -579,16 +557,9 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         .to_string(),
     )
     .unwrap();
-    let outcome = session
-        .current()
-        .prompt("/workspace implement")
-        .await
-        .unwrap();
+    let outcome = session.prompt("/workspace implement").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
-    assert_eq!(
-        session.current().snapshot().agent.active_tools,
-        vec!["read"]
-    );
+    assert_eq!(session.snapshot().agent.active_tools, vec!["read"]);
 
     host.sessions().shutdown().await.unwrap();
 }

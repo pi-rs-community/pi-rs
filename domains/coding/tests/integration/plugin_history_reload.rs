@@ -13,7 +13,7 @@ use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_session::{AgentMessage, AgentSession, PiSession, SessionGenerationOverlay};
+use pi_session::{AgentMessage, Session, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};
 
 #[derive(Clone)]
@@ -282,7 +282,7 @@ impl Drop for HistoryFixture {
     }
 }
 
-fn stored_entries(session: &AgentSession) -> BTreeMap<String, Value> {
+fn stored_entries(session: &Session) -> BTreeMap<String, Value> {
     session
         .history()
         .load()
@@ -299,8 +299,8 @@ fn stored_entries(session: &AgentSession) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn assert_stored_history(session: &PiSession, original: &BTreeMap<String, Value>) {
-    let actual = stored_entries(&session.current());
+fn assert_stored_history(session: &Session, original: &BTreeMap<String, Value>) {
+    let actual = stored_entries(session);
     for (id, entry) in original {
         assert_eq!(actual.get(id), Some(entry), "history entry {id} changed");
     }
@@ -347,13 +347,14 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
         .await
         .unwrap();
     session
-        .current()
+        .config()
         .set_active_tools(["read", "history_tool"])
+        .await
         .unwrap();
-    session.current().prompt("use the plugin").await.unwrap();
+    session.prompt("use the plugin").await.unwrap();
     assert!(path.exists());
     fixture.assert_provider_history();
-    let original = stored_entries(&session.current());
+    let original = stored_entries(&session);
     assert!(
         original
             .values()
@@ -370,11 +371,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     if reload_first {
         session.reload().await.unwrap();
         assert_stored_history(&session, &original);
-        session
-            .current()
-            .prompt("continue after reload")
-            .await
-            .unwrap();
+        session.prompt("continue after reload").await.unwrap();
         fixture.assert_provider_history();
     }
     host.sessions().shutdown().await.unwrap();
@@ -401,7 +398,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
             .unwrap()
     };
     assert_stored_history(&reopened, &original);
-    let tools = reopened.current().catalog().tool_specs();
+    let tools = reopened.catalog().tool_specs();
     match version.tool_name {
         Some(name) => {
             assert!(tools.iter().any(|tool| tool.name == name
@@ -413,7 +410,6 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
                     }])));
             assert!(
                 reopened
-                    .current()
                     .snapshot()
                     .agent
                     .active_tools
@@ -424,7 +420,6 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
         None => assert!(tools.iter().all(|tool| tool.name != "history_tool")),
     }
     reopened
-        .current()
         .prompt("continue after process restart")
         .await
         .unwrap();

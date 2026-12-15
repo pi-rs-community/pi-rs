@@ -1,5 +1,5 @@
 //! Thin [`DreamSessionHost`] implementation connecting `pi-coding`'s `ProductSessionFactory`,
-//! `MultiSessionManager`, offline model catalog, and `BudgetService` to the domain-neutral
+//! `SessionManager`, offline model catalog, and `BudgetService` to the domain-neutral
 //! `pi-plugin-memory` three-phase Dreaming orchestrator.
 
 use std::collections::BTreeSet;
@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi::MultiSessionManager;
-use pi::session::{
-    CreateSessionOptions, PiSession, PluginContextBinding, SessionGenerationOverlay,
-};
+use pi::SessionManager;
+use pi::session::{CreateSessionOptions, PluginContextBinding, Session, SessionGenerationOverlay};
 use pi_core::ModelCost;
 use pi_plugin::PresentationMode;
 use pi_plugin_budget::{BudgetCheckRequest, BudgetService};
@@ -34,7 +32,7 @@ pub type DreamWarningSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct CodingDreamSessionHost {
     agent_dir: PathBuf,
     model_catalog_config: Config,
-    owner_manager: MultiSessionManager,
+    owner_manager: SessionManager,
     budget_service: Arc<BudgetService>,
     default_provider: String,
     default_model: Option<String>,
@@ -47,7 +45,7 @@ impl CodingDreamSessionHost {
     pub fn new(
         agent_dir: PathBuf,
         model_catalog_config: Config,
-        owner_manager: MultiSessionManager,
+        owner_manager: SessionManager,
         budget_service: Arc<BudgetService>,
         default_provider: String,
         default_model: Option<String>,
@@ -98,7 +96,7 @@ impl CodingDreamSessionHost {
             .with_budget_service(Arc::clone(&budget_service))
             .with_budget_origin_override("dream")
             .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
-        let owner_manager = MultiSessionManager::new(factory);
+        let owner_manager = SessionManager::new(factory);
 
         Ok(Self {
             agent_dir: config.agent_dir,
@@ -138,7 +136,7 @@ impl DreamSessionHost for CodingDreamSessionHost {
         &self,
         overlay: SessionGenerationOverlay,
         workspace_dir: &Path,
-    ) -> Result<PiSession, WikiMemoryError> {
+    ) -> Result<Session, WikiMemoryError> {
         let create_opts = CreateSessionOptions::ephemeral()
             .overlay(overlay)
             .with_cwd(workspace_dir)
@@ -149,13 +147,13 @@ impl DreamSessionHost for CodingDreamSessionHost {
             .map_err(|err| WikiMemoryError::InvalidConfig(err.to_string()))
     }
 
-    async fn close_session(&self, session: &PiSession) {
+    async fn close_session(&self, session: &Session) {
         let _ = self.owner_manager.close_session(session).await;
     }
 
     async fn apply_optional_model(
         &self,
-        session: &PiSession,
+        session: &Session,
         configured_model: &str,
         role_label: &str,
     ) {
@@ -183,7 +181,7 @@ impl DreamSessionHost for CodingDreamSessionHost {
         };
 
         if let Err(err) = session
-            .current()
+            .config()
             .set_model_with_hooks(entry.provider.clone().into(), entry.id.clone().into())
             .await
             && let Some(ref sink) = self.warn_sink

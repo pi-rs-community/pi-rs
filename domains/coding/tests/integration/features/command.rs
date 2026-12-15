@@ -112,7 +112,7 @@ impl PluginUiBridge for SelectionUi {
     }
 }
 
-async fn interactive(config: Config, ui: Arc<SelectionUi>) -> (Pi, PiSession) {
+async fn interactive(config: Config, ui: Arc<SelectionUi>) -> (Pi, Session) {
     let options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
         pi_coding::jsonl_session_options(&config.session_path),
         &config.cwd,
@@ -160,20 +160,19 @@ async fn selector_disables_all_features_and_reenables_them_without_changing_othe
         .unwrap();
 
     for expected in [Features::none(), Features::all()] {
-        let original = session.current();
+        let original = session.current_generation();
         toggle_all(&ui);
         assert!(matches!(
-            original.prompt("/features global").await.unwrap(),
+            session.prompt("/features global").await.unwrap(),
             PromptOutcome::Handled
         ));
-        assert!(!Arc::ptr_eq(&original, &session.current()));
+        assert!(!original.ptr_eq(&session.current_generation()));
         assert!(original.is_closed());
-        assert_feature_registrations(&session.current(), &expected);
-        assert_feature_registrations(&other.current(), &Features::all());
-        assert!(!session.current().history().is_materialized());
+        assert_feature_registrations(&session, &expected);
+        assert_feature_registrations(&other, &Features::all());
+        assert!(!session.history().is_materialized());
         assert!(
             session
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
@@ -214,14 +213,14 @@ async fn selector_chooses_project_scope_and_patches_only_edited_flags() {
     ui.select([Choose("This project"), Toggle("Skills"), Confirm]);
     let (pi, session) = interactive(config, ui.clone()).await;
     assert!(matches!(
-        session.current().prompt("/features").await.unwrap(),
+        session.prompt("/features").await.unwrap(),
         PromptOutcome::Handled
     ));
     assert_eq!(fs::read_to_string(global).unwrap(), original);
     let saved: Value = serde_json::from_slice(&fs::read(project).unwrap()).unwrap();
     assert_eq!(saved, json!({"features": {"skills": false}}));
     assert_feature_registrations(
-        &session.current(),
+        &session,
         &Features {
             hashline: false,
             memory: false,
@@ -232,7 +231,7 @@ async fn selector_chooses_project_scope_and_patches_only_edited_flags() {
         },
     );
     assert!(ui.screens.lock().unwrap()[1][0].starts_with("[ ] Memory"));
-    assert!(!session.current().history().is_materialized());
+    assert!(!session.history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -244,20 +243,20 @@ async fn cancel_and_unchanged_save_leave_files_and_generation_untouched() {
     let original_settings = fs::read(&path).unwrap();
     let ui = Arc::new(SelectionUi::default());
     let (pi, session) = interactive(config, ui.clone()).await;
-    let original = session.current();
+    let original = session.current_generation();
     ui.select([Cancel]);
-    original.prompt("/features").await.unwrap();
+    session.prompt("/features").await.unwrap();
     ui.select([Toggle("Memory"), Cancel]);
-    original.prompt("/features global").await.unwrap();
+    session.prompt("/features global").await.unwrap();
     ui.select([Toggle("Skills"), Toggle("Skills"), Confirm]);
-    original.prompt("/features global").await.unwrap();
+    session.prompt("/features global").await.unwrap();
     // Enter confirms an untouched selection without toggling the focused row.
     ui.select([Confirm]);
-    original.prompt("/features global").await.unwrap();
-    assert!(Arc::ptr_eq(&original, &session.current()));
+    session.prompt("/features global").await.unwrap();
+    assert!(original.ptr_eq(&session.current_generation()));
     assert_eq!(fs::read(&path).unwrap(), original_settings);
-    assert!(!original.history().is_materialized());
-    assert_feature_registrations(&original, &Features::all());
+    assert!(!session.history().is_materialized());
+    assert_feature_registrations(&session, &Features::all());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -269,9 +268,9 @@ async fn selector_cannot_enable_host_disabled_features_or_persist_them_as_overri
     let ui = Arc::new(SelectionUi::default());
     ui.select([Toggle("Memory"), Toggle("Subagents"), Confirm]);
     let (pi, session) = interactive(config, ui.clone()).await;
-    session.current().prompt("/features global").await.unwrap();
+    session.prompt("/features global").await.unwrap();
     assert_feature_registrations(
-        &session.current(),
+        &session,
         &Features {
             memory: false,
             subagents: false,
@@ -308,9 +307,9 @@ async fn failed_activation_reports_saved_settings_and_retains_the_working_genera
     let ui = Arc::new(SelectionUi::default());
     ui.select([Toggle("Memory"), Confirm]);
     let (pi, session) = interactive(config, ui).await;
-    let original = session.current();
-    let mut events = original.subscribe().events;
-    let error = original
+    let original = session.current_generation();
+    let mut events = session.subscribe_run().events;
+    let error = session
         .prompt("/features global")
         .await
         .unwrap_err()
@@ -323,16 +322,16 @@ async fn failed_activation_reports_saved_settings_and_retains_the_working_genera
         pi_session::AgentSessionEvent::PluginNotice { level: pi_plugin::NoticeLevel::Error, message }
             if message.contains("reload failed")
     )));
-    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert!(original.ptr_eq(&session.current_generation()));
     assert!(!original.is_closed());
     assert_feature_registrations(
-        &original,
+        &session,
         &Features {
             memory: false,
             ..Features::all()
         },
     );
-    assert!(!original.history().is_materialized());
+    assert!(!session.history().is_materialized());
     let saved: Value =
         serde_json::from_slice(&fs::read(pi.agent_dir().join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved["features"]["memory"], true);
@@ -353,12 +352,7 @@ async fn unsupported_scope_and_noninteractive_use_do_not_write_settings() {
         ("/features project", "project trust"),
         ("/features invalid", "usage:"),
     ] {
-        let error = session
-            .current()
-            .prompt(command)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = session.prompt(command).await.unwrap_err().to_string();
         assert!(error.contains(message), "{error}");
     }
     assert!(ui.screens.lock().unwrap().is_empty());
@@ -367,14 +361,9 @@ async fn unsupported_scope_and_noninteractive_use_do_not_write_settings() {
     pi.sessions().shutdown().await.unwrap();
 
     let (pi, session) = create_session(config).await;
-    let error = session
-        .current()
-        .prompt("/features")
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = session.prompt("/features").await.unwrap_err().to_string();
     assert!(error.contains("interactive TUI"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), original_settings);
-    assert!(!session.current().history().is_materialized());
+    assert!(!session.history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }

@@ -94,7 +94,11 @@ fn main() -> BenchResult {
                         .with_cwd(&fixture.cwd)?,
                 ),
             )?;
-            let path = session.session_file().ok_or("session missing jsonl file")?;
+            let path = session
+                .location()
+                .file_path()
+                .ok_or("session missing jsonl file")?
+                .to_path_buf();
             black_box(&session);
             executor.block_on(host.sessions().shutdown())?;
             Ok(path)
@@ -123,9 +127,8 @@ fn run_create_session(
                 .with_cwd(&fixture.cwd)?,
         ),
     )?;
-    let live = session.current();
     if expect_skills {
-        let skill_commands = live
+        let skill_commands = session
             .catalog()
             .command_specs()
             .into_iter()
@@ -137,8 +140,12 @@ fn run_create_session(
             );
         }
     }
-    let path = session.session_file().ok_or("session missing jsonl file")?;
-    black_box(&live);
+    let path = session
+        .location()
+        .file_path()
+        .ok_or("session missing jsonl file")?
+        .to_path_buf();
+    black_box(&session);
     executor.block_on(host.sessions().shutdown())?;
     Ok(path)
 }

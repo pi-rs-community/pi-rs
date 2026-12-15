@@ -284,7 +284,7 @@ async fn builtin_coding_tools_declare_expected_replay_policy() {
         )
         .await
         .unwrap();
-    let tool_infos = session.current().catalog().tool_infos();
+    let tool_infos = session.catalog().tool_infos();
 
     for safe_name in ["read", "grep", "find", "ls", "tool_search", "codemode"] {
         let info = tool_infos

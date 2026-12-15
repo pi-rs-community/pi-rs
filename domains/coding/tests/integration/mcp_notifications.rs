@@ -20,8 +20,8 @@ use pi_plugin::{
 use pi_plugin_mcp::{McpLibrary, WeakMcpSupervisor};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PreparedSessionGeneration, SessionError,
-    SessionGenerationRequest,
+    PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionManager,
+    SessionOptions,
 };
 use pi_test_support::{ScriptedProvider, ScriptedTurn};
 use serde_json::{Value, json};
@@ -334,7 +334,7 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
     let library = McpLibrary::new(&agent, Some(&project), false).with_command_values(true);
     let owner = Arc::new(Mutex::new(None::<WeakMcpSupervisor>));
     let generations = Arc::new(AtomicUsize::new(0));
-    let manager = MultiSessionManager::new({
+    let manager = SessionManager::new({
         let owner = owner.clone();
         let generations = generations.clone();
         let provider = provider.clone();
@@ -380,7 +380,7 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
                     .build()?;
                 // Same user/direct-extension activation choice as Coding's
                 // additional_active_tools, not a test-side setter or grant bypass.
-                let options = AgentSessionOptions::default()
+                let options = SessionOptions::default()
                     .additional_active_tools(runtime.active_tools())
                     .generation_freshness(Arc::new(move || Ok(readiness.changed())));
                 generations.fetch_add(1, Ordering::AcqRel);
@@ -399,22 +399,22 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
         .await
         .unwrap();
     http.until(|trace| trace.subscriptions == 1).await;
-    let active = session.current();
+    let active = session.current_generation();
     let original_specs = active.catalog().tool_specs();
     assert_inventory(&original_specs, false);
     assert_eq!(generations.load(Ordering::Acquire), 1);
     let weak = owner.lock().unwrap().as_ref().unwrap().clone();
     let baseline = weak.upgrade().unwrap().revision();
     let turn = tokio::spawn({
-        let active = active.clone();
-        async move { active.prompt("hold this active turn").await }
+        let session = session.clone();
+        async move { session.prompt("hold this active turn").await }
     });
     tokio::time::timeout(TIMEOUT, provider.entered.acquire())
         .await
         .unwrap()
         .unwrap()
         .forget();
-    assert!(!active.is_idle());
+    assert!(!session.is_idle());
     assert_inventory(&provider.requests.lock().unwrap()[0].tools, false);
     http.change_and_notify();
     http.until(|trace| trace.lists.len() == 2).await;
@@ -429,8 +429,8 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
     })
     .await
     .unwrap();
-    assert!(!active.is_idle());
-    assert!(Arc::ptr_eq(&active, &session.current()));
+    assert!(!session.is_idle());
+    assert!(active.ptr_eq(&session.current_generation()));
     assert_eq!(active.catalog().tool_specs(), original_specs);
     assert_eq!(generations.load(Ordering::Acquire), 1);
     provider.release.add_permits(1);
@@ -439,22 +439,22 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(active.is_idle());
+    assert!(session.is_idle());
     assert!(
-        Arc::ptr_eq(&active, &session.current()),
+        active.ptr_eq(&session.current_generation()),
         "turn completion is not a publication boundary"
     );
-    active.prompt("first next idle submission").await.unwrap();
-    let published = session.current();
-    assert!(!Arc::ptr_eq(&active, &published));
+    session.prompt("first next idle submission").await.unwrap();
+    let published = session.current_generation();
+    assert!(!active.ptr_eq(&published));
     assert_inventory(&published.catalog().tool_specs(), true);
     assert_eq!(active.catalog().tool_specs(), original_specs);
     assert_eq!(generations.load(Ordering::Acquire), 2);
-    published
+    session
         .prompt("second idle must not rebuild")
         .await
         .unwrap();
-    assert!(Arc::ptr_eq(&published, &session.current()));
+    assert!(published.ptr_eq(&session.current_generation()));
     assert_eq!(generations.load(Ordering::Acquire), 2);
     assert_eq!(
         active
