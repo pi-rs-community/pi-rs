@@ -7,7 +7,7 @@ mod configuration_hooks;
 mod context;
 mod delivery;
 mod error_class;
-pub(crate) use delivery::SessionDelivery;
+pub(crate) use delivery::{DeliveryPlan, SessionDelivery};
 pub(crate) mod compaction;
 mod control;
 pub(crate) mod events;

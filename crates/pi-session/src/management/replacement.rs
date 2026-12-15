@@ -692,6 +692,7 @@ impl SessionSlot {
         }
 
         current.abandon_interrupted().await?;
+        self.bump_submission_abort_epoch();
         let _session_transition = current.begin_replacement().await?;
         let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
@@ -785,11 +786,15 @@ impl SessionSlot {
         Ok(SessionReplacement::Replaced)
     }
 
-    pub(crate) fn abort(&self) {
+    pub(crate) fn bump_submission_abort_epoch(&self) {
         self.inner
             .state
             .submission_abort_epoch
             .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn abort(&self) {
+        self.bump_submission_abort_epoch();
         let session = self.session();
         session.abort();
         session.abort_compaction();
@@ -804,6 +809,7 @@ impl SessionSlot {
         if current.is_closed() {
             return Ok(());
         }
+        self.bump_submission_abort_epoch();
         let _transition = current.begin_replacement().await?;
         current.shutdown().await;
         Ok(())
@@ -821,6 +827,7 @@ impl SessionSlot {
         let _session_transition = if idle_only {
             current.begin_idle_replacement()?
         } else {
+            self.bump_submission_abort_epoch();
             current.begin_replacement().await?
         };
         let SessionReplacementEvents { start, shutdown } = events;

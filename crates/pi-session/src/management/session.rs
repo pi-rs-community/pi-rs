@@ -22,7 +22,7 @@ use super::{
     SessionObservation, SessionPersistenceConfig, SessionReplacement, SessionReplacementRequest,
     UnclaimedSessionPolicy, WeakSession, WeakSessionInner,
 };
-use crate::runtime::{ActivityPhase, Generation, SessionSubmission};
+use crate::runtime::{ActivityPhase, DeliveryPlan, Generation, SessionDelivery, SessionSubmission};
 use crate::{
     ForkPosition, GenerationHandle, PromptDisposition, PromptOutcome, ReplayOptions, ResumeOutcome,
     SessionError, SessionInitialModelSource, SessionInitialState, SessionInput, SessionLocation,
@@ -107,7 +107,6 @@ impl Session {
         streaming_behavior: Option<InputStreamingBehavior>,
         receipt: impl FnOnce(PromptDisposition) + Send,
     ) -> Result<PromptOutcome, SessionError> {
-        let abort_epoch = self.submission_abort_epoch_value();
         let generation = self.current();
         let Some(submission) = generation.prepare_text_command(input.into()).await? else {
             receipt(PromptDisposition::Handled);
@@ -126,6 +125,7 @@ impl Session {
             receipt(outcome.disposition());
             return Ok(outcome);
         }
+        let abort_epoch = self.submission_abort_epoch_value();
         let mut receipt = Some(receipt);
         let result = self
             .run_submission_at_epoch(
@@ -145,6 +145,57 @@ impl Session {
             Some(outcome) => PromptOutcome::Agent(outcome),
             None => PromptOutcome::Handled,
         })
+    }
+
+    pub(crate) fn dispatch_message(
+        &self,
+        generation: Arc<Generation>,
+        delivery: SessionDelivery,
+        executor: &tokio::runtime::Handle,
+    ) -> Result<(), SessionError> {
+        generation.ensure_open()?;
+        match generation.plan_delivery(delivery)? {
+            DeliveryPlan::Enqueue { message, kind } => {
+                generation.enqueue_message(message, kind).map(|_| ())
+            }
+            DeliveryPlan::Append {
+                message,
+                wait: false,
+            } => generation.append_custom_message(message).map(|_| ()),
+            plan => {
+                let session = self.clone();
+                executor.spawn(async move {
+                    if let Err(error) = session.execute_delivery(generation, plan).await {
+                        session
+                            .current()
+                            .notify_plugin(error.to_string(), crate::NoticeLevel::Error);
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn deliver_message(
+        &self,
+        generation: Arc<Generation>,
+        delivery: SessionDelivery,
+    ) -> Result<(), SessionError> {
+        generation.ensure_open()?;
+        let plan = generation.plan_delivery(delivery)?;
+        self.execute_delivery(generation, plan).await
+    }
+
+    async fn execute_delivery(
+        &self,
+        generation: Arc<Generation>,
+        plan: DeliveryPlan,
+    ) -> Result<(), SessionError> {
+        match plan {
+            DeliveryPlan::Run(message) => self.run_messages(vec![message]).await.map(|_| ()),
+            DeliveryPlan::Submit(input) => self.prompt(input).await.map(|_| ()),
+            plan => generation.execute_delivery(plan).await,
+        }
     }
 
     /// Runs a protocol-neutral, already-structured message batch, refreshing a stale
@@ -818,6 +869,10 @@ impl Session {
 
     pub fn abort(&self) {
         self.slot.abort();
+    }
+
+    pub(crate) fn bump_submission_abort_epoch(&self) {
+        self.slot.bump_submission_abort_epoch();
     }
 
     pub(super) fn manager(&self) -> Result<Arc<SessionManagerInner>, SessionManagerError> {
