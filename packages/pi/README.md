@@ -62,9 +62,11 @@ npm install --prefix packages/pi
 ```
 
 `scripts/pi-dev` incrementally builds and explicitly selects the current workspace NAPI library.
-Run `./scripts/install-local-pi.sh` from the repository root to rebuild the Node launcher and native
-binding, install `pi-rs` in `~/.local/bin`, and point the installed `pi` command at those checkout
-artifacts. Pass `--release` for an optimized native build.
+Run `./scripts/install-local-pi.sh` from the repository root to incrementally build the Node launcher
+and native binding (sharing the default `target/release` or `--debug` `target/debug` Cargo cache),
+install `pi-rs` in `~/.local/bin`, and point the installed `pi` command at those checkout artifacts.
+Pass `--reuse` to skip compilation and reuse existing local build outputs, or `--prebuilt [version]`
+to install a published `@pi-rs/cli` release from npm without a local Rust build.
 
 The standalone Rust adapter does not embed a JavaScript VM; when JavaScript extension configuration
 is active it exits with an actionable launcher error rather than silently omitting extensions. Use

@@ -3,37 +3,114 @@ set -eu
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/install-local-pi.sh [--release | --debug]
+Usage:
+  ./scripts/install-local-pi.sh [--release | --debug] [--force-build]
+  ./scripts/install-local-pi.sh --reuse [--release | --debug]
+  ./scripts/install-local-pi.sh --prebuilt [VERSION] [--force]
 
-Build the Node launcher and native binding from this checkout, then install
-pi-rs and pi launchers that use those exact local artifacts.
+Install `pi-rs` and `pi` launchers into INSTALL_DIR (default: ~/.local/bin).
+
+Modes:
+  (default)            Incrementally build from this checkout reusing the default
+                       Cargo target/<profile> cache (no duplicate --target rebuild)
+                       and skip TypeScript rebuilds when dist/ is already up to date.
+  --reuse, --no-build  Skip compiling; reuse the newest existing local native library
+                       (target/<profile>, target/<triple>/<profile>, or packages/pi/*.node)
+                       and existing packages/pi/dist launcher.
+  --prebuilt [VER]     Skip local Rust builds; install and reuse the published
+                       @pi-rs/cli and @pi-rs/cli-<platform> release from npm
+                       (default VER: latest; cached under PI_PREBUILT_DIR).
 
 Options:
-  --release   Build an optimized native binding (default).
-  --debug     Build an unoptimized debug native binding for faster local iteration.
+  --release            Use optimized release profile for local build/reuse (default).
+  --debug              Use unoptimized debug profile for faster local iteration.
+  --force, --force-build
+                       Force rebuilding TypeScript / re-downloading cached prebuilt.
+  -h, --help           Show this help message.
 
 Environment:
-  INSTALL_DIR Destination directory for pi and pi-rs (default: ~/.local/bin).
+  INSTALL_DIR          Destination directory for pi and pi-rs (default: ~/.local/bin).
+  CARGO_TARGET_DIR     Cargo target directory to build/reuse (default: <repo>/target).
+  PI_PREBUILT_DIR      Cache directory for --prebuilt packages
+                       (default: ${XDG_DATA_HOME:-~/.local/share}/pi-rs/prebuilt).
+  PI_NPM_REGISTRY      npm registry for --prebuilt (default: https://registry.npmjs.org).
 EOF
 }
 
+MODE=build
 PROFILE=release
-case "${1:-}" in
-  ''|--release) PROFILE=release ;;
-  --debug) PROFILE=debug ;;
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  *)
-    echo "error: unknown option: $1" >&2
-    usage >&2
-    exit 2
-    ;;
-esac
+PROFILE_EXPLICIT=0
+PREBUILT_SPEC=latest
+FORCE=0
 
-if [ "$#" -gt 1 ]; then
-  usage >&2
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --release)
+      PROFILE=release
+      PROFILE_EXPLICIT=1
+      shift
+      ;;
+    --debug)
+      PROFILE=debug
+      PROFILE_EXPLICIT=1
+      shift
+      ;;
+    --reuse|--no-build)
+      if [ "$MODE" = prebuilt ]; then
+        echo "error: --reuse cannot be combined with --prebuilt" >&2
+        exit 2
+      fi
+      MODE=reuse
+      shift
+      ;;
+    --prebuilt)
+      if [ "$MODE" = reuse ]; then
+        echo "error: --prebuilt cannot be combined with --reuse" >&2
+        exit 2
+      fi
+      MODE=prebuilt
+      shift
+      if [ "$#" -gt 0 ]; then
+        case "$1" in
+          -*) ;;
+          *)
+            PREBUILT_SPEC="$1"
+            shift
+            ;;
+        esac
+      fi
+      ;;
+    --prebuilt=*)
+      if [ "$MODE" = reuse ]; then
+        echo "error: --prebuilt cannot be combined with --reuse" >&2
+        exit 2
+      fi
+      MODE=prebuilt
+      PREBUILT_SPEC=${1#--prebuilt=}
+      if [ -z "$PREBUILT_SPEC" ]; then
+        echo "error: --prebuilt=<version> requires a non-empty version or dist-tag" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --force|--force-build)
+      FORCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$MODE" = prebuilt ] && [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+  echo "error: --release/--debug cannot be combined with --prebuilt" >&2
   exit 2
 fi
 
@@ -41,45 +118,300 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PACKAGE_DIR="$ROOT/packages/pi"
 INSTALL_DIR=${INSTALL_DIR:-"$HOME/.local/bin"}
 
-if [ ! -d "$PACKAGE_DIR/node_modules" ]; then
-  echo "error: JavaScript dependencies are missing" >&2
-  echo "run: npm install --prefix $PACKAGE_DIR" >&2
-  exit 1
-fi
-
-case "$(uname -s):$(uname -m)" in
-  Darwin:arm64) NAPI_SUFFIX=darwin-arm64 ;;
-  Darwin:x86_64) NAPI_SUFFIX=darwin-x64 ;;
-  Linux:aarch64|Linux:arm64) NAPI_SUFFIX=linux-arm64-gnu ;;
-  Linux:x86_64) NAPI_SUFFIX=linux-x64-gnu ;;
+HOST_OS=$(uname -s)
+HOST_ARCH=$(uname -m)
+case "$HOST_OS:$HOST_ARCH" in
+  Darwin:arm64)
+    NAPI_SUFFIX=darwin-arm64
+    RUST_TRIPLE=aarch64-apple-darwin
+    NATIVE_LIB_NAME=libpi_napi.dylib
+    ;;
+  Darwin:x86_64)
+    NAPI_SUFFIX=darwin-x64
+    RUST_TRIPLE=x86_64-apple-darwin
+    NATIVE_LIB_NAME=libpi_napi.dylib
+    ;;
+  Linux:aarch64|Linux:arm64)
+    NAPI_SUFFIX=linux-arm64-gnu
+    RUST_TRIPLE=aarch64-unknown-linux-gnu
+    NATIVE_LIB_NAME=libpi_napi.so
+    ;;
+  Linux:x86_64)
+    NAPI_SUFFIX=linux-x64-gnu
+    RUST_TRIPLE=x86_64-unknown-linux-gnu
+    NATIVE_LIB_NAME=libpi_napi.so
+    ;;
   *)
-    echo "error: unsupported local host: $(uname -s) $(uname -m)" >&2
+    echo "error: unsupported local host: $HOST_OS $HOST_ARCH" >&2
     exit 1
     ;;
 esac
 
-(
-  cd "$PACKAGE_DIR"
-  npm run build
-  if [ "$PROFILE" = release ]; then
-    npm run build:native:release
-  else
-    npm run build:native
-  fi
-)
+resolve_target_dir() {
+  target_setting=${CARGO_TARGET_DIR:-target}
+  case "$target_setting" in
+    /*) printf '%s\n' "$target_setting" ;;
+    *) printf '%s/%s\n' "$ROOT" "$target_setting" ;;
+  esac
+}
 
-NODE_ENTRY="$PACKAGE_DIR/dist/bin/pi.js"
-NATIVE_BINDING="$PACKAGE_DIR/pi-napi.$NAPI_SUFFIX.node"
+# Pick the most recently modified existing file among the arguments.
+pick_newest_existing() {
+  best=""
+  for candidate in "$@"; do
+    if [ -f "$candidate" ]; then
+      if [ -z "$best" ] || [ "$candidate" -nt "$best" ]; then
+        best="$candidate"
+      fi
+    fi
+  done
+  if [ -n "$best" ]; then
+    printf '%s\n' "$best"
+    return 0
+  fi
+  return 1
+}
+
+# Atomically copy, optionally strip, and ad-hoc sign a Mach-O/ELF native artifact.
+stage_native_artifact() {
+  src="$1"
+  dest="$2"
+  strip_mode="$3"
+
+  if [ "$src" = "$dest" ]; then
+    return 0
+  fi
+
+  mkdir -p "$(dirname -- "$dest")"
+  stage_tmp=$(mktemp "${dest}.tmp.XXXXXX")
+  cp -f "$src" "$stage_tmp"
+  if [ "$strip_mode" = release ] && command -v strip >/dev/null 2>&1; then
+    if [ "$HOST_OS" = Darwin ]; then
+      strip -x "$stage_tmp"
+    else
+      strip "$stage_tmp"
+    fi
+  fi
+  if [ "$HOST_OS" = Darwin ] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$stage_tmp" >/dev/null 2>&1
+  fi
+  chmod 755 "$stage_tmp"
+  mv -f "$stage_tmp" "$dest"
+}
+
+js_build_needed() {
+  entry="$PACKAGE_DIR/dist/bin/pi.js"
+  if [ "$FORCE" -eq 1 ] || [ ! -f "$entry" ]; then
+    return 0
+  fi
+  newer=$(
+    find \
+      "$PACKAGE_DIR/src" \
+      "$PACKAGE_DIR/bin" \
+      "$PACKAGE_DIR/package.json" \
+      "$PACKAGE_DIR/tsconfig.json" \
+      "$PACKAGE_DIR/tsconfig.build.json" \
+      -newer "$entry" \
+      -print \
+      2>/dev/null | head -n 1
+  )
+  [ -n "$newer" ]
+}
+
+ensure_local_js_launcher() {
+  entry="$PACKAGE_DIR/dist/bin/pi.js"
+  if [ "$MODE" = reuse ] && [ "$FORCE" -eq 0 ] && [ -f "$entry" ]; then
+    printf 'Reusing existing JS launcher: %s\n' "$entry" >&2
+    return 0
+  fi
+  if [ ! -d "$PACKAGE_DIR/node_modules" ]; then
+    echo "error: JavaScript dependencies are missing" >&2
+    echo "run: npm install --prefix $PACKAGE_DIR" >&2
+    exit 1
+  fi
+  if js_build_needed; then
+    (
+      cd "$PACKAGE_DIR"
+      npm run build
+    )
+  else
+    printf 'Reusing up-to-date JS launcher: %s\n' "$entry" >&2
+  fi
+}
+
+INSTALL_LABEL=""
+if [ "$MODE" = prebuilt ]; then
+  REGISTRY=${PI_NPM_REGISTRY:-https://registry.npmjs.org}
+  CACHE_BASE=${PI_PREBUILT_DIR:-"${XDG_DATA_HOME:-$HOME/.local/share}/pi-rs/prebuilt"}
+  ROOT_PKG="@pi-rs/cli"
+  PLATFORM_PKG="@pi-rs/cli-$NAPI_SUFFIX"
+
+  EXACT_CACHE_DIR="$CACHE_BASE/${PREBUILT_SPEC}-${NAPI_SUFFIX}"
+  if [ "$FORCE" -eq 0 ] \
+    && printf '%s\n' "$PREBUILT_SPEC" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+    && [ -f "$EXACT_CACHE_DIR/node_modules/@pi-rs/cli/dist/bin/pi.js" ] \
+    && [ -f "$EXACT_CACHE_DIR/node_modules/${PLATFORM_PKG}/pi-napi.${NAPI_SUFFIX}.node" ]; then
+    RESOLVED_VERSION="$PREBUILT_SPEC"
+  else
+    printf 'Resolving %s@%s from %s...\n' "$ROOT_PKG" "$PREBUILT_SPEC" "$REGISTRY" >&2
+    RESOLVED_VERSION=$(
+      npm view "${ROOT_PKG}@${PREBUILT_SPEC}" version \
+        --registry="$REGISTRY" \
+        "--@pi-rs:registry=$REGISTRY"
+    ) || {
+      echo "error: failed to resolve ${ROOT_PKG}@${PREBUILT_SPEC} from $REGISTRY" >&2
+      exit 1
+    }
+    RESOLVED_VERSION=$(printf '%s' "$RESOLVED_VERSION" | tr -d '[:space:]')
+    if [ -z "$RESOLVED_VERSION" ]; then
+      echo "error: npm returned an empty version for ${ROOT_PKG}@${PREBUILT_SPEC}" >&2
+      exit 1
+    fi
+  fi
+
+  STAGE_DIR="$CACHE_BASE/${RESOLVED_VERSION}-${NAPI_SUFFIX}"
+  NODE_ENTRY="$STAGE_DIR/node_modules/@pi-rs/cli/dist/bin/pi.js"
+  NATIVE_BINDING="$STAGE_DIR/node_modules/${PLATFORM_PKG}/pi-napi.${NAPI_SUFFIX}.node"
+
+  if [ "$FORCE" -eq 0 ] && [ -f "$NODE_ENTRY" ] && [ -f "$NATIVE_BINDING" ]; then
+    printf 'Reusing cached prebuilt release %s (%s)\n' "$RESOLVED_VERSION" "$STAGE_DIR" >&2
+  else
+    mkdir -p "$CACHE_BASE"
+    PREBUILT_TMP=$(mktemp -d "$CACHE_BASE/.stage-${RESOLVED_VERSION}.XXXXXX")
+    cleanup_prebuilt() {
+      rm -rf "$PREBUILT_TMP"
+    }
+    trap cleanup_prebuilt EXIT HUP INT TERM
+
+    printf 'Downloading prebuilt %s@%s and %s@%s...\n' \
+      "$ROOT_PKG" "$RESOLVED_VERSION" "$PLATFORM_PKG" "$RESOLVED_VERSION" >&2
+    printf '{"private":true}\n' > "$PREBUILT_TMP/package.json"
+    npm install \
+      --prefix "$PREBUILT_TMP" \
+      --no-save \
+      --no-audit \
+      --no-fund \
+      --ignore-scripts \
+      --registry="$REGISTRY" \
+      "--@pi-rs:registry=$REGISTRY" \
+      "${ROOT_PKG}@${RESOLVED_VERSION}" \
+      "${PLATFORM_PKG}@${RESOLVED_VERSION}"
+
+    TMP_ENTRY="$PREBUILT_TMP/node_modules/@pi-rs/cli/dist/bin/pi.js"
+    TMP_BINDING="$PREBUILT_TMP/node_modules/${PLATFORM_PKG}/pi-napi.${NAPI_SUFFIX}.node"
+    if [ ! -f "$TMP_ENTRY" ]; then
+      echo "error: prebuilt package did not contain $TMP_ENTRY" >&2
+      exit 1
+    fi
+    if [ ! -f "$TMP_BINDING" ]; then
+      echo "error: prebuilt platform package did not contain $TMP_BINDING" >&2
+      exit 1
+    fi
+    chmod 755 "$TMP_ENTRY"
+    if [ "$HOST_OS" = Darwin ] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --sign - "$TMP_BINDING" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$STAGE_DIR"
+    mv "$PREBUILT_TMP" "$STAGE_DIR"
+    trap - EXIT HUP INT TERM
+  fi
+
+  VERSION="$RESOLVED_VERSION"
+  INSTALL_LABEL="prebuilt release $VERSION"
+else
+  TARGET_DIR=$(resolve_target_dir)
+  ensure_local_js_launcher
+  NODE_ENTRY="$PACKAGE_DIR/dist/bin/pi.js"
+  NATIVE_BINDING="$PACKAGE_DIR/pi-napi.$NAPI_SUFFIX.node"
+
+  if [ "$MODE" = reuse ]; then
+    REUSED_SRC=""
+    REUSED_PROFILE="$PROFILE"
+    if [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+      if [ "$PROFILE" = release ]; then
+        REUSED_SRC=$(
+          pick_newest_existing \
+            "$TARGET_DIR/release/$NATIVE_LIB_NAME" \
+            "$TARGET_DIR/$RUST_TRIPLE/release/$NATIVE_LIB_NAME" \
+            "$NATIVE_BINDING"
+        ) || true
+      else
+        REUSED_SRC=$(
+          pick_newest_existing \
+            "$TARGET_DIR/debug/$NATIVE_LIB_NAME" \
+            "$TARGET_DIR/$RUST_TRIPLE/debug/$NATIVE_LIB_NAME"
+        ) || true
+      fi
+    else
+      if REUSED_SRC=$(
+        pick_newest_existing \
+          "$TARGET_DIR/release/$NATIVE_LIB_NAME" \
+          "$TARGET_DIR/$RUST_TRIPLE/release/$NATIVE_LIB_NAME" \
+          "$NATIVE_BINDING"
+      ); then
+        REUSED_PROFILE=release
+      elif REUSED_SRC=$(
+        pick_newest_existing \
+          "$TARGET_DIR/debug/$NATIVE_LIB_NAME" \
+          "$TARGET_DIR/$RUST_TRIPLE/debug/$NATIVE_LIB_NAME"
+      ); then
+        REUSED_PROFILE=debug
+      fi
+    fi
+
+    if [ -z "$REUSED_SRC" ]; then
+      echo "error: no existing local native artifact found to reuse ($PROFILE)" >&2
+      echo "checked:" >&2
+      echo "  $TARGET_DIR/$PROFILE/$NATIVE_LIB_NAME" >&2
+      echo "  $TARGET_DIR/$RUST_TRIPLE/$PROFILE/$NATIVE_LIB_NAME" >&2
+      if [ "$PROFILE" = release ]; then
+        echo "  $NATIVE_BINDING" >&2
+      fi
+      echo "hint: run './scripts/install-local-pi.sh' once, or use '--prebuilt' for an npm release" >&2
+      exit 1
+    fi
+
+    printf 'Reusing existing %s native artifact: %s\n' "$REUSED_PROFILE" "$REUSED_SRC" >&2
+    # Avoid re-stripping an already staged .node artifact, only strip fresh target/release libs.
+    STRIP_MODE=none
+    if [ "$REUSED_PROFILE" = release ] && [ "$REUSED_SRC" != "$NATIVE_BINDING" ]; then
+      STRIP_MODE=release
+    fi
+    stage_native_artifact "$REUSED_SRC" "$NATIVE_BINDING" "$STRIP_MODE"
+    INSTALL_LABEL="reused local $REUSED_PROFILE build ($REUSED_SRC)"
+  else
+    # Build against the default host target directory ($TARGET_DIR/$PROFILE) so
+    # cargo shares incremental artifacts with `cargo build` / `cargo test` instead
+    # of recompiling a duplicate `target/<triple>/<profile>` tree.
+    (
+      cd "$ROOT"
+      if [ "$PROFILE" = release ]; then
+        cargo build --release -p pi-napi
+      else
+        cargo build -p pi-napi
+      fi
+    )
+    BUILT_LIB="$TARGET_DIR/$PROFILE/$NATIVE_LIB_NAME"
+    if [ ! -f "$BUILT_LIB" ]; then
+      echo "error: cargo build did not produce $BUILT_LIB" >&2
+      exit 1
+    fi
+    stage_native_artifact "$BUILT_LIB" "$NATIVE_BINDING" "$PROFILE"
+    INSTALL_LABEL="local $PROFILE build"
+  fi
+
+  VERSION=$(cd "$PACKAGE_DIR" && node -p "require('./package.json').version")
+fi
+
 if [ ! -f "$NODE_ENTRY" ]; then
-  echo "error: Node launcher build did not produce $NODE_ENTRY" >&2
+  echo "error: Node launcher does not exist: $NODE_ENTRY" >&2
   exit 1
 fi
 if [ ! -f "$NATIVE_BINDING" ]; then
-  echo "error: native build did not produce $NATIVE_BINDING" >&2
+  echo "error: native binding does not exist: $NATIVE_BINDING" >&2
   exit 1
 fi
 
-VERSION=$(cd "$PACKAGE_DIR" && node -p "require('./package.json').version")
 NODE_BIN=$(node -e "process.stdout.write(require('fs').realpathSync(process.execPath))")
 mkdir -p "$INSTALL_DIR"
 
@@ -146,9 +478,9 @@ ln -s "$PI_RS_LAUNCHER" "$LINK_TMP"
 mv -f "$LINK_TMP" "$PI_LAUNCHER"
 trap - EXIT HUP INT TERM
 
-printf 'Installed local %s build:\n' "$PROFILE"
+printf 'Installed %s:\n' "$INSTALL_LABEL"
 printf '  pi-rs: %s\n' "$PI_RS_LAUNCHER"
 printf '  pi:    %s -> %s\n' "$PI_LAUNCHER" "$PI_RS_LAUNCHER"
+printf '  entry: %s\n' "$NODE_ENTRY"
 printf '  NAPI:  %s\n' "$NATIVE_BINDING"
 "$PI_LAUNCHER" --version
-
