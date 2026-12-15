@@ -273,7 +273,7 @@ impl SessionActivity {
     }
 
     pub(super) async fn enqueue_message(
-        &self,
+        self: &Arc<Self>,
         agent: &Agent,
         message: Message,
         kind: QueueKind,
@@ -294,7 +294,7 @@ impl SessionActivity {
     }
 
     pub(super) async fn enqueue_text(
-        &self,
+        self: &Arc<Self>,
         agent: &Agent,
         target: Option<LiveDelivery>,
         kind: QueueKind,
@@ -335,168 +335,185 @@ impl SessionActivity {
     }
 
     async fn enqueue(
-        &self,
+        self: &Arc<Self>,
         agent: &Agent,
         expected: Option<LiveDelivery>,
         input: QueuedInput,
     ) -> Result<PromptOutcome, SessionError> {
-        let _queue = self.queue_gate.lock().await;
-        let (idle_delivery, run_id) = {
-            let state = self.lock();
-            let idle_delivery = input.kind != QueueKind::NextRun
-                && state.active_run.is_none()
-                && expected.is_none();
-            let run_id = if input.kind == QueueKind::NextRun || idle_delivery {
-                None
-            } else {
-                let run = state.active_run.as_ref().ok_or(SessionError::Busy)?;
-                if expected.as_ref().is_some_and(|expected| {
-                    expected.run_id != run.id || expected.generation != run.generation
-                }) {
-                    return Err(SessionError::Busy);
+        let activity = Arc::clone(self);
+        let agent = agent.clone();
+        let handle = self.log.executor().spawn(async move {
+            let _queue = activity.queue_gate.lock().await;
+            let (idle_delivery, run_id) = {
+                let state = activity.lock();
+                let idle_delivery = input.kind != QueueKind::NextRun
+                    && state.active_run.is_none()
+                    && expected.is_none();
+                let run_id = if input.kind == QueueKind::NextRun || idle_delivery {
+                    None
+                } else {
+                    let run = state.active_run.as_ref().ok_or(SessionError::Busy)?;
+                    if expected.as_ref().is_some_and(|expected| {
+                        expected.run_id != run.id || expected.generation != run.generation
+                    }) {
+                        return Err(SessionError::Busy);
+                    }
+                    Some(run.id.clone())
+                };
+                (idle_delivery, run_id)
+            };
+            let target = ProvisionedEntry {
+                id: next_unique_id("entry"),
+                entry: input.entry,
+            };
+            let cloned_message = clone_message(&input.message)?;
+            append_queue_enqueued(
+                &activity.log,
+                if idle_delivery {
+                    QueueKind::NextRun
+                } else {
+                    input.kind
+                },
+                run_id.clone(),
+                &target,
+            )
+            .await?;
+            let entry_id = target.id.clone();
+            {
+                let _dispatch = activity.events.defer_observers();
+                let mut state = activity.lock();
+                let pending = if input.kind == QueueKind::NextRun || idle_delivery {
+                    &mut state.recovered_queue
+                } else {
+                    &mut state
+                        .active_run
+                        .as_mut()
+                        .expect("queue_gate preserves active run during enqueue")
+                        .pending
+                };
+                pending.push(PendingSessionMessage {
+                    kind: Some(input.kind),
+                    run_id,
+                    display_text: input.display_text,
+                    message: cloned_message,
+                    target,
+                    deliver_on_prompt: input.kind != QueueKind::NextRun,
+                    started: false,
+                });
+                // Keep closing/clearing delivery excluded until the Agent has received
+                // this already-durable item. Product queue state precedes consumption.
+                activity.events.publish_queue(state.queue_snapshot());
+                match input.kind {
+                    _ if idle_delivery => {}
+                    QueueKind::Steer => agent.enqueue_identified(
+                        entry_id.clone(),
+                        input.message,
+                        pi_agent::QueueDestination::Steering,
+                    ),
+                    QueueKind::FollowUp => agent.enqueue_identified(
+                        entry_id.clone(),
+                        input.message,
+                        pi_agent::QueueDestination::FollowUp,
+                    ),
+                    QueueKind::NextRun => {}
                 }
-                Some(run.id.clone())
-            };
-            (idle_delivery, run_id)
-        };
-        let target = ProvisionedEntry {
-            id: next_unique_id("entry"),
-            entry: input.entry,
-        };
-        let cloned_message = clone_message(&input.message)?;
-        append_queue_enqueued(
-            &self.log,
-            if idle_delivery {
-                QueueKind::NextRun
-            } else {
-                input.kind
-            },
-            run_id.clone(),
-            &target,
-        )
-        .await?;
-        let entry_id = target.id.clone();
-        {
-            let _dispatch = self.events.defer_observers();
-            let mut state = self.lock();
-            let pending = if input.kind == QueueKind::NextRun || idle_delivery {
-                &mut state.recovered_queue
-            } else {
-                &mut state
-                    .active_run
-                    .as_mut()
-                    .expect("queue_gate preserves active run during enqueue")
-                    .pending
-            };
-            pending.push(PendingSessionMessage {
-                kind: Some(input.kind),
-                run_id,
-                display_text: input.display_text,
-                message: cloned_message,
-                target,
-                deliver_on_prompt: input.kind != QueueKind::NextRun,
-                started: false,
-            });
-            // Keep closing/clearing delivery excluded until the Agent has received
-            // this already-durable item. Product queue state precedes consumption.
-            self.events.publish_queue(state.queue_snapshot());
-            match input.kind {
-                _ if idle_delivery => {}
-                QueueKind::Steer => agent.enqueue_identified(
-                    entry_id.clone(),
-                    input.message,
-                    pi_agent::QueueDestination::Steering,
-                ),
-                QueueKind::FollowUp => agent.enqueue_identified(
-                    entry_id.clone(),
-                    input.message,
-                    pi_agent::QueueDestination::FollowUp,
-                ),
-                QueueKind::NextRun => {}
             }
-        }
-        Ok(PromptOutcome::Queued {
-            kind: input.kind,
-            entry_id,
-        })
+            Ok(PromptOutcome::Queued {
+                kind: input.kind,
+                entry_id,
+            })
+        });
+        handle
+            .await
+            .map_err(|err| SessionError::Runtime(format!("session queue task failed: {err}")))?
     }
 
     /// Binds idle queued input to the newly admitted run before the Agent can consume it.
-    pub(super) async fn activate_idle_queue(&self, agent: &Agent) -> Result<(), SessionError> {
-        let _queue = self.queue_gate.lock().await;
-        let (entries, pending) = {
-            let state = self.lock();
-            let run_id = state
-                .active_run
-                .as_ref()
-                .ok_or(SessionError::Busy)?
-                .id
-                .clone();
-            let mut entries = Vec::new();
-            let mut pending = Vec::new();
-            for item in state
-                .recovered_queue
+    pub(super) async fn activate_idle_queue(
+        self: &Arc<Self>,
+        agent: &Agent,
+    ) -> Result<(), SessionError> {
+        let activity = Arc::clone(self);
+        let agent = agent.clone();
+        let handle = self.log.executor().spawn(async move {
+            let _queue = activity.queue_gate.lock().await;
+            let (entries, pending) = {
+                let state = activity.lock();
+                let run_id = state
+                    .active_run
+                    .as_ref()
+                    .ok_or(SessionError::Busy)?
+                    .id
+                    .clone();
+                let mut entries = Vec::new();
+                let mut pending = Vec::new();
+                for item in state
+                    .recovered_queue
+                    .iter()
+                    .filter(|item| item.deliver_on_prompt)
+                {
+                    entries.push(NewLaneRecord {
+                        id: next_unique_id("queue-cancel"),
+                        lane: MAIN_LANE.into(),
+                        record: Arc::new(LaneRecordEntry::QueueCancelled {
+                            run_id: None,
+                            entry_id: item.target.id.clone(),
+                        }),
+                    });
+                    let mut item = item.try_clone()?;
+                    item.target.id = next_unique_id("entry");
+                    item.run_id = Some(run_id.clone());
+                    entries.push(NewLaneRecord {
+                        id: next_unique_id("queue"),
+                        lane: MAIN_LANE.into(),
+                        record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                            queue: item.kind.expect("idle input has a queue"),
+                            run_id: Some(run_id.clone()),
+                            target: item.target.clone(),
+                        }),
+                    });
+                    pending.push(item);
+                }
+                (entries, pending)
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let retained = pending
                 .iter()
-                .filter(|item| item.deliver_on_prompt)
+                .map(PendingSessionMessage::try_clone)
+                .collect::<Result<Vec<_>, _>>()?;
+            activity.log.append_records_batch(entries).await?;
             {
-                entries.push(NewLaneRecord {
-                    id: next_unique_id("queue-cancel"),
-                    lane: MAIN_LANE.into(),
-                    record: Arc::new(LaneRecordEntry::QueueCancelled {
-                        run_id: None,
-                        entry_id: item.target.id.clone(),
-                    }),
-                });
-                let mut item = item.try_clone()?;
-                item.target.id = next_unique_id("entry");
-                item.run_id = Some(run_id.clone());
-                entries.push(NewLaneRecord {
-                    id: next_unique_id("queue"),
-                    lane: MAIN_LANE.into(),
-                    record: Arc::new(LaneRecordEntry::QueueEnqueued {
-                        queue: item.kind.expect("idle input has a queue"),
-                        run_id: Some(run_id.clone()),
-                        target: item.target.clone(),
-                    }),
-                });
-                pending.push(item);
+                let _dispatch = activity.events.defer_observers();
+                let mut state = activity.lock();
+                state.recovered_queue.retain(|item| !item.deliver_on_prompt);
+                state
+                    .active_run
+                    .as_mut()
+                    .expect("admitted run")
+                    .pending
+                    .extend(retained);
+                // Only the journal identities/run association changed; the ordered
+                // steering/follow-up lists are still the same pending input.
+                activity.events.publish_queue_with_origin(
+                    state.queue_snapshot(),
+                    crate::QueueUpdateOrigin::Retimed,
+                );
+                for item in pending {
+                    let destination = match item.kind {
+                        Some(QueueKind::Steer) => pi_agent::QueueDestination::Steering,
+                        Some(QueueKind::FollowUp) => pi_agent::QueueDestination::FollowUp,
+                        _ => unreachable!("idle live delivery is steer or follow-up"),
+                    };
+                    agent.enqueue_identified(item.target.id, item.message, destination);
+                }
             }
-            (entries, pending)
-        };
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let retained = pending
-            .iter()
-            .map(PendingSessionMessage::try_clone)
-            .collect::<Result<Vec<_>, _>>()?;
-        self.log.append_records_batch(entries).await?;
-        {
-            let _dispatch = self.events.defer_observers();
-            let mut state = self.lock();
-            state.recovered_queue.retain(|item| !item.deliver_on_prompt);
-            state
-                .active_run
-                .as_mut()
-                .expect("admitted run")
-                .pending
-                .extend(retained);
-            // Only the journal identities/run association changed; the ordered
-            // steering/follow-up lists are still the same pending input.
-            self.events.publish_queue_with_origin(
-                state.queue_snapshot(),
-                crate::QueueUpdateOrigin::Retimed,
-            );
-            for item in pending {
-                let destination = match item.kind {
-                    Some(QueueKind::Steer) => pi_agent::QueueDestination::Steering,
-                    Some(QueueKind::FollowUp) => pi_agent::QueueDestination::FollowUp,
-                    _ => unreachable!("idle live delivery is steer or follow-up"),
-                };
-                agent.enqueue_identified(item.target.id, item.message, destination);
-            }
-        }
-        Ok(())
+            Ok(())
+        });
+        handle
+            .await
+            .map_err(|err| SessionError::Runtime(format!("session queue task failed: {err}")))?
     }
 
     pub(super) fn display_text(&self, event: &AgentEvent) -> Option<String> {
@@ -522,7 +539,7 @@ impl SessionActivity {
 
     /// Publish live consumption before the user start event, without committing
     /// the provisional message or changing its durable recovery identity.
-    pub(super) fn message_started(
+    pub(super) async fn message_started(
         &self,
         message: &Message,
         agent: &pi_agent::WeakAgent,
@@ -531,9 +548,12 @@ impl SessionActivity {
             return None;
         }
         self.run_flags.set_overflow_recovery_attempted(false);
+        let _queue = self.queue_gate.lock().await;
+        let _dispatch = self.events.defer_observers();
         let mut state = self.lock();
-        // Enqueue/edit also locks activity before Agent queues. While this
-        // listener runs, the drained batch cannot advance to another message.
+        // Enqueue/edit/clear hold `queue_gate` across journal commits and Agent
+        // queue updates. While this listener runs, the drained batch cannot
+        // advance to another message.
         let queued = agent.queued_message_ids()?;
         let pending = state
             .active_run
@@ -546,7 +566,11 @@ impl SessionActivity {
                     && pending_message_matches(pending, message)
             })?;
         pending.started = true;
-        pending.kind.is_some().then(|| state.queue_snapshot())
+        let snapshot = pending.kind.is_some().then(|| state.queue_snapshot());
+        if let Some(ref queue) = snapshot {
+            self.events.publish_queue(queue.clone());
+        }
+        snapshot
     }
 
     /// A pending item is acknowledged only after its final hook-patched message
@@ -753,102 +777,91 @@ impl SessionActivity {
 
     /// Clears queued messages and returns their editor-ready text. The
     /// cancellation records make the same result survive process recovery.
-    pub(super) async fn clear_queue(&self, agent: &Agent) -> Result<QueueSnapshot, SessionError> {
-        let _queue = self.queue_gate.lock().await;
-        let (cleared, cancellations, steering, follow_up) = {
-            let activity = self.lock();
-            if activity.active_run.as_ref().is_some_and(|run| {
-                run.pending
+    pub(super) async fn clear_queue(
+        self: &Arc<Self>,
+        agent: &Agent,
+    ) -> Result<QueueSnapshot, SessionError> {
+        let activity = Arc::clone(self);
+        let agent = agent.clone();
+        let handle = self.log.executor().spawn(async move {
+            let _queue = activity.queue_gate.lock().await;
+            let (has_active_run, cleared, cancellations, steering_ids, follow_up_ids) = {
+                let state = activity.lock();
+                if state.active_run.as_ref().is_some_and(|run| {
+                    run.pending
+                        .iter()
+                        .any(|item| !item.started && item.kind == Some(QueueKind::NextRun))
+                }) {
+                    return Err(SessionError::Busy);
+                }
+                let cleared = state.queue_snapshot();
+                let cancellations = state
+                    .recovered_queue
                     .iter()
-                    .any(|item| !item.started && item.kind == Some(QueueKind::NextRun))
-            }) {
-                return Err(SessionError::Busy);
-            }
-            let cleared = activity.queue_snapshot();
-            let cancellations = activity
-                .recovered_queue
-                .iter()
-                .chain(
-                    activity
+                    .chain(state.active_run.iter().flat_map(|run| run.pending.iter()))
+                    .filter(|item| !item.started && item.kind.is_some())
+                    .map(|item| NewLaneRecord {
+                        id: next_unique_id("queue-cancel"),
+                        lane: MAIN_LANE.to_string(),
+                        record: Arc::new(LaneRecordEntry::QueueCancelled {
+                            run_id: item.run_id.clone(),
+                            entry_id: item.target.id.clone(),
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                let live_ids = |kind| -> Vec<String> {
+                    state
                         .active_run
                         .iter()
-                        .flat_map(|run| run.pending.iter()),
+                        .flat_map(|run| &run.pending)
+                        .filter(|item| !item.started && item.kind == Some(kind))
+                        .map(|item| item.target.id.clone())
+                        .collect()
+                };
+                (
+                    state.active_run.is_some(),
+                    cleared,
+                    cancellations,
+                    live_ids(QueueKind::Steer),
+                    live_ids(QueueKind::FollowUp),
                 )
-                .filter(|item| !item.started && item.kind.is_some())
-                .map(|item| NewLaneRecord {
-                    id: next_unique_id("queue-cancel"),
-                    lane: MAIN_LANE.to_string(),
-                    record: Arc::new(LaneRecordEntry::QueueCancelled {
-                        run_id: item.run_id.clone(),
-                        entry_id: item.target.id.clone(),
-                    }),
-                })
-                .collect::<Vec<_>>();
-            let live_items = |kind| -> Result<Vec<(String, Message)>, SessionError> {
-                activity
-                    .active_run
-                    .iter()
-                    .flat_map(|run| &run.pending)
-                    .filter(|item| !item.started && item.kind == Some(kind))
-                    .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
-                    .collect()
             };
-            (
-                cleared,
-                cancellations,
-                live_items(QueueKind::Steer)?,
-                live_items(QueueKind::FollowUp)?,
-            )
-        };
 
-        let steering_ids: Vec<String> = steering.iter().map(|(id, _)| id.clone()).collect();
-        let follow_up_ids: Vec<String> = follow_up.iter().map(|(id, _)| id.clone()).collect();
-        let claimed = agent.replace_identified_queue(
-            pi_agent::QueueDestination::Steering,
-            &steering_ids,
-            Vec::new(),
-            || {
-                let ok = agent.replace_identified_queue(
-                    pi_agent::QueueDestination::FollowUp,
-                    &follow_up_ids,
-                    Vec::new(),
-                    || Ok::<_, SessionError>(()),
-                )?;
-                if ok { Ok(()) } else { Err(SessionError::Busy) }
-            },
-        )?;
-        if !claimed {
-            return Err(SessionError::Busy);
-        }
-
-        if let Err(error) = self.log.append_records_batch(cancellations).await {
-            let _ = agent.replace_identified_queue(
-                pi_agent::QueueDestination::Steering,
-                &[],
-                steering,
-                || Ok::<_, SessionError>(()),
-            );
-            let _ = agent.replace_identified_queue(
-                pi_agent::QueueDestination::FollowUp,
-                &[],
-                follow_up,
-                || Ok::<_, SessionError>(()),
-            );
-            return Err(error.into());
-        }
-
-        {
-            let _dispatch = self.events.defer_observers();
-            let mut activity = self.lock();
-            activity.recovered_queue.clear();
-            if let Some(run) = &mut activity.active_run {
-                run.pending
-                    .retain(|item| item.started || item.kind.is_none());
+            if has_active_run {
+                let claimed = agent
+                    .clear_identified_queues(&steering_ids, &follow_up_ids, || {
+                        let log = activity.log.clone();
+                        async move {
+                            log.append_records_batch(cancellations)
+                                .await
+                                .map(|_| ())
+                                .map_err(SessionError::from)
+                        }
+                    })
+                    .await?;
+                if !claimed {
+                    return Err(SessionError::Busy);
+                }
+            } else {
+                activity.log.append_records_batch(cancellations).await?;
             }
-            let snapshot = activity.queue_snapshot();
-            self.events.publish_queue(snapshot);
-        }
-        Ok(cleared)
+
+            {
+                let _dispatch = activity.events.defer_observers();
+                let mut state = activity.lock();
+                state.recovered_queue.clear();
+                if let Some(run) = &mut state.active_run {
+                    run.pending
+                        .retain(|item| item.started || item.kind.is_none());
+                }
+                let snapshot = state.queue_snapshot();
+                activity.events.publish_queue(snapshot);
+            }
+            Ok(cleared)
+        });
+        handle
+            .await
+            .map_err(|err| SessionError::Runtime(format!("session queue task failed: {err}")))?
     }
 
     pub(super) async fn finish_run(
@@ -988,12 +1001,13 @@ impl SessionActivity {
         Ok(())
     }
 
-    pub(super) fn resume_existing_run(
+    pub(super) async fn resume_existing_run(
         &self,
         op: &crate::LaneOperationState,
         generation: u64,
         agent: &Agent,
     ) -> Result<(), SessionError> {
+        let _queue = self.queue_gate.lock().await;
         let _dispatch = self.events.defer_observers();
         let mut state = self.lock();
         if state.active_run.is_some() {

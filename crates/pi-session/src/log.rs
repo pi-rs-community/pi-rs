@@ -341,6 +341,11 @@ impl SessionLog {
         self.inner.materialized.load(Ordering::Acquire)
     }
 
+    /// Returns the Tokio runtime handle used to spawn cancel-safe journal tasks.
+    pub fn executor(&self) -> &tokio::runtime::Handle {
+        &self.inner.executor
+    }
+
     // ---- Synchronous state queries ----
 
     pub fn sequence(&self) -> u64 {

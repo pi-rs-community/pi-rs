@@ -708,3 +708,279 @@ async fn plugin_append_entry_awaits_durable_commit() {
     assert!(saw_durable_after_await.load(Ordering::Acquire));
     manager.shutdown().await.unwrap();
 }
+
+struct SharedTurnEndGate {
+    armed: Arc<AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[pi_plugin::plugin]
+impl Plugin for SharedTurnEndGate {
+    fn id(&self) -> PluginId {
+        PluginId::new("shared-turn-end-gate")
+    }
+
+    async fn turn_end(
+        &self,
+        _context: pi_plugin::AgentPluginContext,
+        _event: pi_plugin::TurnEndEvent,
+    ) -> Result<pi_plugin::BoundaryResult, pi_plugin::PluginError> {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(pi_plugin::BoundaryResult::default())
+    }
+}
+
+#[tokio::test]
+async fn live_edit_queue_reorder_under_delayed_journal_does_not_cause_early_loop_exit() {
+    let (journal, controller) = DelayedJournal::new("live-reorder-no-early-exit");
+    let turn_end_entered = Arc::new(tokio::sync::Notify::new());
+    let turn_end_release = Arc::new(tokio::sync::Notify::new());
+    let arm_flag = Arc::new(AtomicBool::new(false));
+
+    let provider_plugin = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::Text("seed".into()),
+        ScriptedTurn::Text("turn-1".into()),
+        ScriptedTurn::Text("turn-2".into()),
+        ScriptedTurn::Text("turn-3".into()),
+    ]);
+    let provider = provider_plugin.provider();
+    let runtime = PiRuntime::builder()
+        .provider(provider_plugin)
+        .plugin(SharedTurnEndGate {
+            armed: Arc::clone(&arm_flag),
+            entered: Arc::clone(&turn_end_entered),
+            release: Arc::clone(&turn_end_release),
+        })
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+
+    let session = Session::create_standalone(
+        runtime,
+        SessionPersistenceConfig::Journal(Box::new(journal)),
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+    assert!(session.history().is_materialized());
+
+    // Arm turn_end gate so Turn 1 pauses right before `drain_steering`/`drain_follow_up`.
+    arm_flag.store(true, Ordering::Release);
+    let prompt_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("start").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), turn_end_entered.notified())
+        .await
+        .unwrap();
+
+    // Enqueue two live follow-up messages while Turn 1 is paused at turn_end.
+    session.follow_up("first").await.unwrap();
+    session.follow_up("second").await.unwrap();
+    let items = session.snapshot().queue.items;
+    assert_eq!(items.len(), 2);
+    let first_id = items[0].entry_id.clone();
+    let second_id = items[1].entry_id.clone();
+
+    // Pause DelayedJournal on the reorder batch (`move_item`), then release turn_end so
+    // `run_agent_loop` hits `drain_steering`/`drain_follow_up` while the reorder I/O is pending.
+    let (reorder_entered, reorder_release) = controller.arm_gate();
+    let move_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.queue().move_item(&second_id, Some(&first_id)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), reorder_entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    turn_end_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !prompt_task.is_finished(),
+        "run_agent_loop must wait on queue_edit_gate instead of exiting early during live reorder"
+    );
+
+    // Release the reorder journal write; both live follow-ups must execute in reordered order.
+    reorder_release.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), move_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), prompt_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(session.snapshot().queue.items.is_empty());
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected materialize + start + 2 reordered follow-up turns"
+    );
+    let last_user_text = |req: &pi_plugin::ProviderRequest| -> String {
+        req.messages
+            .iter()
+            .rev()
+            .find_map(|msg| match msg {
+                Message::User(user) => user.content.first().and_then(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(last_user_text(&requests[1]), "start");
+    assert_eq!(last_user_text(&requests[2]), "second");
+    assert_eq!(last_user_text(&requests[3]), "first");
+}
+
+#[tokio::test]
+async fn dropping_queue_mutation_futures_mid_journal_io_keeps_agent_and_activity_in_sync() {
+    let (journal, controller) = DelayedJournal::new("cancel-safe-queue-ops");
+    let provider_plugin = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::Text("seed".into()),
+        ScriptedTurn::WaitForAbort,
+    ]);
+    let provider = provider_plugin.provider();
+    let runtime = PiRuntime::builder()
+        .provider(provider_plugin)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+
+    let session = Session::create_standalone(
+        runtime,
+        SessionPersistenceConfig::Journal(Box::new(journal)),
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let run_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("wait").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while provider.requests().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Drop live `follow_up` caller future mid-journal-I/O; spawned task must finish
+    //    committing to SessionLog + ActivityState + Agent.
+    let (enq_entered, enq_release) = controller.arm_gate();
+    {
+        let mut fut = Box::pin(session.follow_up("first-dropped-caller"));
+        tokio::select! {
+            _ = &mut fut => panic!("follow_up completed before journal release"),
+            entered = enq_entered => { entered.unwrap(); }
+        }
+        // Drop `fut` while journal append is still blocked.
+    }
+    enq_release.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.snapshot().queue.follow_up != ["first-dropped-caller"] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Enqueue a second item normally so we can test a dropped live `move_item`.
+    session.follow_up("second-item").await.unwrap();
+    let items = session.snapshot().queue.items;
+    assert_eq!(items.len(), 2);
+    let id1 = items[0].entry_id.clone();
+    let id2 = items[1].entry_id.clone();
+
+    // 2. Drop live `move_item` caller future mid-journal-I/O; reorder must still commit
+    //    to SessionLog, Agent, and ActivityState.
+    let (move_entered, move_release) = controller.arm_gate();
+    {
+        let queue = session.queue();
+        let mut fut = Box::pin(queue.move_item(&id2, Some(&id1)));
+        tokio::select! {
+            _ = &mut fut => panic!("move_item completed before journal release"),
+            entered = move_entered => { entered.unwrap(); }
+        }
+    }
+    move_release.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.snapshot().queue.follow_up != ["second-item", "first-dropped-caller"] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Drop live `clear` caller future mid-journal-I/O; both Agent and ActivityState
+    //    must still clear cleanly once the durable cancellation commits.
+    let (clear_entered, clear_release) = controller.arm_gate();
+    {
+        let queue = session.queue();
+        let mut fut = Box::pin(queue.clear());
+        tokio::select! {
+            _ = &mut fut => panic!("clear completed before journal release"),
+            entered = clear_entered => { entered.unwrap(); }
+        }
+    }
+    clear_release.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !session.snapshot().queue.items.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Abort and finish the run: neither Agent nor ActivityState should retain ghost items.
+    session.abort();
+    tokio::time::timeout(Duration::from_secs(2), run_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(session.snapshot().queue.items.is_empty());
+
+    // Replay the committed JSONL log and confirm zero pending queue items survive recovery.
+    let encoded = session.history().encode_jsonl().unwrap();
+    let decoded = pi_session::decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
+    let replayed_log = SessionLog::from_ephemeral_state(
+        decoded.header,
+        decoded.state.into_state(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let reopened = Session::open_log(
+        PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::scripted([]))
+            .build()
+            .unwrap(),
+        replayed_log,
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(reopened.snapshot().queue.items.is_empty());
+}
