@@ -4225,6 +4225,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin-tidy"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "pi-core",
+ "pi-plugin",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "pi-plugin-tool-images"
 version = "2.0.0"
 dependencies = [
