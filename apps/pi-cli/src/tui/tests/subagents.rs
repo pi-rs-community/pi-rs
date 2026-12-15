@@ -910,7 +910,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     #[async_trait::async_trait]
     impl SessionGenerationFactory for SubagentProgressFactory {
-        fn session_registered(&self, session: &pi_session::PiSession) {
+        fn session_registered(&self, session: &pi_session::Session) {
             self.binding.bind(session.clone());
         }
 
@@ -959,10 +959,8 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
                 })
                 .build()?;
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
-                        plugin_context.bind_generation_session(session);
-                    }),
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(plugin_context),
             )
         }
     }
@@ -997,7 +995,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
         ],
     };
 
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let parent_handle = manager
         .create_session(
             pi_coding::jsonl_session_options(dir.path().join("parent.jsonl"))
@@ -1007,18 +1005,14 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
         .await
         .unwrap();
 
-    let mut subscription = parent_handle.current().subscribe();
-    parent_handle
-        .current()
-        .prompt("launch a scout")
-        .await
-        .unwrap();
+    let mut subscription = parent_handle.subscribe_run();
+    parent_handle.prompt("launch a scout").await.unwrap();
 
     let mut saw_activity_updated = false;
     let mut saw_completed_activity = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
-        let snapshot = parent_handle.current().snapshot();
+        let snapshot = parent_handle.snapshot();
         if snapshot
             .activities
             .iter()
@@ -1051,9 +1045,8 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     // Construct an App directly from the live parent session and verify Presenter rendering
     // reflects the child's observed tool step and final completion report.
-    let session = parent_handle.current();
-    let snapshot = session.snapshot();
-    let mut app = App::new(&session, &snapshot);
+    let snapshot = parent_handle.snapshot();
+    let mut app = App::new(&parent_handle, &snapshot);
     let screen = render_app(&app, 96, 24);
     assert!(
         screen.contains("✓ subagent · scout  completed"),

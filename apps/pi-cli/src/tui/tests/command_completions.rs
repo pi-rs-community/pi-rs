@@ -113,7 +113,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     let fail = Arc::new(AtomicBool::new(false));
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted([]));
     let provider = plugin.provider();
-    let sessions = MultiSessionManager::new({
+    let sessions = SessionManager::new({
         let version = version.clone();
         let fail = fail.clone();
         move |_request: SessionGenerationRequest| {
@@ -135,7 +135,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
                 }
                 Ok(PreparedSessionGeneration::new(
                     builder.build()?,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         }
@@ -151,8 +151,8 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
         )
         .await
         .unwrap();
-    let first = handle.current();
-    let mut old = App::new(&first, &first.snapshot());
+    let first = handle.current_generation();
+    let mut old = App::new(&handle, &handle.snapshot());
     old.input.set_text("/inventory view ");
     assert_eq!(
         suggestions_for_app(&old)[0].invocation,
@@ -161,14 +161,14 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     version.store(2, Ordering::SeqCst);
     fail.store(true, Ordering::SeqCst);
     assert!(handle.reload().await.is_err());
-    assert!(Arc::ptr_eq(&first, &handle.current()));
-    let retained = App::new(&handle.current(), &handle.current().snapshot());
+    assert!(first.ptr_eq(&handle.current_generation()));
+    let retained = App::new(&handle, &handle.snapshot());
     assert_eq!(retained.command_completions, old.command_completions);
     fail.store(false, Ordering::SeqCst);
     handle.reload().await.unwrap();
-    let next = handle.current();
-    assert!(!Arc::ptr_eq(&first, &next));
-    let mut refreshed = App::new(&next, &next.snapshot());
+    let next = handle.current_generation();
+    assert!(!first.ptr_eq(&next));
+    let mut refreshed = App::new(&handle, &handle.snapshot());
     refreshed.input.set_text("/inventory view ");
     assert_eq!(
         suggestions_for_app(&refreshed)[0].invocation,
@@ -232,7 +232,7 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
         .await
         .unwrap();
 
-    let mut app = App::new(&session.current(), &session.current().snapshot());
+    let mut app = App::new(&session, &session.snapshot());
     assert_eq!(app.cwd, ws_a.display().to_string());
     app.input.set_text("/workspace b");
     let suggestions = suggestions_for_app(&app);
@@ -240,11 +240,10 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
     assert_eq!(suggestions[0].invocation, "/workspace beta");
     assert!(suggestions[0].description.contains("Beta repo"));
 
-    session.current().prompt("/workspace beta").await.unwrap();
-    let next = session.current();
+    session.prompt("/workspace beta").await.unwrap();
     app.rebind_session(
-        &next,
-        &next.snapshot(),
+        &session,
+        &session.snapshot(),
         &agent_dir,
         true,
         TerminalAppearance::Dark,

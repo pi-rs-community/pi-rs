@@ -23,7 +23,7 @@ use modes::{
 use pi_coding::ProductSessionFactory;
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
-use pi_session::{MultiSessionManager, PluginContextBinding};
+use pi_session::{PluginContextBinding, SessionManager};
 use pi_settings::SettingsManager;
 
 /// Runs the product using the process argument vector and only native Rust plugins.
@@ -276,6 +276,8 @@ async fn run(
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
     let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(pi_rpc::ui::RpcConnection::stdio);
+    let json_events =
+        matches!(cli_mode, CliMode::Json { .. }).then(modes::json::JsonEventStream::new);
     let rpc_ui = rpc_connection
         .as_ref()
         .map(|connection| connection.ui_bridge());
@@ -301,18 +303,27 @@ async fn run(
             .with_tui_overlay_launcher(tui_overlay_launcher);
     }
     if let Some(bridge) = rpc_ui.clone() {
-        factory = factory.with_session_binding(move |session| {
+        factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the RPC
             // frontend's user session publishes directly on this connection.
-            if session.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
-                bridge.bind_session(session);
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+                bridge.bind_generation(generation);
+            }
+        });
+    }
+    if let Some(stream) = json_events.clone() {
+        factory = factory.with_generation_binding(move |generation| {
+            // Managed child generations have their own observers; only the JSON
+            // frontend's user session emits NDJSON on stdout.
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+                stream.bind_generation(generation);
             }
         });
     }
     if let Some(js_host) = js_host {
         factory = factory.with_js_plugin_host(js_host);
     }
-    let sessions = MultiSessionManager::new(factory);
+    let sessions = SessionManager::new(factory);
 
     if matches!(cli_mode, CliMode::Acp) {
         return modes::acp::run_acp_stdio(
@@ -373,7 +384,6 @@ async fn run(
     let result = async {
         if curator_command.is_some()
             && !session
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
@@ -385,7 +395,7 @@ async fn run(
         }
         if let Some(name) = launch.startup_name {
             session
-                .current()
+                .config()
                 .set_name(Some(name))
                 .await
                 .map_err(|error| error.to_string())?;
@@ -400,6 +410,7 @@ async fn run(
                 plugin_surface: plugin_surface_requests,
                 tui_overlays,
                 rpc_connection,
+                json_events,
             },
             agent_dir,
             dream_config,

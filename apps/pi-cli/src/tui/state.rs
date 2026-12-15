@@ -10,7 +10,7 @@ use pi_coding::{ProjectTrustOption, ProjectTrustPromptRequest};
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
 use pi_plugin::CommandSpec;
 use pi_session::{
-    AgentSession, AgentSessionEvent, AgentSessionSnapshot, QueueSnapshot, SessionEntry,
+    AgentSessionEvent, AgentSessionSnapshot, QueueSnapshot, Session, SessionEntry,
     SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
     aggregate_document_usage, current_session_context_tokens,
 };
@@ -732,7 +732,7 @@ pub(in crate::tui) struct App {
 }
 
 impl App {
-    pub(in crate::tui) fn new(session: &AgentSession, snapshot: &AgentSessionSnapshot) -> Self {
+    pub(in crate::tui) fn new(session: &Session, snapshot: &AgentSessionSnapshot) -> Self {
         let mut transcript = Vec::new();
         let mut transcript_meta = HashMap::new();
         let presenters = session.catalog().presenters();
@@ -838,8 +838,8 @@ impl App {
             session.history().header().metadata.as_deref(),
         );
         let session_choices_source = session
-            .history()
-            .session_file()
+            .location()
+            .file_path()
             .map(Path::to_path_buf)
             .or_else(|| {
                 use pi_coding::CodingContextExt;
@@ -853,7 +853,7 @@ impl App {
         let (tree_choices, fork_choices) = session_entry_choices(session);
         let input_history = InputHistory::from_transcript(&transcript);
         let registered_plugins =
-            RegisteredPluginInventory::from_runtime(session.runtime_inventory());
+            RegisteredPluginInventory::from_runtime(&session.runtime_inventory());
         let git_branch = footer::detect_git_branch(&cwd_path);
         let mut app = Self {
             extension_surface: extensions::ExtensionSurface::default(),
@@ -986,7 +986,7 @@ impl App {
 
     pub(in crate::tui) fn rebind_session(
         &mut self,
-        session: &AgentSession,
+        session: &Session,
         snapshot: &AgentSessionSnapshot,
         agent_dir: &Path,
         project_trusted: bool,
@@ -2326,7 +2326,7 @@ impl App {
 }
 
 pub(in crate::tui) fn app_for_session(
-    session: &AgentSession,
+    session: &Session,
     snapshot: &AgentSessionSnapshot,
     agent_dir: &Path,
     project_trusted: bool,

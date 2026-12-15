@@ -195,7 +195,7 @@ fn render(
     .map_err(|error| error.to_string())
 }
 
-/// Session-start hooks can await UI before a PiSession exists. Keep the same
+/// Session-start hooks can await UI before a Session exists. Keep the same
 /// component channel live during activation, then hand its state to the full frontend.
 pub(crate) async fn during_startup<T>(
     startup: impl std::future::Future<Output = Result<T, String>>,

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pi_session::{PiSession, PluginContextBinding};
+use pi_session::{PluginContextBinding, Session};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -97,7 +97,7 @@ impl Drop for RpcSignals {
 }
 
 pub(crate) async fn run_rpc(
-    session: PiSession,
+    session: Session,
     connection: pi_rpc::ui::RpcConnection,
 ) -> Result<(), String> {
     pi_rpc::rpc::run_connection(
@@ -109,7 +109,7 @@ pub(crate) async fn run_rpc(
 }
 
 pub(crate) async fn run_rpc_with_shutdown(
-    session: PiSession,
+    session: Session,
     connection: pi_rpc::ui::RpcConnection,
     shutdown: Option<PluginContextBinding>,
     rpc_signals: Option<&RpcSignals>,
@@ -134,7 +134,7 @@ pub(crate) async fn run_rpc_with_shutdown(
             }
         } => {
             session.abort();
-            session.current().abort_shell();
+            session.abort_shell();
             Ok(())
         }
     }

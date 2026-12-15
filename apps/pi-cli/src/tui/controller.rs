@@ -1,12 +1,11 @@
 //! Terminal input routing, keybinding actions, mouse selection, and composer submission.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_coding::ProjectTrustService;
 use pi_core::ModelSpec;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 use ratatui::layout::Position;
 
 use super::PAGE_SCROLL_OVERLAP;
@@ -57,27 +56,18 @@ pub(super) struct KeyUi<'a, C> {
     pub(super) transcript_viewport_height: u16,
 }
 
-pub(super) fn handle_key<C: ClipboardWriter>(
+pub(super) async fn handle_key<C: ClipboardWriter>(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     ui: &mut KeyUi<'_, C>,
 ) {
-    if handle_bottom_pane_view_key(
-        key,
-        app,
-        session,
-        session_handle,
-        project_trust,
-        sender,
-        ui.clipboard,
-    ) {
+    if handle_bottom_pane_view_key(key, app, session, project_trust, sender, ui.clipboard).await {
         return;
     }
-    if handle_plugin_popover_key(key, app, session, session_handle, sender, ui.clipboard) {
+    if handle_plugin_popover_key(key, app, session, sender, ui.clipboard).await {
         return;
     }
     if handle_trust_prompt_key(key, app, project_trust) {
@@ -89,15 +79,7 @@ pub(super) fn handle_key<C: ClipboardWriter>(
     if handle_tool_output_key(key, app) {
         return;
     }
-    if handle_app_action_key(
-        key,
-        app,
-        session,
-        session_handle,
-        project_trust,
-        sender,
-        ui.clipboard,
-    ) {
+    if handle_app_action_key(key, app, session, project_trust, sender, ui.clipboard).await {
         return;
     }
     if handle_transcript_navigation(key, app, ui.transcript_viewport_height) {
@@ -113,7 +95,6 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         submit_editor(
             app,
             session,
-            session_handle,
             project_trust,
             sender,
             ui.clipboard,
@@ -154,7 +135,7 @@ pub(super) fn handle_key<C: ClipboardWriter>(
             app.awaiting_assistant = false;
             session.abort();
             session.abort_shell();
-            if let Ok(queue) = session.clear_queue() {
+            if let Ok(queue) = session.queue().clear().await {
                 let restored = queue
                     .steering
                     .into_iter()
@@ -208,7 +189,6 @@ pub(super) fn handle_key<C: ClipboardWriter>(
                 submit_editor(
                     app,
                     session,
-                    session_handle,
                     project_trust,
                     sender,
                     ui.clipboard,
@@ -521,12 +501,10 @@ pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_app_action(
+pub(super) async fn execute_app_action(
     action: keybindings::AppAction,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -565,7 +543,7 @@ pub(super) fn execute_app_action(
                 .position(|c| c.level.as_str() == app.thinking)
                 .unwrap_or(0);
             let next = choices[(current + 1) % choices.len()].level;
-            if let Err(err) = session.set_thinking_level(next) {
+            if let Err(err) = session.config().set_thinking_level(next).await {
                 app.status = format!("Error: {err}");
             } else {
                 app.thinking = next.as_str().to_string();
@@ -587,11 +565,11 @@ pub(super) fn execute_app_action(
             true
         }
         A::ModelCycleForward => {
-            cycle_scoped_model(app, session, 1);
+            cycle_scoped_model(app, session, 1).await;
             true
         }
         A::ModelCycleBackward => {
-            cycle_scoped_model(app, session, -1);
+            cycle_scoped_model(app, session, -1).await;
             true
         }
         A::ModelSelect => {
@@ -616,7 +594,7 @@ pub(super) fn execute_app_action(
             true
         }
         A::Dequeue => {
-            if let Ok(queue) = session.clear_queue() {
+            if let Ok(queue) = session.queue().clear().await {
                 let restored = queue
                     .steering
                     .into_iter()
@@ -661,7 +639,6 @@ pub(super) fn execute_app_action(
             submit_editor(
                 app,
                 session,
-                session_handle,
                 project_trust,
                 sender,
                 clipboard,
@@ -697,12 +674,10 @@ pub(super) fn execute_app_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_app_action_key(
+async fn handle_app_action_key(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -735,21 +710,14 @@ fn handle_app_action_key(
             continue;
         }
         if app.keybindings.matches(key, action) {
-            return execute_app_action(
-                action,
-                app,
-                session,
-                session_handle,
-                project_trust,
-                sender,
-                clipboard,
-            );
+            return execute_app_action(action, app, session, project_trust, sender, clipboard)
+                .await;
         }
     }
     false
 }
 
-fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
+async fn cycle_scoped_model(app: &mut App, session: &Session, delta: isize) {
     let candidates: Vec<&ModelSpec> = if let Some(enabled) = app.ui_settings.enabled_models.as_ref()
         && !enabled.is_empty()
     {
@@ -774,7 +742,11 @@ fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
     let len = candidates.len() as isize;
     let next_idx = ((current as isize + delta).rem_euclid(len)) as usize;
     let next = candidates[next_idx];
-    if let Err(err) = session.set_model(next.provider.clone(), next.id.clone()) {
+    if let Err(err) = session
+        .config()
+        .set_model(next.provider.clone(), next.id.clone())
+        .await
+    {
         app.status = format!("Error: {err}");
     } else {
         app.provider = next.provider.to_string();
@@ -1758,7 +1730,7 @@ pub(super) fn handle_mouse_event(
     }
     for effect in queued {
         let needs_reload =
-            super::ratatui_host::execute_tui_effect(effect, app, Some(clipboard), None);
+            super::ratatui_host::execute_tui_effect_without_session(effect, app, Some(clipboard));
         if needs_reload {
             app.pending_tui_effects
                 .push(pi_plugin::ratatui::TuiEffect::RequestReload);
@@ -1774,11 +1746,10 @@ pub(super) fn handle_mouse_event(
     dirty
 }
 
-fn handle_plugin_popover_key<C: ClipboardWriter>(
+async fn handle_plugin_popover_key<C: ClipboardWriter>(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut C,
 ) -> bool {
@@ -1840,7 +1811,8 @@ fn handle_plugin_popover_key<C: ClipboardWriter>(
                     app,
                     Some(clipboard),
                     Some(session),
-                );
+                )
+                .await;
                 app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 true
             }
@@ -1854,7 +1826,8 @@ fn handle_plugin_popover_key<C: ClipboardWriter>(
                     app,
                     Some(clipboard),
                     Some(session),
-                );
+                )
+                .await;
                 app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 true
             }
@@ -1864,7 +1837,7 @@ fn handle_plugin_popover_key<C: ClipboardWriter>(
         false
     };
     if needs_reload {
-        super::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+        super::ratatui_host::spawn_tui_reload(app, session, sender);
     }
     consumed
 }
@@ -1872,8 +1845,7 @@ fn handle_plugin_popover_key<C: ClipboardWriter>(
 pub(super) fn run_tui_command(
     command: String,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -1934,8 +1906,7 @@ pub(super) fn run_tui_command(
     }
     spawn_effect(
         app,
-        Arc::clone(session),
-        session_handle.clone(),
+        session.clone(),
         trimmed.to_string(),
         EffectMode::Submit,
         sender.clone(),
@@ -1944,8 +1915,7 @@ pub(super) fn run_tui_command(
 
 pub(super) fn submit_editor(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -2061,14 +2031,7 @@ pub(super) fn submit_editor(
     }
     app.input.clear();
     app.command_palette.get_mut().reset();
-    spawn_effect(
-        app,
-        Arc::clone(session),
-        session_handle.clone(),
-        input,
-        mode,
-        sender.clone(),
-    );
+    spawn_effect(app, session.clone(), input, mode, sender.clone());
 }
 
 pub(super) fn auth_request_for_input(
