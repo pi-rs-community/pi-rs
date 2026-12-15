@@ -39,7 +39,6 @@ impl Generation {
         Ok(())
     }
 
-    #[allow(dead_code)] // Wired onto SessionConfig::cycle_model_with_hooks in Task C2.
     pub(crate) async fn cycle_model_with_hooks(
         &self,
     ) -> Result<Option<ModelCycleResult>, SessionError> {

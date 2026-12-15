@@ -43,7 +43,6 @@ struct PreparedBoundary {
 
 impl Generation {
     /// Append a branch-local content edit without changing the stored original message.
-    #[allow(dead_code)] // Wired onto SessionNavigation::edit_context in Task C2.
     pub(crate) fn edit_context(
         &self,
         target_id: impl Into<String>,

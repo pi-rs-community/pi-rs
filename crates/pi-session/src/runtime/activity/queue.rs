@@ -64,7 +64,6 @@ impl SessionActivity {
 
     /// `before` is None for cancellation, Some(None) for move-to-end, or
     /// Some(Some(id)) to move immediately before another item in the same queue.
-    #[allow(dead_code)] // Wired onto SessionQueue::{move_item, cancel} in Task C2.
     pub(in crate::runtime) fn edit_queue(
         &self,
         agent: &Agent,
@@ -209,7 +208,6 @@ impl SessionActivity {
     }
 }
 
-#[allow(dead_code)] // Used by edit_queue (wired in Task C2).
 fn cancel_record(item: &PendingSessionMessage) -> NewLaneRecord {
     NewLaneRecord {
         id: next_unique_id("queue-cancel"),

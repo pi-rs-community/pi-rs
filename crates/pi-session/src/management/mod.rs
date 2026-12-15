@@ -1,5 +1,6 @@
 //! Managed session ownership, replacement and child lifetime.
 mod generation;
+mod handles;
 mod latch;
 mod observation;
 mod options;
@@ -11,6 +12,9 @@ pub use generation::{
     RepositorySessionFactory, SessionGenerationActivation, SessionGenerationFactory,
     SessionGenerationOverlay, SessionGenerationRequest, SessionPersistenceSnapshot,
     default_allocate_new_session,
+};
+pub use handles::{
+    IsolatedSessions, SessionCompaction, SessionConfig, SessionNavigation, SessionQueue,
 };
 pub(crate) use latch::{ManagedOwnerLatch, OwnerLatchGuard};
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};

@@ -14,19 +14,8 @@ use pi_telemetry::{
     RunStart, SpanStatus,
 };
 
-#[allow(dead_code)] // Remaining methods wired onto Session / SessionQueue in Task C2.
 impl Generation {
-    /// Invokes an exact registered command from a product control.
-    ///
-    /// Unknown names are errors, never model input. The existing submission
-    /// pipeline executes handled commands immediately even during an active
-    /// run; transformed input passes through input hooks and the normal queue
-    /// exactly once. This does not manufacture a tool call or result.
-    pub async fn invoke_command(
-        &self,
-        name: &str,
-        arguments: &str,
-    ) -> Result<PromptOutcome, SessionError> {
+    pub(crate) fn validate_registered_command(&self, name: &str) -> Result<(), SessionError> {
         self.ensure_open()?;
         if name.is_empty()
             || name
@@ -42,6 +31,22 @@ impl Generation {
                 "registered command is unavailable: {name}"
             )));
         }
+        Ok(())
+    }
+
+    /// Invokes an exact registered command from a product control.
+    ///
+    /// Unknown names are errors, never model input. The existing submission
+    /// pipeline executes handled commands immediately even during an active
+    /// run; transformed input passes through input hooks and the normal queue
+    /// exactly once. This does not manufacture a tool call or result.
+    #[cfg(test)]
+    pub async fn invoke_command(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.validate_registered_command(name)?;
         self.prompt(if arguments.is_empty() {
             format!("/{name}")
         } else {
@@ -191,6 +196,7 @@ impl Generation {
         self.activity.begin(phase).await
     }
 
+    #[cfg(test)]
     pub(super) async fn run_submission(
         &self,
         submission: SessionSubmission,
@@ -494,6 +500,7 @@ impl Generation {
     }
 
     /// Explicitly run one durable next-run item. Opening/resuming never calls this.
+    #[cfg(test)]
     pub async fn run_next_queued(&self) -> Result<PromptOutcome, SessionError> {
         Ok(
             match self.run_submission(SessionSubmission::Queued).await? {
@@ -521,6 +528,7 @@ impl Generation {
     /// omitted from provider context via durable `ContextEdit` entries before invoking
     /// the model. Returns [`PromptOutcome::Handled`] when there is no stopped turn to
     /// continue.
+    #[cfg(test)]
     pub async fn continue_stopped(&self) -> Result<PromptOutcome, SessionError> {
         self.ensure_open()?;
         if self.activity.is_summarizing() {

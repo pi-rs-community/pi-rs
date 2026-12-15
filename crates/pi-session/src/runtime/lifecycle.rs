@@ -17,10 +17,12 @@ use super::options::SessionPersistenceConfig;
 use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
 use super::{Generation, bridge};
+#[cfg(test)]
+use crate::SessionBackendSpec;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
-    ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionBackendSpec, SessionEntry,
-    SessionError, SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
+    ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
+    SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
     SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
 };
 
@@ -78,7 +80,6 @@ impl PreparedGeneration {
 
 impl Generation {
     /// Creates and activates a pure ephemeral generation with no filesystem path or disk I/O.
-    #[allow(dead_code)] // Wired onto Session::ephemeral in Task C2.
     pub(crate) async fn create_ephemeral(
         runtime: PiRuntime,
         options: SessionOptions,
@@ -97,7 +98,7 @@ impl Generation {
     }
 
     /// Creates and activates a generation backed by a [`SessionBackendSpec`].
-    #[allow(dead_code)] // Used by runtime unit tests and standalone creation in Task C2.
+    #[cfg(test)]
     pub(crate) async fn create_with_spec(
         runtime: PiRuntime,
         spec: SessionBackendSpec,
@@ -200,7 +201,6 @@ impl Generation {
 
     /// Restores only data state from an already-opened [`SessionStore`].
     /// Plugin code, registries and resources always come from the supplied runtime.
-    #[allow(dead_code)] // Wired onto Session::open_standalone in Task C2.
     pub(crate) async fn open_store(
         runtime: PiRuntime,
         store: SessionStore,

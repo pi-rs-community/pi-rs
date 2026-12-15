@@ -574,7 +574,6 @@ impl AgentSessionEventHub {
         );
     }
 
-    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_start(
         &self,
         id: String,
@@ -598,7 +597,6 @@ impl AgentSessionEventHub {
         );
     }
 
-    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_update(
         &self,
         id: String,
@@ -630,7 +628,6 @@ impl AgentSessionEventHub {
         );
     }
 
-    #[allow(dead_code)] // Used by Generation::execute_shell (wired in Task C2).
     pub(crate) fn publish_bash_end(
         &self,
         id: String,

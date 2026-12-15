@@ -91,7 +91,8 @@ impl IsolatedSessionObservation {
     /// Observes an isolated child owned by this observed session.
     pub fn observe_isolated_session(&self, id: &IsolatedSessionId) -> Result<Self, String> {
         self.session
-            .observe_isolated_session(id)
+            .children()
+            .observe(id)
             .map_err(|error| error.to_string())
     }
 }
@@ -918,7 +919,7 @@ pub(crate) fn spawn_progress_subscription(
                             AgentSessionEvent::AgentSettled { .. } => {
                                 if let Some(parent_session) = parent.upgrade()
                                     && let Ok(obs) =
-                                        parent_session.observe_isolated_session(&isolated_id)
+                                        parent_session.children().observe(&isolated_id)
                                     && let Some(usage) = obs.usage_snapshot()
                                 {
                                     cumulative_tokens =
@@ -938,7 +939,7 @@ pub(crate) fn spawn_progress_subscription(
                                 let _ = sender.send(IsolatedSessionProgressEvent::Closed);
                                 return;
                             };
-                            let Ok(obs) = parent_session.observe_isolated_session(&isolated_id)
+                            let Ok(obs) = parent_session.children().observe(&isolated_id)
                             else {
                                 let _ = sender.send(IsolatedSessionProgressEvent::Closed);
                                 return;
@@ -956,7 +957,7 @@ pub(crate) fn spawn_progress_subscription(
                         Err(RecvError::Closed) => {
                             if let Some(parent_session) = parent.upgrade()
                                 && let Ok(obs) =
-                                    parent_session.observe_isolated_session(&isolated_id)
+                                    parent_session.children().observe(&isolated_id)
                             {
                                 let sub = obs.subscribe();
                                 if sub.snapshot.agent.is_running {

@@ -53,9 +53,10 @@ pub use runtime::events::{
 };
 
 pub use management::{
-    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, Session, SessionBackendFactory,
-    SessionBackendSpec, SessionManager, SessionManagerError, SessionPersistenceConfig,
-    SessionSource, WeakSession,
+    CreateSessionOptions, IntoSessionLocator, IsolatedSessions, OpenSessionOptions, Session,
+    SessionBackendFactory, SessionBackendSpec, SessionCompaction, SessionConfig, SessionManager,
+    SessionManagerError, SessionNavigation, SessionPersistenceConfig, SessionQueue, SessionSource,
+    WeakSession,
 };
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{

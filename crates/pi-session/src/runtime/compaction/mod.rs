@@ -139,7 +139,6 @@ impl Generation {
         Ok(Some(next))
     }
 
-    #[allow(dead_code)] // Wired onto SessionCompaction::append in Task C2.
     pub(crate) async fn append_compaction(
         &self,
         mut compaction: CompactionEntry,
