@@ -293,3 +293,383 @@ async fn reload_on_ephemeral_without_manager_is_unsupported() {
 
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_standalone_close_serializes_and_keeps_weak_upgrade_alive_during_shutdown_hook()
+{
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+
+    use pi_plugin::{
+        Plugin, PluginContext, PluginError, PresentationMode, SessionPluginContext,
+        SessionShutdownEvent,
+    };
+    use pi_session::{PiPluginContext, PluginContextBinding};
+    use tokio::sync::Notify;
+
+    struct BlockingShutdownPlugin {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for BlockingShutdownPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("blocking-standalone-shutdown")
+        }
+
+        async fn session_shutdown(
+            &self,
+            context: &SessionPluginContext,
+            _event: &SessionShutdownEvent,
+        ) -> Result<(), PluginError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.entered.notify_one();
+            self.release.notified().await;
+            // Must succeed even though a second concurrent `session.close()` is waiting:
+            // the slot must not be marked closed until shutdown completes or is cancelled.
+            context.session.append_entry("shutdown-checkpoint", None)?;
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let binding = PluginContextBinding::new();
+    let access = Arc::new(PiPluginContext::new(
+        PresentationMode::Print,
+        binding.clone(),
+    ));
+    let runtime = PiRuntime::builder()
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .provider(ApiCatalog)
+        .plugin(BlockingShutdownPlugin {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        })
+        .plugin_context(access as Arc<dyn PluginContext>)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("reasoning"),
+            thinking_level: ThinkingLevel::High,
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::ephemeral(runtime, SessionOptions::default())
+        .await
+        .unwrap();
+    binding.bind(session.clone());
+    let weak = session.downgrade();
+    let mut observation = session.observe();
+
+    let close1 = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+
+    // A second concurrent `close()` must serialize behind the first, not fail with Busy
+    // and not mark the slot closed while the first is still running `session_shutdown`.
+    let mut close2 = Box::pin(session.close());
+    assert!(
+        poll_fn(|cx| Poll::Ready(close2.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(!session.is_closed());
+    assert!(weak.upgrade().is_some());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), observation.recv())
+            .await
+            .is_err(),
+        "observation stream must stay open while session_shutdown is running"
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), close1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), close2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(session.is_closed());
+    assert!(weak.upgrade().is_none());
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    let entries = session.history().load().unwrap().entries;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|record| matches!(
+                record.entry.as_ref(),
+                SessionEntry::Custom(custom) if custom.custom_type == "shutdown-checkpoint"
+            ))
+            .count(),
+        1
+    );
+    // Drain the EntryAppended event published during shutdown, then observe final EOF.
+    let mut saw_none = false;
+    for _ in 0..8 {
+        if tokio::time::timeout(Duration::from_secs(2), observation.recv())
+            .await
+            .unwrap()
+            .is_none()
+        {
+            saw_none = true;
+            break;
+        }
+    }
+    assert!(saw_none, "observation stream must terminate after close");
+}
+
+#[tokio::test]
+async fn cancelled_standalone_close_during_begin_replacement_keeps_session_open() {
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+
+    use pi_plugin::{
+        AgentPluginContext, AgentSettledEvent, Plugin, PluginError, SessionPluginContext,
+        SessionShutdownEvent,
+    };
+    use tokio::sync::Notify;
+
+    struct BlockingSettledPlugin {
+        entered_settled: Arc<Notify>,
+        release_settled: Arc<Notify>,
+        shutdown_calls: Arc<AtomicUsize>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for BlockingSettledPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("blocking-settled-close-cancel")
+        }
+
+        async fn agent_settled(
+            &self,
+            _context: AgentPluginContext,
+            _event: AgentSettledEvent,
+        ) -> Result<(), PluginError> {
+            self.entered_settled.notify_one();
+            self.release_settled.notified().await;
+            Ok(())
+        }
+
+        async fn session_shutdown(
+            &self,
+            _context: &SessionPluginContext,
+            _event: &SessionShutdownEvent,
+        ) -> Result<(), PluginError> {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let entered_settled = Arc::new(Notify::new());
+    let release_settled = Arc::new(Notify::new());
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = PiRuntime::builder()
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            "done".into(),
+        )]))
+        .provider(ApiCatalog)
+        .plugin(BlockingSettledPlugin {
+            entered_settled: Arc::clone(&entered_settled),
+            release_settled: Arc::clone(&release_settled),
+            shutdown_calls: Arc::clone(&shutdown_calls),
+        })
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("reasoning"),
+            thinking_level: ThinkingLevel::High,
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::ephemeral(runtime, SessionOptions::default())
+        .await
+        .unwrap();
+    let weak = session.downgrade();
+
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("work").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_settled.notified())
+        .await
+        .unwrap();
+
+    // Poll `session.close()` once so it enters `begin_replacement()` and awaits `wait_for_idle()`,
+    // then cancel it before `current.shutdown()` is ever reached.
+    let mut closing = Box::pin(session.close());
+    assert!(
+        poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(closing);
+
+    assert!(!session.is_closed());
+    assert!(weak.upgrade().is_some());
+    assert_eq!(shutdown_calls.load(Ordering::Acquire), 0);
+
+    release_settled.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(!session.is_closed());
+    session.close().await.unwrap();
+    assert!(session.is_closed());
+    assert_eq!(shutdown_calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn managed_session_close_drains_isolated_children_and_is_idempotent() {
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::AtomicBool;
+    use std::task::Poll;
+
+    use pi_plugin::{AgentPluginContext, AgentSettledEvent, Plugin, PluginError};
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    struct ChildSettledProbe {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        finished: Arc<AtomicBool>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for ChildSettledProbe {
+        fn id(&self) -> PluginId {
+            PluginId::new("managed-close-child-probe")
+        }
+
+        async fn agent_settled(
+            &self,
+            _context: AgentPluginContext,
+            _event: AgentSettledEvent,
+        ) -> Result<(), PluginError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.finished.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let probe = ChildSettledProbe::default();
+    let manager = SessionManager::new({
+        let probe = probe.clone();
+        move |request: SessionGenerationRequest| {
+            let probe = probe.clone();
+            async move {
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::WaitForAbort,
+                    ]))
+                    .provider(ApiCatalog)
+                    .plugin(probe)
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("reasoning"),
+                        thinking_level: ThinkingLevel::High,
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok::<_, SessionError>(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
+            }
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let child_id = session
+        .children()
+        .launch(IsolatedSessionRequest::new(CustomMessageContent::Text(
+            "background work".into(),
+        )))
+        .await
+        .unwrap();
+    let children = session.children();
+    let mut wait_child = Box::pin(children.wait(&child_id));
+    assert!(
+        poll_fn(|cx| Poll::Ready(wait_child.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+
+    let close_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), probe.entered.notified())
+        .await
+        .unwrap();
+    assert!(!probe.finished.load(Ordering::Acquire));
+
+    probe.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), close_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(probe.finished.load(Ordering::Acquire));
+    assert!(session.is_closed());
+    assert!(manager.sessions().is_empty());
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wait_child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.aborted);
+
+    // Second close on an already-closed managed session is idempotent.
+    session.close().await.unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn children_restore_reports_standalone_and_dropped_manager_closed() {
+    let standalone = Session::ephemeral(scripted_runtime([]), SessionOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        standalone.children().restore("any/locator").await,
+        Err(SessionManagerError::Standalone)
+    ));
+    standalone.close().await.unwrap();
+
+    let (manager, _) = reloadable_manager();
+    let managed = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    drop(manager);
+    assert!(matches!(
+        managed.children().restore("any/locator").await,
+        Err(SessionManagerError::Closed)
+    ));
+    managed.close().await.unwrap();
+    assert!(managed.is_closed());
+}

@@ -120,6 +120,7 @@ pub(crate) struct SessionSlotInner {
     persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
     state: Arc<SessionSlotState>,
+    shutdown_gate: tokio::sync::Mutex<()>,
     factory: Option<Arc<dyn SessionGenerationFactory>>,
     generation_overlay: SessionGenerationOverlay,
 }
@@ -456,6 +457,7 @@ impl SessionSlot {
                 persistence: std::sync::Mutex::new(persistence),
                 owner_latch,
                 state: Arc::default(),
+                shutdown_gate: tokio::sync::Mutex::new(()),
                 factory,
                 generation_overlay,
             }),
@@ -835,15 +837,19 @@ impl SessionSlot {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), SessionError> {
-        // Close and manager shutdown hold the same lifecycle write guard used
-        // by transition, so no separate runtime mutex is needed here.
+        // Standalone and dropped-manager sessions call shutdown() without
+        // SessionManager's operation_gate. Serialize per-slot shutdown here;
+        // managed callers still acquire operation_gate first, keeping the
+        // strict lock order: operation_gate -> shutdown_gate -> activity.
+        let _shutdown = self.inner.shutdown_gate.lock().await;
         let current = self.session();
-        let _close = CloseObservation(self);
         if current.is_closed() {
+            let _close = CloseObservation(self);
             return Ok(());
         }
         self.bump_submission_abort_epoch();
         let _transition = current.begin_replacement().await?;
+        let _close = CloseObservation(self);
         current.shutdown().await;
         Ok(())
     }
