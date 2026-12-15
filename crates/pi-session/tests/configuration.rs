@@ -12,12 +12,12 @@ use pi_runtime::{
     PiRuntime, PiRuntimeBuilder, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
 use pi_session::{
-    ActiveToolsEntry, AgentSession, AgentSessionEvent, AgentSessionOptions, AgentSessionSnapshot,
-    CompactionSettings, HistoryError, InMemorySessionRepository, LoadedSessionJournal,
-    ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration, RepositorySessionFactory,
-    SessionDocument, SessionEntry, SessionError, SessionGenerationRequest, SessionHeader,
-    SessionJournalBackend, SessionMutation, SessionRepository, SessionStore, ThinkingLevelEntry,
-    encode_session_jsonl,
+    ActiveToolsEntry, AgentSessionEvent, AgentSessionSnapshot, CompactionSettings, HistoryError,
+    InMemorySessionRepository, LoadedSessionJournal, ModelChangeEntry, PreparedSessionGeneration,
+    RepositorySessionFactory, Session, SessionDocument, SessionEntry, SessionError,
+    SessionGenerationRequest, SessionHeader, SessionJournalBackend, SessionManager,
+    SessionMutation, SessionOptions, SessionPersistenceConfig, SessionRepository, SessionStore,
+    ThinkingLevelEntry, encode_session_jsonl,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -70,8 +70,8 @@ fn runtime_builder(provider: ScriptedProviderPlugin) -> PiRuntimeBuilder {
         }))
 }
 
-fn options() -> AgentSessionOptions {
-    AgentSessionOptions::default().compaction(CompactionSettings {
+fn options() -> SessionOptions {
+    SessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..CompactionSettings::default()
     })
@@ -126,9 +126,9 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
         .build()
         .unwrap();
         runtime.set_active_tools(selected.clone()).unwrap();
-        let session = AgentSession::create_with_spec(
+        let session = Session::create_standalone(
             runtime,
-            repo.create_backend_spec(name).unwrap(),
+            SessionPersistenceConfig::Backend(repo.create_backend_spec(name).unwrap()),
             options(),
         )
         .await
@@ -156,12 +156,12 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
 
         session.prompt("hello").await.unwrap();
         let before = session.history().load().unwrap();
-        session.shutdown().await;
+        session.close().await.unwrap();
         let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap();
         assert_eq!(runtime.active_tools(), ["echo"]);
-        let resumed = AgentSession::open_store(runtime, repo.open(name).unwrap(), options())
+        let resumed = Session::open_standalone(runtime, repo.open(name).unwrap(), options())
             .await
             .unwrap();
         assert_eq!(resumed.snapshot().agent.active_tools, selected);
@@ -171,7 +171,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
             "resume adds no redundant change"
         );
         assert_eq!(after.context().unwrap().active_tool_names, Some(selected));
-        resumed.shutdown().await;
+        resumed.close().await.unwrap();
     }
 }
 
@@ -182,7 +182,7 @@ struct Observation {
 }
 
 impl Observation {
-    fn capture(session: &AgentSession) -> Self {
+    fn capture(session: &Session) -> Self {
         Self {
             snapshot: session.snapshot(),
             document: session.history().shared_document().unwrap(),
@@ -193,7 +193,7 @@ impl Observation {
         }
     }
 
-    fn assert_unchanged(&self, session: &AgentSession) {
+    fn assert_unchanged(&self, session: &Session) {
         let current = session.snapshot();
         assert_eq!(current.revision, self.snapshot.revision);
         assert_eq!(
@@ -231,27 +231,37 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        repo.create_backend_spec("session").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
         options(),
     )
     .await
     .unwrap();
     let before = Observation::capture(&session);
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
 
     let error = session
+        .config()
         .set_model(ProviderId::new("missing"), ModelId::new("plain"))
+        .await
         .unwrap_err();
     assert!(error.to_string().contains("missing"), "{error}");
     before.assert_unchanged(&session);
 
-    let error = session.set_active_tools(["delay", "missing"]).unwrap_err();
+    let error = session
+        .config()
+        .set_active_tools(["delay", "missing"])
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("missing"));
     before.assert_unchanged(&session);
 
-    let error = session.set_active_tools(["delay", "fail"]).unwrap_err();
+    let error = session
+        .config()
+        .set_active_tools(["delay", "fail"])
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -263,7 +273,9 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     assert!(!session.history().is_materialized());
 
     session
+        .config()
         .set_active_tools(["delay", "echo", "delay"])
+        .await
         .unwrap();
     assert_eq!(session.snapshot().agent.active_tools, ["delay", "echo"]);
     assert_eq!(session.snapshot().agent.system_prompt, "delay,echo");
@@ -339,34 +351,38 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
     let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::open_backend(
-        runtime,
-        Box::new(FaultyInMemoryBackend {
-            header: header.clone(),
-            mutations: Arc::clone(&mutations),
-            fail_writes: Arc::clone(&fail_writes),
-        }),
-        options(),
-    )
-    .await
+    let store = SessionStore::open_backend(Box::new(FaultyInMemoryBackend {
+        header: header.clone(),
+        mutations: Arc::clone(&mutations),
+        fail_writes: Arc::clone(&fail_writes),
+    }))
     .unwrap();
+    let session = Session::open_standalone(runtime, store, options())
+        .await
+        .unwrap();
     let before = Observation::capture(&session);
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
     let original_bytes = encode_session_jsonl(&header, &mutations.lock().unwrap()).unwrap();
     fail_writes.store(true, Ordering::SeqCst);
 
     assert!(matches!(
-        session.set_model(ProviderId::new("scripted"), ModelId::new("plain")),
+        session
+            .config()
+            .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+            .await,
         Err(SessionError::Io(_))
     ));
     before.assert_unchanged(&session);
     assert!(matches!(
-        session.set_active_tools(["delay"]),
+        session.config().set_active_tools(["delay"]).await,
         Err(SessionError::Io(_))
     ));
     before.assert_unchanged(&session);
     assert!(matches!(
-        session.set_thinking_level(ThinkingLevel::Low),
+        session
+            .config()
+            .set_thinking_level(ThinkingLevel::Low)
+            .await,
         Err(SessionError::Io(_))
     ));
     before.assert_unchanged(&session);
@@ -379,7 +395,9 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
 
     fail_writes.store(false, Ordering::SeqCst);
     session
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+        .await
         .unwrap();
     let after = session.snapshot();
     assert_eq!(after.agent.model_id.as_str(), "plain");
@@ -404,7 +422,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
 async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_resume() {
     let repo = InMemorySessionRepository::new();
     saved_log(&repo, "configuration-reload");
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         |_request: SessionGenerationRequest| async move {
             let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
@@ -413,15 +431,17 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
             Ok(PreparedSessionGeneration::new(runtime, options()))
         },
     ));
-    let managed = manager
+    let session = manager
         .open_session("configuration-reload", Default::default())
         .await
         .unwrap();
-    let session = managed.current();
     let before = Observation::capture(&session);
-    let mut events = session.subscribe().events;
+    let before_generation = session.current_generation();
+    let mut events = session.subscribe_run().events;
     session
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+        .await
         .unwrap();
 
     let after = session.snapshot();
@@ -451,11 +471,17 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     assert!(events.try_recv().is_err());
 
     let unchanged = Observation::capture(&session);
-    session.set_thinking_level(ThinkingLevel::High).unwrap();
+    session
+        .config()
+        .set_thinking_level(ThinkingLevel::High)
+        .await
+        .unwrap();
     unchanged.assert_unchanged(&session);
     assert!(events.try_recv().is_err());
     session
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("reasoning"))
+        .await
         .unwrap();
     assert_eq!(
         session.history().load().unwrap().entries.len(),
@@ -465,26 +491,28 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
         matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if matches!(entry.entry.as_ref(), SessionEntry::ModelChange(_)))
     );
     assert!(events.try_recv().is_err());
-    session.set_thinking_level(ThinkingLevel::Low).unwrap();
     session
+        .config()
+        .set_thinking_level(ThinkingLevel::Low)
+        .await
+        .unwrap();
+    session
+        .config()
         .set_active_tools(["delay", "echo", "delay"])
+        .await
         .unwrap();
     let expected = session.snapshot().agent;
 
-    managed.reload().await.unwrap();
-    let reloaded = managed.current();
-    assert!(session.is_closed());
-    assert_eq!(reloaded.snapshot().agent.model_id, expected.model_id);
+    session.reload().await.unwrap();
+    assert!(before_generation.is_closed());
+    assert_eq!(session.snapshot().agent.model_id, expected.model_id);
     assert_eq!(
-        reloaded.snapshot().agent.thinking_level,
+        session.snapshot().agent.thinking_level,
         expected.thinking_level
     );
+    assert_eq!(session.snapshot().agent.active_tools, expected.active_tools);
     assert_eq!(
-        reloaded.snapshot().agent.active_tools,
-        expected.active_tools
-    );
-    assert_eq!(
-        reloaded.snapshot().agent.system_prompt,
+        session.snapshot().agent.system_prompt,
         expected.system_prompt
     );
     manager.shutdown().await.unwrap();
@@ -492,7 +520,7 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let resumed = AgentSession::open_store(
+    let resumed = Session::open_standalone(
         runtime,
         repo.open("configuration-reload").unwrap(),
         options(),
@@ -516,9 +544,7 @@ async fn streaming_accepts_model_selection_and_closed_sessions_reject_configurat
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let requests = provider.provider();
     let runtime = runtime_builder(provider).build().unwrap();
-    let session = AgentSession::create_ephemeral(runtime, options())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(runtime, options()).await.unwrap();
     let running = session.clone();
     let run = tokio::spawn(async move { running.prompt("wait for cancellation").await });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -530,18 +556,24 @@ async fn streaming_accepts_model_selection_and_closed_sessions_reject_configurat
     .unwrap();
 
     let before = Observation::capture(&session);
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
     assert!(matches!(
-        session.set_active_tools(["delay"]),
+        session.config().set_active_tools(["delay"]).await,
         Err(SessionError::Busy)
     ));
     before.assert_unchanged(&session);
     assert!(events.try_recv().is_err());
 
-    session.set_thinking_level(ThinkingLevel::Low).unwrap();
+    session
+        .config()
+        .set_thinking_level(ThinkingLevel::Low)
+        .await
+        .unwrap();
     assert_eq!(session.snapshot().agent.thinking_level, ThinkingLevel::Low);
     session
+        .config()
         .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+        .await
         .unwrap();
     let after = session.snapshot();
     assert_eq!(after.agent.model_id.as_str(), "plain");
@@ -557,7 +589,9 @@ async fn streaming_accepts_model_selection_and_closed_sessions_reject_configurat
         before.document.entries.len() + 3
     );
     session
-        .set_session_name(Some("streaming session".into()))
+        .config()
+        .set_name(Some("streaming session".into()))
+        .await
         .unwrap();
     assert_eq!(
         session.snapshot().name.as_deref(),
@@ -565,7 +599,9 @@ async fn streaming_accepts_model_selection_and_closed_sessions_reject_configurat
     );
     let leaf = session.history().leaf_id().unwrap();
     session
+        .navigation()
         .set_label(&leaf, Some("live bookmark".into()))
+        .await
         .unwrap();
     assert_eq!(
         session
@@ -584,19 +620,25 @@ async fn streaming_accepts_model_selection_and_closed_sessions_reject_configurat
         .unwrap()
         .unwrap()
         .unwrap();
-    session.shutdown().await;
+    session.close().await.unwrap();
     let before = Observation::capture(&session);
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
     assert!(matches!(
-        session.set_model(ProviderId::new("scripted"), ModelId::new("plain")),
+        session
+            .config()
+            .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
+            .await,
         Err(SessionError::Closed)
     ));
     assert!(matches!(
-        session.set_thinking_level(ThinkingLevel::Low),
+        session
+            .config()
+            .set_thinking_level(ThinkingLevel::Low)
+            .await,
         Err(SessionError::Closed)
     ));
     assert!(matches!(
-        session.set_active_tools(["delay"]),
+        session.config().set_active_tools(["delay"]).await,
         Err(SessionError::Closed)
     ));
     before.assert_unchanged(&session);

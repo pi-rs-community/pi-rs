@@ -10,9 +10,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
-    PreparedSessionGeneration, RepositorySessionFactory, SessionError, SessionGenerationRequest,
-    SessionHeader, SessionRepository,
+    CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration,
+    RepositorySessionFactory, SessionError, SessionGenerationRequest, SessionHeader,
+    SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{json, value::RawValue};
@@ -172,7 +172,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     let recorded = probe.0.clone();
     let fail = Arc::new(AtomicBool::new(false));
     let failure = fail.clone();
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         move |request: SessionGenerationRequest| {
             let probe = probe.clone();
@@ -206,7 +206,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         },
@@ -248,24 +248,22 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         .await
         .unwrap();
 
-    assert!(!first.current().history().is_materialized());
+    assert!(!first.history().is_materialized());
     assert!(repo.list().unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
     assert_eq!(
-        first.current().catalog().execution_origin(),
+        first.catalog().execution_origin(),
         pi_plugin::SessionExecutionOrigin::Subagent
     );
     first.reload().await.unwrap();
-    assert!(!first.current().history().is_materialized());
+    assert!(!first.history().is_materialized());
     assert!(repo.list().unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
 
-    let first_current = first.current();
-    let second_current = second.current();
-    let (a, b) = tokio::join!(first_current.prompt("a"), second_current.prompt("b"));
+    let (a, b) = tokio::join!(first.prompt("a"), second.prompt("b"));
     a.unwrap();
     b.unwrap();
-    assert!(first.current().history().is_materialized());
+    assert!(first.history().is_materialized());
 
     let persisted_header = repo.read_document("env-session").unwrap().header;
     assert_eq!(
@@ -280,7 +278,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     fail.store(true, Ordering::SeqCst);
     assert!(first.reload().await.is_err());
     assert_eq!(
-        first.current().catalog().env().get::<TenantContext>(),
+        first.catalog().env().get::<TenantContext>(),
         Some(&tenant_a)
     );
     fail.store(false, Ordering::SeqCst);
@@ -299,12 +297,12 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         );
     }
 
-    let fork_point = first.current().history().leaf_id().unwrap();
+    let fork_point = first.history().leaf_id().unwrap();
     first
         .fork_session(fork_point, pi_session::ForkPosition::At)
         .await
         .unwrap();
-    let fork_header = first.current().history().header();
+    let fork_header = first.history().header();
     assert_eq!(
         fork_header
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
@@ -318,7 +316,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
 
     first.resume_session("env-session").await.unwrap();
     assert_eq!(
-        first.current().catalog().env().get::<TenantContext>(),
+        first.catalog().env().get::<TenantContext>(),
         Some(&tenant_a)
     );
     manager.shutdown().await.unwrap();
@@ -372,7 +370,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
         Arc::new(Mutex::new(Vec::new()));
     let observed_clone = Arc::clone(&observed_metadata);
 
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         move |request: SessionGenerationRequest| {
             let observed = Arc::clone(&observed_clone);
@@ -391,7 +389,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         },
@@ -429,7 +427,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
         })
         .await
         .unwrap();
-    let merged_header = session.current().history().header();
+    let merged_header = session.history().header();
     assert_eq!(
         merged_header
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
@@ -454,11 +452,11 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
         .await
         .unwrap();
     assert_eq!(
-        session.current().catalog().env().get::<TenantContext>(),
+        session.catalog().env().get::<TenantContext>(),
         Some(&tenant_b)
     );
-    session.current().prompt("hello b").await.unwrap();
-    assert!(session.current().history().is_materialized());
+    session.prompt("hello b").await.unwrap();
+    assert!(session.history().is_materialized());
 
     let reopened = repo.open("b").unwrap();
     assert_eq!(

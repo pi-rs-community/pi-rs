@@ -142,16 +142,17 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         })
         .build()
         .unwrap();
-    let session = pi_session::AgentSession::open_store(
+    let session = pi_session::Session::open_standalone(
         runtime,
         repo.open("live").unwrap(),
         Default::default(),
     )
     .await
     .unwrap();
-    let mut events = session.subscribe();
+    let mut events = session.subscribe_run();
     session
-        .append_compaction(CompactionEntry {
+        .compaction()
+        .append(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -195,7 +196,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         estimate,
         fixture["cases"][1]["estimatedTokensAfter"].as_u64()
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[test]

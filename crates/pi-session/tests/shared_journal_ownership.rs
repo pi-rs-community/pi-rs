@@ -4,13 +4,12 @@ use pi_agent::AgentOptions;
 use pi_core::Usage;
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, BranchQuery,
-    CompactionEntry, CustomEntry, EntryOrder, EntryQuery, ForkOptions, LaneRecord, LaneRecordEntry,
-    LogItem, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, QueueKind,
-    RecordLogCorruptionReason, RecordLogSlice, RecordQuery, SessionContextBuildOptions,
-    SessionEntry, SessionHeader, SessionMutation, SessionRecord, SessionStore, SharedSessionEntry,
-    SystemMessageSnapshot, ToolReplay, decode_jsonl_bytes, project_session_entries,
-    validate_record_log,
+    AgentMessage, AgentSessionEvent, BranchQuery, CompactionEntry, CustomEntry, EntryOrder,
+    EntryQuery, ForkOptions, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, NewLaneRecord,
+    OperationIntent, ProvisionedEntry, QueueKind, RecordLogCorruptionReason, RecordLogSlice,
+    RecordQuery, Session, SessionContextBuildOptions, SessionEntry, SessionHeader, SessionMutation,
+    SessionOptions, SessionRecord, SessionStore, SharedSessionEntry, SystemMessageSnapshot,
+    ToolReplay, decode_jsonl_bytes, project_session_entries, validate_record_log,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Map, Value, json};
@@ -77,7 +76,7 @@ fn custom_entry(custom_type: &str, data: Value) -> SharedSessionEntry {
     }))
 }
 
-async fn in_memory_session() -> Arc<AgentSession> {
+async fn in_memory_session() -> Session {
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
@@ -87,7 +86,7 @@ async fn in_memory_session() -> Arc<AgentSession> {
         })
         .build()
         .unwrap();
-    AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+    Session::ephemeral(runtime, SessionOptions::default())
         .await
         .unwrap()
 }
@@ -95,10 +94,12 @@ async fn in_memory_session() -> Arc<AgentSession> {
 #[tokio::test]
 async fn append_shares_one_record_across_mutation_state_document_query_projection_and_event() {
     let session = in_memory_session().await;
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
 
     let committed = session
+        .navigation()
         .append_custom_record("deep", Some(raw_json(deep_object(512))))
+        .await
         .unwrap();
     let published = loop {
         let event = events.recv().await.unwrap().event;

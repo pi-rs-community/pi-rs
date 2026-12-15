@@ -8,9 +8,8 @@ use std::sync::Arc;
 use pi_core::{ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionOptions, AutoRetrySettings, CompactionEntry,
-    ForkOptions, JsonlTailRepair, MAIN_LANE, SessionEntry, SessionHeader, SessionStore,
-    decode_jsonl_bytes,
+    AgentMessage, AutoRetrySettings, CompactionEntry, ForkOptions, JsonlTailRepair, MAIN_LANE,
+    Session, SessionEntry, SessionHeader, SessionOptions, SessionStore, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use proptest::prelude::*;
@@ -311,9 +310,9 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
             .plugin(pi_test_support::TestToolsPlugin::new())
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(
+        let session = Session::ephemeral(
             runtime,
-            AgentSessionOptions::default().retry(AutoRetrySettings {
+            SessionOptions::default().retry(AutoRetrySettings {
                 enabled: false,
                 ..AutoRetrySettings::default()
             }),
@@ -322,7 +321,7 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         .unwrap();
         session.prompt("run tool").await.unwrap();
         let encoded = session.history().encode_jsonl().unwrap().into_bytes();
-        session.shutdown().await;
+        session.close().await.unwrap();
         encoded
     };
 
@@ -350,17 +349,16 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
                 .unwrap()
         };
 
-        let reopened =
-            AgentSession::open_store(build_runtime(), store, AgentSessionOptions::default())
-                .await
-                .unwrap();
+        let reopened = Session::open_standalone(build_runtime(), store, SessionOptions::default())
+            .await
+            .unwrap();
         assert_strict_projected_tool_pairing(&reopened.snapshot().agent.messages);
 
         // Follow-up prompt after crash recovery must succeed cleanly.
         reopened.prompt("continue after crash").await.unwrap();
         assert_strict_projected_tool_pairing(&reopened.snapshot().agent.messages);
         let recovered_jsonl = reopened.history().encode_jsonl().unwrap();
-        reopened.shutdown().await;
+        reopened.close().await.unwrap();
 
         // Reopening a second time must observe zero open operations (idempotent recovery).
         let decoded_again = decode_jsonl_bytes(Arc::from(recovered_jsonl.into_bytes())).unwrap();

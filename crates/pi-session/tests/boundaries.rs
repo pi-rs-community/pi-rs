@@ -6,9 +6,9 @@ use pi_plugin::{
 };
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings, ContextEditEntry,
-    ContextEditReplacement, CustomMessageEntry, InMemorySessionRepository, SessionEntry,
-    SessionRepository, SessionStore,
+    CompactionEntry, CompactionSettings, ContextEditEntry, ContextEditReplacement,
+    CustomMessageEntry, InMemorySessionRepository, Session, SessionEntry, SessionOptions,
+    SessionPersistenceConfig, SessionRepository, SessionStore, WeakSession,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -127,8 +127,8 @@ fn runtime(
     }
     builder.build().unwrap()
 }
-fn options() -> AgentSessionOptions {
-    AgentSessionOptions::default().compaction(CompactionSettings {
+fn options() -> SessionOptions {
+    SessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..CompactionSettings::default()
     })
@@ -154,7 +154,7 @@ async fn unchanged_boundary_hooks_share_retained_context_snapshots() {
         })
         .collect();
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create_ephemeral(runtime(provider, plugins, false), options())
+    let session = Session::ephemeral(runtime(provider, plugins, false), options())
         .await
         .unwrap();
     session.prompt("start").await.unwrap();
@@ -203,7 +203,7 @@ async fn custom_boundary_projectors_still_run_between_every_hook() {
             entries.to_vec()
         }));
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create_ephemeral(runtime(provider, plugins, false), options)
+    let session = Session::ephemeral(runtime(provider, plugins, false), options)
         .await
         .unwrap();
     session.prompt("start").await.unwrap();
@@ -220,7 +220,7 @@ struct SideEffectBoundary {
     index: usize,
     seen: AtomicBool,
     snapshots: Arc<std::sync::Mutex<Vec<pi_plugin::BoundaryContextPreview>>>,
-    session: Arc<std::sync::Mutex<Option<std::sync::Weak<AgentSession>>>>,
+    session: Arc<std::sync::Mutex<Option<WeakSession>>>,
 }
 
 #[pi_plugin::plugin]
@@ -262,10 +262,12 @@ impl Plugin for SideEffectBoundary {
                 .upgrade()
                 .unwrap();
             session
+                .queue()
                 .enqueue_message(
                     Message::User(pi_core::UserMessage::text("queued by hook", 2)),
                     pi_session::QueueKind::Steer,
                 )
+                .await
                 .unwrap();
         }
         Ok(BoundaryResult::default())
@@ -276,16 +278,17 @@ impl Plugin for SideEffectBoundary {
 async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live() {
     let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
     let slot = Arc::new(std::sync::Mutex::new(None));
+    let binding = pi_session::PluginContextBinding::new();
     let access = Arc::new(pi_session::PiPluginContext::new(
         pi_plugin::PresentationMode::Print,
-        pi_session::PluginContextBinding::new(),
+        binding.clone(),
     ));
     let provider = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("answer".into()),
         ScriptedTurn::Text("follow up".into()),
     ]);
     let mut builder = PiRuntime::builder()
-        .plugin_context(access.clone())
+        .plugin_context(access)
         .provider(provider)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -301,11 +304,11 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
             session: slot.clone(),
         });
     }
-    let session = AgentSession::create_ephemeral(builder.build().unwrap(), options())
+    let session = Session::ephemeral(builder.build().unwrap(), options())
         .await
         .unwrap();
-    *slot.lock().unwrap() = Some(Arc::downgrade(&session));
-    access.bind_generation_session(session.clone());
+    *slot.lock().unwrap() = Some(session.downgrade());
+    binding.bind(session.clone());
     tokio::time::timeout(std::time::Duration::from_secs(10), session.prompt("start"))
         .await
         .unwrap()
@@ -384,9 +387,9 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
         }
         BoundaryResult::default()
     });
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime(provider_plugin, vec![first, second], false),
-        repo.create_backend_spec("session").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
         options(),
     )
     .await
@@ -401,44 +404,100 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
 
 #[tokio::test]
 async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut plugin = BoundaryPlugin::turn("settle", |_| BoundaryResult::default());
-    let settled = plugin.settled.clone();
-    let started = plugin.started.clone();
-    let count = calls.clone();
-    let slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AgentSession>>));
-    let handle = slot.clone();
-    plugin.settle = Box::new(move |event| {
-        assert_eq!(
-            event.boundary.outcome,
-            pi_plugin::AgentActivityOutcome::Completed
-        );
-        if count.fetch_add(1, Ordering::SeqCst) == 0 {
-            handle
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .upgrade()
-                .unwrap()
-                .enqueue_message(
-                    Message::User(pi_core::UserMessage::text("before settle steering", 99)),
-                    pi_session::QueueKind::Steer,
-                )
-                .unwrap();
-            result(vec![input("verify result")], true)
-        } else {
-            BoundaryResult::default()
+    struct SettleEnqueuePlugin {
+        calls: Arc<AtomicUsize>,
+        settled: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
+        session: Arc<std::sync::Mutex<Option<WeakSession>>>,
+    }
+    #[pi_plugin::plugin]
+    impl Plugin for SettleEnqueuePlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("settle")
         }
-    });
+        async fn before_agent_start(
+            &self,
+            _: AgentPluginContext,
+            event: pi_plugin::BeforeAgentStartEvent,
+        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            let call = self.started.fetch_add(1, Ordering::SeqCst);
+            Ok(pi_plugin::BeforeAgentStartPatch {
+                prompt_state: None,
+                prompt_contributions: Vec::new(),
+                system_prompt: Some(format!("{}|prepared-{call}", event.system_prompt)),
+                messages: vec![],
+            })
+        }
+        async fn agent_before_settle(
+            &self,
+            _: AgentPluginContext,
+            event: AgentBeforeSettleEvent,
+        ) -> Result<BoundaryResult, PluginError> {
+            assert_eq!(
+                event.boundary.outcome,
+                pi_plugin::AgentActivityOutcome::Completed
+            );
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let session = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap();
+                session
+                    .queue()
+                    .enqueue_message(
+                        Message::User(pi_core::UserMessage::text("before settle steering", 99)),
+                        pi_session::QueueKind::Steer,
+                    )
+                    .await
+                    .unwrap();
+                Ok(result(vec![input("verify result")], true))
+            } else {
+                Ok(BoundaryResult::default())
+            }
+        }
+        async fn agent_settled(
+            &self,
+            _: AgentPluginContext,
+            _: AgentSettledEvent,
+        ) -> Result<(), PluginError> {
+            self.settled.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let settled = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(std::sync::Mutex::new(None::<WeakSession>));
+    let plugin = SettleEnqueuePlugin {
+        calls: calls.clone(),
+        settled: settled.clone(),
+        started: started.clone(),
+        session: slot.clone(),
+    };
     let p = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Error("connection lost".into()),
         ScriptedTurn::Text("draft".into()),
         ScriptedTurn::Text("verified".into()),
     ]);
     let provider = p.provider();
-    let session = AgentSession::create_ephemeral(
-        runtime(p, vec![plugin], false),
+    let built = PiRuntime::builder()
+        .provider(p)
+        .plugin(plugin)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .system_prompt(SystemPrompt::Final("test".into()))
+        .build()
+        .unwrap();
+    let session = Session::ephemeral(
+        built,
         options().retry(pi_session::AutoRetrySettings {
             enabled: true,
             max_retries: 1,
@@ -447,7 +506,7 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
     )
     .await
     .unwrap();
-    *slot.lock().unwrap() = Some(Arc::downgrade(&session));
+    *slot.lock().unwrap() = Some(session.downgrade());
     session.prompt("start").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(settled.load(Ordering::SeqCst), 1);
@@ -487,10 +546,9 @@ async fn invalid_drafts_are_atomic_and_later_handlers_can_repair_them() {
         });
         let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
         let provider = p.provider();
-        let session =
-            AgentSession::create_ephemeral(runtime(p, vec![first, second], false), options())
-                .await
-                .unwrap();
+        let session = Session::ephemeral(runtime(p, vec![first, second], false), options())
+            .await
+            .unwrap();
         session.prompt("start").await.unwrap();
         assert_eq!(provider.requests().len(), 1);
         let entries = session.history().branch_entries().unwrap();
@@ -508,7 +566,7 @@ async fn invalid_continuation_and_controller_stop_cannot_spin() {
         });
         let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
         let provider = p.provider();
-        let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], stop), options())
+        let session = Session::ephemeral(runtime(p, vec![plugin], stop), options())
             .await
             .unwrap();
         session.prompt("start").await.unwrap();
@@ -529,9 +587,9 @@ async fn invalid_continuation_and_controller_stop_cannot_spin() {
 async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
     let repo = InMemorySessionRepository::new();
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime(p, vec![], false),
-        repo.create_backend_spec("s").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("s").unwrap()),
         options(),
     )
     .await
@@ -548,7 +606,9 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
         .clone();
     let original_leaf = branch.last().unwrap().id.clone();
     session
+        .navigation()
         .edit_context(&target, replacement("replacement"))
+        .await
         .unwrap();
     let edited_leaf = session
         .history()
@@ -558,11 +618,23 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
         .unwrap()
         .id
         .clone();
-    session.edit_context(&target, None).unwrap();
+    session
+        .navigation()
+        .edit_context(&target, None)
+        .await
+        .unwrap();
     assert!(!text(&session.snapshot().agent.messages).contains("replacement"));
-    session.checkout(Some(&original_leaf)).await.unwrap();
+    session
+        .navigation()
+        .checkout(Some(&original_leaf))
+        .await
+        .unwrap();
     assert!(text(&session.snapshot().agent.messages).contains("original"));
-    session.checkout(Some(&edited_leaf)).await.unwrap();
+    session
+        .navigation()
+        .checkout(Some(&edited_leaf))
+        .await
+        .unwrap();
     assert!(
         text(&session.snapshot().agent.messages).contains("replacement"),
         "snapshot={:?} context={:?}",
@@ -575,17 +647,29 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
             .unwrap()
             .contains("replacement")
     );
-    assert!(session.edit_context("missing", None).is_err());
-    assert!(session.edit_context(&edited_leaf, None).is_err());
+    assert!(
+        session
+            .navigation()
+            .edit_context("missing", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .navigation()
+            .edit_context(&edited_leaf, None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() {
     let repo = InMemorySessionRepository::new();
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime(p, vec![], false),
-        repo.create_backend_spec("s").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("s").unwrap()),
         options(),
     )
     .await
@@ -612,7 +696,8 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
             .filter(|message| message.role() == "user")
             .collect();
         session
-            .append_compaction(CompactionEntry {
+            .compaction()
+            .append(CompactionEntry {
                 first_kept_entry_id: None,
                 from_hook: None,
                 system_message: None,
@@ -626,7 +711,9 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
             .await
             .unwrap();
         session
+            .navigation()
             .edit_context(&target, replacement(replacement_text))
+            .await
             .unwrap();
         assert!(
             text(&session.snapshot().agent.messages).contains(replacement_text),
@@ -687,9 +774,7 @@ async fn abort_during_before_settle_signals_the_hook_and_prevents_another_reques
         .system_prompt(SystemPrompt::Final("test".into()))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, options())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(runtime, options()).await.unwrap();
     let run_session = session.clone();
     let run = tokio::spawn(async move { run_session.prompt("start").await });
     tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
@@ -711,37 +796,73 @@ async fn abort_during_before_settle_signals_the_hook_and_prevents_another_reques
 
 #[tokio::test]
 async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow_up() {
-    let slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AgentSession>>));
-    let handle = slot.clone();
-    let plugin = BoundaryPlugin::turn("queue", move |event| {
-        if event.turn_index != 0 {
-            return BoundaryResult::default();
+    struct QueueBoundaryPlugin {
+        session: Arc<std::sync::Mutex<Option<WeakSession>>>,
+    }
+    #[pi_plugin::plugin]
+    impl Plugin for QueueBoundaryPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("queue")
         }
-        let session = handle.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
-        session
-            .enqueue_message(
-                Message::User(pi_core::UserMessage::text("steering input", 10)),
-                pi_session::QueueKind::Steer,
-            )
-            .unwrap();
-        session
-            .enqueue_message(
-                Message::User(pi_core::UserMessage::text("follow-up input", 11)),
-                pi_session::QueueKind::FollowUp,
-            )
-            .unwrap();
-        result(vec![input("boundary input")], true)
-    });
+        async fn turn_end(
+            &self,
+            _: AgentPluginContext,
+            event: TurnEndEvent,
+        ) -> Result<BoundaryResult, PluginError> {
+            if event.turn_index != 0 {
+                return Ok(BoundaryResult::default());
+            }
+            let session = self
+                .session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            session
+                .queue()
+                .enqueue_message(
+                    Message::User(pi_core::UserMessage::text("steering input", 10)),
+                    pi_session::QueueKind::Steer,
+                )
+                .await
+                .unwrap();
+            session
+                .queue()
+                .enqueue_message(
+                    Message::User(pi_core::UserMessage::text("follow-up input", 11)),
+                    pi_session::QueueKind::FollowUp,
+                )
+                .await
+                .unwrap();
+            Ok(result(vec![input("boundary input")], true))
+        }
+    }
+
+    let slot = Arc::new(std::sync::Mutex::new(None::<WeakSession>));
+    let plugin = QueueBoundaryPlugin {
+        session: slot.clone(),
+    };
     let p = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("first".into()),
         ScriptedTurn::Text("second".into()),
         ScriptedTurn::Text("third".into()),
     ]);
     let provider = p.provider();
-    let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], false), options())
-        .await
+    let built = PiRuntime::builder()
+        .provider(p)
+        .plugin(plugin)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .system_prompt(SystemPrompt::Final("test".into()))
+        .build()
         .unwrap();
-    *slot.lock().unwrap() = Some(Arc::downgrade(&session));
+    let session = Session::ephemeral(built, options()).await.unwrap();
+    *slot.lock().unwrap() = Some(session.downgrade());
     session.prompt("start").await.unwrap();
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -829,9 +950,9 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
         .system_prompt(SystemPrompt::Final("test".into()))
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        repo.create_backend_spec("tools").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("tools").unwrap()),
         options(),
     )
     .await
@@ -963,9 +1084,9 @@ async fn edits_invalidate_stale_usage_and_unsent_boundary_input_survives_compact
             .system_prompt(SystemPrompt::Final("test".into()))
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(
+        let session = Session::ephemeral(
             runtime,
-            AgentSessionOptions::default()
+            SessionOptions::default()
                 .context_window(1000)
                 .compaction(CompactionSettings {
                     enabled: true,
@@ -1038,7 +1159,7 @@ async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only
             ScriptedTurn::Text("done".into()),
         ]);
         let provider = p.provider();
-        let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], false), options())
+        let session = Session::ephemeral(runtime(p, vec![plugin], false), options())
             .await
             .unwrap();
         session.prompt("original input").await.unwrap();
