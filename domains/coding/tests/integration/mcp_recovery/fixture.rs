@@ -105,7 +105,7 @@ impl Fixture {
         let session = manager
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("recovery.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("recovery.jsonl")).unwrap(),
                     &project,
                 )
                 .unwrap(),

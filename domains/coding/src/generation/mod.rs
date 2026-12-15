@@ -22,9 +22,9 @@ use pi::session::{
     AllocatedSessionTarget, GenerationHandle, LiveRuntimeScopeId, NewSessionAllocationRequest,
     PiPluginContext, PluginContextBinding, PluginMcpMutationAccess, PluginProviderMutationAccess,
     PluginUiBridge, PreparedSessionGeneration, Session, SessionError, SessionGenerationFactory,
-    SessionGenerationRequest, SessionPersistenceConfig, SessionPersistenceSnapshot,
-    SessionRuntimeInventory, SessionStartReason, SessionStore, default_allocate_new_session,
-    validate_initial_model_scope,
+    SessionGenerationRequest, SessionLocation, SessionPersistenceConfig,
+    SessionPersistenceSnapshot, SessionRepository, SessionRuntimeInventory, SessionStartReason,
+    default_allocate_new_session, validate_initial_model_scope,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
@@ -33,8 +33,9 @@ use pi_js_plugin::{
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
-use pi_session_jsonl::{JsonlJournalBackend, JsonlSessionRepo, NewSessionTarget};
+use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_settings::{SettingsContext, SettingsManager};
+use pi_workspace::SessionHeaderWorkspaceExt;
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
 use crate::host::disk_bridge::{
@@ -194,18 +195,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
         self.plugin_context_binding.bind(session.clone());
     }
 
-    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
-        pi_session_jsonl::open_jsonl_handle(locator).map_err(SessionError::from)
-    }
-
-    fn normalize_storage_key(&self, locator: &str) -> String {
-        pi_session_jsonl::comparable_path(std::path::Path::new(locator))
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
-        Ok(pi_session_jsonl::read_jsonl(locator)?.header.id)
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::new(JsonlSessionRepo::new(
+            self.config.agent_dir.join("sessions"),
+        )))
     }
 
     async fn allocate_new_session(
@@ -213,10 +206,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let Some(requested) = request.requested_metadata else {
-            return default_allocate_new_session(request);
+            return self.allocate_sibling_or_default(request);
         };
         let Some(workspace_value) = requested.get(pi_workspace::WORKSPACE_METADATA_KEY) else {
-            return default_allocate_new_session(request);
+            return self.allocate_sibling_or_default(request);
         };
         let raw_workspace = serde_json::value::to_raw_value(workspace_value)
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
@@ -258,15 +251,15 @@ impl SessionGenerationFactory for ProductSessionFactory {
             Ok(target)
         };
         let (persistence, session_id) = match request.current_persistence {
-            SessionPersistenceSnapshot::Backend(Some(spec)) if spec.session_file().is_none() => {
-                (SessionPersistenceConfig::Backend(spec), None)
+            SessionPersistenceSnapshot::Persistent(location) if location.file_path().is_none() => {
+                (SessionPersistenceConfig::Repository, None)
             }
-            SessionPersistenceSnapshot::Backend(_) => {
+            SessionPersistenceSnapshot::Persistent(_) => {
                 let target = allocate_target()?;
                 (
-                    SessionPersistenceConfig::Backend(JsonlJournalBackend::deferred_spec(
+                    SessionPersistenceConfig::Journal(Box::new(JsonlJournal::deferred(
                         target.path,
-                    )),
+                    )?)),
                     Some(target.id),
                 )
             }
@@ -580,6 +573,29 @@ impl SessionGenerationFactory for ProductSessionFactory {
 }
 
 impl ProductSessionFactory {
+    fn allocate_sibling_or_default(
+        &self,
+        request: NewSessionAllocationRequest<'_>,
+    ) -> Result<AllocatedSessionTarget, SessionError> {
+        let mut allocated = default_allocate_new_session(request.clone())?;
+        if let SessionPersistenceSnapshot::Persistent(SessionLocation::File { path, .. }) =
+            &request.current_persistence
+            && let Some(parent_dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+        {
+            let cwd = request
+                .current_header
+                .cwd()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.config.cwd.clone());
+            let target = JsonlSessionRepo::allocate_new_in_directory(parent_dir, &cwd)?;
+            allocated.persistence =
+                SessionPersistenceConfig::Journal(Box::new(JsonlJournal::deferred(target.path)?));
+            allocated.session_id = Some(target.id);
+        }
+        Ok(allocated)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_javascript_generation(
         &self,

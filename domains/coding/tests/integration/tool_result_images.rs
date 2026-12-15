@@ -163,7 +163,7 @@ impl Fixture {
         config.trust_override = Some(false);
         let pi = Pi::builder(config).build().unwrap();
         let mut options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-            pi_coding::jsonl_session_options(agent_dir.join("tool-result-images.jsonl")),
+            pi_coding::jsonl_session_options(agent_dir.join("tool-result-images.jsonl")).unwrap(),
             &cwd,
         )
         .unwrap();

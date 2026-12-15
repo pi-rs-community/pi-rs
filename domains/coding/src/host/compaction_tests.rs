@@ -101,28 +101,32 @@ fn options(root: &Path, compaction: Value) -> SessionOptions {
     session_options(snapshot.effective(), InitialModelRequest::default(), root)
 }
 
-fn seed(path: &Path, total_tokens: u64, model: &str) {
+async fn seed(path: &Path, total_tokens: u64, model: &str) {
     use crate::SessionHeaderWorkspaceExt;
-    let store = pi_session_jsonl::create_jsonl(
+    let opened = pi_session_jsonl::create_jsonl_journal(
         path,
         SessionHeader::new("compaction-settings")
             .with_cwd(path.parent().unwrap())
             .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    store
-        .append(SessionEntry::ModelChange(ModelChangeEntry {
-            provider: "scripted".into(),
-            model_id: model.into(),
-        }))
-        .unwrap();
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    log.append(SessionEntry::ModelChange(ModelChangeEntry {
+        provider: "scripted".into(),
+        model_id: model.into(),
+    }))
+    .await
+    .unwrap();
     for label in ["old", "recent"] {
-        store
-            .append_message(Message::User(UserMessage::text(
-                format!("{label}{}", "x".repeat(400)),
-                1,
-            )))
-            .unwrap();
+        log.append_message(Message::User(UserMessage::text(
+            format!("{label}{}", "x".repeat(400)),
+            1,
+        )))
+        .await
+        .unwrap();
         let assistant: AssistantMessage = serde_json::from_value(json!({
             "content": [{"type":"text", "text":format!("{label}{}", "y".repeat(400))}],
             "api":"scripted", "provider":"scripted", "model":model,
@@ -130,8 +134,8 @@ fn seed(path: &Path, total_tokens: u64, model: &str) {
             "stopReason":"stop", "timestamp":2
         }))
         .unwrap();
-        store
-            .append_message(Message::Assistant(assistant.into()))
+        log.append_message(Message::Assistant(assistant.into()))
+            .await
             .unwrap();
     }
 }
@@ -170,7 +174,8 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
             &path,
             if path_kind == "pre-prompt" { 2500 } else { 650 },
             "small",
-        );
+        )
+        .await;
         let preparations: Preparations = Arc::default();
         let turns = match path_kind {
             "manual" => vec![],
@@ -183,7 +188,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
         };
         let session = Session::open_standalone(
             runtime(root.path(), turns, preparations.clone()),
-            pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+            pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
             options(
                 root.path(),
                 json!({
@@ -231,7 +236,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
 async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_settings() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session.jsonl");
-    seed(&path, 650, "small");
+    seed(&path, 650, "small").await;
     let preparations: Preparations = Arc::default();
     let options = options(
         root.path(),
@@ -248,7 +253,7 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
             ],
             preparations.clone(),
         ),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         options.clone(),
     )
     .await
@@ -291,11 +296,11 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
 async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session.jsonl");
-    seed(&path, 2500, "family/big");
+    seed(&path, 2500, "family/big").await;
     let preparations: Preparations = Arc::default();
     let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         options(
             root.path(),
             json!({"enabled":false, "reserveTokens":10,
@@ -316,11 +321,11 @@ async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
 async fn invalid_selected_model_settings_fail_lazily_and_toggles_still_work() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session.jsonl");
-    seed(&path, 650, "small");
+    seed(&path, 650, "small").await;
     let preparations: Preparations = Arc::default();
     let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         options(
             root.path(),
             json!({"keepRecentTokens":150,

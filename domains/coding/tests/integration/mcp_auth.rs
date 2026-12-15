@@ -83,7 +83,7 @@ async fn external_login(provider_auth: bool) {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 &project,
             )
             .unwrap(),

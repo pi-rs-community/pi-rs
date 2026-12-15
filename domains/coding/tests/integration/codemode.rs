@@ -313,7 +313,7 @@ impl Fixture {
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")).unwrap(),
                     &cwd,
                 )
                 .unwrap()

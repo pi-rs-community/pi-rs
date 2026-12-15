@@ -94,7 +94,9 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
     let path = directory.path().join("history.jsonl");
     let session = Session::create_standalone(
         runtime(&base),
-        SessionPersistenceConfig::Backend(pi_coding::JsonlJournalBackend::deferred_spec(&path)),
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_coding::JsonlJournal::deferred(&path).unwrap(),
+        )),
         SessionOptions::default(),
     )
     .await
@@ -111,7 +113,9 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
 
     let session = Session::open_standalone(
         runtime(&base),
-        pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_coding::session_jsonl::open_jsonl_journal(&path)
+            .await
+            .unwrap(),
         SessionOptions::default(),
     )
     .await
@@ -216,15 +220,19 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
     {
         let path = directory.path().join(format!("history-{index}.jsonl"));
         let runtime = runtime(&base);
-        let store = pi_coding::session_jsonl::create_jsonl(
+        let opened = pi_coding::session_jsonl::create_jsonl_journal(
             &path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new(format!("history-{index}")),
                 directory.path(),
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let completed_result: Message = serde_json::from_value(json!({
             "role": "toolResult", "toolCallId": "completed|fc_completed", "toolName": "lookup",
             "content": [{"type": "text", "text": "saved result"}], "isError": false, "timestamp": 3,
@@ -237,13 +245,15 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
             Message::User(UserMessage::text("second lookup", 4)),
             assistant("interrupted|fc_interrupted", stop_reason, 5),
         ] {
-            store.append_message(message).unwrap();
+            log.append_message(message).await.unwrap();
         }
-        drop(store);
+        drop(log);
 
         let session = Session::open_standalone(
             runtime,
-            pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
+            pi_coding::session_jsonl::open_jsonl_journal(&path)
+                .await
+                .unwrap(),
             SessionOptions::default(),
         )
         .await

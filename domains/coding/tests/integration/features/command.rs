@@ -114,7 +114,7 @@ impl PluginUiBridge for SelectionUi {
 
 async fn interactive(config: Config, ui: Arc<SelectionUi>) -> (Pi, Session) {
     let options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-        pi_coding::jsonl_session_options(&config.session_path),
+        pi_coding::jsonl_session_options(&config.session_path).unwrap(),
         &config.cwd,
     )
     .unwrap();
@@ -151,7 +151,8 @@ async fn selector_disables_all_features_and_reenables_them_without_changing_othe
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl")),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl"))
+                    .unwrap(),
                 cwd,
             )
             .unwrap(),

@@ -264,11 +264,9 @@ async fn session_with_setup(
     let session = manager
         .create_session(
             pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::backend_spec(
-                    pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-                        root.join("session.jsonl"),
-                    ),
-                ),
+                pi_session::CreateSessionOptions::journal(Box::new(
+                    pi_session_jsonl::JsonlJournal::deferred(root.join("session.jsonl")).unwrap(),
+                )),
                 root,
             )
             .unwrap(),

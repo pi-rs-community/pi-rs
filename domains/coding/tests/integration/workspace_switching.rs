@@ -149,6 +149,7 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
 
     let initial_session_path = agent_dir.join("sessions/alpha.jsonl");
     let mut create = pi_coding::jsonl_session_options(&initial_session_path)
+        .unwrap()
         .with_workspace(&initial.spec)
         .unwrap();
     if let Some(meta) = initial.session_metadata() {
@@ -406,6 +407,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         .unwrap();
 
     let mut create = pi_coding::jsonl_session_options(agent_dir.join("sessions/review.jsonl"))
+        .unwrap()
         .with_workspace(&initial.spec)
         .unwrap();
     if let Some(meta) = initial.session_metadata() {

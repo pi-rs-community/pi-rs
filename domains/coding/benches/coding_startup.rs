@@ -89,7 +89,7 @@ fn main() -> BenchResult {
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let session = executor.block_on(
                 host.sessions().create_session(
-                    pi_coding::jsonl_session_options(&target.path)
+                    pi_coding::jsonl_session_options(&target.path)?
                         .session_id(target.id)
                         .with_cwd(&fixture.cwd)?,
                 ),
@@ -122,7 +122,7 @@ fn run_create_session(
     use pi_coding::CreateSessionOptionsWorkspaceExt;
     let session = executor.block_on(
         host.sessions().create_session(
-            pi_coding::jsonl_session_options(target.path)
+            pi_coding::jsonl_session_options(target.path)?
                 .session_id(target.id)
                 .with_cwd(&fixture.cwd)?,
         ),

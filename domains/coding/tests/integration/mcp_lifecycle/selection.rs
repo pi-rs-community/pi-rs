@@ -19,19 +19,22 @@ fn pending_entry(fixture: &ProductFixture) -> Value {
     entry
 }
 
-fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
+async fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
     let path = fixture.agent.join(file);
-    let store = pi_coding::session_jsonl::create_jsonl(
+    let opened = pi_coding::session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(SessionHeader::new(file), &fixture.project)
             .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    store
-        .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
-            active_tool_names: vec![SLOW_TOOL.into()],
-        }))
-        .unwrap();
+    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    log.append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+        active_tool_names: vec![SLOW_TOOL.into()],
+    }))
+    .await
+    .unwrap();
     path
 }
 
@@ -62,7 +65,7 @@ async fn release_and_publish(fixture: &ProductFixture, session: &Session) {
 async fn pending_resume_keeps_intent_through_passive_prompt_quit_and_reopen() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "pending-selection.jsonl");
+    let path = saved(&fixture, "pending-selection.jsonl").await;
     let manager = fixture.manager();
     let session = manager
         .open_session(&path, Default::default())
@@ -127,7 +130,7 @@ async fn pending_resume_keeps_intent_through_passive_prompt_quit_and_reopen() {
 async fn explicit_deselect_while_pending_survives_ready_publication() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "deselected.jsonl");
+    let path = saved(&fixture, "deselected.jsonl").await;
     let manager = fixture.manager();
     let session = manager
         .open_session(&path, Default::default())
@@ -164,18 +167,22 @@ async fn explicit_deselect_while_pending_survives_ready_publication() {
 async fn historical_branch_intent_is_available_without_selecting_it_on_current_branch() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "branch-selection.jsonl");
-    let store = pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap();
-    let selected_entry = store
+    let path = saved(&fixture, "branch-selection.jsonl").await;
+    let opened = pi_coding::session_jsonl::open_jsonl_journal(&path)
+        .await
+        .unwrap();
+    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    let selected_entry = log
         .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec![SLOW_TOOL.into()],
         }))
+        .await
         .unwrap();
-    store
-        .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
-            active_tool_names: Vec::new(),
-        }))
-        .unwrap();
+    log.append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+        active_tool_names: Vec::new(),
+    }))
+    .await
+    .unwrap();
     let manager = fixture.manager();
     let session = manager
         .open_session(&path, Default::default())
@@ -210,7 +217,7 @@ async fn removed_disabled_hidden_and_revoked_pending_selections_are_not_restored
             entry["exposure"] = json!("hidden");
         }
         configure(&fixture, (scenario != "removed").then_some(entry));
-        let path = saved(&fixture, &format!("{scenario}.jsonl"));
+        let path = saved(&fixture, &format!("{scenario}.jsonl")).await;
         let manager = fixture.manager();
         let options = if scenario == "revoked" {
             OpenSessionOptions {
@@ -262,7 +269,7 @@ async fn removed_disabled_hidden_and_revoked_pending_selections_are_not_restored
 async fn failed_candidate_does_not_commit_pending_intent_pruning() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "selection-rollback.jsonl");
+    let path = saved(&fixture, "selection-rollback.jsonl").await;
     let fail = Arc::new(AtomicBool::new(false));
     let manager = fixture.manager();
     let session = manager

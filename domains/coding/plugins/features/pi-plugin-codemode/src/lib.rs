@@ -899,7 +899,7 @@ async fn run(
         if context.signal().is_aborted() {
             outcome.error = Some("Script aborted: Execution aborted".into());
         } else if let Some(writes) = outcome.writes.take()
-            && let Err(error) = store::persist(&context, writes)
+            && let Err(error) = store::persist(&context, writes).await
         {
             outcome.error = Some(error.to_string());
         }

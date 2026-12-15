@@ -119,8 +119,8 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     };
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            &path,
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(&path).unwrap(),
         )),
         options(),
     )
@@ -224,7 +224,7 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     let provider = plugin.provider();
     let resumed = Session::open_standalone(
         options_runtime(stage, directory.path(), plugin),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         options(),
     )
     .await
@@ -307,8 +307,8 @@ async fn forced_prompt_persists_underlying_section_deltas_without_persisting_for
     }
     let session = Session::create_standalone(
         builder.build().unwrap(),
-        SessionPersistenceConfig::Backend(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            &path,
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(&path).unwrap(),
         )),
         SessionOptions::default().compaction(CompactionSettings {
             enabled: false,
