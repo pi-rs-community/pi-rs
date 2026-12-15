@@ -4901,4 +4901,263 @@ mod deferred_redemption_tests {
         assert_eq!(provider.deferred_fetch_count(), 2);
         session.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn manual_abort_during_stream_or_tool_can_continue_stopped_in_place_and_across_reopen() {
+        use crate::test_raw_json;
+        use pi_core::{ToolCall, ToolResult};
+        use pi_plugin::{
+            Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
+        };
+        use serde_json::json;
+        use tokio::sync::Notify;
+
+        // 1. Manual Esc/abort during model streaming -> continue_stopped() omits the
+        //    trailing Aborted assistant and re-requests the clean user prompt, both
+        //    in-process and after closing & reopening the session store.
+        let stream_provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::WaitForAbort,
+                ScriptedTurn::Text("completed after manual stop".to_string()),
+                ScriptedTurn::WaitForAbort,
+            ],
+        ));
+        let repo = InMemorySessionRepository::default();
+        let store = repo
+            .create_store(SessionHeader::new("manual-stop-stream"))
+            .unwrap();
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
+                &stream_provider,
+            )))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = AgentSession::open_store(runtime, store, AgentSessionOptions::default())
+            .await
+            .unwrap();
+        assert!(!session.can_continue_stopped());
+        assert!(matches!(
+            session.continue_stopped().await.unwrap(),
+            PromptOutcome::Handled
+        ));
+
+        let mut events = session.subscribe().events;
+        let running = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.prompt("explain safe replay").await }
+        });
+        loop {
+            let ev = events.recv().await.unwrap();
+            if matches!(
+                ev.event,
+                AgentSessionEvent::Agent(ref inner) if matches!(inner.as_ref(), AgentEvent::TurnStart)
+            ) {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        session.abort();
+        let PromptOutcome::Agent(aborted_outcome) = running.await.unwrap().unwrap() else {
+            panic!("expected aborted agent outcome");
+        };
+        assert_eq!(aborted_outcome.stop, AgentLoopStop::Aborted);
+        assert!(session.pending_recovery().is_none());
+        assert!(session.can_continue_stopped());
+
+        let PromptOutcome::Agent(continued_outcome) = session.continue_stopped().await.unwrap()
+        else {
+            panic!("expected continued agent outcome");
+        };
+        assert_eq!(continued_outcome.stop, AgentLoopStop::Completed);
+        assert!(!session.can_continue_stopped());
+
+        let requests = stream_provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].messages.iter().all(|msg| !matches!(
+                msg,
+                Message::Assistant(a) if matches!(a.stop_reason, StopReason::Aborted | StopReason::Error)
+            )),
+            "continued provider request must exclude the omitted Aborted assistant"
+        );
+
+        // Start a second turn, manually abort it, close the session, and reopen it:
+        // `can_continue_stopped()` and `continue_stopped()` must also work after reopen!
+        let mut events2 = session.subscribe().events;
+        let running2 = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.prompt("second question before quit").await }
+        });
+        loop {
+            let ev = events2.recv().await.unwrap();
+            if matches!(
+                ev.event,
+                AgentSessionEvent::Agent(ref inner) if matches!(inner.as_ref(), AgentEvent::TurnStart)
+            ) {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        session.abort();
+        let _ = running2.await.unwrap().unwrap();
+        assert!(session.can_continue_stopped());
+        session.shutdown().await;
+        drop(session);
+
+        let reopen_provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [ScriptedTurn::Text("continued after reopen".to_string())],
+        ));
+        let reopen_runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
+                &reopen_provider,
+            )))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let reopened = AgentSession::open_store(
+            reopen_runtime,
+            repo.open("manual-stop-stream").unwrap(),
+            AgentSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(reopened.pending_recovery().is_none());
+        assert!(reopened.can_continue_stopped());
+        let PromptOutcome::Agent(reopen_continued) = reopened.continue_stopped().await.unwrap()
+        else {
+            panic!("expected continued outcome after reopen");
+        };
+        assert_eq!(reopen_continued.stop, AgentLoopStop::Completed);
+        assert!(!reopened.can_continue_stopped());
+        reopened.shutdown().await;
+
+        // 2. Manual Esc/abort while a tool is running -> continue_stopped() omits the
+        //    trailing Aborted assistant and resumes the model from the aborted ToolResult
+        //    without blindly re-running a side-effecting tool.
+        struct BlockingSideEffectTool {
+            runs: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl Tool for BlockingSideEffectTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "deploy_job".to_string(),
+                    label: "Deploy".to_string(),
+                    description: "Side-effecting job".to_string(),
+                    parameters: test_raw_json(json!({"type": "object"})),
+                    output_schema: None,
+                    constrained_sampling: None,
+                    execution_mode: pi_core::ToolExecutionMode::Sequential,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            async fn execute(
+                &self,
+                context: ToolContext,
+                _tool_call_id: ToolCallId,
+                _params: Arc<serde_json::value::RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                context.signal().wait().await;
+                Err(ToolError::Aborted)
+            }
+        }
+        struct ToolPlugin {
+            runs: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+        }
+        #[pi_plugin::plugin]
+        impl Plugin for ToolPlugin {
+            fn id(&self) -> PluginId {
+                PluginId::new("manual-stop-tool-plugin")
+            }
+            fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+                ctx.register_tool(Arc::new(BlockingSideEffectTool {
+                    runs: Arc::clone(&self.runs),
+                    entered: Arc::clone(&self.entered),
+                }))?;
+                Ok(())
+            }
+        }
+
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+        let tool_entered = Arc::new(Notify::new());
+        let tool_provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                    "call-deploy-1",
+                    "deploy_job",
+                    test_raw_json(json!({})),
+                )]),
+                ScriptedTurn::Text("saw aborted deploy_job result and resumed safely".to_string()),
+            ],
+        ));
+        let tool_runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
+                &tool_provider,
+            )))
+            .plugin(ToolPlugin {
+                runs: Arc::clone(&tool_runs),
+                entered: Arc::clone(&tool_entered),
+            })
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                active_tools: vec!["deploy_job".to_string()],
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let tool_session =
+            AgentSession::create_ephemeral(tool_runtime, AgentSessionOptions::default())
+                .await
+                .unwrap();
+
+        let entered_wait = tool_entered.notified();
+        let running_tool = tokio::spawn({
+            let session = Arc::clone(&tool_session);
+            async move { session.prompt("run deploy").await }
+        });
+        entered_wait.await;
+        tool_session.abort();
+        let PromptOutcome::Agent(aborted_tool_run) = running_tool.await.unwrap().unwrap() else {
+            panic!("expected aborted tool run");
+        };
+        assert_eq!(aborted_tool_run.stop, AgentLoopStop::Aborted);
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+        assert!(tool_session.can_continue_stopped());
+
+        let PromptOutcome::Agent(resumed_tool_run) = tool_session.continue_stopped().await.unwrap()
+        else {
+            panic!("expected continued outcome after tool abort");
+        };
+        assert_eq!(resumed_tool_run.stop, AgentLoopStop::Completed);
+        assert_eq!(
+            tool_runs.load(Ordering::SeqCst),
+            1,
+            "continue_stopped must not blindly re-execute an aborted side-effecting tool"
+        );
+        assert!(!tool_session.can_continue_stopped());
+        tool_session.shutdown().await;
+    }
 }

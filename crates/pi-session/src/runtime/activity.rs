@@ -219,6 +219,10 @@ impl SessionActivity {
         )
     }
 
+    pub(super) fn begin_continuation(&self, generation: u64) -> Result<String, SessionError> {
+        self.begin_run(generation, Vec::new())
+    }
+
     fn begin_run(
         &self,
         generation: u64,

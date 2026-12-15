@@ -54,6 +54,45 @@ pub(crate) async fn run_print(
                 ));
             }
         }
+    } else if resume_run && (session.has_pending_messages() || session.can_continue_stopped()) {
+        let mut subscription = session.subscribe();
+        let continuation = async {
+            if session.has_pending_messages() {
+                session.run_next_queued().await
+            } else {
+                session.continue_stopped().await
+            }
+        };
+        tokio::pin!(continuation);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut continuation => {
+                    let outcome = result.map_err(|error| error.to_string())?;
+                    while let Ok(event) = subscription.events.try_recv() {
+                        print_extension_notice(&subscription, event);
+                    }
+                    break outcome;
+                }
+                event = subscription.events.recv() => match event {
+                    Ok(event) => print_extension_notice(&subscription, event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        subscription.snapshot = session.snapshot();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("session event stream closed during print continuation".to_string());
+                    }
+                }
+            }
+        };
+        if input.is_none()
+            && let PromptOutcome::Agent(agent_outcome) = outcome
+            && let Some(text) = print_agent_outcome(&agent_outcome.new_messages)?
+        {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
     }
     let Some(input) = input else {
         return Ok(());

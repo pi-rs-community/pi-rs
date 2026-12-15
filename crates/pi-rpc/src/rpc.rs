@@ -830,18 +830,29 @@ async fn handle_command(
             Ok(Some(json!({"commands":commands})))
         }
         RpcCommand::ResumeInterrupted { restart_limit } => {
+            let current = session.current();
             let options = pi_session::ReplayOptions {
                 restart_limit: restart_limit
                     .unwrap_or_else(|| pi_session::ReplayOptions::default().restart_limit),
             };
-            let outcome = session
-                .current()
+            let outcome = current
                 .resume_interrupted(options)
                 .await
                 .map_err(session_error_message)?;
             let data = match outcome {
                 pi_session::ResumeOutcome::NothingToResume => {
-                    json!({"status": "nothing_to_resume"})
+                    if current.can_continue_stopped() {
+                        match current
+                            .continue_stopped()
+                            .await
+                            .map_err(session_error_message)?
+                        {
+                            pi_session::PromptOutcome::Agent(_) => json!({"status": "completed"}),
+                            _ => json!({"status": "nothing_to_resume"}),
+                        }
+                    } else {
+                        json!({"status": "nothing_to_resume"})
+                    }
                 }
                 pi_session::ResumeOutcome::Completed(_) => json!({"status": "completed"}),
                 pi_session::ResumeOutcome::CircuitBroken { run_id, attempts } => json!({

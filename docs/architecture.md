@@ -3621,6 +3621,13 @@ Interrupted v4 operations use two-phase opt-in safe replay rather than eager mut
   and single-charge terminal `Usage`. Consecutive crash-resume attempts record zero-usage
   `UsageAttribution::Adjustment` markers (`pi-rs.recoveryAttempt`) and trip a `CircuitBroken`
   breaker at `restart_limit` (default 5) if progress does not advance.
+- **Settled manual-stop continuation (`continue_stopped`):** When a run is gracefully stopped by
+  the user (`Esc` / `abort`, settling with `OperationFinished { outcome: Aborted }` and a trailing
+  `StopReason::Aborted` assistant message) or halts on a `StopReason::Error` response without
+  leaving an open crash record, `/continue`, `--continue --resume-run`, and RPC `resume_interrupted`
+  fall through to `AgentSession::continue_stopped()`, which omits trailing `Aborted`/`Error`
+  assistant entries via durable `ContextEdit` records and invokes `Agent::continue_run()` from the
+  preserved prompt or aborted `ToolResult` tail without blindly re-executing aborted tools.
 Newest-first branch queries traverse ancestors lazily and stop at the requested limit or bound.
 Cycle/missing-node checks still cover every visited ancestor. Filters may require a longer scan;
 oldest-first queries and complete context projection still traverse the full selected path.

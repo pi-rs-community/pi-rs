@@ -289,6 +289,25 @@ impl AgentSession {
                     .begin_queued(prepared.generation(), &entry_id)?;
                 (PreparedSessionPrompt::Messages(prepared), run_id)
             }
+            SessionSubmission::ContinueStopped => {
+                if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
+                    return Ok(None);
+                }
+                self.omit_trailing_stopped_assistants()?;
+                if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
+                    return Ok(None);
+                }
+                self.compact_before_prompt().await?;
+                if self.activity.is_aborted() {
+                    return Ok(None);
+                }
+                let prepared = self.runtime.prepare_continuation_submission().await;
+                if self.activity.is_aborted() {
+                    return Err(SessionError::Cancelled("session continuation"));
+                }
+                let run_id = self.activity.begin_continuation(prepared.generation())?;
+                (PreparedSessionPrompt::Continue(prepared), run_id)
+            }
         };
         self.activity.activate_idle_queue(self.runtime.agent())?;
         admitted();
@@ -309,6 +328,7 @@ impl AgentSession {
         let recorded = match prepared {
             PreparedSessionPrompt::Text(prepared) => prepared.run().await,
             PreparedSessionPrompt::Messages(prepared) => prepared.run().await,
+            PreparedSessionPrompt::Continue(prepared) => prepared.run().await,
         };
         let mut result = match recorded {
             Ok(outcome) => self.finish_prompt_locked(outcome).await,
@@ -488,6 +508,75 @@ impl AgentSession {
                 None => PromptOutcome::Handled,
             },
         )
+    }
+
+    /// Returns whether this settled session ended on a manually aborted (`Esc`),
+    /// provider-errored, or unresponded prompt/tool-result turn that can be
+    /// continued without submitting a new user message.
+    pub fn can_continue_stopped(&self) -> bool {
+        !self.is_closed()
+            && self.pending_recovery().is_none()
+            && !self.accepts_live_messages()
+            && !self.activity.is_summarizing()
+            && has_continuable_stopped_tail_in(&self.runtime.agent().state().messages)
+    }
+
+    /// Continues a settled session whose last turn stopped via manual abort (`Esc`),
+    /// provider error, or cancelled retry backoff without requiring a new user message.
+    ///
+    /// Trailing `StopReason::Aborted` and `StopReason::Error` assistant messages are
+    /// omitted from provider context via durable `ContextEdit` entries before invoking
+    /// the model. Returns [`PromptOutcome::Handled`] when there is no stopped turn to
+    /// continue.
+    pub async fn continue_stopped(&self) -> Result<PromptOutcome, SessionError> {
+        self.ensure_open()?;
+        if self.activity.is_summarizing() {
+            return Err(SessionError::Runtime(
+                "Cannot continue while compaction is in progress. Wait for compaction to finish and retry.".into(),
+            ));
+        }
+        if self.accepts_live_messages() {
+            return Err(SessionError::Busy);
+        }
+        Ok(
+            match self
+                .run_submission(SessionSubmission::ContinueStopped)
+                .await?
+            {
+                Some(outcome) => PromptOutcome::Agent(outcome),
+                None => PromptOutcome::Handled,
+            },
+        )
+    }
+
+    fn omit_trailing_stopped_assistants(&self) -> Result<(), SessionError> {
+        let max_steps = self.runtime.agent().state().messages.len();
+        for _ in 0..max_steps {
+            let trailing = self
+                .runtime
+                .agent()
+                .state()
+                .messages
+                .iter()
+                .rev()
+                .find(|message| !matches!(message, Message::System(_)))
+                .and_then(|message| match message {
+                    Message::Assistant(assistant)
+                        if matches!(
+                            assistant.stop_reason,
+                            StopReason::Aborted | StopReason::Error
+                        ) =>
+                    {
+                        Some(assistant.clone())
+                    }
+                    _ => None,
+                });
+            let Some(assistant) = trailing else {
+                break;
+            };
+            self.context_updates.omit_failed_assistant(&assistant)?;
+        }
+        Ok(())
     }
 
     pub fn cancel_queued(&self, entry_id: &str) -> Result<(), SessionError> {
@@ -810,4 +899,25 @@ pub(super) fn is_retryable_assistant_outcome(outcome: &AgentLoopOutcome) -> bool
     };
     !error.starts_with("Deferred poll exhausted retries")
         && pi_plugin::is_retryable_provider_error_message(error)
+}
+
+fn has_continuable_stopped_tail_in(messages: &[Message]) -> bool {
+    let mut saw_stopped_assistant = false;
+    for message in messages.iter().rev() {
+        match message {
+            Message::System(_) => continue,
+            Message::Assistant(assistant)
+                if matches!(
+                    assistant.stop_reason,
+                    StopReason::Aborted | StopReason::Error
+                ) =>
+            {
+                saw_stopped_assistant = true;
+            }
+            Message::Assistant(_) => return false,
+            Message::User(_) | Message::ToolResult(_) => return true,
+            Message::Custom(_) => return saw_stopped_assistant,
+        }
+    }
+    false
 }
