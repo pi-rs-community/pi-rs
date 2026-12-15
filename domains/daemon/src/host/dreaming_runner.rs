@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use pi::MultiSessionManager;
+use pi::SessionManager;
 use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink, run_coding_wiki_dream};
 use pi_daemon_kernel::{
     DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingScheduler, DreamingState,
@@ -57,7 +57,7 @@ pub(super) struct DreamWorker {
     pub(super) owner_config: Config,
     pub(super) settings: SettingsManager,
     pub(super) wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
-    pub(super) owner_manager: MultiSessionManager,
+    pub(super) owner_manager: SessionManager,
     pub(super) budget_service: Arc<BudgetService>,
     pub(super) dreaming_scheduler: DreamingScheduler,
     pub(super) outbox: DurableOutbox,
@@ -84,7 +84,7 @@ impl DaemonSessionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter(|entry| !entry.session.current().is_idle())
+            .filter(|entry| !entry.session.is_idle())
             .map(|entry| entry.session.id())
             .collect()
     }
