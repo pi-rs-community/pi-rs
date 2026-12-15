@@ -1357,8 +1357,26 @@ impl DaemonSessionRunner {
         let overlay =
             self.build_generation_overlay(thread.clone(), Arc::clone(&state), use_subagent_origin);
 
-        let session = if jsonl_path.exists() {
-            self.owner_manager
+        let prepared_create_opts = tokio::task::spawn_blocking({
+            let jsonl_path = jsonl_path.clone();
+            move || -> Result<Option<CreateSessionOptions>, DaemonError> {
+                if jsonl_path.exists() {
+                    Ok(None)
+                } else {
+                    jsonl_session_options(&jsonl_path)
+                        .map(Some)
+                        .map_err(|err| DaemonError::TransientStorage(err.to_string()))
+                }
+            }
+        })
+        .await
+        .map_err(|err| {
+            DaemonError::TransientStorage(format!("session probe task failed: {err}"))
+        })??;
+
+        let session = match prepared_create_opts {
+            None => self
+                .owner_manager
                 .open_session(
                     &jsonl_path,
                     OpenSessionOptions {
@@ -1366,17 +1384,17 @@ impl DaemonSessionRunner {
                     },
                 )
                 .await
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
-        } else {
-            let create_opts = jsonl_session_options(&jsonl_path)
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
-                .overlay(overlay)
-                .with_cwd(&self.home_dir)
-                .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
-            self.owner_manager
-                .create_session(create_opts)
-                .await
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
+                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?,
+            Some(base_opts) => {
+                let create_opts = base_opts
+                    .overlay(overlay)
+                    .with_cwd(&self.home_dir)
+                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+                self.owner_manager
+                    .create_session(create_opts)
+                    .await
+                    .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
+            }
         };
 
         let mut manual_model_override = self

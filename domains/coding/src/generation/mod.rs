@@ -206,10 +206,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let Some(requested) = request.requested_metadata else {
-            return self.allocate_sibling_or_default(request);
+            return self.allocate_sibling_or_default(request).await;
         };
         let Some(workspace_value) = requested.get(pi_workspace::WORKSPACE_METADATA_KEY) else {
-            return self.allocate_sibling_or_default(request);
+            return self.allocate_sibling_or_default(request).await;
         };
         let raw_workspace = serde_json::value::to_raw_value(workspace_value)
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
@@ -229,38 +229,43 @@ impl SessionGenerationFactory for ProductSessionFactory {
 
         let (target_preset, _) =
             pi_plugin_workspace::parse_workspace_preset_metadata(Some(metadata.as_ref()));
-        let settings_context = crate::host::workspace_settings_context(
-            &self.config.agent_dir,
-            target_spec.cwd(),
-            target_preset.as_deref(),
-            false,
-        );
-        let target_settings = self.settings.load(&settings_context);
-        let custom_session_dir =
-            crate::host::resolve_configured_session_dir(&target_settings, target_spec.cwd());
-        let repo = JsonlSessionRepo::new(self.config.agent_dir.join("sessions"));
-        let allocate_target = || -> Result<NewSessionTarget, SessionError> {
-            let target = if let Some(dir) = &custom_session_dir {
-                JsonlSessionRepo::allocate_new_in_directory(dir, target_spec.cwd())?
-            } else if let Some(preset) = target_preset.as_deref() {
-                let bucket = pi_plugin_workspace::workspace_session_directory_name(preset);
-                repo.allocate_new_in_bucket(&bucket, target_spec.cwd())?
-            } else {
-                repo.allocate_new(target_spec.cwd())?
-            };
-            Ok(target)
-        };
         let (persistence, session_id) = match request.current_persistence {
             SessionPersistenceSnapshot::Persistent(location) if location.file_path().is_none() => {
                 (SessionPersistenceConfig::Repository, None)
             }
             SessionPersistenceSnapshot::Persistent(_) => {
-                let target = allocate_target()?;
+                let agent_dir = self.config.agent_dir.clone();
+                let settings = self.settings.clone();
+                let target_cwd = target_spec.cwd().to_path_buf();
+                let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                    let settings_context = crate::host::workspace_settings_context(
+                        &agent_dir,
+                        &target_cwd,
+                        target_preset.as_deref(),
+                        false,
+                    );
+                    let target_settings = settings.load(&settings_context);
+                    let custom_session_dir =
+                        crate::host::resolve_configured_session_dir(&target_settings, &target_cwd);
+                    let repo = JsonlSessionRepo::new(agent_dir.join("sessions"));
+                    let target: NewSessionTarget = if let Some(dir) = &custom_session_dir {
+                        JsonlSessionRepo::allocate_new_in_directory(dir, &target_cwd)?
+                    } else if let Some(preset) = target_preset.as_deref() {
+                        let bucket = pi_plugin_workspace::workspace_session_directory_name(preset);
+                        repo.allocate_new_in_bucket(&bucket, &target_cwd)?
+                    } else {
+                        repo.allocate_new(&target_cwd)?
+                    };
+                    let journal = JsonlJournal::deferred(target.path)?;
+                    Ok::<_, SessionError>((journal, target.id))
+                })
+                .await
+                .map_err(|error| {
+                    SessionError::Storage(format!("session allocation task failed: {error}"))
+                })??;
                 (
-                    SessionPersistenceConfig::Journal(Box::new(JsonlJournal::deferred(
-                        target.path,
-                    )?)),
-                    Some(target.id),
+                    SessionPersistenceConfig::Journal(Box::new(journal)),
+                    Some(session_id),
                 )
             }
             SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
@@ -573,14 +578,17 @@ impl SessionGenerationFactory for ProductSessionFactory {
 }
 
 impl ProductSessionFactory {
-    fn allocate_sibling_or_default(
+    async fn allocate_sibling_or_default(
         &self,
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let mut allocated = default_allocate_new_session(request.clone())?;
         if let SessionPersistenceSnapshot::Persistent(SessionLocation::File { path, .. }) =
             &request.current_persistence
-            && let Some(parent_dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+            && let Some(parent_dir) = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
         {
             let cwd = request
                 .current_header
@@ -588,10 +596,17 @@ impl ProductSessionFactory {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| self.config.cwd.clone());
-            let target = JsonlSessionRepo::allocate_new_in_directory(parent_dir, &cwd)?;
-            allocated.persistence =
-                SessionPersistenceConfig::Journal(Box::new(JsonlJournal::deferred(target.path)?));
-            allocated.session_id = Some(target.id);
+            let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                let target = JsonlSessionRepo::allocate_new_in_directory(&parent_dir, &cwd)?;
+                let journal = JsonlJournal::deferred(target.path)?;
+                Ok::<_, SessionError>((journal, target.id))
+            })
+            .await
+            .map_err(|error| {
+                SessionError::Storage(format!("session allocation task failed: {error}"))
+            })??;
+            allocated.persistence = SessionPersistenceConfig::Journal(Box::new(journal));
+            allocated.session_id = Some(session_id);
         }
         Ok(allocated)
     }
