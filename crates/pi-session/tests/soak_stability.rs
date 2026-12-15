@@ -19,9 +19,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, AutoRetrySettings, CompactionEntry, CompactionSettings,
-    CreateSessionOptions, InMemorySessionRepository, MultiSessionManager, PluginError,
-    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,
+    InMemorySessionRepository, PluginError, PreparedSessionGeneration, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,
     SessionRepository, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -195,7 +195,7 @@ impl SessionGenerationFactory for SoakFactory {
             .build()?;
         Ok(PreparedSessionGeneration::new(
             runtime,
-            AgentSessionOptions::default()
+            SessionOptions::default()
                 .context_window(100_000)
                 .compaction(CompactionSettings {
                     reserve_tokens: 100,
@@ -273,7 +273,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     let generations_built = Arc::new(AtomicUsize::new(0));
     let compactions = Arc::new(AtomicUsize::new(0));
 
-    let manager = MultiSessionManager::new(SoakFactory {
+    let manager = SessionManager::new(SoakFactory {
         generations_built: Arc::clone(&generations_built),
         compactions: Arc::clone(&compactions),
         turns_per_generation: total_turns + 16,
@@ -289,7 +289,6 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     let mut warmup_fds = None;
     for turn in 1..=total_turns {
         session
-            .current()
             .prompt(format!("soak prompt #{turn}"))
             .await
             .unwrap();
@@ -298,7 +297,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
             warmup_fds = open_file_descriptor_count();
         }
         if turn % 25 == 0 {
-            let _ = session.current().compact(None).await;
+            let _ = session.compaction().compact(None).await;
             session.reload().await.unwrap();
         }
     }
@@ -313,7 +312,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     assert!(generations_built.load(Ordering::SeqCst) > total_turns / 25);
     assert!(compactions.load(Ordering::SeqCst) >= 1);
 
-    let live_snapshot = session.current().snapshot();
+    let live_snapshot = session.snapshot();
     assert_paired_messages(&live_snapshot.agent.messages);
     manager.close_session(&session).await.unwrap();
 

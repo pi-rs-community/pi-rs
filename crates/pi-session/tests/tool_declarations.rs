@@ -2,7 +2,8 @@ use pi_agent::AgentOptions;
 use pi_core::{Message, UserMessage};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, InMemorySessionRepository, LaneRecordEntry, OperationIntent, SessionRepository,
+    InMemorySessionRepository, LaneRecordEntry, OperationIntent, Session, SessionPersistenceConfig,
+    SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -21,9 +22,9 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        repo.create_backend_spec("declarations").unwrap(),
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("declarations").unwrap()),
         Default::default(),
     )
     .await
@@ -59,9 +60,9 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
     let value = serde_json::to_value(&record.entry).unwrap();
     assert_eq!(value["message"]["toolsAdded"][0]["name"], "echo");
     let expected = session.snapshot().agent.messages.clone();
-    session.shutdown().await;
+    session.close().await.unwrap();
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Session::open_standalone(
         PiRuntime::builder()
             .plugin(TestToolsPlugin::new())
             .provider(ScriptedProviderPlugin::scripted([]))

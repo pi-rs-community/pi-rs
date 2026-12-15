@@ -8,8 +8,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PiPluginContext, PluginContextBinding,
-    PluginUiBridge, PreparedSessionGeneration, SessionGenerationRequest,
+    PiPluginContext, PluginContextBinding, PluginUiBridge, PreparedSessionGeneration, Session,
+    SessionGenerationRequest, SessionManager, SessionOptions,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Value, value::RawValue};
@@ -422,12 +422,13 @@ fn metered_query_turn(tokens: u64) -> pi_test_support::ScriptedTurn {
 }
 
 async fn history_query_session(
-    options: AgentSessionOptions,
+    options: SessionOptions,
     turns: impl IntoIterator<Item = pi_test_support::ScriptedTurn>,
-) -> (Arc<pi_session::AgentSession>, CommandContextParts) {
+) -> (Session, CommandContextParts) {
+    let binding = PluginContextBinding::new();
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
-        PluginContextBinding::new(),
+        binding.clone(),
     ));
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted(turns))
@@ -436,19 +437,17 @@ async fn history_query_session(
             model_id: "test".into(),
             ..Default::default()
         })
-        .plugin_context(access.clone())
+        .plugin_context(access)
         .build()
         .unwrap();
-    let session = pi_session::AgentSession::create_ephemeral(runtime, options)
-        .await
-        .unwrap();
-    access.bind_generation_session(session.clone());
+    let session = Session::ephemeral(runtime, options).await.unwrap();
+    binding.bind(session.clone());
     let context = CommandContextParts::new(session.plugin_context(PluginContextScope::Command));
     (session, context)
 }
 
 fn read_history_queries(
-    session: &pi_session::AgentSession,
+    session: &Session,
     context: &CommandContextParts,
 ) -> (Option<pi_plugin::ContextUsage>, Vec<Value>) {
     let document = session.history().shared_document().unwrap();
@@ -472,11 +471,10 @@ fn read_history_queries(
 #[tokio::test]
 async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoints() {
     for window in [None, Some(0), Some(1_000)] {
-        let mut options =
-            AgentSessionOptions::default().compaction(pi_session::CompactionSettings {
-                enabled: false,
-                ..Default::default()
-            });
+        let mut options = SessionOptions::default().compaction(pi_session::CompactionSettings {
+            enabled: false,
+            ..Default::default()
+        });
         options.context_window = window;
         let (session, context) =
             history_query_session(options, [metered_query_turn(120), metered_query_turn(240)])
@@ -507,7 +505,8 @@ async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoint
         );
         let retained_tail = session.history().context().unwrap().messages;
         let checkpoint_id = session
-            .append_compaction(pi_session::CompactionEntry {
+            .compaction()
+            .append(pi_session::CompactionEntry {
                 first_kept_entry_id: None,
                 from_hook: None,
                 system_message: None,
@@ -546,7 +545,7 @@ async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoint
                 .collect::<Vec<_>>()
         );
 
-        session.shutdown().await;
+        session.close().await.unwrap();
         assert!(matches!(
             context.session.context_usage(),
             Err(pi_plugin::PluginContextError::Retired)
@@ -563,12 +562,12 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut options = AgentSessionOptions::default()
-        .context_window(1_000)
-        .compaction(pi_session::CompactionSettings {
+    let mut options = SessionOptions::default().context_window(1_000).compaction(
+        pi_session::CompactionSettings {
             enabled: false,
             ..Default::default()
-        });
+        },
+    );
     let transform_calls = calls.clone();
     options
         .context
@@ -593,10 +592,12 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
     let (session, context) = history_query_session(options, [metered_query_turn(120)]).await;
     session.prompt("input").await.unwrap();
     session
+        .navigation()
         .append_custom_entry(
             "query-probe",
             Some(raw_json(serde_json::json!({"kept":true}))),
         )
+        .await
         .unwrap();
     assert!(
         session.context_messages().unwrap().contains(
@@ -669,7 +670,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
         .plugin_context(context_access)
         .build()
         .unwrap();
-    let manager = MultiSessionManager::new({
+    let manager = SessionManager::new({
         let runtime = runtime.clone();
         let access = access.clone();
         move |_: SessionGenerationRequest| {
@@ -677,8 +678,8 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
             let access = access.clone();
             async move {
                 Ok(
-                    PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                        .bind_session(move |session| access.bind_generation_session(session)),
+                    PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                        .bind_plugin_context(access),
                 )
             }
         }
@@ -686,8 +687,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     let session = manager
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
-        .unwrap()
-        .current();
+        .unwrap();
 
     runtime.process_input("hello").await.unwrap();
 
@@ -708,12 +708,17 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     );
 
     let entry_id = session
+        .navigation()
         .append_custom_entry("probe", Some(raw_json(serde_json::json!({"kept": true}))))
+        .await
         .unwrap();
     session
+        .navigation()
         .set_label(&entry_id, Some("checkpoint".to_string()))
+        .await
         .unwrap();
     session
+        .config()
         .set_name(Some("Snapshot DX".to_string()))
         .await
         .unwrap();
@@ -837,7 +842,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     assert_eq!(document.stats.total_tokens, 36);
     assert_eq!(document.stats.cost_total, 0.25);
 
-    session.shutdown().await;
+    session.close().await.unwrap();
     assert!(matches!(
         retained.lock().unwrap().as_ref().unwrap().ui.mode(),
         Err(pi_plugin::PluginContextError::Retired)

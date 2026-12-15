@@ -11,9 +11,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionEvent, AgentSessionOptions, InMemorySessionRepository,
-    LaneRecordEntry, MultiSessionManager, PiPluginContext, PluginContextBinding,
-    PreparedSessionGeneration, PromptOutcome, SessionGenerationRequest, SessionRepository,
+    AgentSessionEvent, InMemorySessionRepository, LaneRecordEntry, PiPluginContext,
+    PluginContextBinding, PreparedSessionGeneration, PromptOutcome, Session,
+    SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 async fn session(
     provider: ScriptedProviderPlugin,
     plugin: impl Plugin + 'static,
-) -> (MultiSessionManager, Arc<AgentSession>) {
+) -> (SessionManager, Session) {
     let repo = InMemorySessionRepository::new();
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
@@ -37,17 +37,17 @@ async fn session(
     let options = pi_session::CreateSessionOptions::backend_spec(
         repo.create_backend_spec("session").unwrap(),
     );
-    let manager = MultiSessionManager::new(move |_: SessionGenerationRequest| {
+    let manager = SessionManager::new(move |_: SessionGenerationRequest| {
         let runtime = runtime.clone();
         let access = access.clone();
         async move {
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| access.bind_generation_session(session)),
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(access),
             )
         }
     });
-    let session = manager.create_session(options).await.unwrap().current();
+    let session = manager.create_session(options).await.unwrap();
     (manager, session)
 }
 
@@ -104,7 +104,7 @@ async fn session_and_plugin_wait_cover_both_settlement_phases() {
             },
         )
         .await;
-        let mut events = session.subscribe().events;
+        let mut events = session.subscribe_run().events;
         let command = CommandContextParts::new(session.plugin_context(PluginContextScope::Command));
         let running = session.clone();
         let run = tokio::spawn(async move { running.prompt("start").await });
@@ -308,7 +308,7 @@ async fn background_delivery_reports_failure_when_its_generation_closes() {
         CancelBoundary(entered.clone()),
     )
     .await;
-    let mut events = session.subscribe().events;
+    let mut events = session.subscribe_run().events;
     let context = session.plugin_context(PluginContextScope::Command);
     let access = context.access_for_adapter().unwrap();
     let run = tokio::spawn({
@@ -529,7 +529,7 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
     )]));
     let requests = provider.provider();
     let factory_entered = entered.clone();
-    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
         let entered = factory_entered.clone();
         let provider = provider.clone();
         async move {
@@ -539,7 +539,7 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
                     .plugin(CancelBoundary(entered))
                     .build()
                     .unwrap(),
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     });
@@ -547,13 +547,13 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let old = managed.current();
-    let running = old.clone();
+    let old = managed.current_generation();
+    let running = managed.clone();
     let run = tokio::spawn(async move { running.prompt("start").await });
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
-    assert!(!old.is_idle());
+    assert!(!managed.is_idle());
     tokio::time::timeout(Duration::from_secs(2), managed.reload())
         .await
         .unwrap()
@@ -563,7 +563,7 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
     };
     assert_eq!(outcome.stop, pi_agent::AgentLoopStop::Aborted);
     assert!(old.is_closed());
-    assert!(managed.current().is_idle());
+    assert!(managed.is_idle());
     assert_eq!(requests.requests().len(), 1);
     manager.shutdown().await.unwrap();
 }
@@ -792,6 +792,6 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
         .await
         .unwrap();
     assert!(matches!(queued, PromptOutcome::Queued { .. }));
-    let snapshot = session.clear_queue().unwrap();
+    let snapshot = session.queue().clear().await.unwrap();
     assert_eq!(snapshot.follow_up, vec!["expanded-brief:queued"]);
 }

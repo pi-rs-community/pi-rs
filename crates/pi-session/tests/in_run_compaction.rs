@@ -9,9 +9,9 @@ use pi_core::{
 use pi_plugin::Plugin;
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings,
-    InMemorySessionRepository, PluginError, SessionBeforeCompactEvent, SessionBeforeCompactResult,
-    SessionEntry, SessionPluginContext, SessionRepository,
+    CompactionEntry, CompactionSettings, InMemorySessionRepository, PluginError, Session,
+    SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionEntry, SessionOptions,
+    SessionPersistenceConfig, SessionPluginContext, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -129,10 +129,10 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        repo.create_backend_spec("session").unwrap(),
-        AgentSessionOptions::default()
+        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+        SessionOptions::default()
             .compaction(CompactionSettings {
                 reserve_tokens: 100,
                 keep_recent_tokens: 100,
@@ -201,9 +201,9 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Session::ephemeral(
         runtime,
-        AgentSessionOptions::default()
+        SessionOptions::default()
             .compaction(CompactionSettings {
                 reserve_tokens: 100,
                 keep_recent_tokens: 100,
@@ -284,10 +284,10 @@ async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
         .build()
         .unwrap();
     let agent = runtime.agent().clone();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Session::ephemeral(runtime, Default::default())
         .await
         .unwrap();
-    let weak_session = Arc::downgrade(&session);
+    let weak_session = session.downgrade();
 
     drop(session);
 

@@ -10,8 +10,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest,
+    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    SessionManager, SessionOptions,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde::Deserialize;
@@ -180,7 +180,7 @@ impl SessionGenerationFactory for Factory {
             .build()?;
         Ok(PreparedSessionGeneration::new(
             runtime,
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         ))
     }
 }
@@ -195,7 +195,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
     std::fs::write(directory.path().join("config.json"), r#"{"enabled":false}"#).unwrap();
     let observations = Arc::new(Observations::default());
     let project_trusted = Arc::new(AtomicBool::new(false));
-    let manager = MultiSessionManager::new(Factory {
+    let manager = SessionManager::new(Factory {
         agent_dir: profile.path().to_path_buf(),
         project_trusted: project_trusted.clone(),
         options: Options {
@@ -207,7 +207,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    session.current().prompt("first").await.unwrap();
+    session.prompt("first").await.unwrap();
     assert_eq!(observations.prepared.load(Ordering::SeqCst), 1);
     assert_eq!(*observations.prepared_trust.lock().unwrap(), [false]);
     assert_eq!(*observations.active_trust.lock().unwrap(), [false]);
@@ -216,8 +216,9 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
         [(1, "register"), (1, "start"), (1, "agent")]
     );
 
-    let previous = session.current();
-    previous
+    let previous = session.current_generation();
+    session
+        .config()
         .set_name(Some("shared driver".into()))
         .await
         .unwrap();
@@ -234,8 +235,8 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
     project_trusted.store(true, Ordering::SeqCst);
     std::fs::write(&config, "invalid json").unwrap();
     assert!(session.reload().await.is_err());
-    assert!(Arc::ptr_eq(&previous, &session.current()));
-    session.current().prompt("still active").await.unwrap();
+    assert!(previous.ptr_eq(&session.current_generation()));
+    session.prompt("still active").await.unwrap();
     assert_eq!(*observations.prepared_trust.lock().unwrap(), [false, true]);
     assert_eq!(*observations.active_trust.lock().unwrap(), [false, false]);
     assert_eq!(
@@ -245,7 +246,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
 
     std::fs::write(&config, r#"{"enabled":true}"#).unwrap();
     session.reload().await.unwrap();
-    session.current().prompt("replacement").await.unwrap();
+    session.prompt("replacement").await.unwrap();
     assert_eq!(
         *observations.prepared_trust.lock().unwrap(),
         [false, true, true]
@@ -261,8 +262,8 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
 
     std::fs::write(&config, r#"{"enabled":false}"#).unwrap();
     session.reload().await.unwrap();
-    session.current().prompt("disabled").await.unwrap();
-    assert!(session.current().catalog().plugin_order().is_empty());
+    session.prompt("disabled").await.unwrap();
+    assert!(session.catalog().plugin_order().is_empty());
     assert_eq!(
         observations.events.lock().unwrap().last(),
         Some(&(3, "shutdown"))
@@ -275,7 +276,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
 async fn explicit_override_can_enable_a_plugin_disabled_in_its_own_config() {
     let profile = tempfile::tempdir().unwrap();
     std::fs::write(profile.path().join("config.json"), r#"{"enabled":false}"#).unwrap();
-    let manager = MultiSessionManager::new(Factory {
+    let manager = SessionManager::new(Factory {
         agent_dir: profile.path().to_path_buf(),
         project_trusted: Arc::new(AtomicBool::new(false)),
         options: Options {
@@ -288,7 +289,7 @@ async fn explicit_override_can_enable_a_plugin_disabled_in_its_own_config() {
         .await
         .unwrap();
     assert_eq!(
-        session.current().catalog().plugin_order(),
+        session.catalog().plugin_order(),
         [PluginId::new("unified-fixture")]
     );
     manager.shutdown().await.unwrap();

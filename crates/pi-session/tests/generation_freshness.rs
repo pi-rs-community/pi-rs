@@ -6,13 +6,13 @@ use pi_agent::AgentOptions;
 use pi_core::{ModelId, ProviderId};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
-    PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionRepository,
+    CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
+    SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
-fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> MultiSessionManager {
-    MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> SessionManager {
+    SessionManager::new(move |_request: SessionGenerationRequest| {
         let revision = revision.clone();
         let fail = fail.clone();
         async move {
@@ -32,7 +32,7 @@ fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> MultiSessionMan
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default().generation_freshness(Arc::new(move || {
+                SessionOptions::default().generation_freshness(Arc::new(move || {
                     Ok(revision.load(Ordering::SeqCst) != baseline)
                 })),
             ))
@@ -51,13 +51,13 @@ async fn external_change_publishes_before_provider_submission_without_materializ
         ))
         .await
         .unwrap();
-    let before = session.current();
+    let before = session.current_generation();
     let identity = session.id();
     assert!(!before.history().is_materialized());
     assert!(repo.list().unwrap().is_empty());
     revision.store(1, Ordering::SeqCst);
-    before.prompt("use fresh generation").await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &session.current()));
+    session.prompt("use fresh generation").await.unwrap();
+    assert!(!before.ptr_eq(&session.current_generation()));
     assert_eq!(session.id(), identity);
     let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
     assert!(journal.contains("fresh revision 1"), "{journal}");
@@ -78,18 +78,18 @@ async fn failed_freshness_preparation_preserves_old_generation_and_retries_witho
         ))
         .await
         .unwrap();
-    let before = session.current();
+    let before = session.current_generation();
     revision.store(1, Ordering::SeqCst);
     fail.store(true, Ordering::SeqCst);
-    let error = before.prompt("not admitted").await.unwrap_err();
+    let error = session.prompt("not admitted").await.unwrap_err();
     assert!(error.to_string().contains("fixture candidate rejected"));
-    assert!(Arc::ptr_eq(&before, &session.current()));
-    assert!(before.is_idle());
+    assert!(before.ptr_eq(&session.current_generation()));
+    assert!(session.is_idle());
     assert!(!before.history().is_materialized());
     assert!(repo.list().unwrap().is_empty());
     fail.store(false, Ordering::SeqCst);
-    before.prompt("retry").await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &session.current()));
+    session.prompt("retry").await.unwrap();
+    assert!(!before.ptr_eq(&session.current_generation()));
     let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
     assert!(!journal.contains("not admitted"));
     assert!(journal.contains("fresh revision 1"));
