@@ -71,7 +71,7 @@ pub(crate) fn read(context: &ToolContext) -> Result<CodemodeStore, ToolError> {
     Ok(values)
 }
 
-pub(crate) fn persist(context: &ToolContext, writes: StoreWrites) -> Result<(), ToolError> {
+pub(crate) async fn persist(context: &ToolContext, writes: StoreWrites) -> Result<(), ToolError> {
     if writes.is_empty() {
         return Ok(());
     }
@@ -82,7 +82,11 @@ pub(crate) fn persist(context: &ToolContext, writes: StoreWrites) -> Result<(), 
         encode_logical(&writes).map_err(|error| ToolError::Execution(error.to_string()))?;
     let writes = pi_core::json::parse_raw_value(&encoded)
         .map_err(|error| ToolError::Execution(error.to_string()))?;
-    match context.session.append_entry(STORE_ENTRY_TYPE, Some(writes)) {
+    match context
+        .session
+        .append_entry(STORE_ENTRY_TYPE, Some(writes))
+        .await
+    {
         Ok(()) | Err(PluginContextError::Unbound | PluginContextError::Unavailable(_)) => Ok(()),
         Err(error) => Err(error.into()),
     }

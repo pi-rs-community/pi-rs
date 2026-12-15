@@ -377,7 +377,8 @@ async fn run(
                     config,
                     &outcome,
                     "curator",
-                );
+                )
+                .await;
                 report.skipped.extend(errors);
                 report.review = Some(if dry_run {
                     outcome

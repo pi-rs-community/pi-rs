@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 struct Factory {
     agent_dir: PathBuf,
+    repository: Arc<InMemorySessionRepository>,
     binding: PluginContextBinding,
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     child_turn: ScriptedTurn,
@@ -36,6 +37,7 @@ impl Factory {
     fn new(agent_dir: PathBuf, child_turn: ScriptedTurn) -> Self {
         Self {
             agent_dir,
+            repository: Arc::new(InMemorySessionRepository::new()),
             binding: PluginContextBinding::new(),
             providers: Arc::default(),
             child_turn,
@@ -49,6 +51,10 @@ impl Factory {
 
 #[async_trait]
 impl SessionGenerationFactory for Factory {
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::clone(&self.repository) as Arc<dyn SessionRepository>)
+    }
+
     fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
@@ -135,11 +141,7 @@ async fn create(root: &Session, extras: Value) {
 }
 
 fn deferred_options(cwd: &Path) -> pi_session::CreateSessionOptions {
-    let repo = InMemorySessionRepository::new();
-    let spec = repo
-        .create_backend_spec(&format!("schedule-{}", uuid::Uuid::now_v7()))
-        .expect("in-memory session backend spec");
-    pi_session::CreateSessionOptions::backend_spec(spec)
+    pi_session::CreateSessionOptions::repository()
         .with_cwd(cwd)
         .unwrap()
 }
@@ -373,6 +375,7 @@ async fn shutdown_while_child_is_running_finishes_without_manager_gate_deadlock(
 #[derive(Clone)]
 struct BackgroundFactory {
     agent_dir: PathBuf,
+    repository: Arc<InMemorySessionRepository>,
     binding: PluginContextBinding,
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     tool_calls: Vec<pi_core::ToolCall>,
@@ -382,6 +385,10 @@ struct BackgroundFactory {
 
 #[async_trait]
 impl SessionGenerationFactory for BackgroundFactory {
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::clone(&self.repository) as Arc<dyn SessionRepository>)
+    }
+
     fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
@@ -456,6 +463,7 @@ async fn run_background_schedule_calls(
     let providers = Arc::new(Mutex::new(Vec::new()));
     let factory = BackgroundFactory {
         agent_dir: agent_dir.to_path_buf(),
+        repository: Arc::new(InMemorySessionRepository::new()),
         binding: PluginContextBinding::new(),
         providers: providers.clone(),
         tool_calls,

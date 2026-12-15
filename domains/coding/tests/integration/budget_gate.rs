@@ -325,7 +325,7 @@ async fn subagent_and_parent_share_sqlite_budget_and_block_on_next_turn() {
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, true));
     let parent = manager
-        .create_session(jsonl_session_options(agent_dir.join("parent.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("parent.jsonl")).unwrap())
         .await
         .unwrap();
 
@@ -369,10 +369,12 @@ async fn subagent_and_parent_share_sqlite_budget_and_block_on_next_turn() {
     // An isolated subagent child session sharing the same manager / agent_dir is ALSO blocked pre-flight!
     let child = manager
         .create_session(
-            jsonl_session_options(agent_dir.join("child-direct.jsonl")).overlay(
-                SessionGenerationOverlay::new()
-                    .with_execution_origin(SessionExecutionOrigin::Subagent),
-            ),
+            jsonl_session_options(agent_dir.join("child-direct.jsonl"))
+                .unwrap()
+                .overlay(
+                    SessionGenerationOverlay::new()
+                        .with_execution_origin(SessionExecutionOrigin::Subagent),
+                ),
         )
         .await
         .unwrap();
@@ -421,7 +423,7 @@ async fn live_slash_budget_command_unlocks_blocked_session_without_reload() {
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, false));
     let session = manager
-        .create_session(jsonl_session_options(agent_dir.join("live.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("live.jsonl")).unwrap())
         .await
         .unwrap();
 
@@ -491,7 +493,7 @@ async fn compaction_is_cancelled_when_budget_exhausted_and_debited_when_allowed(
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, false));
     let session = manager
-        .create_session(jsonl_session_options(agent_dir.join("compact.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("compact.jsonl")).unwrap())
         .await
         .unwrap();
 

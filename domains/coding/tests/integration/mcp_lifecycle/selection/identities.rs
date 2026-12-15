@@ -268,7 +268,7 @@ async fn overlapping_pending_namespace_quarantines_even_a_ready_alias_until_reso
 async fn bounded_setup_timeout_preserves_intent_for_later_reopen_without_replaying_calls() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "timeout-selection.jsonl");
+    let path = saved(&fixture, "timeout-selection.jsonl").await;
     let manager = fixture.manager();
     let session = manager
         .open_session(&path, Default::default())

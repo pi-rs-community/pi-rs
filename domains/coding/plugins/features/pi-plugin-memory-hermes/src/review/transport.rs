@@ -147,16 +147,16 @@ pub(crate) async fn run_review(
 /// Attribute detached provider work and surface only receipt-backed changes.
 /// Each step is best effort so an accounting or presentation failure cannot
 /// undo memory/skill writes that already completed.
-pub(crate) fn finish_review(
+pub(crate) async fn finish_review(
     session: &SessionContext,
     ui: &UiContext,
     config: &HermesMemoryConfig,
     outcome: &EphemeralSessionOutcome,
 ) -> Vec<String> {
-    finish_review_as(session, ui, config, outcome, "background_review")
+    finish_review_as(session, ui, config, outcome, "background_review").await
 }
 
-pub(crate) fn finish_review_as(
+pub(crate) async fn finish_review_as(
     session: &SessionContext,
     ui: &UiContext,
     config: &HermesMemoryConfig,
@@ -176,7 +176,10 @@ pub(crate) fn finish_review_as(
             details["provider"] = serde_json::json!(message.provider.as_str());
             details["model"] = serde_json::json!(message.model.as_str());
         }
-        if let Err(error) = session.record_usage(outcome.usage.clone(), Some(raw_json(&details))) {
+        if let Err(error) = session
+            .record_usage(outcome.usage.clone(), Some(raw_json(&details)))
+            .await
+        {
             errors.push(format!("review usage recording failed: {error}"));
         }
     }

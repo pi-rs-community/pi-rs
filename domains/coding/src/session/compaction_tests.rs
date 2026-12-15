@@ -377,15 +377,19 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let store = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &path,
             crate::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("oracle"),
                 directory.path(),
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let records: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
         for record in records {
             let mut record =
@@ -398,11 +402,11 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
                 value["model"] = json!("test");
                 message.message = AgentMessage::custom(raw_json(&value)).unwrap();
             }
-            store
-                .append_entry(record.provisioned(), pi_session::MAIN_LANE)
+            log.append_entry(record.provisioned(), pi_session::MAIN_LANE)
+                .await
                 .unwrap();
         }
-        drop(store);
+        drop(log);
         let expected_requests = summary["requests"].as_array().unwrap();
         let plugin = ScriptedProviderPlugin::scripted(
             expected_requests
@@ -425,7 +429,7 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
         let settings = serde_json::from_value(case["settings"].clone()).unwrap();
         let session = Session::open_standalone(
             runtime,
-            pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+            pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
             SessionOptions::default()
                 .compaction(settings)
                 .compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
@@ -466,34 +470,39 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store = pi_session_jsonl::create_jsonl(
+    let opened = pi_session_jsonl::create_jsonl_journal(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("branch-budget"),
             directory.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    let root = store
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    let root = log
         .append_message(Message::User(pi_core::UserMessage::text("root", 0)))
+        .await
         .unwrap();
-    store
-        .append_message(calls(&[("read", "over-budget.md")]))
+    log.append_message(calls(&[("read", "over-budget.md")]))
+        .await
         .unwrap();
-    store
-        .append_message(
-            AgentMessage::custom(raw_json(&json!({
-                "role":"toolResult", "toolCallId":"0", "toolName":"read", "content":[{"type":"text","text":"result"}],
-                "isError":false, "timestamp":1,
-            })))
-            .unwrap(),
-        )
+    log.append_message(
+        AgentMessage::custom(raw_json(&json!({
+            "role":"toolResult", "toolCallId":"0", "toolName":"read", "content":[{"type":"text","text":"result"}],
+            "isError":false, "timestamp":1,
+        })))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    log.append_message(Message::User(pi_core::UserMessage::text("new", 2)))
+        .await
         .unwrap();
-    store
-        .append_message(Message::User(pi_core::UserMessage::text("new", 2)))
-        .unwrap();
-    drop(store);
+    drop(log);
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("branch summary".into())]);
     let provider = plugin.provider();
     let runtime = pi_runtime::PiRuntime::builder()
@@ -510,7 +519,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
         .unwrap();
     let session = Session::open_standalone(
         runtime,
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         SessionOptions::default()
             .context_window(100)
             .branch_summary_reserve_tokens(98)
@@ -587,8 +596,9 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            directory.path().join("session.jsonl"),
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
         )),
         SessionOptions::default().compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
     )
@@ -677,8 +687,9 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
     );
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            directory.path().join("session.jsonl"),
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
         )),
         options,
     )

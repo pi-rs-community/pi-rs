@@ -62,14 +62,16 @@ async fn fixture_session(
     overlay: SessionGenerationOverlay,
 ) -> Session {
     if materialized {
-        pi_coding::session_jsonl::create_jsonl(
+        pi_coding::session_jsonl::create_jsonl_journal(
             path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("reload-session"),
                 cwd,
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
         host.sessions()
             .open_session(
@@ -85,7 +87,7 @@ async fn fixture_session(
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(path),
+                    pi_coding::jsonl_session_options(path).unwrap(),
                     cwd,
                 )
                 .unwrap()
@@ -165,7 +167,7 @@ async fn reload_accepts_removal_of_the_startup_model_after_switching_models() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")).unwrap(),
                 root.path(),
             )
             .unwrap(),
@@ -193,7 +195,7 @@ async fn reload_keeps_an_explicit_current_model_absent_from_the_catalog() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")).unwrap(),
                 root.path(),
             )
             .unwrap(),

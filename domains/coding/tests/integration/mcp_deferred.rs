@@ -197,7 +197,7 @@ impl Fixture {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")).unwrap(),
                     &project,
                 )
                 .unwrap(),
@@ -1043,6 +1043,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 child.config().set_active_tools(["read"]).await.unwrap();
             }
             let path = child.location().file_path().unwrap().to_path_buf();
+            let storage_key = child.location().storage_key().unwrap().to_owned();
             fixture.pi.sessions().close_session(&child).await.unwrap();
             let restored_id = fixture.session.children().restore(&path).await.unwrap();
             let restored = fixture
@@ -1050,7 +1051,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 .sessions()
                 .sessions()
                 .into_iter()
-                .find(|session| session.location().file_path() == Some(path.as_path()))
+                .find(|session| session.location().storage_key() == Some(storage_key.as_str()))
                 .unwrap();
             assert_eq!(
                 restored

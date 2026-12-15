@@ -391,7 +391,7 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent.join("notification.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("notification.jsonl")).unwrap(),
                 &project,
             )
             .unwrap(),

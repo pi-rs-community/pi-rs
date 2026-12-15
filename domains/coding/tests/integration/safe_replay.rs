@@ -268,7 +268,7 @@ async fn safe_replay_resumes_deferred_and_codemode_across_crash_without_repeatin
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay1,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(session_path.clone()),
+                    pi_coding::jsonl_session_options(session_path.clone()).unwrap(),
                     &cwd,
                 )
                 .unwrap()

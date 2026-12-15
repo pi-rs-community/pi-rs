@@ -118,6 +118,7 @@ impl Tool for HistoryTool {
         context
             .session
             .append_entry("history-fixture.state", Some(Arc::clone(&details)))
+            .await
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         Ok(ToolResult {
             structured_content: None,
@@ -306,11 +307,12 @@ fn assert_stored_history(session: &Session, original: &BTreeMap<String, Value>) 
     }
 }
 
-fn add_unknown_history(log: &pi_session::SessionStore) {
+async fn add_unknown_history(log: &pi_session::SessionLog) {
     let mut user =
         serde_json::to_value(Message::User(UserMessage::text("historical annotation", 2))).unwrap();
     user["extensionMetadata"] = json!({"nested": ["preserve", 7]});
     log.append_message(AgentMessage::custom(raw_json(&user)).unwrap())
+        .await
         .unwrap();
     log.append_message(
         AgentMessage::custom(raw_json(&json!({
@@ -318,6 +320,7 @@ fn add_unknown_history(log: &pi_session::SessionStore) {
         })))
         .unwrap(),
     )
+    .await
     .unwrap();
 }
 
@@ -325,16 +328,20 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     let fixture = HistoryFixture::new().await;
     let host = fixture.host();
     let path = fixture.root.path().join("history.jsonl");
-    let log = pi_coding::session_jsonl::create_jsonl(
+    let opened = pi_coding::session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("history-fixture"),
             fixture.root.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    add_unknown_history(&log);
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    add_unknown_history(&log).await;
     drop(log);
     let session = host
         .sessions()

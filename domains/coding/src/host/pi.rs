@@ -149,6 +149,7 @@ mod tests {
             .sessions()
             .create_session(
                 crate::jsonl_session_options(&first_path)
+                    .unwrap()
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -159,6 +160,7 @@ mod tests {
             .sessions()
             .create_session(
                 crate::jsonl_session_options(&second_path)
+                    .unwrap()
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -196,6 +198,7 @@ mod tests {
             sessions
                 .create_session(
                     crate::jsonl_session_options(cwd.join("task.jsonl"))
+                        .unwrap()
                         .with_cwd(&cwd)
                         .unwrap(),
                 )

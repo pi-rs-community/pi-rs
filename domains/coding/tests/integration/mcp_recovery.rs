@@ -116,12 +116,9 @@ fn assert_single_pair(messages: &[Message], stale: bool) {
 
 fn assert_disk_pair(fixture: &Fixture, stale: bool) {
     // Reopen the actual JSONL, rather than inspecting only the runtime's memory.
-    let document = pi_coding::session_jsonl::open_jsonl_handle(
-        fixture.session.location().file_path().unwrap(),
-    )
-    .unwrap()
-    .load()
-    .unwrap();
+    let document =
+        pi_coding::session_jsonl::read_jsonl(fixture.session.location().file_path().unwrap())
+            .unwrap();
     let messages = document
         .entries
         .into_iter()

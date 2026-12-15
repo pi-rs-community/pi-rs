@@ -115,7 +115,7 @@ async fn create_session(config: Config) -> (Pi, Session) {
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(path),
+                pi_coding::jsonl_session_options(path).unwrap(),
                 cwd,
             )
             .unwrap()
@@ -231,10 +231,13 @@ impl pi_plugin::Plugin for PromptProbe {
         context: pi_plugin::AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
-        context.session.append_entry(
-            "feature-prompt-probe",
-            Some(raw_json(&json!(event.system_prompt))),
-        )?;
+        context
+            .session
+            .append_entry(
+                "feature-prompt-probe",
+                Some(raw_json(&json!(event.system_prompt))),
+            )
+            .await?;
         context.session.abort()?;
         Ok(Default::default())
     }
@@ -401,7 +404,7 @@ async fn disabled_memory_skips_invalid_configuration_on_create_and_reload() {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(&config.session_path),
+                    pi_coding::jsonl_session_options(&config.session_path).unwrap(),
                     &config.cwd,
                 )
                 .unwrap(),
@@ -592,7 +595,8 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl")),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl"))
+                    .unwrap(),
                 &cwd,
             )
             .unwrap(),
@@ -638,7 +642,8 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/fresh.jsonl")),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/fresh.jsonl"))
+                    .unwrap(),
                 &cwd,
             )
             .unwrap(),
@@ -789,7 +794,8 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/empty-base.jsonl")),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/empty-base.jsonl"))
+                    .unwrap(),
                 &config.cwd,
             )
             .unwrap(),
@@ -1000,7 +1006,7 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     };
     let pi = Pi::builder(config).build().unwrap();
     let mut create_opts = pi_coding::CreateSessionOptionsWorkspaceExt::with_workspace(
-        pi_coding::jsonl_session_options(&session_path),
+        pi_coding::jsonl_session_options(&session_path).unwrap(),
         workspace.spec(),
     )
     .unwrap();
