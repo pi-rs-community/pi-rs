@@ -111,7 +111,7 @@ pub trait ModelsContextAccess: Send + Sync {
         unbound()
     }
 
-    fn set_thinking_level(&self, _level: ThinkingLevel) -> PluginContextResult<()> {
+    async fn set_thinking_level(&self, _level: ThinkingLevel) -> PluginContextResult<()> {
         unbound()
     }
 

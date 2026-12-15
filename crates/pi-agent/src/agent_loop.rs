@@ -672,6 +672,7 @@ async fn run_loop(
                 if let Some(intent_sink) = &intent_sink {
                     intent_sink
                         .record_assistant_step_attempt()
+                        .await
                         .map_err(AgentLoopError::Event)?;
                 }
                 let mut assistant = stream_assistant_response(
@@ -1704,6 +1705,7 @@ async fn commit_settled_deferred(
 ) -> Result<AssistantMessage, AgentLoopError> {
     if let Some(sink) = intent_sink {
         sink.record_assistant_step_attempt()
+            .await
             .map_err(AgentLoopError::Event)?;
     }
     if let Some(cost) = model_cost

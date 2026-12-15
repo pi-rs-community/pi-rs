@@ -30,6 +30,7 @@ pub use codec::{
 };
 pub use journal::{
     LoadedSessionJournal, OpenedJournal, SessionJournal, SessionLocation, StagedJournal,
+    StagedPublicationGuard,
 };
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,

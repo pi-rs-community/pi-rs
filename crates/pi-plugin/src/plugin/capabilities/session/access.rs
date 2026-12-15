@@ -205,7 +205,7 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn send_message(
+    async fn send_message(
         &self,
         _message: CustomMessageInput,
         _options: SendMessageOptions,
@@ -213,7 +213,7 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn send_user_message(
+    async fn send_user_message(
         &self,
         _content: CustomMessageContent,
         _options: SendUserMessageOptions,
@@ -221,30 +221,34 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn append_entries(&self, _entries: Vec<CustomEntryInput>) -> PluginContextResult<Vec<String>> {
+    async fn append_entries(
+        &self,
+        _entries: Vec<CustomEntryInput>,
+    ) -> PluginContextResult<Vec<String>> {
         unbound()
     }
 
-    fn append_entry_with_receipt(
+    async fn append_entry_with_receipt(
         &self,
         _entry: CustomEntryInput,
     ) -> PluginContextResult<CustomEntryReceipt> {
         unbound()
     }
 
-    fn append_entry(
+    async fn append_entry(
         &self,
         custom_type: String,
         data: Option<Arc<RawValue>>,
     ) -> PluginContextResult<()> {
         self.append_entries(vec![CustomEntryInput { custom_type, data }])
+            .await
             .map(|_| ())
     }
 
     /// Records provider-billed work that happened outside the parent message
     /// tree. Details identify the auxiliary task without projecting it into
     /// model context.
-    fn record_usage(
+    async fn record_usage(
         &self,
         _usage: Usage,
         _details: Option<Arc<RawValue>>,
@@ -252,15 +256,19 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn set_session_name(&self, _name: String) -> PluginContextResult<()> {
+    async fn set_session_name(&self, _name: String) -> PluginContextResult<()> {
         unbound()
     }
 
-    fn set_label(&self, _entry_id: String, _label: Option<String>) -> PluginContextResult<()> {
+    async fn set_label(
+        &self,
+        _entry_id: String,
+        _label: Option<String>,
+    ) -> PluginContextResult<()> {
         unbound()
     }
 
-    fn set_active_tools(&self, _tool_names: Vec<String>) -> PluginContextResult<()> {
+    async fn set_active_tools(&self, _tool_names: Vec<String>) -> PluginContextResult<()> {
         unbound()
     }
 
@@ -335,7 +343,7 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn send_to_isolated_session(
+    async fn send_to_isolated_session(
         &self,
         _scope: PluginContextScope,
         _id: IsolatedSessionId,
@@ -344,7 +352,7 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn send_custom_to_isolated_session(
+    async fn send_custom_to_isolated_session(
         &self,
         _scope: PluginContextScope,
         _id: IsolatedSessionId,
