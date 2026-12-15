@@ -1,5 +1,4 @@
 use std::hint::black_box;
-use std::sync::Arc;
 
 use pi_agent::AgentOptions;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
@@ -8,8 +7,7 @@ use pi_core::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry,
-    SessionHeader,
+    AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionOptions,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -60,7 +58,7 @@ fn main() -> BenchResult<()> {
 
 struct Fixture {
     _directory: TempDir,
-    session: Arc<AgentSession>,
+    session: Session,
 }
 
 impl Fixture {
@@ -106,10 +104,10 @@ impl Fixture {
             )]))
             .agent_options(AgentOptions::default())
             .build()?;
-        let session = AgentSession::open_store(
+        let session = Session::open_standalone(
             runtime,
             pi_session_jsonl::open_jsonl_handle(&path)?,
-            AgentSessionOptions::default().compaction(CompactionSettings {
+            SessionOptions::default().compaction(CompactionSettings {
                 enabled: false,
                 ..CompactionSettings::default()
             }),

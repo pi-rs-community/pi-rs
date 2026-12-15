@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_plugin::{NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
-use pi_session::{AgentSession, PluginUiBridge};
+use pi_session::{GenerationHandle, PluginUiBridge};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::{mpsc, oneshot};
@@ -47,16 +47,16 @@ impl RpcUiBridge {
     }
 
     /// Install the event observer before this generation's startup hooks run.
-    pub fn bind_session(&self, session: &Arc<AgentSession>) {
-        self.events.bind(session);
+    pub fn bind_generation(&self, generation: &GenerationHandle) {
+        self.events.bind(generation);
     }
 
     pub(crate) async fn publication_barrier(
         &self,
-        session: &Arc<AgentSession>,
+        generation: &GenerationHandle,
     ) -> Result<(), String> {
-        self.bind_session(session);
-        self.events.publication_barrier(session).await
+        self.bind_generation(generation);
+        self.events.publication_barrier(generation).await
     }
 
     pub(crate) fn close_events(&self) {

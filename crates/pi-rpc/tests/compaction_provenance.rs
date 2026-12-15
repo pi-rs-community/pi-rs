@@ -4,8 +4,8 @@ use pi_core::{ModelId, ProviderId};
 use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, ForkOptions,
-    InMemorySessionRepository, SessionEntry, SessionHeader, SessionRecord, SessionRepository,
+    AgentMessage, AgentSessionEvent, ForkOptions, InMemorySessionRepository, Session, SessionEntry,
+    SessionHeader, SessionOptions, SessionRecord, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
@@ -70,16 +70,16 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             })
             .build()
             .unwrap();
-        let session = AgentSession::open_store(
+        let session = Session::open_standalone(
             runtime,
             repo.open(name).unwrap(),
-            AgentSessionOptions::default()
+            SessionOptions::default()
                 .compaction(serde_json::from_value(case["settings"].clone()).unwrap()),
         )
         .await
         .unwrap();
-        let mut events = session.subscribe();
-        let generated = session.compact(None).await.unwrap();
+        let mut events = session.subscribe_run();
+        let generated = session.compaction().compact(None).await.unwrap();
         assert_eq!(generated.first_kept_entry_id.as_deref(), Some(boundary));
         // Neither invisible cut is recoverable by matching the first retained snapshot.
         assert_ne!(
@@ -90,9 +90,10 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             Some(boundary)
         );
         let mut end = None;
+        let generation = session.current_generation();
         while let Ok(event) = events.events.try_recv() {
             if matches!(&event.event, AgentSessionEvent::CompactionEnd { .. }) {
-                end = session_event_json(event.event, &session).unwrap();
+                end = session_event_json(event.event, &generation).unwrap();
             }
         }
         assert_eq!(end.unwrap()["result"]["firstKeptEntryId"], boundary);
@@ -110,7 +111,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
                 .unwrap()["firstKeptEntryId"],
             boundary
         );
-        session.shutdown().await;
+        session.close().await.unwrap();
 
         let replayed = repo.open(name).unwrap();
         let document = replayed.load().unwrap();

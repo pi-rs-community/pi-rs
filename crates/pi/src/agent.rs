@@ -7,8 +7,8 @@ use pi_core::{
 use pi_plugin::{Plugin, ProviderPlugin, Tool};
 use pi_runtime::SystemPrompt;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, HistoryError, PiSession, SessionInput,
-    SessionJournalBackend,
+    CreateSessionOptions, HistoryError, Session, SessionInput, SessionJournalBackend,
+    SessionOptions,
 };
 
 use crate::error::PiError;
@@ -59,7 +59,7 @@ pub struct AgentBuilder {
     thinking_level: ThinkingLevel,
     max_tool_iterations: Option<usize>,
     active_tools: Option<Vec<String>>,
-    session_options: AgentSessionOptions,
+    session_options: SessionOptions,
     tools: Vec<SharedToolFactory>,
     #[cfg(feature = "skills")]
     skills: Vec<pi_plugin_skills::SkillInfo>,
@@ -78,7 +78,7 @@ impl AgentBuilder {
             thinking_level: ThinkingLevel::Off,
             max_tool_iterations: None,
             active_tools: None,
-            session_options: AgentSessionOptions::default(),
+            session_options: SessionOptions::default(),
             tools: Vec::new(),
             #[cfg(feature = "skills")]
             skills: Vec::new(),
@@ -138,7 +138,7 @@ impl AgentBuilder {
     }
 
     ///Overrides advanced session options (compaction, retry policy, etc.).
-    pub fn session_options(mut self, options: AgentSessionOptions) -> Self {
+    pub fn session_options(mut self, options: SessionOptions) -> Self {
         self.session_options = options;
         self
     }
@@ -344,7 +344,7 @@ impl Agent {
         }
     }
 
-    /// Escape hatch to the underlying [`AgentHarness`] and [`crate::MultiSessionManager`].
+    /// Escape hatch to the underlying [`AgentHarness`] and [`crate::SessionManager`].
     pub fn harness(&self) -> &AgentHarness {
         &self.harness
     }
@@ -418,10 +418,10 @@ impl<'a> SessionBuilder<'a> {
     }
 }
 
-/// High-level handle to a live multi-turn [`PiSession`].
+/// High-level handle to a live multi-turn [`Session`].
 #[derive(Clone)]
 pub struct AgentSessionHandle {
-    session: PiSession,
+    session: Session,
 }
 
 impl AgentSessionHandle {
@@ -438,7 +438,7 @@ impl AgentSessionHandle {
         Ok(())
     }
 
-    pub fn raw(&self) -> &PiSession {
+    pub fn raw(&self) -> &Session {
         &self.session
     }
 }
@@ -480,13 +480,12 @@ impl fmt::Display for PromptResponse {
 }
 
 async fn run_prompt_on_session(
-    session: &PiSession,
+    session: &Session,
     input: SessionInput,
 ) -> Result<PromptResponse, PiError> {
-    let current = session.current();
-    let baseline_len = current.snapshot().agent.messages.len();
-    current.prompt(input).await?;
-    let snapshot = current.snapshot();
+    let baseline_len = session.snapshot().agent.messages.len();
+    session.prompt(input).await?;
+    let snapshot = session.snapshot();
     let messages = (*snapshot.agent.messages).clone();
     let new_messages = messages.get(baseline_len..).unwrap_or(&messages);
     let text = new_messages

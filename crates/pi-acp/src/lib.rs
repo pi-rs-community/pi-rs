@@ -26,8 +26,8 @@ use pi_plugin_mcp::{
     McpClientAuth, McpError, McpOAuthCredentialStore, McpServerConfig, McpToolSet,
 };
 use pi_session::{
-    AgentSessionEvent, InMemorySessionRepository, MultiSessionManager, PiSession, SessionEntry,
-    SessionGenerationOverlay, SessionHeader, SessionRepository, SessionSource,
+    AgentSessionEvent, InMemorySessionRepository, Session, SessionEntry, SessionGenerationOverlay,
+    SessionHeader, SessionManager, SessionRepository, SessionSource,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, value::RawValue};
@@ -128,7 +128,7 @@ pub struct AcpServer {
 }
 
 impl AcpServer {
-    pub fn new(manager: MultiSessionManager, options: AcpOptions) -> Self {
+    pub fn new(manager: SessionManager, options: AcpOptions) -> Self {
         Self {
             state: Arc::new(AcpState {
                 manager,
@@ -219,10 +219,7 @@ impl AcpServer {
 }
 
 /// Serves ACP stable v1 on stdin/stdout until the client disconnects.
-pub async fn serve_stdio(
-    manager: MultiSessionManager,
-    options: AcpOptions,
-) -> Result<(), AcpError> {
+pub async fn serve_stdio(manager: SessionManager, options: AcpOptions) -> Result<(), AcpError> {
     let _stdio_mode = BlockingStdioMode::acquire().map_err(|error| {
         AcpError::Protocol(internal_error(format!(
             "failed to configure ACP stdio: {error}"
@@ -272,13 +269,13 @@ impl BlockingStdioMode {
 }
 
 struct AcpState {
-    manager: MultiSessionManager,
+    manager: SessionManager,
     options: AcpOptions,
     sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
 }
 
 struct ManagedSession {
-    session: PiSession,
+    session: Session,
     mcp: Option<McpToolSet>,
     prompt_gate: Mutex<()>,
     permission_requests: Mutex<tokio::sync::mpsc::UnboundedReceiver<PendingPermission>>,
@@ -407,7 +404,7 @@ impl AcpState {
     ) -> agent_client_protocol::Result<Arc<ManagedSession>> {
         let cwd = canonical_session_cwd(&cwd)?;
         if let Some(active) = self.sessions.lock().await.get(session_id).cloned() {
-            let active_cwd = header_cwd(&active.session.current().history().header());
+            let active_cwd = header_cwd(&active.session.history().header());
             if active_cwd.as_deref() != Some(cwd.as_path()) {
                 return Err(invalid_params(
                     "session cwd does not match the stored session",
@@ -487,9 +484,14 @@ impl AcpState {
         let mut sessions = self.scan_sessions().await?;
         let active = self.sessions.lock().await;
         for managed in active.values() {
-            let header = managed.session.current().history().header();
+            let header = managed.session.history().header();
             let id = header.id.clone();
-            let storage_key = managed.session.storage_key().unwrap_or_else(|| id.clone());
+            let storage_key = managed
+                .session
+                .location()
+                .storage_key()
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.clone());
             sessions.entry(id.clone()).or_insert(StoredSession {
                 id,
                 created_at: header.created_at,
@@ -513,7 +515,7 @@ impl AcpState {
             .map(|stored| {
                 let title = active
                     .get(&stored.id)
-                    .and_then(|managed| managed.session.current().snapshot().name);
+                    .and_then(|managed| managed.session.snapshot().name);
                 acp::SessionInfo::new(stored.id.clone(), stored.cwd.clone().unwrap_or_default())
                     .title(title)
             })
@@ -569,16 +571,18 @@ impl AcpState {
                 let (provider, model) = decode_model_value(value)?;
                 managed
                     .session
-                    .current()
+                    .config()
                     .set_model(ProviderId::new(provider), ModelId::new(model))
+                    .await
                     .map_err(internal_error)?;
             }
             THINKING_CONFIG_ID => {
                 let level = parse_thinking_level(value)?;
                 managed
                     .session
-                    .current()
+                    .config()
                     .set_thinking_level(level)
+                    .await
                     .map_err(internal_error)?;
             }
             id => {
@@ -627,16 +631,16 @@ impl AcpState {
                 .collect::<agent_client_protocol::Result<Vec<_>>>()?,
             timestamp_ms: now_ms(),
         })];
-        let agent = managed.session.current();
-        let tool_origins: HashMap<String, pi_plugin::ToolOrigin> = agent
+        let tool_origins: HashMap<String, pi_plugin::ToolOrigin> = managed
+            .session
             .catalog()
             .tool_infos()
             .into_iter()
             .map(|info| (info.spec.name, info.discovery.origin))
             .collect();
-        let mut subscription = agent.subscribe();
+        let mut subscription = managed.session.subscribe_run();
         let initial_revision = subscription.snapshot.revision;
-        let prompt = agent.run_messages(messages);
+        let prompt = managed.session.run_messages(messages);
         tokio::pin!(prompt);
         loop {
             tokio::select! {
@@ -873,11 +877,11 @@ fn canonical_session_cwd(path: &Path) -> agent_client_protocol::Result<PathBuf> 
 }
 
 fn replay_transcript(
-    session: &PiSession,
+    session: &Session,
     connection: &ConnectionTo<agent_client_protocol::Client>,
 ) -> agent_client_protocol::Result<()> {
     let id = session.id();
-    let document = session.current().history().load().map_err(internal_error)?;
+    let document = session.history().load().map_err(internal_error)?;
     for record in document.branch().map_err(internal_error)? {
         let SessionEntry::Message(entry) = &*record.entry else {
             continue;
@@ -1100,12 +1104,11 @@ pub(crate) fn tool_kind(name: &str, origin: Option<pi_plugin::ToolOrigin>) -> ac
     }
 }
 
-fn session_config_options(session: &PiSession) -> Vec<acp::SessionConfigOption> {
-    let current = session.current();
-    let state = current.snapshot().agent;
+fn session_config_options(session: &Session) -> Vec<acp::SessionConfigOption> {
+    let state = session.snapshot().agent;
     let mut grouped = BTreeMap::<String, Vec<acp::SessionConfigSelectOption>>::new();
     let mut current_model_is_listed = false;
-    for model in current.catalog().available_models() {
+    for model in session.catalog().available_models() {
         current_model_is_listed |=
             model.provider == state.provider_id && model.id == state.model_id;
         grouped.entry(model.provider.to_string()).or_default().push(
@@ -1267,14 +1270,14 @@ mod tests {
     use agent_client_protocol::{ByteStreams, Client};
     use pi_agent::AgentOptions;
     use pi_runtime::PiRuntime;
-    use pi_session::{AgentSessionOptions, PreparedSessionGeneration, SessionGenerationRequest};
+    use pi_session::{PreparedSessionGeneration, SessionGenerationRequest, SessionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
     use super::*;
 
-    fn test_manager(turn: ScriptedTurn) -> MultiSessionManager {
-        MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    fn test_manager(turn: ScriptedTurn) -> SessionManager {
+        SessionManager::new(move |request: SessionGenerationRequest| {
             let turn = turn.clone();
             async move {
                 let generation_overlay = request.generation_overlay;
@@ -1289,7 +1292,7 @@ mod tests {
                 let runtime = builder.build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         })
@@ -1465,7 +1468,7 @@ mod tests {
                     started = observed_manager
                         .sessions()
                         .iter()
-                        .any(|session| session.current().snapshot().agent.is_running);
+                        .any(|session| session.snapshot().agent.is_running);
                     if started {
                         break;
                     }
