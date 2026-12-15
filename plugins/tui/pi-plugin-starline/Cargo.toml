@@ -1,0 +1,34 @@
+[package]
+name = "pi-plugin-starline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[[example]]
+name = "starline-cdylib"
+path = "examples/starline_cdylib.rs"
+crate-type = ["cdylib"]
+required-features = ["native"]
+
+[features]
+default = []
+ratatui = ["pi-plugin/ratatui"]
+native = ["pi-plugin/native", "ratatui"]
+
+[dependencies]
+async-trait.workspace = true
+pi-core.workspace = true
+pi-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3.21.0"
+tokio.workspace = true
