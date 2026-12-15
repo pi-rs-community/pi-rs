@@ -310,6 +310,10 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
     config.features = Features::none();
     let (pi, session) = create_session(config).await;
     assert_feature_registrations(&session.current(), &Features::none());
+    #[cfg(feature = "ratatui")]
+    let expected_commands = ["budget", "features", "starline", "tidy", "workspace"];
+    #[cfg(not(feature = "ratatui"))]
+    let expected_commands = ["budget", "features", "workspace"];
     assert_eq!(
         session
             .current()
@@ -318,7 +322,7 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
-        ["budget", "features", "workspace"]
+        expected_commands
     );
     assert!(
         !projected_prompt(&session.current())

@@ -50,9 +50,9 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
   `ratatui-widgets` with zero `crossterm` or terminal I/O), not product policy, filesystem
   discovery, vendor routing, session storage, or terminal setup/event-loop ownership.
 - Terminal setup, alternate-screen control, raw input decoding, clipboard/OSC emission, and the
-  Ratatui draw loop stay in `apps/pi-cli`. Both first-party (`pi-plugin-tidy`) and external native
-  `cdylib` TUI plugins implement `pi_plugin::ratatui::TuiPlugin` against `pi-plugin` (`features = ["ratatui"]`)
-  while keeping `apps/pi-cli` a thin, plugin-agnostic terminal shell.
+  Ratatui draw loop stay in `apps/pi-cli`. Both first-party (`pi-plugin-tidy`, `pi-plugin-starline`)
+  and external native `cdylib` TUI plugins implement `pi_plugin::ratatui::TuiPlugin` against
+  `pi-plugin` (`features = ["ratatui"]`) while keeping `apps/pi-cli` a thin, plugin-agnostic terminal shell.
 - Put policy in the module that owns the concept. Keep app wiring thin; avoid command-name,
   provider-name, tool-name, or skill-name switches in generic runtimes.
 
