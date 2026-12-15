@@ -1260,10 +1260,31 @@ impl SubagentRuntime {
             );
             (id, depth, initial_state)
         };
+        struct BeginLaunchGuard<'a> {
+            runtime: &'a SubagentRuntime,
+            id: String,
+            armed: bool,
+        }
+
+        impl Drop for BeginLaunchGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.runtime.cancel_launch_in_drop(&self.id);
+                }
+            }
+        }
+
+        let mut guard = BeginLaunchGuard {
+            runtime: self,
+            id: id.clone(),
+            armed: true,
+        };
         if let Err(error) = self.checkpoint_agent(&id).await {
+            guard.armed = false;
             self.cancel_launch(&id).await;
             return Err(LaunchError::Persistence(error));
         }
+        guard.armed = false;
         self.wake();
         Ok(LaunchTicket {
             id,
@@ -1674,8 +1695,8 @@ impl SubagentRuntime {
         }
         self.abort_progress_monitor(id);
         let _ = self.checkpoint_agent(id).await;
-        self.wake();
         self.notify_parent_if_joined(id).await;
+        self.wake();
     }
 
     pub(crate) async fn follow_up(
@@ -1964,10 +1985,10 @@ impl SubagentRuntime {
             turn.abort().map_err(|error| error.to_string())?;
         }
         self.checkpoint_agent(id).await?;
-        self.wake();
         if immediate.is_some() {
             self.notify_parent_if_joined(id).await;
         }
+        self.wake();
         if let Some(snapshot) = immediate {
             return Ok(snapshot);
         }
@@ -2257,7 +2278,6 @@ impl SubagentRuntime {
         };
         self.abort_progress_monitor(id);
         let _ = self.checkpoint_agent(id).await;
-        self.wake();
         if usage != Usage::default()
             && let Some(session) = parent_handle.as_ref()
         {
@@ -2271,6 +2291,7 @@ impl SubagentRuntime {
                 .await;
         }
         self.notify_parent_if_joined(id).await;
+        self.wake();
     }
 
     async fn notify_parent_if_joined(&self, id: &str) {
@@ -3061,5 +3082,292 @@ mod tests {
 
         assert_eq!(projected, vec![projection]);
         assert!(!runtime.lock().observed_messages.contains_key("root"));
+    }
+
+    #[tokio::test]
+    async fn dropping_begin_launch_during_checkpoint_releases_budget_and_writes_tombstone() {
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, ModelsContextAccess, PluginContextEpoch, PluginContextResult,
+            SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedInitAccess {
+            writer_gate: Arc<tokio::sync::Mutex<()>>,
+            init_entered: Arc<Notify>,
+            init_release: Arc<Notify>,
+            tombstone_written: Arc<Notify>,
+            recorded_kinds: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ModelsContextAccess for DelayedInitAccess {}
+        impl UiContextAccess for DelayedInitAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedInitAccess {
+            async fn append_entries(
+                &self,
+                entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                let data: Value =
+                    serde_json::from_str(entries[0].data.as_ref().unwrap().get()).unwrap();
+                let kind = data["kind"].as_str().unwrap_or_default().to_string();
+                let writer_gate = Arc::clone(&self.writer_gate);
+                let init_entered = Arc::clone(&self.init_entered);
+                let init_release = Arc::clone(&self.init_release);
+                let tombstone_written = Arc::clone(&self.tombstone_written);
+                let recorded_kinds = Arc::clone(&self.recorded_kinds);
+                // Match SessionLog::commit_with's cancel-safe spawned commit behavior.
+                let task = tokio::spawn(async move {
+                    let _writer = writer_gate.lock().await;
+                    if kind == "init" {
+                        init_entered.notify_one();
+                        init_release.notified().await;
+                    }
+                    recorded_kinds.lock().unwrap().push(kind.clone());
+                    if kind == "tombstone" {
+                        tombstone_written.notify_one();
+                    }
+                    Ok(vec!["entry-1".to_string()])
+                });
+                task.await.unwrap()
+            }
+        }
+
+        let access = Arc::new(DelayedInitAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let runtime = SubagentRuntime::with_limits(RuntimeLimits {
+            max_depth: 2,
+            max_spawns_per_root: 1,
+            max_active_agents: 1,
+        });
+        runtime.bind_session("root".to_string(), epoch.context().session);
+
+        {
+            let mut launch =
+                Box::pin(runtime.begin_launch("root", builtin_profile("delegate"), 2, false));
+            tokio::select! {
+                _ = &mut launch => panic!("begin_launch must pause while init checkpoint is blocked"),
+                () = access.init_entered.notified() => {}
+            }
+            // Simulate ToolScheduler cancellation dropping `begin_launch` before `SpawnGuard` exists.
+            drop(launch);
+        }
+
+        assert!(
+            runtime.lock().agents.is_empty(),
+            "cancelled begin_launch must remove leaked AgentRecord immediately on drop"
+        );
+        assert_eq!(
+            runtime.lock().roots.get("root").map(|budget| budget.spawns),
+            Some(0),
+            "cancelled begin_launch must release spawn budget immediately on drop"
+        );
+
+        access.init_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), access.tombstone_written.notified())
+            .await
+            .expect(
+                "cancelled begin_launch must write a tombstone after the in-flight init commits",
+            );
+
+        assert_eq!(
+            *access.recorded_kinds.lock().unwrap(),
+            vec!["init".to_string(), "tombstone".to_string()],
+            "tombstone must follow the cancel-safe init checkpoint in journal order"
+        );
+
+        // Subsequent launch succeeds with full budget and active capacity restored.
+        access.init_release.notify_one();
+        let next = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .expect(
+                "spawn budget and concurrency slot must be reusable after cancelled begin_launch",
+            );
+        assert_eq!(next.state(), AgentState::Starting);
+    }
+
+    #[tokio::test]
+    async fn complete_turn_with_usage_does_not_wake_waiter_before_notify_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
+            PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedUsageAccess {
+            usage_entered: Arc<Notify>,
+            usage_release: Arc<Notify>,
+            usage_recorded: Arc<Mutex<Vec<Usage>>>,
+            sent_messages: Arc<Mutex<Vec<CustomMessageInput>>>,
+        }
+
+        impl ModelsContextAccess for DelayedUsageAccess {}
+        impl UiContextAccess for DelayedUsageAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedUsageAccess {
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new("isolated-child-1"))
+            }
+
+            async fn record_usage(
+                &self,
+                usage: Usage,
+                _details: Option<Arc<serde_json::value::RawValue>>,
+            ) -> PluginContextResult<()> {
+                self.usage_entered.notify_one();
+                self.usage_release.notified().await;
+                self.usage_recorded.lock().unwrap().push(usage);
+                Ok(())
+            }
+
+            async fn send_message(
+                &self,
+                message: CustomMessageInput,
+                _options: SendMessageOptions,
+            ) -> PluginContextResult<()> {
+                self.sent_messages.lock().unwrap().push(message);
+                Ok(())
+            }
+        }
+
+        let access = Arc::new(DelayedUsageAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::default();
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        let turn_id = turn.id().as_str().to_string();
+
+        // Simulate an active `wait_agent` caller holding `WaitRegistration`.
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let waiter_ready = Arc::new(Notify::new());
+        let waiter_task = {
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            let waiter_done = Arc::clone(&waiter_done);
+            let waiter_ready = Arc::clone(&waiter_ready);
+            tokio::spawn(async move {
+                let _registration = runtime.register_wait("root").unwrap();
+                let mut changed = runtime.subscribe();
+                waiter_ready.notify_one();
+                loop {
+                    match runtime
+                        .evaluate_wait("root", std::slice::from_ref(&agent_id), WaitMode::All)
+                        .unwrap()
+                    {
+                        WaitEvaluation::Ready { .. } => {
+                            waiter_done.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        WaitEvaluation::Pending => {
+                            changed.changed().await.unwrap();
+                        }
+                    }
+                }
+            })
+        };
+        waiter_ready.notified().await;
+
+        let completion = TurnCompletion {
+            outcome: Some(IsolatedSessionOutcome {
+                session_id: "child-session".into(),
+                messages: Vec::new(),
+                aborted: false,
+                usage: Usage {
+                    input: 10,
+                    output: 5,
+                    total_tokens: 15,
+                    ..Usage::default()
+                },
+            }),
+            state: AgentState::Idle,
+            text: "finished".into(),
+        };
+        let complete_task = {
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            tokio::spawn(async move {
+                runtime
+                    .complete_turn(&agent_id, &turn_id, Ok(completion))
+                    .await;
+            })
+        };
+
+        // Wait until `complete_turn` is suspended inside `record_usage(...).await`.
+        access.usage_entered.notified().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter_done.load(Ordering::SeqCst),
+            "wait_agent must not wake and drop WaitRegistration before record_usage and notify_parent_if_joined complete"
+        );
+        assert_eq!(runtime.lock().active_waits.get("root").copied(), Some(1));
+
+        access.usage_release.notify_one();
+        complete_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiter_task)
+            .await
+            .expect("wait_agent must wake once complete_turn finishes")
+            .unwrap();
+
+        assert_eq!(access.usage_recorded.lock().unwrap().len(), 1);
+        assert!(
+            access.sent_messages.lock().unwrap().is_empty(),
+            "complete_turn must not emit a duplicate agent_settled steering message when wait_agent was actively waiting"
+        );
     }
 }
