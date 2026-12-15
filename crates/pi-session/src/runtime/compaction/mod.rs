@@ -167,7 +167,7 @@ impl AgentSession {
             &branch_entries,
             compaction_settings,
             self.context_updates.options(),
-            self.compaction_policy.as_ref(),
+            self.config.compaction_policy.as_ref(),
         )?
         .unwrap_or_else(|| CompactionPreparation {
             first_kept_entry_id: None,
@@ -371,7 +371,7 @@ impl AgentSession {
             &preparation_entries,
             settings,
             self.context_updates.options(),
-            self.compaction_policy.as_ref(),
+            self.config.compaction_policy.as_ref(),
         )?
         else {
             let error = if preparation_entries
@@ -508,7 +508,7 @@ impl AgentSession {
                     reason,
                     model,
                 },
-                self.compaction_policy.as_ref(),
+                self.config.compaction_policy.as_ref(),
                 custom_instructions.as_deref(),
                 thinking_level,
                 signal.clone(),

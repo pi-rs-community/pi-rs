@@ -14,7 +14,7 @@ pub(super) fn attach(session: &AgentSession) {
     let events = Arc::clone(&session.events);
     let agent = session.runtime.agent().downgrade();
     let activity = Arc::clone(&session.activity);
-    let retry_settings = Arc::clone(&session.retry_settings);
+    let retry_settings = Arc::clone(&session.config.retry_settings);
     session.runtime.agent().subscribe(Arc::new(
         move |event: AgentEvent, signal: pi_core::AbortSignal| {
             let events = Arc::clone(&events);

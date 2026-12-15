@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pi_agent::{Agent, AgentLoopOutcome, AgentLoopStop};
@@ -6,6 +5,7 @@ use pi_core::{AbortHandle, AgentEvent, ContentBlock, ImageContent, Message, User
 
 use super::PromptOutcome;
 use super::selection_intent::ToolSelection;
+use super::state::RunFlags;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     AgentMessage, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationIntent,
@@ -125,11 +125,7 @@ pub(super) struct SessionActivity {
     phase: watch::Sender<ActivityPhase>,
     state: Mutex<ActivityState>,
     cancellation: Mutex<Cancellation>,
-    aborted: AtomicBool,
-    stopped: AtomicBool,
-    continuation: AtomicBool,
-    overflow_recovery_attempted: AtomicBool,
-    retry_attempt: AtomicU32,
+    run_flags: RunFlags,
 }
 
 impl SessionActivity {
@@ -151,11 +147,7 @@ impl SessionActivity {
                 recovered_queue: recovered_queue.0,
             }),
             cancellation: Mutex::new(Cancellation::default()),
-            aborted: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-            continuation: AtomicBool::new(false),
-            overflow_recovery_attempted: AtomicBool::new(false),
-            retry_attempt: AtomicU32::new(0),
+            run_flags: RunFlags::default(),
         }
     }
 
@@ -502,8 +494,7 @@ impl SessionActivity {
         if !matches!(message, Message::User(_)) {
             return None;
         }
-        self.overflow_recovery_attempted
-            .store(false, Ordering::Release);
+        self.run_flags.set_overflow_recovery_attempted(false);
         let mut state = self.lock();
         // Enqueue/edit also locks activity before Agent queues. While this
         // listener runs, the drained batch cannot advance to another message.
@@ -643,8 +634,7 @@ impl SessionActivity {
                 pi_core::StopReason::Error | pi_core::StopReason::Length
             )
         {
-            self.overflow_recovery_attempted
-                .store(false, Ordering::Release);
+            self.run_flags.set_overflow_recovery_attempted(false);
         }
         Ok(MessageCommit {
             entry,
@@ -840,8 +830,8 @@ impl SessionActivity {
         if state.active_run.is_some() {
             return Err(SessionError::Busy);
         }
-        self.overflow_recovery_attempted
-            .store(op.overflow_recovery_used, Ordering::Release);
+        self.run_flags
+            .set_overflow_recovery_attempted(op.overflow_recovery_used);
 
         let mut pending = Vec::new();
         for target in &op.pending_steer {
@@ -956,7 +946,7 @@ impl SessionActivity {
 
     pub(super) async fn begin(&self, phase: ActivityPhase) -> ActivityGuard<'_> {
         let gate = self.gate.lock().await;
-        self.prepare_run();
+        self.run_flags.reset_for_new_run();
         self.phase.send_replace(phase);
         ActivityGuard {
             activity: self,
@@ -1001,12 +991,6 @@ impl SessionActivity {
         }
     }
 
-    fn prepare_run(&self) {
-        self.aborted.store(false, Ordering::Release);
-        self.stopped.store(false, Ordering::Release);
-        self.continuation.store(false, Ordering::Release);
-    }
-
     pub(super) fn accepts_live_messages(&self) -> bool {
         self.lock().active_run.is_some()
     }
@@ -1021,7 +1005,7 @@ impl SessionActivity {
     }
 
     pub(super) fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
+        self.run_flags.set_aborted();
         let cancellation = self
             .cancellation
             .lock()
@@ -1039,35 +1023,33 @@ impl SessionActivity {
     }
 
     pub(super) fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
+        self.run_flags.is_aborted()
     }
 
     pub(super) fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.run_flags.set_stopped();
     }
     pub(super) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.run_flags.is_stopped()
     }
     pub(super) fn request_continuation(&self, requested: bool) {
-        self.continuation.store(requested, Ordering::Release);
+        self.run_flags.request_continuation(requested);
     }
     pub(super) fn take_continuation(&self) -> bool {
-        self.continuation.swap(false, Ordering::AcqRel)
+        self.run_flags.take_continuation()
     }
     /// Recovery is bounded per user/assistant attempt, not per outer activity.
     /// A delivered user message or successful assistant response resets it; merely
     /// preparing another prompt must not restart recovery of the old failure.
     pub(super) fn start_overflow_recovery(&self) -> bool {
-        !self
-            .overflow_recovery_attempted
-            .swap(true, Ordering::AcqRel)
+        self.run_flags.start_overflow_recovery()
     }
 
     pub(super) fn retry_attempt(&self) -> u32 {
-        self.retry_attempt.load(Ordering::Acquire)
+        self.run_flags.retry_attempt()
     }
     pub(super) fn set_retry_attempt(&self, attempt: u32) {
-        self.retry_attempt.store(attempt, Ordering::Release);
+        self.run_flags.set_retry_attempt(attempt);
     }
 
     pub(super) fn register_cancellation(&self, stage: CancellationStage, handle: AbortHandle) {

@@ -1,10 +1,10 @@
 //! Generation binding and activation of new or recovered sessions.
 use super::activity::{ActivityGuard, ActivityPhase};
-use super::{SESSION_CLOSED, SESSION_SHUTTING_DOWN, SESSION_TRANSITIONING};
+use super::state::{LifecyclePhase, SessionConfigState, SessionLifecycle};
 use crate::{SessionShutdownEvent, SessionShutdownReason};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, RwLock};
 
 use pi_plugin::SessionDispatchContext;
@@ -15,7 +15,7 @@ use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};
 use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
-use super::{AgentSession, SESSION_OPEN, bridge};
+use super::{AgentSession, bridge};
 use crate::management::SessionPersistenceConfig;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
@@ -389,11 +389,25 @@ impl AgentSession {
             ),
             generation: runtime.generation(),
         };
-        let session = Arc::new(Self {
+        let config = SessionConfigState {
             scoped_models: crate::resolve_model_scope(
                 &options.model_switch.scope_patterns,
                 &runtime.available_models(),
             ),
+            model_switch: options.model_switch,
+            settings_writer: options.settings_writer,
+            compaction_settings: Arc::new(RwLock::new(options.compaction)),
+            compaction_settings_resolver: options.compaction_settings_resolver,
+            compaction_policy: options
+                .compaction_policy
+                .unwrap_or_else(|| Arc::new(GenericCompactionPolicy)),
+            context_window: options.context_window,
+            branch_summary_reserve_tokens: options.branch_summary_reserve_tokens.unwrap_or(16_384),
+            retry_settings: Arc::new(RwLock::new(options.retry)),
+            shell_executor: options.shell_executor,
+        };
+        let session = Arc::new(Self {
+            config,
             context_updates: ContextUpdates::new(
                 runtime.clone(),
                 store.clone(),
@@ -404,8 +418,6 @@ impl AgentSession {
             runtime,
             store,
             runtime_inventory: options.runtime_inventory,
-            model_switch: options.model_switch,
-            settings_writer: options.settings_writer,
             generation_freshness: options.generation_freshness,
             managed_candidate: AtomicBool::new(false),
             generation_owner: std::sync::OnceLock::new(),
@@ -415,19 +427,10 @@ impl AgentSession {
             diagnostic_subscriptions,
             executor: tokio::runtime::Handle::current(),
             session_dispatch_context,
-            compaction_settings: Arc::new(RwLock::new(options.compaction)),
-            compaction_settings_resolver: options.compaction_settings_resolver,
-            context_window: options.context_window,
-            branch_summary_reserve_tokens: options.branch_summary_reserve_tokens.unwrap_or(16_384),
-            lifecycle_state: Arc::new(AtomicU8::new(SESSION_OPEN)),
+            lifecycle: SessionLifecycle::new(),
             usage_recording_open: Arc::new(AtomicBool::new(true)),
             events,
             activity,
-            retry_settings: Arc::new(RwLock::new(options.retry)),
-            shell_executor: options.shell_executor,
-            compaction_policy: options
-                .compaction_policy
-                .unwrap_or_else(|| Arc::new(GenericCompactionPolicy)),
             initial_model_fallback_message: std::sync::Mutex::new(
                 options.initial_model_fallback_message,
             ),
@@ -464,7 +467,7 @@ pub(super) fn default_configure_session_message_conversion(
 }
 
 pub(crate) struct AgentSessionTransitionGuard {
-    lifecycle_state: Arc<AtomicU8>,
+    lifecycle: SessionLifecycle,
 }
 
 struct AgentSessionShutdownGuard<'a>(&'a AgentSession);
@@ -472,9 +475,7 @@ struct AgentSessionShutdownGuard<'a>(&'a AgentSession);
 impl Drop for AgentSessionShutdownGuard<'_> {
     fn drop(&mut self) {
         self.0.usage_recording_open.store(false, Ordering::Release);
-        self.0
-            .lifecycle_state
-            .store(SESSION_CLOSED, Ordering::Release);
+        self.0.lifecycle.force(LifecyclePhase::Closed);
         self.0.generation_owner_ready.send_replace(true);
         for subscription in &self.0.diagnostic_subscriptions {
             subscription.close();
@@ -486,12 +487,9 @@ impl Drop for AgentSessionShutdownGuard<'_> {
 
 impl Drop for AgentSessionTransitionGuard {
     fn drop(&mut self) {
-        let _ = self.lifecycle_state.compare_exchange(
-            SESSION_TRANSITIONING,
-            SESSION_OPEN,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ = self
+            .lifecycle
+            .transition(LifecyclePhase::Transitioning, LifecyclePhase::Open);
     }
 }
 
@@ -509,8 +507,7 @@ impl AgentSession {
         if self.is_closed() {
             return;
         }
-        self.lifecycle_state
-            .store(SESSION_SHUTTING_DOWN, Ordering::Release);
+        self.lifecycle.force(LifecyclePhase::ShuttingDown);
         // Hooks may persist their final checkpoint while their context is still
         // valid. Retire it even if shutdown is cancelled while awaiting a hook.
         let _shutdown = AgentSessionShutdownGuard(self);
@@ -527,7 +524,7 @@ impl AgentSession {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.lifecycle_state.load(Ordering::Acquire) == SESSION_CLOSED
+        self.lifecycle.phase() == LifecyclePhase::Closed
     }
 
     /// Automatic freshness replacement must never interrupt another admitted
@@ -536,41 +533,34 @@ impl AgentSession {
         &self,
     ) -> Result<AgentSessionTransitionGuard, SessionError> {
         let _operation = self.activity.try_begin()?;
-        self.lifecycle_state
-            .compare_exchange(
-                SESSION_OPEN,
-                SESSION_TRANSITIONING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|state| {
-                if state == SESSION_CLOSED {
+        self.lifecycle
+            .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
+            .map_err(|phase| {
+                if phase == LifecyclePhase::Closed {
                     SessionError::Closed
                 } else {
                     SessionError::Busy
                 }
             })?;
         Ok(AgentSessionTransitionGuard {
-            lifecycle_state: Arc::clone(&self.lifecycle_state),
+            lifecycle: self.lifecycle.clone(),
         })
     }
 
     pub(crate) async fn begin_replacement(
         &self,
     ) -> Result<AgentSessionTransitionGuard, SessionError> {
-        match self.lifecycle_state.compare_exchange(
-            SESSION_OPEN,
-            SESSION_TRANSITIONING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {}
-            Err(SESSION_CLOSED) => return Err(SessionError::Closed),
+        match self
+            .lifecycle
+            .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
+        {
+            Ok(()) => {}
+            Err(LifecyclePhase::Closed) => return Err(SessionError::Closed),
             Err(_) => return Err(SessionError::Busy),
         }
 
         let transition = AgentSessionTransitionGuard {
-            lifecycle_state: Arc::clone(&self.lifecycle_state),
+            lifecycle: self.lifecycle.clone(),
         };
 
         self.abort();
@@ -581,10 +571,10 @@ impl AgentSession {
     }
 
     pub(super) fn ensure_open(&self) -> Result<(), SessionError> {
-        match self.lifecycle_state.load(Ordering::Acquire) {
-            SESSION_OPEN => Ok(()),
-            SESSION_CLOSED => Err(SessionError::Closed),
-            _ => Err(SessionError::Busy),
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open => Ok(()),
+            LifecyclePhase::Closed => Err(SessionError::Closed),
+            LifecyclePhase::Transitioning | LifecyclePhase::ShuttingDown => Err(SessionError::Busy),
         }
     }
 

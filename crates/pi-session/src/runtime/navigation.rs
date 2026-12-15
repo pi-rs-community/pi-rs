@@ -326,7 +326,7 @@ impl AgentSession {
             &preparation.entries_to_summarize,
             self.context_updates.options(),
             self.active_context_window().unwrap_or(128_000),
-            self.branch_summary_reserve_tokens,
+            self.config.branch_summary_reserve_tokens,
         )?;
         let messages = branch_input.messages;
         let (summary, usage, details) = if messages.is_empty() {
@@ -343,13 +343,14 @@ impl AgentSession {
                 file_ops: FileOperations::default(),
                 settings: self.compaction_settings(),
             };
-            self.compaction_policy
+            self.config
+                .compaction_policy
                 .prepare_branch(&preparation.entries_to_summarize, &mut summary_preparation);
             // File tracking includes the first over-budget message, but the LLM
             // receives only the messages admitted to the branch history budget.
             summary_preparation.messages_to_summarize = messages;
             let conversation = serialize_conversation(&summary_preparation.messages_to_summarize);
-            let prompt = self.compaction_policy.branch_prompt();
+            let prompt = self.config.compaction_policy.branch_prompt();
             let instructions = match (
                 preparation
                     .custom_instructions
@@ -364,7 +365,7 @@ impl AgentSession {
             let response = self
                 .complete_summary(
                     RuntimeCompletionRequest {
-                        system_prompt: self.compaction_policy.system_prompt().to_string(),
+                        system_prompt: self.config.compaction_policy.system_prompt().to_string(),
                         messages: vec![Message::User(UserMessage::text(
                             format!(
                                 "<conversation>\n{conversation}\n</conversation>\n\n{instructions}"
@@ -405,6 +406,7 @@ impl AgentSession {
                 .join("\n");
             let mut summary = format!("{PREAMBLE}{text}");
             let details = self
+                .config
                 .compaction_policy
                 .finalize(&summary_preparation, &mut summary);
             (summary, Some(response.usage), details)
