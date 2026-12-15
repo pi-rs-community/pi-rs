@@ -1177,6 +1177,7 @@ pub(in crate::tui) async fn run_effect(
         let summary = session
             .history()
             .summary()
+            .await
             .map_err(|error| error.to_string())?;
         let stats = session.history().stats();
         let document = session
@@ -1221,7 +1222,13 @@ pub(in crate::tui) async fn run_effect(
                 .await
                 .map_err(|error| error.to_string())?
         } else {
-            let mut options = pi_coding::jsonl_session_options(requested);
+            let requested_path = requested.to_string();
+            let mut options = tokio::task::spawn_blocking(move || {
+                pi_coding::jsonl_session_options(requested_path)
+            })
+            .await
+            .map_err(|error| format!("session setup task failed: {error}"))?
+            .map_err(|error| error.to_string())?;
             if let Some(workspace) = session.catalog().env().workspace() {
                 options = options
                     .with_workspace(workspace.spec())

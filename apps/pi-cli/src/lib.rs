@@ -208,7 +208,7 @@ async fn run(
         .session_dir
         .as_deref()
         .or(configured_session_dir_str.as_deref());
-    let launch = prepare_session_launch(&cli, &mut config, session_dir_override)?;
+    let launch = prepare_session_launch(&cli, &mut config, session_dir_override).await?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
         CliMode::requested_presentation(&cli, stdin_is_terminal) == PresentationMode::Tui;
@@ -286,7 +286,8 @@ async fn run(
         None => Arc::new(plugin_ui),
     };
 
-    let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_store.is_none() {
+    let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_journal.is_none()
+    {
         Some(pi_coding::load_coding_workspace(&config)?)
     } else {
         None
@@ -338,16 +339,24 @@ async fn run(
     }
 
     let startup = async {
-        if let Some(store) = launch.resumed_store {
+        if let Some(opened) = launch.resumed_journal {
             sessions
-                .open_session(pi_session::SessionSource::Store(store), Default::default())
+                .open_session(
+                    pi_session::SessionSource::Opened(opened),
+                    Default::default(),
+                )
                 .await
+                .map_err(|error| error.to_string())
         } else {
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let mut options = if cli.no_session {
                 pi_session::CreateSessionOptions::ephemeral()
             } else {
-                pi_coding::jsonl_session_options(&session_path)
+                let session_path = session_path.clone();
+                tokio::task::spawn_blocking(move || pi_coding::jsonl_session_options(&session_path))
+                    .await
+                    .map_err(|error| format!("session setup task failed: {error}"))?
+                    .map_err(|error| error.to_string())?
             }
             .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {
@@ -360,9 +369,11 @@ async fn run(
             } else {
                 options = options.with_cwd(&cwd).map_err(|error| error.to_string())?;
             }
-            sessions.create_session(options).await
+            sessions
+                .create_session(options)
+                .await
+                .map_err(|error| error.to_string())
         }
-        .map_err(|error| error.to_string())
     };
     let session = if matches!(cli_mode.presentation_mode(), PresentationMode::Tui) {
         tui::extensions::during_startup(

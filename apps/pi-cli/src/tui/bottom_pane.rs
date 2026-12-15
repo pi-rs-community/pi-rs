@@ -893,7 +893,7 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
             (KeyCode::Enter, _) => {
                 let trimmed = draft.trim().to_string();
                 let next_name = (!trimmed.is_empty()).then_some(trimmed);
-                match rename_session_file(&path, next_name) {
+                match rename_session_file(&path, next_name).await {
                     Ok(()) => {
                         app.refresh_session_choices(app.selector_state.resume_all_folders);
                         app.status = "Session renamed".to_string();
@@ -1032,7 +1032,7 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
         match (key.code, key.modifiers) {
             (KeyCode::Enter, _) => {
                 app.selector_state.resume_confirm_delete = None;
-                match delete_session_file(&target_path) {
+                match delete_session_file(&target_path).await {
                     Ok(()) => {
                         app.refresh_session_choices(app.selector_state.resume_all_folders);
                         let count = filtered_sessions(app).len();

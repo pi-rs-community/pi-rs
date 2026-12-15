@@ -17,8 +17,8 @@ Expected output:
 Order ORD-42 has shipped. Tracking number: DEMO-0042.
 ```
 
-For multi-turn or database-backed sessions, call `agent.session().journal(|| Ok(my_backend)).open().await?`
-to attach any `SessionJournalBackend` implementation (or `.jsonl_path(path)` for local Pi v4 JSONL persistence).
+For multi-turn or database-backed sessions, call `agent.session().journal(my_journal).open().await?`
+to attach any async `SessionJournal` implementation (or register a `SessionRepository` via `.session_repository(repo)` and open with `.repository()`).
 
 SDK integration tests cover Rig-style client routing, typed tools, inline skills, custom journal backends,
 saved-session resume, and reloads:

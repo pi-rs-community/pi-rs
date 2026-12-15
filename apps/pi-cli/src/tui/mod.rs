@@ -980,6 +980,7 @@ async fn run_loop(
                     let active_session_ids: BTreeSet<String> = session
                         .history()
                         .summary()
+                        .await
                         .ok()
                         .map(|s| s.id)
                         .into_iter()

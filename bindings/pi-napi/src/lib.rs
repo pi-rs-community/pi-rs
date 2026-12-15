@@ -78,7 +78,11 @@ impl NativeExtensionContext {
     pub fn notify(&self, operation: String) -> napi::Result<()> {
         let operation =
             decode_context_operation::<ExtensionContextNotification>(&operation, "notification")?;
-        execute_context_notification(&self.current_handle(), operation).map_err(context_error)
+        napi::bindgen_prelude::block_on(execute_context_notification(
+            &self.current_handle(),
+            operation,
+        ))
+        .map_err(context_error)
     }
 
     #[napi]
