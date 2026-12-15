@@ -29,6 +29,8 @@ use pi_plugin_find::FindPlugin;
 use pi_plugin_grep::ConfiguredGrepPlugin;
 use pi_plugin_hashline_edit::HashlineEditPlugin;
 use pi_plugin_ls::LsPlugin;
+#[cfg(feature = "ratatui")]
+use pi_plugin_manager::loader::NativePluginDescriptor;
 use pi_plugin_manager::loader::NativePlugins;
 use pi_plugin_memory::{
     HERMES_MEMORY_PROVIDER_ID, WIKI_MEMORY_PROVIDER_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
@@ -146,6 +148,16 @@ impl ActiveMemoryPlugin {
             },
         }
     }
+}
+
+#[cfg(feature = "ratatui")]
+pub(super) fn should_register_builtin_tui_plugin(
+    descriptors: &[NativePluginDescriptor],
+    plugin_id: &str,
+) -> bool {
+    !descriptors
+        .iter()
+        .any(|descriptor| descriptor.id == plugin_id)
 }
 
 /// Borrowed, already-prepared components for unified runtime registration.
@@ -480,15 +492,74 @@ impl GenerationComponents<'_> {
         } else {
             builder
         };
+        let native_descriptors = self.native.descriptors();
+        let workspace = config
+            .workspace
+            .clone()
+            .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
         let mut builder = builder.map_runtime_builder(|inner| {
             #[cfg(feature = "ratatui")]
             let inner = inner.with_tui_overlay_launcher(tui_overlay_launcher.clone());
             self.native.apply_runtime(inner)
         });
+        #[cfg(feature = "ratatui")]
+        {
+            let agent_dir = config.agent_dir.clone();
+            let execution_dir = workspace.cwd().to_path_buf();
+            if should_register_builtin_tui_plugin(
+                &native_descriptors,
+                pi_plugin_tidy::TIDY_PLUGIN_ID,
+            ) {
+                let js_claims_tidy = self.javascript.is_some_and(|js| js.has_command("tidy"));
+                let global_path = agent_dir.join("tidy.json");
+                let project_path = execution_dir.join(".pi").join("tidy.json");
+                builder = builder.map_runtime_builder(move |inner| {
+                    inner.prepare_tui_plugin_with(move |_| {
+                        let store = Arc::new(pi_plugin_tidy::FileTidySettingsStore::new(
+                            Some(global_path.clone()),
+                            Some(project_path.clone()),
+                            project_trusted,
+                        ));
+                        let plugin = pi_plugin_tidy::TidyPlugin::from_store(store)?;
+                        if js_claims_tidy && !plugin.config().enabled {
+                            return Ok::<_, String>(None);
+                        }
+                        let plugin = Arc::new(plugin);
+                        let core: Arc<dyn Plugin> = plugin.clone();
+                        let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                        Ok::<_, String>(Some((core, tui)))
+                    })
+                });
+            }
+            if should_register_builtin_tui_plugin(
+                &native_descriptors,
+                pi_plugin_starline::STARLINE_PLUGIN_ID,
+            ) {
+                let js_claims_starline =
+                    self.javascript.is_some_and(|js| js.has_command("starline"));
+                let global_path = agent_dir.join("starline.json");
+                let project_path = execution_dir.join(".pi").join("starline.json");
+                builder = builder.map_runtime_builder(move |inner| {
+                    inner.prepare_tui_plugin_with(move |_| {
+                        let store = Arc::new(pi_plugin_starline::FileStarlineSettingsStore::new(
+                            Some(global_path.clone()),
+                            Some(project_path.clone()),
+                            project_trusted,
+                        ));
+                        let plugin = pi_plugin_starline::StarlinePlugin::from_store(store)?;
+                        if js_claims_starline && !plugin.config().enabled {
+                            return Ok::<_, String>(None);
+                        }
+                        let plugin = Arc::new(plugin);
+                        let core: Arc<dyn Plugin> = plugin.clone();
+                        let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                        Ok::<_, String>(Some((core, tui)))
+                    })
+                });
+            }
+        }
         if let Some(budget_service) = self.budget_service
-            && !self
-                .native
-                .descriptors()
+            && !native_descriptors
                 .iter()
                 .any(|descriptor| descriptor.id == pi_plugin_budget::BUDGET_PLUGIN_ID)
         {
@@ -521,10 +592,6 @@ impl GenerationComponents<'_> {
             }
         }
         builder = builder.apply_overlay(overlay);
-        let workspace = config
-            .workspace
-            .clone()
-            .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
         let mut env = coding_environment(
             workspace,
             Some(CodingHostContext::new(&config.agent_dir, project_trusted)),
