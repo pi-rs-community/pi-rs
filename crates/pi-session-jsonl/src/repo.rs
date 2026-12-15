@@ -149,6 +149,16 @@ fn parent_file_path(parent: &SessionLocation) -> Result<&Path, HistoryError> {
     }
 }
 
+fn has_non_file_trailing_syntax(locator: &str) -> bool {
+    locator.is_empty()
+        || locator.ends_with(std::path::is_separator)
+        || matches!(locator, "." | "..")
+        || locator.ends_with("/.")
+        || locator.ends_with("\\.")
+        || locator.ends_with("/..")
+        || locator.ends_with("\\..")
+}
+
 fn resolve_fork_directory(
     sessions_root: &Path,
     header: &SessionHeader,
@@ -311,6 +321,12 @@ impl SessionRepository for JsonlSessionRepo {
         tokio::task::spawn_blocking(move || {
             let expected_directory = comparable_path(&isolated_session_directory(&parent_path));
             let raw_candidate = Path::new(&locator);
+            if has_non_file_trailing_syntax(&locator) || raw_candidate.file_name().is_none() {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must be directly inside {}",
+                    expected_directory.display()
+                )));
+            }
             if std::fs::symlink_metadata(raw_candidate)
                 .is_ok_and(|metadata| metadata.file_type().is_symlink())
             {
@@ -325,6 +341,14 @@ impl SessionRepository for JsonlSessionRepo {
             {
                 return Err(HistoryError::Storage(format!(
                     "restored child path must be directly inside {}",
+                    expected_directory.display()
+                )));
+            }
+            if std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must not be a symlink outside {}",
                     expected_directory.display()
                 )));
             }
@@ -1331,5 +1355,102 @@ mod tests {
         assert!(repo.delete(&fork_key).await.unwrap());
         assert!(!repo.delete(&fork_key).await.unwrap());
         assert_eq!(repo.list().await.unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_child_locator_rejects_symlink_bypass_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::SessionState;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sessions_root = directory.path().join("sessions");
+        let repo = JsonlSessionRepo::new(&sessions_root);
+
+        let parent_header = SessionHeader::new("parent-symlink-test");
+        let mut parent_journal = repo.create(&parent_header).await.unwrap();
+        let parent_state = SessionState::new();
+        let (_id, batch) = parent_state
+            .prepare_append_message(Message::User(UserMessage::text("parent", 1)))
+            .unwrap();
+        parent_journal
+            .materialize(&parent_header, batch.mutations())
+            .await
+            .unwrap();
+        let parent_location = parent_journal.location().clone();
+
+        // Create an external session file outside the isolated child directory.
+        let external_path = directory.path().join("external-secret.jsonl");
+        let external_state = SessionState::new();
+        let (_eid, ebatch) = external_state
+            .prepare_append_message(Message::User(UserMessage::text("secret", 2)))
+            .unwrap();
+        create_jsonl_journal_parts(
+            external_path.clone(),
+            SessionHeader::new("external-secret"),
+            ebatch.mutations(),
+        )
+        .unwrap();
+
+        let isolated_dir = isolated_session_directory(parent_location.file_path().unwrap());
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+
+        // Regular symlink pointing to the external file.
+        let escape_link = isolated_dir.join("escape.jsonl");
+        symlink(&external_path, &escape_link).unwrap();
+
+        // Dangling symlink pointing to a non-existent external file.
+        let dangling_link = isolated_dir.join("dangling.jsonl");
+        symlink(
+            directory.path().join("missing-external.jsonl"),
+            &dangling_link,
+        )
+        .unwrap();
+
+        for base in [&escape_link, &dangling_link] {
+            let base_str = base.to_string_lossy().into_owned();
+            for candidate in [
+                base_str.clone(),
+                format!("{base_str}/"),
+                format!("{base_str}/."),
+                format!("{base_str}/./"),
+            ] {
+                assert!(
+                    repo.validate_child_locator(&parent_location, &candidate)
+                        .await
+                        .is_err(),
+                    "validate_child_locator must reject symlink variant {candidate:?}"
+                );
+                assert!(
+                    repo.open_child(&parent_location, &candidate).await.is_err(),
+                    "open_child must reject symlink variant {candidate:?}"
+                );
+            }
+        }
+
+        // Also reject trailing `/` or `/.` on a legitimate regular child file.
+        let regular_child = isolated_dir.join("legit-child.jsonl");
+        create_jsonl_journal_parts(
+            regular_child.clone(),
+            SessionHeader::new("legit-child"),
+            &[],
+        )
+        .unwrap();
+        let regular_str = regular_child.to_string_lossy().into_owned();
+        assert!(
+            repo.validate_child_locator(&parent_location, &regular_str)
+                .await
+                .is_ok()
+        );
+        for candidate in [format!("{regular_str}/"), format!("{regular_str}/.")] {
+            assert!(
+                repo.validate_child_locator(&parent_location, &candidate)
+                    .await
+                    .is_err(),
+                "validate_child_locator must reject trailing non-file syntax {candidate:?}"
+            );
+        }
     }
 }
