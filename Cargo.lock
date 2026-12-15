@@ -3314,6 +3314,8 @@ dependencies = [
  "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
+ "pi-plugin-starline",
+ "pi-plugin-tidy",
  "pi-plugin-tool-search",
  "pi-plugin-workspace",
  "pi-plugin-write",

@@ -1561,3 +1561,168 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
     assert!(!disabled_tools.iter().any(|t| t == "memory"));
     assert!(!disabled_tools.iter().any(|t| t == "wiki_note_save"));
 }
+
+#[cfg(feature = "ratatui")]
+#[test]
+fn ratatui_runtime_registers_builtin_tidy_and_starline_opt_in_with_file_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = app_config(dir.path(), None);
+    let settings = GenerationSettings::default();
+
+    let runtime = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+    )
+    .expect("ratatui runtime should build cleanly");
+    let commands: Vec<String> = runtime
+        .command_specs()
+        .into_iter()
+        .map(|cmd| cmd.name)
+        .collect();
+    assert!(commands.iter().any(|name| name == "tidy"), "{commands:?}");
+    assert!(
+        commands.iter().any(|name| name == "starline"),
+        "{commands:?}"
+    );
+    assert!(!runtime.registries().tui_registry().is_empty());
+    assert!(!config.agent_dir.join("tidy.json").exists());
+    assert!(!config.agent_dir.join("starline.json").exists());
+
+    // Global tidy/starline files load while untrusted malformed project files are ignored.
+    std::fs::create_dir_all(&config.agent_dir).unwrap();
+    std::fs::create_dir_all(config.cwd.join(".pi")).unwrap();
+    std::fs::write(
+        config.agent_dir.join("tidy.json"),
+        r#"{"enabled": true, "style": "frame"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        config.agent_dir.join("starline.json"),
+        r#"{"enabled": true, "icons": {"mode": "ascii"}}"#,
+    )
+    .unwrap();
+    std::fs::write(config.cwd.join(".pi").join("tidy.json"), "{broken").unwrap();
+    std::fs::write(config.cwd.join(".pi").join("starline.json"), "{broken").unwrap();
+
+    let reloaded = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+    )
+    .expect("untrusted malformed project tidy/starline files must be ignored");
+    assert!(!reloaded.registries().tui_registry().is_empty());
+}
+
+#[cfg(feature = "ratatui")]
+#[test]
+fn ratatui_builtin_tidy_and_starline_yield_to_js_commands_when_disabled() {
+    struct NoopJsDispatcher;
+
+    #[async_trait::async_trait]
+    impl pi_js_plugin::JsCallbackDispatcher for NoopJsDispatcher {
+        async fn invoke(
+            &self,
+            _invocation: pi_js_plugin::JsInvocation,
+            _context: pi_plugin::PluginContextHandle,
+        ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = app_config(dir.path(), None);
+    let settings = GenerationSettings::default();
+    let manifest = serde_json::from_value(serde_json::json!({
+        "generationId": "js-tui-override",
+        "agentPlugins": [{
+            "id": "js-custom-tui",
+            "commands": [
+                {
+                    "callbackId": "cmd-tidy",
+                    "name": "tidy",
+                    "invocationName": "tidy",
+                    "description": "JS tidy"
+                },
+                {
+                    "callbackId": "cmd-starline",
+                    "name": "starline",
+                    "invocationName": "starline",
+                    "description": "JS starline"
+                }
+            ]
+        }]
+    }))
+    .unwrap();
+    let js_generation = JsPluginGeneration::prepare(manifest, Arc::new(NoopJsDispatcher)).unwrap();
+
+    let runtime = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        Some(&js_generation),
+        None,
+    )
+    .expect("disabled built-in tidy/starline should yield to JS commands without collision");
+    let tidy_cmd = runtime
+        .command_specs()
+        .into_iter()
+        .find(|cmd| cmd.name == "tidy")
+        .expect("JS /tidy command should be registered");
+    assert_eq!(tidy_cmd.description, "JS tidy");
+    let starline_cmd = runtime
+        .command_specs()
+        .into_iter()
+        .find(|cmd| cmd.name == "starline")
+        .expect("JS /starline command should be registered");
+    assert_eq!(starline_cmd.description, "JS starline");
+}
+
+#[cfg(feature = "ratatui")]
+#[test]
+fn ratatui_builtin_tidy_and_starline_yield_to_external_native_descriptors() {
+    use pi_plugin_manager::loader::NativePluginDescriptor;
+
+    let external = vec![NativePluginDescriptor {
+        id: "tidy".to_string(),
+        version: "0.2.0".to_string(),
+        kind: pi_plugin::native::NativePluginKind::Plugin,
+        artifact: std::path::PathBuf::from("/tmp/libtidy.dylib"),
+    }];
+    assert!(!super::super::composition::should_register_builtin_tui_plugin(&external, "tidy",));
+    assert!(super::super::composition::should_register_builtin_tui_plugin(&external, "starline",));
+}
+
+#[cfg(not(feature = "ratatui"))]
+#[test]
+fn headless_runtime_omits_builtin_tidy_and_starline() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = app_config(dir.path(), None);
+    let settings = GenerationSettings::default();
+    let runtime = build_test_runtime(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+    )
+    .expect("headless runtime should build cleanly");
+    let commands: Vec<String> = runtime
+        .command_specs()
+        .into_iter()
+        .map(|cmd| cmd.name)
+        .collect();
+    assert!(!commands.iter().any(|name| name == "tidy"), "{commands:?}");
+    assert!(
+        !commands.iter().any(|name| name == "starline"),
+        "{commands:?}"
+    );
+}

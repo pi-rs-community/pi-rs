@@ -758,3 +758,110 @@ fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
         "pi-plugin-memory must remain domain-neutral without coding/daemon/hermes/feishu deps: {violations:#?}"
     );
 }
+
+#[test]
+fn headless_products_exclude_tui_plugins() {
+    let workspace = workspace_root();
+    let forbidden = ["pi-plugin-tidy", "pi-plugin-starline"];
+
+    for (label, args) in [
+        (
+            "pi-coding (default features)",
+            vec![
+                "tree",
+                "--locked",
+                "-p",
+                "pi-coding",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+        ),
+        (
+            "pi-eval-cli",
+            vec![
+                "tree",
+                "--locked",
+                "-p",
+                "pi-eval-cli",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+        ),
+        (
+            "pi-daemon",
+            vec![
+                "tree",
+                "--locked",
+                "-p",
+                "pi-daemon",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+        ),
+        (
+            "pi (--all-features)",
+            vec![
+                "tree",
+                "--locked",
+                "-p",
+                "pi",
+                "--all-features",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+        ),
+        (
+            "pi (--no-default-features)",
+            vec![
+                "tree",
+                "--locked",
+                "-p",
+                "pi",
+                "--no-default-features",
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+        ),
+    ] {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|error| panic!("run cargo tree for {label}: {error}"));
+        assert!(
+            output.status.success(),
+            "cargo tree failed for {label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tree = String::from_utf8_lossy(&output.stdout);
+        for line in tree.lines() {
+            let Some(name) = line.split_whitespace().next() else {
+                continue;
+            };
+            assert!(
+                !forbidden.contains(&name),
+                "{label} must not depend on TUI plugin `{name}`"
+            );
+        }
+    }
+}
