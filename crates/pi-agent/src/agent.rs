@@ -1130,9 +1130,17 @@ impl Agent {
             .try_lock()
             .map_err(|_| AgentError::AlreadyRunning)?;
         let kind = match kind {
-            RunKind::Continue => match self.state().messages.last() {
-                None => return Err(AgentError::Loop("agent context is empty".to_string())),
-                Some(Message::Assistant(_)) => {
+            RunKind::Continue => {
+                let last_is_assistant = {
+                    let state = self.state();
+                    match state.messages.last() {
+                        None => return Err(AgentError::Loop("agent context is empty".to_string())),
+                        Some(Message::Assistant(_)) => true,
+                        Some(_) => false,
+                    }
+                };
+                if last_is_assistant {
+                    let _edit_gate = self.inner.queue_edit_gate.lock().await;
                     let steering = self.inner.steering.drain();
                     if !steering.is_empty() {
                         RunKind::Prompt {
@@ -1154,9 +1162,10 @@ impl Agent {
                             skip_initial_steering_poll: false,
                         }
                     }
+                } else {
+                    RunKind::Continue
                 }
-                Some(_) => RunKind::Continue,
-            },
+            }
             kind => kind,
         };
         let runtime = self.runtime();
@@ -1628,5 +1637,161 @@ mod queue_edit_tests {
         assert!(edit_task.await.unwrap());
         let drained = drain_task.await.unwrap();
         assert_eq!(drained, vec![user("two", 2)]);
+    }
+
+    fn scripted_continue_agent(
+        turns: impl IntoIterator<Item = pi_test_support::ScriptedTurn>,
+    ) -> (Agent, Arc<pi_test_support::ScriptedProvider>) {
+        let provider_plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(turns));
+        let provider = provider_plugin.provider();
+        let provider_plugins: Vec<Arc<dyn pi_plugin::ProviderPlugin>> = vec![provider_plugin];
+        let (plugins, provider_plugins, registries) = pi_plugin::RegistriesBuilder::new()
+            .register_plugin_sets(Vec::new(), provider_plugins)
+            .unwrap();
+        let options = AgentOptions::default();
+        let runtime = Arc::new(AgentRuntime::new(
+            1,
+            options.system_prompt.clone(),
+            Arc::new(registries),
+            Arc::new(plugins),
+            Arc::new(provider_plugins),
+        ));
+        (Agent::with_runtime(options, runtime), provider)
+    }
+
+    #[tokio::test]
+    async fn continue_run_waits_for_in_flight_replace_and_executes_reordered_queue() {
+        let (agent, provider) = scripted_continue_agent([
+            pi_test_support::ScriptedTurn::Text("seed-done".into()),
+            pi_test_support::ScriptedTurn::Text("reply-1".into()),
+            pi_test_support::ScriptedTurn::Text("reply-2".into()),
+        ]);
+        agent.prompt("seed").await.unwrap();
+        assert_eq!(provider.requests().len(), 1);
+
+        agent.enqueue_identified(
+            "f1".into(),
+            user("first", 3),
+            crate::QueueDestination::FollowUp,
+        );
+        agent.enqueue_identified(
+            "f2".into(),
+            user("second", 4),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let edit_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .replace_identified_queue(
+                        crate::QueueDestination::FollowUp,
+                        &["f1".into(), "f2".into()],
+                        vec![
+                            ("f2-new".into(), user("second", 4)),
+                            ("f1-new".into(), user("first", 3)),
+                        ],
+                        || async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok::<(), ()>(())
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let cont_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.continue_run().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !cont_task.is_finished(),
+            "continue_run must wait on queue_edit_gate while replace is in flight"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "continue_run must not drain pre-commit items before replace finishes"
+        );
+
+        release.notify_one();
+        assert!(edit_task.await.unwrap());
+        cont_task.await.unwrap().unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].messages.last(), Some(&user("second", 4)));
+        assert_eq!(requests[2].messages.last(), Some(&user("first", 3)));
+    }
+
+    #[tokio::test]
+    async fn continue_run_waits_for_in_flight_clear_and_does_not_execute_cancelled_items() {
+        let (agent, provider) = scripted_continue_agent([
+            pi_test_support::ScriptedTurn::Text("seed-done".into()),
+            pi_test_support::ScriptedTurn::Text("unexpected".into()),
+        ]);
+        agent.prompt("seed").await.unwrap();
+        assert_eq!(provider.requests().len(), 1);
+
+        agent.enqueue_identified(
+            "s1".into(),
+            user("cancelled-steer", 3),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "f1".into(),
+            user("cancelled-follow", 4),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let clear_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .clear_identified_queues(&["s1".into()], &["f1".into()], || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok::<(), ()>(())
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let cont_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.continue_run().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !cont_task.is_finished(),
+            "continue_run must wait on queue_edit_gate while clear is in flight"
+        );
+
+        release.notify_one();
+        assert!(clear_task.await.unwrap());
+        let err = cont_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, AgentError::Loop(ref msg) if msg.contains("cannot continue from an assistant message")),
+            "unexpected continue_run result after clear: {err:?}"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "cancelled items must never be drained or sent to provider"
+        );
     }
 }
