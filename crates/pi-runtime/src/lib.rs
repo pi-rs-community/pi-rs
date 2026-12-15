@@ -29,8 +29,8 @@ use pi_core::{
 use pi_plugin::{
     AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec, ContextParts,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
-    PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderRequest,
-    is_retryable_provider_error_message,
+    PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderError, ProviderErrorClass,
+    ProviderRequest, classify_provider_error_message,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
@@ -284,14 +284,23 @@ fn parse_command(input: &str) -> Option<(&str, &str)> {
     })
 }
 
-fn completion_result_is_retryable(result: &Result<AssistantMessage, RuntimeError>) -> bool {
+fn completion_result_is_retryable(
+    result: &Result<AssistantMessage, RuntimeError>,
+    provider: Option<&dyn pi_plugin::Provider>,
+) -> bool {
+    let transient = |text: &str| {
+        let text = ProviderError::strip_display_prefix(text);
+        provider.map_or_else(
+            || classify_provider_error_message(text),
+            |provider| provider.classify_error(text),
+        ) == ProviderErrorClass::Transient
+    };
     match result {
-        Ok(message) if message.stop_reason == pi_core::StopReason::Error => message
-            .error_message
-            .as_deref()
-            .is_some_and(is_retryable_provider_error_message),
+        Ok(message) if message.stop_reason == pi_core::StopReason::Error => {
+            message.error_message.as_deref().is_some_and(transient)
+        }
         Err(RuntimeError::Provider(message) | RuntimeError::Assembly(message)) => {
-            is_retryable_provider_error_message(message)
+            transient(message)
         }
         Ok(_) | Err(_) => false,
     }
@@ -1294,6 +1303,11 @@ impl PiRuntime {
                 model_id: state.model_id,
             }
         });
+        let provider = generation
+            .agent
+            .registries()
+            .model_runtime()
+            .provider(&selection.provider);
         let mut retry_attempt = 0_u32;
         let result = loop {
             let result = Self::complete_once(
@@ -1312,7 +1326,7 @@ impl PiRuntime {
             };
             if !policy.enabled
                 || retry_attempt >= policy.max_retries
-                || !completion_result_is_retryable(&result)
+                || !completion_result_is_retryable(&result, provider.as_deref())
             {
                 break result;
             }

@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
-use pi_core::{AbortHandle, Message, StopReason};
-use pi_plugin::{CommandOutcome, InputStreamingBehavior};
+use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
+use pi_plugin::{CommandOutcome, InputStreamingBehavior, ProviderErrorClass};
 use pi_runtime::PreparedTextSubmission;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,
@@ -717,7 +717,7 @@ impl AgentSession {
                 && !self.activity.is_aborted()
                 && retry_settings.enabled
                 && retry_attempt < retry_settings.max_retries
-                && is_retryable_assistant_outcome(&outcome)
+                && self.is_retryable_assistant_outcome(&outcome)
             {
                 retry_attempt = retry_attempt.saturating_add(1);
                 self.activity.set_retry_attempt(retry_attempt);
@@ -861,21 +861,29 @@ pub(super) fn will_retry_after_agent_end(
     messages: &[Message],
     settings: AutoRetrySettings,
     attempt: u32,
+    classify: impl Fn(&AssistantMessage) -> ProviderErrorClass,
 ) -> bool {
     if !settings.enabled || attempt >= settings.max_retries {
         return false;
     }
     messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(message) => Some(
-            message.stop_reason == StopReason::Error
-                && !super::compaction::is_context_overflow_error(message)
-                && message.error_message.as_deref().is_some_and(|err| {
-                    !err.starts_with("Deferred poll exhausted retries")
-                        && pi_plugin::is_retryable_provider_error_message(err)
-                }),
-        ),
+        Message::Assistant(message) => Some(is_retryable_assistant_error(message, &classify)),
         _ => None,
     }) == Some(true)
+}
+
+/// Transient provider failures retry; overflow is recovered by compaction, and an
+/// exhausted deferred poll already spent its own retry budget.
+fn is_retryable_assistant_error(
+    message: &AssistantMessage,
+    classify: impl Fn(&AssistantMessage) -> ProviderErrorClass,
+) -> bool {
+    message.stop_reason == StopReason::Error
+        && message
+            .error_message
+            .as_deref()
+            .is_some_and(|error| !error.starts_with("Deferred poll exhausted retries"))
+        && classify(message) == ProviderErrorClass::Transient
 }
 
 pub(super) fn retry_delay_ms(base_delay_ms: u64, attempt: u32) -> u64 {
@@ -885,20 +893,12 @@ pub(super) fn retry_delay_ms(base_delay_ms: u64, attempt: u32) -> u64 {
     base_delay_ms.saturating_mul(multiplier)
 }
 
-pub(super) fn is_retryable_assistant_outcome(outcome: &AgentLoopOutcome) -> bool {
-    let Some(message) = last_assistant(outcome) else {
-        return false;
-    };
-    if message.stop_reason != StopReason::Error
-        || super::compaction::is_context_overflow_error(message)
-    {
-        return false;
+impl AgentSession {
+    fn is_retryable_assistant_outcome(&self, outcome: &AgentLoopOutcome) -> bool {
+        last_assistant(outcome).is_some_and(|message| {
+            is_retryable_assistant_error(message, |message| self.classify_assistant_error(message))
+        })
     }
-    let Some(error) = message.error_message.as_deref() else {
-        return false;
-    };
-    !error.starts_with("Deferred poll exhausted retries")
-        && pi_plugin::is_retryable_provider_error_message(error)
 }
 
 fn has_continuable_stopped_tail_in(messages: &[Message]) -> bool {

@@ -7,7 +7,7 @@ use pi_core::{AgentEvent, ContentBlock, Message, UserMessage};
 use super::AgentSession;
 use super::run::will_retry_after_agent_end;
 
-pub(super) fn attach(session: &AgentSession) {
+pub(super) fn attach(session: &Arc<AgentSession>) {
     session.runtime.agent().set_intent_sink(Some(
         Arc::clone(&session.activity) as Arc<dyn pi_agent::ToolIntentSink>
     ));
@@ -15,12 +15,15 @@ pub(super) fn attach(session: &AgentSession) {
     let agent = session.runtime.agent().downgrade();
     let activity = Arc::clone(&session.activity);
     let retry_settings = Arc::clone(&session.config.retry_settings);
+    // Weak: the Agent stores this listener, and the session owns the Agent.
+    let classifier = Arc::downgrade(session);
     session.runtime.agent().subscribe(Arc::new(
         move |event: AgentEvent, signal: pi_core::AbortSignal| {
             let events = Arc::clone(&events);
             let agent = agent.clone();
             let activity = Arc::clone(&activity);
             let retry_settings = Arc::clone(&retry_settings);
+            let classifier = classifier.clone();
             async move {
                 let Some(state) = agent.state() else {
                     return Ok(());
@@ -49,11 +52,14 @@ pub(super) fn attach(session: &AgentSession) {
                         let settings = *retry_settings
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let will_retry = will_retry_after_agent_end(
-                            &messages,
-                            settings,
-                            activity.retry_attempt(),
-                        );
+                        let will_retry = classifier.upgrade().is_some_and(|session| {
+                            will_retry_after_agent_end(
+                                &messages,
+                                settings,
+                                activity.retry_attempt(),
+                                |message| session.classify_assistant_error(message),
+                            )
+                        });
                         events.publish_agent_end(messages, will_retry, state);
                     }
                     event => events.publish_agent(event, state),

@@ -37,19 +37,6 @@ mod oracle_tests;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn is_context_overflow_error(message: &pi_core::AssistantMessage) -> bool {
-    message.stop_reason == pi_core::StopReason::Error
-        && message.error_message.as_deref().is_some_and(|error| {
-            // Agent's typed ProviderError adds a Rust diagnostic prefix. Classify the
-            // original provider text so anchored status/exclusion rules retain their meaning.
-            let error = error
-                .strip_prefix("provider failed: ")
-                .or_else(|| error.strip_prefix("provider protocol error: "))
-                .unwrap_or(error);
-            overflow::is_overflow_error(error, message.provider.as_str())
-        })
-}
-
 struct SessionCompactionCompleter<'a> {
     session: &'a AgentSession,
     reason: crate::CompactionReason,

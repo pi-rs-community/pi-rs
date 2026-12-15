@@ -9,9 +9,11 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
-/// ABI 45 adds daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
+/// ABI 46 adds `Provider::classify_error` (provider-owned context-overflow / transient
+/// failure classification) and removes `is_retryable_provider_error_message`.
+/// ABI 45 added daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
 /// `CHANNEL_PLUGIN_ABI_VERSION`, `NativePluginDescriptorV1::channel_abi_version`, and
-/// `ChannelPluginCreateV45`).
+/// the channel constructor).
 /// ABI 44 exposes `SessionContext::context_budget()` and `SessionContext::pending_messages()`
 /// on the domain-neutral session capability surface.
 /// ABI 43 removes `PluginSettingsStore` from `PrepareContext`, `CommandContext`, and `CoreError`
@@ -72,7 +74,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 45;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 46;
 /// Ratatui companion plugin ABI version.
 ///
 /// ABI 2 adds interactive region pointer/lifecycle callbacks (`TuiRegionWidget::{hover_cursor,
@@ -200,7 +202,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v45`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v46`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -209,7 +211,7 @@ pub struct NativePluginDescriptorV1 {
     /// `0` otherwise. Always present to keep descriptor layout identical across features.
     pub ratatui_layout_hash: u64,
     /// Non-zero (`CHANNEL_PLUGIN_ABI_VERSION`) when `kind == NativePluginKind::Channel as u32`
-    /// and the library exports `pi_channel_plugin_create_v45`; `0` otherwise.
+    /// and the library exports `pi_channel_plugin_create_v46`; `0` otherwise.
     /// Always present to keep descriptor layout identical across features.
     pub channel_abi_version: u32,
 }
@@ -223,23 +225,23 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV45 =
+pub type PluginCreateV46 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV45 =
+pub type PluginCreateTuiV46 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV45 = fn(
+pub type ProviderPluginCreateV46 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;
 
 #[cfg(feature = "channel")]
-pub type ChannelPluginCreateV45 =
+pub type ChannelPluginCreateV46 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,

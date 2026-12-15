@@ -1497,8 +1497,15 @@ async fn poll_deferred_until_settled(
                     .await;
                 }
                 let err_text = error.to_string();
+                // Classify the provider's own text, not the Rust diagnostic prefix.
+                let provider_text = match &error {
+                    pi_plugin::ProviderError::Failure(text)
+                    | pi_plugin::ProviderError::Protocol(text) => text.as_str(),
+                    pi_plugin::ProviderError::Aborted => err_text.as_str(),
+                };
                 if transient_retries < MAX_TRANSIENT_POLL_RETRIES
-                    && pi_plugin::is_retryable_provider_error_message(&err_text)
+                    && provider.classify_error(provider_text)
+                        == pi_plugin::ProviderErrorClass::Transient
                 {
                     transient_retries = transient_retries.saturating_add(1);
                     let failed_probe = deferred_failure_message(
@@ -1571,7 +1578,8 @@ async fn poll_deferred_until_settled(
                         .unwrap_or("Unknown error")
                         .to_string();
                     if transient_retries < MAX_TRANSIENT_POLL_RETRIES
-                        && pi_plugin::is_retryable_provider_error_message(&err_text)
+                        && provider.classify_error(&err_text)
+                            == pi_plugin::ProviderErrorClass::Transient
                     {
                         transient_retries = transient_retries.saturating_add(1);
                         finish_ai_request(&telemetry_span, &polled, 0, Some(elapsed_ms));

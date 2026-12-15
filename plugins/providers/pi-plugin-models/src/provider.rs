@@ -340,6 +340,20 @@ impl Provider for ModelsJsonProvider {
         self.configured.id.clone()
     }
 
+    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+        // Overlays keep the built-in provider's vendor rules; standalone custom
+        // providers get Pi's provider-id keyed rules.
+        self.fallback.as_ref().map_or_else(
+            || {
+                pi_plugin_openai::classify_openai_compatible_error(
+                    self.configured.id.as_str(),
+                    error,
+                )
+            },
+            |fallback| fallback.classify_error(error),
+        )
+    }
+
     fn name(&self) -> String {
         self.configured
             .name
@@ -2036,5 +2050,76 @@ mod tests {
             "each deferred poll/cancel must resolve a fresh request-time token"
         );
         assert_eq!(*cancelled.lock().unwrap(), vec!["resp_bg_42".to_string()]);
+    }
+
+    #[test]
+    fn classify_error_delegates_to_fallback_and_applies_cerebras_rule_when_standalone() {
+        struct VendorFallback;
+        #[async_trait]
+        impl Provider for VendorFallback {
+            fn id(&self) -> ProviderId {
+                ProviderId::new("vendor")
+            }
+            fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+                if error == "vendor-custom-overflow" {
+                    pi_plugin::ProviderErrorClass::ContextOverflow
+                } else {
+                    pi_plugin::classify_provider_error_message(error)
+                }
+            }
+        }
+
+        let make_configured = |id: &str| PreparedProvider {
+            id: ProviderId::new(id),
+            name: None,
+            api: Some("openai-completions".to_string()),
+            oauth_radius: false,
+            base_url: Some("https://example.invalid/v1".to_string()),
+            compat: None,
+            api_key: None,
+            runtime_api_key: None,
+            headers: BTreeMap::new(),
+            auth_header: None,
+            models: Vec::new(),
+            model_overrides: BTreeMap::new(),
+            replace_models: false,
+        };
+
+        let overlay = ModelsJsonProvider::new(
+            make_configured("vendor"),
+            Some(Arc::new(VendorFallback)),
+            HashSet::new(),
+            Arc::new(ConfigValueResolver::default()),
+        );
+        assert_eq!(
+            overlay.classify_error("vendor-custom-overflow"),
+            pi_plugin::ProviderErrorClass::ContextOverflow
+        );
+
+        let standalone_cerebras = ModelsJsonProvider::new(
+            make_configured("cerebras"),
+            None,
+            HashSet::new(),
+            Arc::new(ConfigValueResolver::default()),
+        );
+        assert_eq!(
+            standalone_cerebras.classify_error("400 status code (no body)"),
+            pi_plugin::ProviderErrorClass::ContextOverflow
+        );
+        assert_eq!(
+            standalone_cerebras.classify_error("413(no body)"),
+            pi_plugin::ProviderErrorClass::ContextOverflow
+        );
+
+        let standalone_other = ModelsJsonProvider::new(
+            make_configured("custom"),
+            None,
+            HashSet::new(),
+            Arc::new(ConfigValueResolver::default()),
+        );
+        assert_eq!(
+            standalone_other.classify_error("400 status code (no body)"),
+            pi_plugin::ProviderErrorClass::Other
+        );
     }
 }

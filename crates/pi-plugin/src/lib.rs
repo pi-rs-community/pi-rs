@@ -28,6 +28,7 @@ mod prepare;
 mod presentation;
 mod prompt;
 mod provider;
+mod provider_error;
 #[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
 mod raw_codec;
 mod registry;
@@ -100,7 +101,10 @@ pub use prompt::{RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver};
 
 pub use provider::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderRequest, ProviderStream, is_retryable_provider_error_message,
+    ProviderRequest, ProviderStream,
+};
+pub use provider_error::{
+    ProviderErrorClass, classify_provider_error_message, classify_provider_error_message_with,
 };
 pub use registry::{FrozenRegistries, RegisteredExtension, RegistriesBuilder};
 pub use tool::{

@@ -12,6 +12,7 @@ mod events;
 mod lifecycle;
 mod navigation;
 mod prompt;
+mod provider_errors;
 mod queue_delivery;
 mod recovery;
 pub(super) fn generic_system_prompt() -> SystemPrompt {
