@@ -16,8 +16,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, CompactionSettings, CreateSessionOptions, InMemorySessionRepository,
     ModelSwitchPolicy, OpenSessionOptions, PreparedSessionGeneration, RepositorySessionFactory,
-    Session, SessionEntry, SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions,
-    SessionSetting, SessionSettingsWriter, SessionStore,
+    Session, SessionEntry, SessionGenerationRequest, SessionHeader, SessionLog, SessionManager,
+    SessionOptions, SessionRepository, SessionSetting, SessionSettingsWriter,
 };
 use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
@@ -348,23 +348,23 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
             request(&empty, json!({"type":"compact"})).await["error"],
             "Nothing to compact (session too small)"
         );
-        let store = repo
-            .create_store(SessionHeader::new("control-history"))
-            .unwrap();
-        let session_locator = store.storage_key().unwrap().to_string();
+        let log = create_materialized_log(&repo, "control-history").await;
+        let session_locator = log.storage_key().unwrap().to_string();
         append(
-            &store,
+            &log,
             json!({"role":"user","content":"first question","timestamp":1}),
-        );
-        append(&store, assistant("first answer", "stop"));
+        )
+        .await;
+        append(&log, assistant("first answer", "stop")).await;
         let last_user = append(
-            &store,
+            &log,
             json!({"role":"user","content":"second question","timestamp":3}),
-        );
-        append(&store, assistant("second answer", "stop"));
+        )
+        .await;
+        append(&log, assistant("second answer", "stop")).await;
         let session = manager
             .open_session(
-                pi_session::SessionSource::Store(store),
+                pi_session::SessionSource::Log(log),
                 OpenSessionOptions::default(),
             )
             .await
@@ -706,17 +706,23 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
 
 #[tokio::test]
 async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-tree")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-tree"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     append(
-        &store,
+        &log,
         json!({"role":"user","content":"root question","timestamp":1}),
-    );
-    let root = append(&store, assistant("root answer", "stop"));
+    )
+    .await;
+    let root = append(&log, assistant("root answer", "stop")).await;
     append(
-        &store,
+        &log,
         json!({"role":"user","content":"branch work","timestamp":3}),
-    );
-    let branch = append(&store, assistant("branch answer", "stop"));
+    )
+    .await;
+    let branch = append(&log, assistant("branch answer", "stop")).await;
     let manager = manager_with_plugin(
         models(&["a"]),
         ModelSwitchPolicy::default(),
@@ -725,7 +731,7 @@ async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
     );
     let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -828,10 +834,18 @@ fn assistant(text: &str, reason: &str) -> Value {
     json!({"role":"assistant","content":[{"type":"text","text":text}],"api":"scripted","provider":"scripted","model":"a","usage":pi_core::Usage::default(),"stopReason":reason,"timestamp":2})
 }
 
-fn append(store: &SessionStore, message: Value) -> String {
+async fn create_materialized_log(repo: &InMemorySessionRepository, id: &str) -> SessionLog {
+    let header = SessionHeader::new(id);
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    log.materialize().await.unwrap();
+    log
+}
+
+async fn append(log: &SessionLog, message: Value) -> String {
     let message: AgentMessage = serde_json::from_value(message).unwrap();
-    store
-        .append_session_record(SessionEntry::message(message))
+    log.append_session_record(SessionEntry::message(message))
+        .await
         .unwrap()
         .id
         .clone()
@@ -839,28 +853,33 @@ fn append(store: &SessionStore, message: Value) -> String {
 
 #[tokio::test]
 async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-history")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-history"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user = json!({"role":"user","content":"first","timestamp":1,"futureField":{"keep":true}});
-    let user_id = append(&store, user.clone());
+    let user_id = append(&log, user.clone()).await;
     append(
-        &store,
+        &log,
         json!({"role":"user","content":[{"type":"image","data":"YWJj","mimeType":"image/png"}],"timestamp":1}),
-    );
-    append(&store, assistant("previous", "stop"));
-    append(&store, assistant("  partial reply\n", "aborted"));
+    )
+    .await;
+    append(&log, assistant("previous", "stop")).await;
+    append(&log, assistant("  partial reply\n", "aborted")).await;
     let hidden_bash = json!({"role":"bashExecution","command":"pwd","output":"/repo","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true,"timestamp":2});
-    append(&store, hidden_bash.clone());
+    append(&log, hidden_bash.clone()).await;
     let opaque =
         json!({"role":"futureRole", "content":"opaque", "future":{"retained":true}, "timestamp":2});
-    append(&store, opaque.clone());
-    let last_id = append(&store, assistant("", "error"));
-    store
-        .set_label(&user_id, Some("first turn".into()))
+    append(&log, opaque.clone()).await;
+    let last_id = append(&log, assistant("", "error")).await;
+    log.set_label(&user_id, Some("first turn".into()))
+        .await
         .unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -947,19 +966,20 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         success(&session, json!({"type":"get_state"})).await["sessionName"],
         "example"
     );
-    let store = repo.create_store(SessionHeader::new("rpc-saved")).unwrap();
-    let saved_locator = store.storage_key().unwrap().to_string();
+    let log = create_materialized_log(&repo, "rpc-saved").await;
+    let saved_locator = log.storage_key().unwrap().to_string();
     let user = append(
-        &store,
+        &log,
         json!({"role":"user","content":"fork text","timestamp":1}),
-    );
-    let assistant = append(&store, assistant("reply", "stop"));
-    store
-        .append_session_record(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
-            provider: "scripted".into(),
-            model_id: "a".into(),
-        }))
-        .unwrap();
+    )
+    .await;
+    let assistant = append(&log, assistant("reply", "stop")).await;
+    log.append_session_record(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
+        provider: "scripted".into(),
+        model_id: "a".into(),
+    }))
+    .await
+    .unwrap();
     assert_eq!(
         success(
             &session,
@@ -1318,16 +1338,20 @@ async fn all_model_response_surfaces_preserve_optional_catalog_metadata() {
 async fn last_assistant_text_matches_executed_legacy_oracle() {
     let corpus: Value = serde_json::from_str(include_str!("fixtures/rpc-last-text.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
-        let store = SessionStore::ephemeral(SessionHeader::new("last-text")).unwrap();
+        let log = SessionLog::ephemeral(
+            SessionHeader::new("last-text"),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         for input in case["messages"].as_array().unwrap() {
             let mut message = assistant("", input["stopReason"].as_str().unwrap());
             message["content"] = input["content"].clone();
-            append(&store, message);
+            append(&log, message).await;
         }
         let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
         let session = manager
             .open_session(
-                pi_session::SessionSource::Store(store),
+                pi_session::SessionSource::Log(log),
                 OpenSessionOptions::default(),
             )
             .await
@@ -1445,8 +1469,12 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     );
     manager.shutdown().await.unwrap();
 
-    // 2. Build an interrupted v4 store with a `ToolReplay::Safe` in-flight tool call.
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-interrupted")).unwrap();
+    // 2. Build an interrupted v4 log with a `ToolReplay::Safe` in-flight tool call.
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-interrupted"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -1464,35 +1492,35 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
         id: "u1".to_string(),
         entry: Arc::new(user_entry),
     };
-    store
-        .append_record(NewLaneRecord {
-            id: "run-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user_msg],
-                    initial_messages: vec![user_prov.clone()],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
-    store.append_entry(user_prov, MAIN_LANE).unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "step-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::StepAttempt {
-                run_id: "run-rpc-1".to_string(),
-                step: StepKind::Assistant,
-                attempt: 1,
-                result_entry_id: "a1".to_string(),
-                compaction_reason: None,
-            }),
-        })
-        .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "run-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: vec![user_msg],
+                initial_messages: vec![user_prov.clone()],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+    log.append_record(NewLaneRecord {
+        id: "step-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::StepAttempt {
+            run_id: "run-rpc-1".to_string(),
+            step: StepKind::Assistant,
+            attempt: 1,
+            result_entry_id: "a1".to_string(),
+            compaction_reason: None,
+        }),
+    })
+    .await
+    .unwrap();
     let assistant_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -1515,31 +1543,31 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
         }
     }))
     .unwrap();
-    store
-        .append_entry(
-            ProvisionedEntry {
-                id: "a1".to_string(),
-                entry: Arc::new(assistant_entry),
-            },
-            MAIN_LANE,
-        )
-        .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "ts-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::ToolStarted {
-                run_id: "run-rpc-1".to_string(),
-                assistant_entry_id: "a1".to_string(),
-                tool_index: 0,
-                tool_call_id: "call-safe-1".to_string(),
-                tool_name: "safe_echo".to_string(),
-                effective_args: raw_json_value(&json!({"v": "hello-rpc"})),
-                replay: ToolReplay::Safe,
-                result_entry_id: "tr1".to_string(),
-            }),
-        })
-        .unwrap();
+    log.append_entry(
+        ProvisionedEntry {
+            id: "a1".to_string(),
+            entry: Arc::new(assistant_entry),
+        },
+        MAIN_LANE,
+    )
+    .await
+    .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "ts-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::ToolStarted {
+            run_id: "run-rpc-1".to_string(),
+            assistant_entry_id: "a1".to_string(),
+            tool_index: 0,
+            tool_call_id: "call-safe-1".to_string(),
+            tool_name: "safe_echo".to_string(),
+            effective_args: raw_json_value(&json!({"v": "hello-rpc"})),
+            replay: ToolReplay::Safe,
+            result_entry_id: "tr1".to_string(),
+        }),
+    })
+    .await
+    .unwrap();
 
     let manager2 = SessionManager::new(RepositorySessionFactory::new(
         InMemorySessionRepository::new(),
@@ -1572,7 +1600,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     ));
     let resumed = manager2
         .open_session(
-            pi_session::SessionSource::Store(store.clone()),
+            pi_session::SessionSource::Log(log.clone()),
             OpenSessionOptions::default(),
         )
         .await

@@ -249,16 +249,16 @@ async fn root_in_repo(
 ) -> (SessionManager, TestSession, String) {
     let runtimes = Arc::clone(&factory.runtimes);
     let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
-    let spec = repo.create_backend_spec("parent").unwrap();
-    let storage_key = spec.storage_key().unwrap().to_string();
     let root = manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(spec)
+            pi_session::CreateSessionOptions::repository()
+                .session_id("parent".to_string())
                 .with_cwd(directory.path())
                 .unwrap(),
         )
         .await
         .unwrap();
+    let storage_key = root.location().storage_key().unwrap().to_string();
     (
         manager,
         TestSession {
@@ -410,15 +410,16 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .as_str()
         .unwrap()
         .to_string();
+    let other_journal = InMemorySessionRepository::new()
+        .create(&pi_session::SessionHeader::new("other"))
+        .await
+        .unwrap();
     let other = manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(
-                InMemorySessionRepository::new()
-                    .create_backend_spec("other")
-                    .unwrap(),
-            )
-            .with_cwd(directory.path())
-            .unwrap(),
+            pi_session::CreateSessionOptions::journal(other_journal)
+                .session_id("other".to_string())
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -1505,8 +1506,6 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     .unwrap();
 
     let repo = InMemorySessionRepository::new();
-    let parent_spec = repo.create_backend_spec("skill-parent").unwrap();
-    let parent_key = parent_spec.storage_key().unwrap().to_string();
     let factory = SkillTestFactory {
         subagents: SubagentRuntime::default(),
         binding: PluginContextBinding::new(),
@@ -1524,7 +1523,8 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     let root = TestSession {
         session: manager
             .create_session(
-                pi_session::CreateSessionOptions::backend_spec(parent_spec)
+                pi_session::CreateSessionOptions::repository()
+                    .session_id("skill-parent".to_string())
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -1532,6 +1532,7 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             .unwrap(),
         runtimes,
     };
+    let parent_key = root.location().storage_key().unwrap().to_string();
     root.prompt("initialize persisted parent").await.unwrap();
 
     let spawn = invoke(
@@ -1702,16 +1703,16 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
         &legacy_dir,
     )
     .await;
-    let legacy_spec = legacy_repo.create_backend_spec("legacy-v1").unwrap();
-    let legacy_key = legacy_spec.storage_key().unwrap().to_string();
     let legacy_session = legacy_manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(legacy_spec)
+            pi_session::CreateSessionOptions::repository()
+                .session_id("legacy-v1".to_string())
                 .with_cwd(legacy_dir.path())
                 .unwrap(),
         )
         .await
         .unwrap();
+    let legacy_key = legacy_session.location().storage_key().unwrap().to_string();
     legacy_session
         .prompt("materialize legacy root")
         .await

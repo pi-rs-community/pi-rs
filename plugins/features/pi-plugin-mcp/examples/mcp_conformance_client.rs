@@ -427,7 +427,7 @@ impl SessionContextAccess for HarnessAccess {
         Ok(false)
     }
 
-    fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
+    async fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
         *self.active_tools.lock().unwrap() = tools;
         Ok(())
     }
@@ -496,8 +496,8 @@ impl SessionContextAccess for ReloadableHarness {
         self.0.tool_reaches_tools(name)
     }
 
-    fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
-        self.0.set_active_tools(tools)
+    async fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
+        self.0.set_active_tools(tools).await
     }
 
     async fn reload(

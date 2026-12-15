@@ -327,7 +327,7 @@ pub fn execute_context_query(
     }
 }
 
-pub fn execute_context_notification(
+pub async fn execute_context_notification(
     context: &PluginContextHandle,
     notification: ExtensionContextNotification,
 ) -> Result<(), PluginContextError> {
@@ -350,26 +350,34 @@ pub fn execute_context_notification(
             access.ui_notify(level, message)
         }
         ExtensionContextNotification::SendMessage { message, options } => {
-            access.send_message(message, options)
+            access.send_message(message, options).await
         }
         ExtensionContextNotification::SendUserMessage { content, options } => {
-            access.send_user_message(content, options)
+            access.send_user_message(content, options).await
         }
         ExtensionContextNotification::AppendEntry { custom_type, data } => {
-            access.append_entry(custom_type, data.as_ref().map(value_raw).transpose()?)
+            access
+                .append_entry(custom_type, data.as_ref().map(value_raw).transpose()?)
+                .await
         }
-        ExtensionContextNotification::SetSessionName { name } => access.set_session_name(name),
+        ExtensionContextNotification::SetSessionName { name } => {
+            access.set_session_name(name).await
+        }
         ExtensionContextNotification::SetLabel { entry_id, label } => {
-            access.set_label(entry_id, label)
+            access.set_label(entry_id, label).await
         }
         ExtensionContextNotification::SetActiveTools { tool_names } => {
-            access.set_active_tools(tool_names)
+            access.set_active_tools(tool_names).await
         }
-        ExtensionContextNotification::SetThinkingLevel { level } => access.set_thinking_level(
-            level
-                .parse::<ThinkingLevel>()
-                .map_err(PluginContextError::Invalid)?,
-        ),
+        ExtensionContextNotification::SetThinkingLevel { level } => {
+            access
+                .set_thinking_level(
+                    level
+                        .parse::<ThinkingLevel>()
+                        .map_err(PluginContextError::Invalid)?,
+                )
+                .await
+        }
         ExtensionContextNotification::RegisterProvider { name, config } => {
             access.register_provider(name, value_raw(&config)?)
         }
@@ -923,6 +931,157 @@ mod tests {
                 "steering": ["steer-1"],
                 "followUp": ["follow-1", "follow-2"],
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn async_context_notifications_await_session_and_model_mutations() {
+        #[derive(Default)]
+        struct AsyncRecordingContext {
+            events: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ModelsContextAccess for AsyncRecordingContext {
+            async fn set_thinking_level(
+                &self,
+                level: ThinkingLevel,
+            ) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("thinking:{}", level.as_str()));
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl SessionContextAccess for AsyncRecordingContext {
+            async fn send_message(
+                &self,
+                message: CustomMessageInput,
+                _options: SendMessageOptions,
+            ) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("send_message:{}", message.custom_type));
+                Ok(())
+            }
+
+            async fn send_user_message(
+                &self,
+                _content: CustomMessageContent,
+                _options: SendUserMessageOptions,
+            ) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("send_user_message".to_string());
+                Ok(())
+            }
+
+            async fn append_entries(
+                &self,
+                entries: Vec<pi_plugin::CustomEntryInput>,
+            ) -> Result<Vec<String>, PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("append:{}", entries[0].custom_type));
+                Ok(vec!["entry-1".to_string()])
+            }
+
+            async fn set_session_name(&self, name: String) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events.lock().unwrap().push(format!("name:{name}"));
+                Ok(())
+            }
+
+            async fn set_label(
+                &self,
+                entry_id: String,
+                label: Option<String>,
+            ) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("label:{entry_id}:{}", label.unwrap_or_default()));
+                Ok(())
+            }
+
+            async fn set_active_tools(
+                &self,
+                tool_names: Vec<String>,
+            ) -> Result<(), PluginContextError> {
+                tokio::task::yield_now().await;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("tools:{}", tool_names.join(",")));
+                Ok(())
+            }
+        }
+
+        impl UiContextAccess for AsyncRecordingContext {}
+
+        let access = Arc::new(AsyncRecordingContext::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let handle = epoch.handle(PluginContextScope::Command);
+
+        for notification in [
+            ExtensionContextNotification::SendMessage {
+                message: CustomMessageInput {
+                    custom_type: "note".into(),
+                    content: CustomMessageContent::Text("hi".into()),
+                    display: true,
+                    details: None,
+                },
+                options: SendMessageOptions::default(),
+            },
+            ExtensionContextNotification::SendUserMessage {
+                content: CustomMessageContent::Text("user".into()),
+                options: SendUserMessageOptions::default(),
+            },
+            ExtensionContextNotification::AppendEntry {
+                custom_type: "custom.audit".into(),
+                data: Some(json!({"ok": true})),
+            },
+            ExtensionContextNotification::SetSessionName {
+                name: "renamed".into(),
+            },
+            ExtensionContextNotification::SetLabel {
+                entry_id: "e1".into(),
+                label: Some("checkpoint".into()),
+            },
+            ExtensionContextNotification::SetActiveTools {
+                tool_names: vec!["read".into(), "edit".into()],
+            },
+            ExtensionContextNotification::SetThinkingLevel {
+                level: "high".into(),
+            },
+        ] {
+            execute_context_notification(&handle, notification)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *access.events.lock().unwrap(),
+            vec![
+                "send_message:note",
+                "send_user_message",
+                "append:custom.audit",
+                "name:renamed",
+                "label:e1:checkpoint",
+                "tools:read,edit",
+                "thinking:high",
+            ]
         );
     }
 }

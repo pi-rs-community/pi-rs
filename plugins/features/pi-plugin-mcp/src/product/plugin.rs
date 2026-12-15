@@ -85,7 +85,7 @@ impl Plugin for McpProductPlugin {
             self.library
                 .merge_preserved_tool_selection(&mut active)
                 .map_err(PluginError::Failure)?;
-            context.session.set_active_tools(active.clone())?;
+            context.session.set_active_tools(active.clone()).await?;
         }
         if !(has_codemode && active.iter().any(|name| name == "codemode")
             || has_search && active.iter().any(|name| name == "tool_search"))
@@ -772,7 +772,7 @@ mod tests {
         fn tool_reaches_tools(&self, name: &str) -> PluginContextResult<bool> {
             Ok(self.reaching.contains(&name))
         }
-        fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
+        async fn set_active_tools(&self, tools: Vec<String>) -> PluginContextResult<()> {
             *self.active.lock().unwrap() = tools;
             Ok(())
         }

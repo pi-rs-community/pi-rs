@@ -185,15 +185,16 @@ impl Plugin for SubagentsPlugin {
             if let Some((agent_id, profile)) = self.runtime.assignment_for_session(&session_id) {
                 Some((agent_id, profile))
             } else if let Some(run_id) = marker_from_messages(&event.input_messages) {
-                let profile = self
-                    .runtime
-                    .bind_child(run_id, &session_id)
-                    .map_err(|error| PluginError::Hook {
-                        source_path: None,
-                        plugin_id: PluginId::new("subagents"),
-                        hook: "before_agent_start",
-                        message: error.to_string(),
-                    })?;
+                let profile =
+                    self.runtime
+                        .bind_child(run_id, &session_id)
+                        .await
+                        .map_err(|error| PluginError::Hook {
+                            source_path: None,
+                            plugin_id: PluginId::new("subagents"),
+                            hook: "before_agent_start",
+                            message: error.to_string(),
+                        })?;
                 Some((run_id.to_string(), profile))
             } else {
                 if let Some(state) = &event.prompt_state {
@@ -291,7 +292,7 @@ impl Plugin for SubagentsPlugin {
             context.session.clone(),
         );
         if context.session.execution_origin()? == SessionExecutionOrigin::User
-            && let Err(error) = self.runtime.begin_recovery(&session_id)
+            && let Err(error) = self.runtime.begin_recovery(&session_id).await
         {
             let _ = context.ui.notify(
                 NoticeLevel::Warning,

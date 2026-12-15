@@ -639,7 +639,7 @@ mod tests {
     use pi_core::{
         AssistantMessage, AssistantStreamId, AssistantStreamView, TextContent, ToolCall, Usage,
     };
-    use pi_session::SessionStore;
+    use pi_session::SessionState;
     use pi_test_support::raw_json_value as raw_fixture;
 
     use super::*;
@@ -830,17 +830,19 @@ mod tests {
 
     #[test]
     fn session_entry_wire_keeps_v3_tree_identity_and_iso_timestamp() {
-        let log = SessionStore::ephemeral(SessionHeader::new("session")).unwrap();
+        let header = SessionHeader::new("session");
+        let mut state = SessionState::new();
         let message: AgentMessage = serde_json::from_value(json!({
             "role": "user",
             "content": [{"type": "text", "text": "hello"}],
             "timestamp": 1
         }))
         .unwrap();
-        let record = log
-            .append_session_record(SessionEntry::message(message))
+        let (record, batch) = state
+            .prepare_append_session_record(SessionEntry::message(message), pi_session::MAIN_LANE)
             .unwrap();
-        let document = log.load().unwrap();
+        state.apply(batch);
+        let document = state.document(&header);
 
         let value = session_entry_json(&record, &document).unwrap();
 
