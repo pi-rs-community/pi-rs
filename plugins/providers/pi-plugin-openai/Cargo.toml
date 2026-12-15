@@ -17,6 +17,7 @@ pi-provider.workspace = true
 pi-utils.workspace = true
 base64 = "0.22"
 rand = "0.8"
+regex = "1"
 sha2 = "0.10"
 uuid = "1.18.1"
 reqwest = { workspace = true, features = ["form"] }

@@ -178,4 +178,4 @@ appended or replaced input that has not reached a provider, including when metad
 
 Native plugins return `BoundaryResult` from `Plugin::turn_end` or
 `Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The current
-contract is native ABI 43; rebuild native plugins with the current SDK and constructor symbols.
+contract is native ABI 46; rebuild native plugins with the current SDK and constructor symbols.

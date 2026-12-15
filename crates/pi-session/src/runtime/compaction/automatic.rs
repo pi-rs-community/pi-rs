@@ -2,7 +2,7 @@
 use pi_core::{AssistantMessage, Message, StopReason};
 
 use super::super::{AgentSession, CompactionActivation};
-use super::overflow::{is_context_overflow, is_recoverable_length};
+use super::overflow::{is_implicit_context_overflow, is_recoverable_length};
 use super::{
     calculate_context_tokens, estimate_context_tokens, estimate_projected_context_tokens,
     should_compact,
@@ -109,11 +109,12 @@ impl AgentSession {
                 )
             }
         };
-        let explicit = super::is_context_overflow_error(message);
+        let explicit = self.classify_assistant_error(message)
+            == pi_plugin::ProviderErrorClass::ContextOverflow;
         let context_overflow = (explicit && retained_for_explicit_recovery)
             || (usage_matches
                 && message.stop_reason != StopReason::Error
-                && is_context_overflow(message, self.active_context_window()));
+                && is_implicit_context_overflow(message, self.active_context_window()));
         let max_output = self
             .runtime
             .model(&provider, &model)

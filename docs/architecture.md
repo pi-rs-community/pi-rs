@@ -317,8 +317,8 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 45** (`PluginCreateV45`, `PluginCreateTuiV45`,
-  `ProviderPluginCreateV45`, and `ChannelPluginCreateV45`).
+  (`env()`). Native plugins use **ABI 46** (`PluginCreateV46`, `PluginCreateTuiV46`,
+  `ProviderPluginCreateV46`, and `ChannelPluginCreateV46`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -3794,7 +3794,13 @@ again before persistence. Cancelling a summary does not erase queued input or al
 
 Overflow classification follows current Pi's provider patterns, including HTTP 413, provider-specific
 bodyless errors, non-overflow exclusions, successful input overflow, and zero-output near-window
-length stops. Rust's typed provider-error wrapper is removed before matching anchored error text.
+length stops. Explicit provider error-text classification (`ProviderErrorClass::{ContextOverflow,
+Transient, Other}`) is owned by `Provider::classify_error` (defaulting to Pi's provider-neutral
+tables in `pi-plugin`, with vendor overrides such as Cerebras's bodyless 400/413 rule in the
+owning provider plugin and wrapper delegation across credential/gateway/routing overlays); Rust's
+typed provider-error wrapper is removed before matching anchored error text. Window-based implicit
+overflow (`usage > context_window` and zero-output near-window length stops) and recovery policy
+remain in Session.
 An early length stop below the selected model's original output limit can recover independently of
 the context threshold. Only the selected model's applicable response can trigger recovery. Failed
 attempts and associated tool results are durably omitted with ordinary v4 `context_edit` entries

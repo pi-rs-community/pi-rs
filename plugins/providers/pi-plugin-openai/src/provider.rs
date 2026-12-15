@@ -81,6 +81,10 @@ impl Provider for OpenAiCompatibleProvider {
         self.config.provider_id.clone()
     }
 
+    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+        crate::classify_openai_compatible_error(self.config.provider_id.as_str(), error)
+    }
+
     fn availability(&self) -> ProviderAvailability {
         if self.config.api_key.is_some() {
             ProviderAvailability::Available
@@ -279,6 +283,10 @@ impl Provider for OpenAiProvider {
 
     fn availability(&self) -> ProviderAvailability {
         self.inner.availability()
+    }
+
+    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+        self.inner.classify_error(error)
     }
 
     async fn stream(

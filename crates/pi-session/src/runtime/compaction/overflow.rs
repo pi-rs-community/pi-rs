@@ -1,61 +1,15 @@
-//! Provider overflow signals, kept in sync with pi-ai/src/utils/overflow.ts.
-//! Classification is separate from Session's bounded recovery policy.
-use std::sync::LazyLock;
-
+//! Window-based (implicit) context-overflow signals, kept in sync with Pi
+//! `packages/ai/src/utils/overflow.ts` `isContextOverflow` cases 2 and 3.
+//! Explicit provider error text is classified by the producing provider
+//! (`Provider::classify_error`); recovery policy stays in Session.
 use pi_core::{AssistantMessage, StopReason};
-use regex::RegexSet;
 
-static OVERFLOW: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"(?i)prompt (?:is )?too long",
-        r"(?i)prompt exceeds max length",
-        r"(?i)request_too_large",
-        r"(?i)input is too long for requested model",
-        r"(?i)exceeds the context window",
-        r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [0-9,]+ tokens?|\s*\([0-9,]+\))",
-        r"(?i)context window exceeded",
-        r"(?i)input token count.*exceeds the maximum",
-        r"(?i)maximum prompt length is [0-9]+",
-        r"(?i)reduce the length of the messages",
-        r"(?i)maximum context length is [0-9]+ tokens",
-        r"(?i)exceeds (?:the )?maximum allowed input length of [0-9,]+ tokens?",
-        r"(?i)input \([0-9]+ tokens\) is longer than the model'?s context length \([0-9]+ tokens\)",
-        r"(?i)exceeds the limit of [0-9]+",
-        r"(?i)exceeds the available context size",
-        r"(?i)greater than the context length",
-        r"(?i)context window exceeds limit",
-        r"(?i)exceeded model token limit",
-        r"(?i)too large for model with [0-9]+ maximum context length",
-        r"(?i)prompt has [0-9,]+ tokens?, but the configured context size is [0-9,]+ tokens?",
-        r"(?i)model_context_window_exceeded",
-        r"(?i)prompt too long; exceeded (?:max )?context length",
-        r"(?i)range of input length should be",
-        r"(?i)context[_ ]length[_ ]exceeded",
-        r"(?i)too many tokens",
-        r"(?i)token limit exceeded",
-        r"(?i)^(?:[a-z0-9_ -]+ API error \(413\):|413(?:\s|:|$))",
-    ]).expect("constant Pi overflow patterns")
-});
-static NON_OVERFLOW: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"(?i)^(Throttling error|Service unavailable):",
-        r"(?i)rate limit",
-        r"(?i)too many requests",
-    ])
-    .expect("constant Pi non-overflow patterns")
-});
-static CEREBRAS_BODYLESS: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)^4(?:00|13)\s*(?:status code)?\s*\(no body\)")
-        .expect("constant Cerebras overflow pattern")
-});
-
-pub(super) fn is_context_overflow(message: &AssistantMessage, context_window: Option<u64>) -> bool {
-    if message.stop_reason == StopReason::Error
-        && let Some(error) = message.error_message.as_deref()
-        && is_overflow_error(error, message.provider.as_str())
-    {
-        return true;
-    }
+/// Silent overflow (successful stop with usage above the window) and
+/// length-stop overflow (zero output with the window filled).
+pub(super) fn is_implicit_context_overflow(
+    message: &AssistantMessage,
+    context_window: Option<u64>,
+) -> bool {
     let Some(window) = context_window.filter(|window| *window > 0) else {
         return false;
     };
@@ -67,12 +21,6 @@ pub(super) fn is_context_overflow(message: &AssistantMessage, context_window: Op
     }
 }
 
-pub(super) fn is_overflow_error(error: &str, provider: &str) -> bool {
-    !NON_OVERFLOW.is_match(error)
-        && (OVERFLOW.is_match(error)
-            || (provider == "cerebras" && CEREBRAS_BODYLESS.is_match(error)))
-}
-
 pub(super) fn is_recoverable_length(message: &AssistantMessage, desired_max_output: u64) -> bool {
     message.stop_reason == StopReason::Length
         && desired_max_output > 0
@@ -82,6 +30,24 @@ pub(super) fn is_recoverable_length(message: &AssistantMessage, desired_max_outp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_plugin::{Provider, ProviderErrorClass};
+    use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+
+    // Pi's `isContextOverflow`: explicit error classification, then window signals.
+    // Vendor-specific cases are classified by an OpenAI-compatible provider registered
+    // under the message's provider id, as a generation would route them.
+    fn is_context_overflow(message: &AssistantMessage, context_window: Option<u64>) -> bool {
+        let explicit = message.stop_reason == StopReason::Error
+            && message.error_message.as_deref().is_some_and(|error| {
+                let mut config = OpenAiCompatibleConfig::new("https://example.invalid/v1", "k");
+                config.provider_id = message.provider.clone();
+                OpenAiCompatibleProvider::new(config)
+                    .unwrap()
+                    .classify_error(error)
+                    == ProviderErrorClass::ContextOverflow
+            });
+        explicit || is_implicit_context_overflow(message, context_window)
+    }
 
     #[test]
     fn matches_current_typescript_overflow_oracle() {

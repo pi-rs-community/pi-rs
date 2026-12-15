@@ -1376,9 +1376,13 @@ mod tests {
             panic!("expected stalled stream to time out");
         };
         assert!(matches!(error, TransportError::StreamIdleTimeout { .. }));
-        assert!(pi_plugin::is_retryable_provider_error_message(
-            &error.into_provider_error().to_string()
-        ));
+        let error = error.into_provider_error().to_string();
+        assert_eq!(
+            pi_plugin::classify_provider_error_message(
+                pi_plugin::ProviderError::strip_display_prefix(&error)
+            ),
+            pi_plugin::ProviderErrorClass::Transient
+        );
         server.abort();
     }
 }

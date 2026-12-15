@@ -102,14 +102,14 @@ fn abi39_exports_exact_current_constructor_symbol_set() {
     assert_eq!(
         constructors,
         std::collections::BTreeSet::from([
-            "ChannelPluginCreateV45",
-            "PluginCreateTuiV45",
-            "PluginCreateV45",
-            "ProviderPluginCreateV45",
-            "pi_channel_plugin_create_v45",
-            "pi_plugin_create_tui_v45",
-            "pi_plugin_create_v45",
-            "pi_provider_plugin_create_v45",
+            "ChannelPluginCreateV46",
+            "PluginCreateTuiV46",
+            "PluginCreateV46",
+            "ProviderPluginCreateV46",
+            "pi_channel_plugin_create_v46",
+            "pi_plugin_create_tui_v46",
+            "pi_plugin_create_v46",
+            "pi_provider_plugin_create_v46",
         ])
     );
     assert!(sources.contains("pub type PluginDescriptorFnV1"));

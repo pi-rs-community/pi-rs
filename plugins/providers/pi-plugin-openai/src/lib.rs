@@ -5,6 +5,7 @@ mod codex;
 mod codex_auth;
 mod completions_reasoning;
 mod config;
+mod error_class;
 mod oauth;
 mod plugin;
 mod provider;
@@ -17,6 +18,7 @@ pub use codex::{
     OpenAiCodexProvider,
 };
 pub use config::{OpenAiCompatibleConfig, OpenAiConfig};
+pub use error_class::classify_openai_compatible_error;
 pub use oauth::{
     DeviceAuthorization as OpenAiDeviceAuthorization, OAuthCredential as OpenAiOAuthCredential,
     poll_device_authorization as poll_openai_device_authorization, refresh as refresh_openai_oauth,
