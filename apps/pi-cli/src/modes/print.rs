@@ -1,50 +1,55 @@
+use std::future::Future;
+
 use pi_core::{Message, StopReason};
 use pi_session::{
-    AgentSessionEvent, PiSession, PromptOutcome, ReplayOptions, ResumeOutcome,
-    RevisionedAgentSessionEvent, SessionInput, ShellExecutionOptions,
+    AgentSessionEvent, PromptOutcome, ReplayOptions, ResumeOutcome, Session, SessionError,
+    SessionInput, SessionUpdate, ShellExecutionOptions,
 };
 
-use super::{assistant_text, shell_command};
+use super::{assistant_text, poll_observation_now, shell_command};
 
 pub(crate) async fn run_print(
-    session_handle: PiSession,
+    session: Session,
     input: Option<SessionInput>,
     resume_run: bool,
 ) -> Result<(), String> {
-    let session = session_handle.current();
-    if resume_run && session.pending_recovery().is_some() {
-        let mut subscription = session.subscribe();
-        let resumption = session.resume_interrupted(ReplayOptions::default());
-        tokio::pin!(resumption);
-        let outcome = loop {
-            tokio::select! {
-                result = &mut resumption => {
-                    let outcome = result.map_err(|error| error.to_string())?;
-                    while let Ok(event) = subscription.events.try_recv() {
-                        print_extension_notice(&subscription, event);
-                    }
-                    break outcome;
-                }
-                event = subscription.events.recv() => match event {
-                    Ok(event) => print_extension_notice(&subscription, event),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        subscription.snapshot = session.snapshot();
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err("session event stream closed during print recovery".to_string());
-                    }
-                }
+    run_print_with_sinks(
+        session,
+        input,
+        resume_run,
+        &mut |text| {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
             }
-        };
+        },
+        &mut |notice| {
+            println!("{notice}");
+        },
+    )
+    .await
+}
+
+async fn run_print_with_sinks(
+    session: Session,
+    input: Option<SessionInput>,
+    resume_run: bool,
+    on_output: &mut impl FnMut(&str),
+    on_notice: &mut impl FnMut(String),
+) -> Result<(), String> {
+    if resume_run && session.pending_recovery().is_some() {
+        let outcome = run_observed_print_op(
+            &session,
+            session.resume_interrupted(ReplayOptions::default()),
+            on_notice,
+        )
+        .await?;
         match outcome {
             ResumeOutcome::Completed(Some(agent_outcome)) => {
                 if input.is_none()
                     && let Some(text) = print_agent_outcome(&agent_outcome.new_messages)?
                 {
-                    print!("{text}");
-                    if !text.ends_with('\n') {
-                        println!();
-                    }
+                    on_output(&text);
                 }
             }
             ResumeOutcome::Completed(None) | ResumeOutcome::NothingToResume => {}
@@ -55,43 +60,23 @@ pub(crate) async fn run_print(
             }
         }
     } else if resume_run && (session.has_pending_messages() || session.can_continue_stopped()) {
-        let mut subscription = session.subscribe();
-        let continuation = async {
-            if session.has_pending_messages() {
-                session.run_next_queued().await
-            } else {
-                session.continue_stopped().await
-            }
-        };
-        tokio::pin!(continuation);
-        let outcome = loop {
-            tokio::select! {
-                result = &mut continuation => {
-                    let outcome = result.map_err(|error| error.to_string())?;
-                    while let Ok(event) = subscription.events.try_recv() {
-                        print_extension_notice(&subscription, event);
-                    }
-                    break outcome;
+        let outcome = run_observed_print_op(
+            &session,
+            async {
+                if session.has_pending_messages() {
+                    session.run_next_queued().await
+                } else {
+                    session.continue_stopped().await
                 }
-                event = subscription.events.recv() => match event {
-                    Ok(event) => print_extension_notice(&subscription, event),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        subscription.snapshot = session.snapshot();
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err("session event stream closed during print continuation".to_string());
-                    }
-                }
-            }
-        };
+            },
+            on_notice,
+        )
+        .await?;
         if input.is_none()
             && let PromptOutcome::Agent(agent_outcome) = outcome
             && let Some(text) = print_agent_outcome(&agent_outcome.new_messages)?
         {
-            print!("{text}");
-            if !text.ends_with('\n') {
-                println!();
-            }
+            on_output(&text);
         }
     }
     let Some(input) = input else {
@@ -113,42 +98,14 @@ pub(crate) async fn run_print(
             )
             .await
             .map_err(|error| error.to_string())?;
-        print!("{}", result.output);
-        if !result.output.ends_with('\n') {
-            println!();
-        }
+        on_output(&result.output);
         return Ok(());
     }
-    let mut subscription = session.subscribe();
-    let submission = session.prompt(input);
-    tokio::pin!(submission);
-    let outcome = loop {
-        tokio::select! {
-            result = &mut submission => {
-                let outcome = result.map_err(|error| error.to_string())?;
-                while let Ok(event) = subscription.events.try_recv() {
-                    print_extension_notice(&subscription, event);
-                }
-                break outcome;
-            }
-            event = subscription.events.recv() => match event {
-                Ok(event) => print_extension_notice(&subscription, event),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    subscription.snapshot = session.snapshot();
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err("session event stream closed during print submission".to_string());
-                }
-            }
-        }
-    };
+    let outcome = run_observed_print_op(&session, session.prompt(input), on_notice).await?;
     match outcome {
         PromptOutcome::Agent(outcome) => {
             if let Some(text) = print_agent_outcome(&outcome.new_messages)? {
-                print!("{text}");
-                if !text.ends_with('\n') {
-                    println!();
-                }
+                on_output(&text);
             }
         }
         PromptOutcome::Handled => {}
@@ -160,15 +117,43 @@ pub(crate) async fn run_print(
     Ok(())
 }
 
-fn print_extension_notice(
-    subscription: &pi_session::AgentSessionSubscription,
-    event: RevisionedAgentSessionEvent,
-) {
-    if event.revision <= subscription.snapshot.revision {
-        return;
+async fn run_observed_print_op<T>(
+    session: &Session,
+    operation: impl Future<Output = Result<T, SessionError>>,
+    on_notice: &mut impl FnMut(String),
+) -> Result<T, String> {
+    let mut observation = session.observe();
+    tokio::pin!(operation);
+    let mut observation_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            update = observation.recv(), if observation_open => match update {
+                Some(SessionUpdate::Event { event, .. }) => handle_print_event(event, on_notice),
+                Some(SessionUpdate::Reset { .. }) => {}
+                None => observation_open = false,
+            },
+            result = &mut operation => {
+                let outcome = result.map_err(|error| error.to_string())?;
+                while observation_open {
+                    match poll_observation_now(&mut observation).await {
+                        Some(Some(SessionUpdate::Event { event, .. })) => {
+                            handle_print_event(event, on_notice);
+                        }
+                        Some(Some(SessionUpdate::Reset { .. })) => {}
+                        Some(None) => observation_open = false,
+                        None => break,
+                    }
+                }
+                return Ok(outcome);
+            }
+        }
     }
-    if let AgentSessionEvent::PluginNotice { message, .. } = event.event {
-        println!("{message}");
+}
+
+fn handle_print_event(event: AgentSessionEvent, on_notice: &mut impl FnMut(String)) {
+    if let AgentSessionEvent::PluginNotice { message, .. } = event {
+        on_notice(message);
     }
 }
 
@@ -247,5 +232,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(text, "final answer");
+    }
+
+    #[tokio::test]
+    async fn run_print_survives_stale_generation_refresh_during_prompt() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use pi_core::{ModelId, ProviderId};
+        use pi_session::{
+            CreateSessionOptions, PreparedSessionGeneration, SessionGenerationRequest,
+            SessionManager, SessionOptions,
+        };
+
+        let stale = Arc::new(AtomicBool::new(true));
+        let generations = Arc::new(AtomicUsize::new(0));
+        let manager = SessionManager::new({
+            let stale = Arc::clone(&stale);
+            let generations = Arc::clone(&generations);
+            move |_request: SessionGenerationRequest| {
+                let stale = Arc::clone(&stale);
+                let generations = Arc::clone(&generations);
+                async move {
+                    let generation = generations.fetch_add(1, Ordering::SeqCst);
+                    let turn_text = if generation == 0 {
+                        "stale answer"
+                    } else {
+                        "refreshed print answer"
+                    };
+                    let runtime = pi_runtime::PiRuntime::builder()
+                        .provider(pi_test_support::ScriptedProviderPlugin::scripted([
+                            pi_test_support::ScriptedTurn::Text(turn_text.to_string()),
+                        ]))
+                        .agent_options(pi_agent::AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..pi_agent::AgentOptions::default()
+                        })
+                        .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                        .build()?;
+                    let options = if generation == 0 {
+                        let stale_flag = Arc::clone(&stale);
+                        SessionOptions::default().generation_freshness(Arc::new(move || {
+                            Ok(stale_flag.load(Ordering::SeqCst))
+                        }))
+                    } else {
+                        SessionOptions::default()
+                    };
+                    Ok(PreparedSessionGeneration::new(runtime, options))
+                }
+            }
+        });
+        let session = manager
+            .create_session(CreateSessionOptions::ephemeral())
+            .await
+            .unwrap();
+        assert_eq!(generations.load(Ordering::SeqCst), 1);
+
+        let mut outputs = Vec::new();
+        let mut notices = Vec::new();
+        super::run_print_with_sinks(
+            session,
+            Some("hello".into()),
+            false,
+            &mut |text| outputs.push(text.to_string()),
+            &mut |notice| notices.push(notice),
+        )
+        .await
+        .expect("print mode should survive stale-generation refresh");
+
+        assert_eq!(generations.load(Ordering::SeqCst), 2);
+        assert_eq!(outputs, vec!["refreshed print answer"]);
+        assert!(notices.is_empty());
+        manager.shutdown().await.unwrap();
     }
 }

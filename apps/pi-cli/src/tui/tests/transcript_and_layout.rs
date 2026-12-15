@@ -1688,9 +1688,11 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
         .build()
         .unwrap();
     let current_path = sessions.join("current.jsonl");
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&current_path),
+        pi_session::SessionPersistenceConfig::Backend(
+            pi_session_jsonl::JsonlJournalBackend::deferred_spec(&current_path),
+        ),
         Default::default(),
     )
     .await

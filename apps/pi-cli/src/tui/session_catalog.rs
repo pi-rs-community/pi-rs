@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_core::Message;
-use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry};
+use pi_session::{EntryOrder, EntryQuery, Session, SessionEntry};
 
 use super::transcript::user_text;
 use crate::modes::assistant_text;
@@ -39,7 +39,7 @@ pub(in crate::tui) struct SessionEntryChoice {
 }
 
 pub(in crate::tui) fn session_entry_choices(
-    session: &AgentSession,
+    session: &Session,
 ) -> (Vec<SessionEntryChoice>, Vec<SessionEntryChoice>) {
     let current = session.history().leaf_id();
     let (records, labels) = match session.history().load() {

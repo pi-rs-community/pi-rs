@@ -4,11 +4,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_coding::ProjectTrustService;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 use pi_settings::TreeFilterModeSetting;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -780,11 +779,10 @@ pub(in crate::tui) fn activate_bottom_view_for_command(app: &mut App, input: &st
     }
 }
 
-pub(in crate::tui) fn handle_bottom_pane_view_key(
+pub(in crate::tui) async fn handle_bottom_pane_view_key(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -856,7 +854,8 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                         app,
                         Some(clipboard),
                         Some(session),
-                    );
+                    )
+                    .await;
                     app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 }
                 pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
@@ -869,7 +868,8 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                         app,
                         Some(clipboard),
                         Some(session),
-                    );
+                    )
+                    .await;
                     app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 }
             }
@@ -877,7 +877,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             app.plugin_overlay = Some(overlay);
         }
         if needs_reload {
-            super::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+            super::ratatui_host::spawn_tui_reload(app, session, sender);
         }
         return true;
     }
@@ -932,7 +932,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             (KeyCode::Enter, _) => {
                 let trimmed = draft.trim().to_string();
                 let next_label = (!trimmed.is_empty()).then_some(trimmed);
-                match session.set_label(&entry_id, next_label) {
+                match session.navigation().set_label(&entry_id, next_label).await {
                     Ok(()) => {
                         let (tree, forks) = session_entry_choices(session);
                         app.tree_choices = tree;
@@ -1432,7 +1432,6 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                 submit_editor(
                     app,
                     session,
-                    session_handle,
                     project_trust,
                     sender,
                     clipboard,

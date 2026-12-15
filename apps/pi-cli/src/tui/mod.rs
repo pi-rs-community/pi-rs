@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use pi_coding::{Config as CodingConfig, ProjectTrustService};
-use pi_session::{PiSession, SessionInput, SessionResetReason, SessionUpdate};
+use pi_session::{Session, SessionInput, SessionResetReason, SessionUpdate};
 use ratatui::layout::Rect;
 
 use crate::commands::auth;
@@ -124,7 +124,7 @@ pub(crate) fn render_standalone_tool_presentation(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
-    session_handle: PiSession,
+    session: Session,
     fullscreen: bool,
     initial_prompt: Option<SessionInput>,
     resume_run: bool,
@@ -137,7 +137,7 @@ pub(crate) async fn run(
     let mut terminal = TerminalSession::new(fullscreen).map_err(|error| error.to_string())?;
     let result = run_loop(
         &mut terminal,
-        session_handle,
+        session,
         initial_prompt,
         resume_run,
         palette,
@@ -217,7 +217,7 @@ fn render_tui_frame(
     finish_result
 }
 
-fn session_cwd(session: &pi_session::AgentSession) -> PathBuf {
+fn session_cwd(session: &Session) -> PathBuf {
     use pi_coding::CodingContextExt;
     session
         .catalog()
@@ -236,7 +236,7 @@ fn is_cwd_trusted(project_trust: &ProjectTrustService, cwd: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     terminal: &mut TerminalSession,
-    session_handle: PiSession,
+    session: Session,
     initial_prompt: Option<SessionInput>,
     resume_run: bool,
     mut palette: UiPalette,
@@ -263,8 +263,7 @@ async fn run_loop(
     {
         palette = selected;
     }
-    let mut observation = session_handle.observe();
-    let mut session = observation.current();
+    let mut observation = session.observe();
     let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
     let mut app = app_for_session(
         &session,
@@ -297,8 +296,7 @@ async fn run_loop(
     if resume_run && can_resume_run && initial_prompt.is_none() {
         spawn_effect(
             &mut app,
-            Arc::clone(&session),
-            session_handle.clone(),
+            session.clone(),
             "/continue",
             EffectMode::Submit,
             effect_sender.clone(),
@@ -310,26 +308,16 @@ async fn run_loop(
             app.working_started_at = Some(Instant::now());
             app.status = "Resuming interrupted run...".to_string();
             let epoch = app.epoch;
-            let session_for_task = Arc::clone(&session);
-            let handle_for_task = session_handle.clone();
+            let session_for_task = session.clone();
             let sender_for_task = effect_sender.clone();
             tokio::spawn(async move {
-                let first = slash_commands::run_effect(
-                    &handle_for_task,
-                    &session_for_task,
-                    "/continue",
-                    EffectMode::Submit,
-                )
-                .await;
+                let first =
+                    slash_commands::run_effect(&session_for_task, "/continue", EffectMode::Submit)
+                        .await;
                 let status = match first {
                     Ok(_) => {
-                        slash_commands::run_effect(
-                            &handle_for_task,
-                            &session_for_task,
-                            prompt,
-                            EffectMode::Submit,
-                        )
-                        .await
+                        slash_commands::run_effect(&session_for_task, prompt, EffectMode::Submit)
+                            .await
                     }
                     Err(err) => Err(err),
                 };
@@ -342,8 +330,7 @@ async fn run_loop(
         } else {
             spawn_effect(
                 &mut app,
-                Arc::clone(&session),
-                session_handle.clone(),
+                session.clone(),
                 prompt,
                 EffectMode::Submit,
                 effect_sender.clone(),
@@ -418,7 +405,6 @@ async fn run_loop(
                             terminal,
                             events: &mut events,
                             session: &session,
-                            session_handle: &session_handle,
                             project_trust: &project_trust,
                             effect_sender: &effect_sender,
                             paste_sender: &paste_sender,
@@ -426,14 +412,15 @@ async fn run_loop(
                             clipboard: &mut clipboard,
                             surface: &surface,
                             transcript_viewport_height,
-                            surface_requests: &surface_requests,
+                            surface_snapshot: &surface_requests.snapshot,
                             palette: &mut palette,
                             detected_palette: &mut detected_palette,
                             live_palette_slots: &mut live_palette_slots,
                             cached_terminal_size: &mut cached_terminal_size,
                         },
                         None,
-                    )?;
+                    )
+                    .await?;
                     if app.quit {
                         break;
                     }
@@ -453,7 +440,6 @@ async fn run_loop(
                             terminal,
                             &mut events,
                             &session,
-                            &session_handle,
                             &project_trust,
                             &mut clipboard,
                             surface_requests.external_editor.as_deref(),
@@ -505,7 +491,6 @@ async fn run_loop(
                         terminal,
                         events: &mut events,
                         session: &session,
-                        session_handle: &session_handle,
                         project_trust: &project_trust,
                         effect_sender: &effect_sender,
                         paste_sender: &paste_sender,
@@ -513,14 +498,15 @@ async fn run_loop(
                         clipboard: &mut clipboard,
                         surface: &surface,
                         transcript_viewport_height,
-                        surface_requests: &surface_requests,
+                        surface_snapshot: &surface_requests.snapshot,
                         palette: &mut palette,
                         detected_palette: &mut detected_palette,
                         live_palette_slots: &mut live_palette_slots,
                         cached_terminal_size: &mut cached_terminal_size,
                     },
                     Some((terminal_packet, forwarded)),
-                )?;
+                )
+                .await?;
                 sync_snapshot = outcome.sync_snapshot;
                 transcript_dirty = outcome.transcript_dirty;
                 mark_redraw = outcome.redraw;
@@ -554,14 +540,13 @@ async fn run_loop(
                     let _ = drain_tui_effects_and_commands(
                         &mut app,
                         &session,
-                        &session_handle,
                         &project_trust,
                         &effect_sender,
                         &mut clipboard,
-                    );
+                    )
+                    .await;
                 }
                 Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {
-                    session = observation.current();
                     let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
                     app.rebind_session(
                         &session,
@@ -750,7 +735,6 @@ async fn run_loop(
                                             submit_editor(
                                                 &mut app,
                                                 &session,
-                                                &session_handle,
                                                 &project_trust,
                                                 &effect_sender,
                                                 &mut clipboard,
@@ -772,11 +756,11 @@ async fn run_loop(
                                                 keybindings::AppAction::Dequeue,
                                                 &mut app,
                                                 &session,
-                                                &session_handle,
                                                 &project_trust,
                                                 &effect_sender,
                                                 &mut clipboard,
-                                            );
+                                            )
+                                            .await;
                                         }
                                         A::Tree | A::Fork | A::Resume | A::ModelSelect => {
                                             let mapped = match action {
@@ -789,22 +773,22 @@ async fn run_loop(
                                                 mapped,
                                                 &mut app,
                                                 &session,
-                                                &session_handle,
                                                 &project_trust,
                                                 &effect_sender,
                                                 &mut clipboard,
-                                            );
+                                            )
+                                            .await;
                                         }
                                         A::NewSession => {
                                             execute_app_action(
                                                 keybindings::AppAction::SessionNew,
                                                 &mut app,
                                                 &session,
-                                                &session_handle,
                                                 &project_trust,
                                                 &effect_sender,
                                                 &mut clipboard,
-                                            );
+                                            )
+                                            .await;
                                         }
                                         A::ModelCycleForward
                                         | A::ModelCycleBackward
@@ -834,11 +818,11 @@ async fn run_loop(
                                                 mapped,
                                                 &mut app,
                                                 &session,
-                                                &session_handle,
                                                 &project_trust,
                                                 &effect_sender,
                                                 &mut clipboard,
-                                            );
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -879,7 +863,6 @@ async fn run_loop(
                                     submit_editor(
                                         &mut app,
                                         &session,
-                                        &session_handle,
                                         &project_trust,
                                         &effect_sender,
                                         &mut clipboard,
@@ -930,7 +913,7 @@ async fn run_loop(
                         app.pop_bottom_view();
                     }
                     match result {
-                        Ok(status) => match session_handle.reload().await {
+                        Ok(status) => match session.reload().await {
                             Ok(()) => {
                                 let status = match app.refresh_auth_choices(&agent_dir) {
                                     Ok(()) => status,
@@ -1052,7 +1035,6 @@ async fn run_loop(
             terminal,
             &mut events,
             &session,
-            &session_handle,
             &project_trust,
             &mut clipboard,
             surface_requests.external_editor.as_deref(),
@@ -1125,8 +1107,7 @@ struct InputLoopCtx<'a> {
     app: &'a mut App,
     terminal: &'a mut TerminalSession,
     events: &'a mut EventStream,
-    session: &'a Arc<pi_session::AgentSession>,
-    session_handle: &'a PiSession,
+    session: &'a Session,
     project_trust: &'a ProjectTrustService,
     effect_sender: &'a tokio::sync::mpsc::UnboundedSender<slash_commands::EffectDone>,
     paste_sender: &'a tokio::sync::mpsc::UnboundedSender<PasteResultPayload>,
@@ -1134,17 +1115,16 @@ struct InputLoopCtx<'a> {
     clipboard: &'a mut SystemClipboard,
     surface: &'a ScreenTextSurface,
     transcript_viewport_height: u16,
-    surface_requests: &'a extensions::SurfaceReceiver,
+    surface_snapshot: &'a std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     palette: &'a mut UiPalette,
     detected_palette: &'a mut UiPalette,
     live_palette_slots: &'a mut [Option<RgbColor>; 16],
     cached_terminal_size: &'a mut Option<ratatui::layout::Size>,
 }
 
-fn drain_tui_effects_and_commands(
+async fn drain_tui_effects_and_commands(
     app: &mut App,
-    session: &Arc<pi_session::AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     effect_sender: &tokio::sync::mpsc::UnboundedSender<slash_commands::EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -1159,29 +1139,21 @@ fn drain_tui_effects_and_commands(
         }
         ran = true;
         for effect in queued {
-            if ratatui_host::execute_tui_effect(effect, app, Some(clipboard), Some(session)) {
+            if ratatui_host::execute_tui_effect(effect, app, Some(clipboard), Some(session)).await {
                 needs_reload = true;
             }
         }
         for cmd in commands {
-            controller::run_tui_command(
-                cmd,
-                app,
-                session,
-                session_handle,
-                project_trust,
-                effect_sender,
-                clipboard,
-            );
+            controller::run_tui_command(cmd, app, session, project_trust, effect_sender, clipboard);
         }
     }
     if needs_reload {
-        ratatui_host::spawn_tui_reload(app, session, session_handle, effect_sender);
+        ratatui_host::spawn_tui_reload(app, session, effect_sender);
     }
     ran
 }
 
-fn dispatch_native_mouse(
+async fn dispatch_native_mouse(
     mouse: crossterm::event::MouseEvent,
     ctx: &mut InputLoopCtx<'_>,
     outcome: &mut InputBatchOutcome,
@@ -1192,11 +1164,11 @@ fn dispatch_native_mouse(
     let had_effects = drain_tui_effects_and_commands(
         ctx.app,
         ctx.session,
-        ctx.session_handle,
         ctx.project_trust,
         ctx.effect_sender,
         ctx.clipboard,
-    );
+    )
+    .await;
     outcome.redraw |= dirty || had_effects;
     outcome.update_pointer = true;
     if had_effects || matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
@@ -1241,7 +1213,7 @@ fn flush_pending_chars(
     outcome.update_pointer = true;
 }
 
-fn process_terminal_input_batch(
+async fn process_terminal_input_batch(
     ctx: &mut InputLoopCtx<'_>,
     mut initial: Option<(Option<std::io::Result<input::InputPacket>>, bool)>,
 ) -> Result<InputBatchOutcome, String> {
@@ -1409,11 +1381,10 @@ fn process_terminal_input_batch(
                 {
                     flush_pending_chars(&mut pending_chars, ctx, &mut outcome);
                     if let Some(mouse) = pending_mouse.take() {
-                        dispatch_native_mouse(mouse, ctx, &mut outcome);
+                        dispatch_native_mouse(mouse, ctx, &mut outcome).await;
                     }
                     let snapshot = cached_snapshot.get_or_insert_with(|| {
-                        ctx.surface_requests
-                            .snapshot
+                        ctx.surface_snapshot
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone()
@@ -1456,19 +1427,19 @@ fn process_terminal_input_batch(
                     if let Some(prev) = pending_mouse
                         && prev.kind != mouse.kind
                     {
-                        dispatch_native_mouse(prev, ctx, &mut outcome);
+                        dispatch_native_mouse(prev, ctx, &mut outcome).await;
                     }
                     pending_mouse = Some(mouse);
                     continue;
                 }
                 if let Some(prev) = pending_mouse.take() {
-                    dispatch_native_mouse(prev, ctx, &mut outcome);
+                    dispatch_native_mouse(prev, ctx, &mut outcome).await;
                 }
-                dispatch_native_mouse(mouse, ctx, &mut outcome);
+                dispatch_native_mouse(mouse, ctx, &mut outcome).await;
             }
             Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                 if let Some(prev) = pending_mouse.take() {
-                    dispatch_native_mouse(prev, ctx, &mut outcome);
+                    dispatch_native_mouse(prev, ctx, &mut outcome).await;
                 }
                 if let Some(ch) = coalesceable_composer_char(key, ctx.app) {
                     pending_chars.push(ch);
@@ -1514,19 +1485,19 @@ fn process_terminal_input_batch(
                         key,
                         ctx.app,
                         ctx.session,
-                        ctx.session_handle,
                         ctx.project_trust,
                         ctx.effect_sender,
                         &mut ui,
-                    );
+                    )
+                    .await;
                     let _ = drain_tui_effects_and_commands(
                         ctx.app,
                         ctx.session,
-                        ctx.session_handle,
                         ctx.project_trust,
                         ctx.effect_sender,
                         ctx.clipboard,
-                    );
+                    )
+                    .await;
                     if !is_pure_composer_edit {
                         outcome.transcript_dirty = true;
                     }
@@ -1538,7 +1509,7 @@ fn process_terminal_input_batch(
             Some(Ok(Event::Paste(text))) if ctx.app.trust_prompt.is_none() => {
                 flush_pending_chars(&mut pending_chars, ctx, &mut outcome);
                 if let Some(prev) = pending_mouse.take() {
-                    dispatch_native_mouse(prev, ctx, &mut outcome);
+                    dispatch_native_mouse(prev, ctx, &mut outcome).await;
                 }
                 if ctx.app.active_bottom_view() == Some(bottom_pane::BottomPaneView::LoginDialog)
                     && let Some(dialog) = ctx.app.login_dialog.as_mut()
@@ -1553,7 +1524,7 @@ fn process_terminal_input_batch(
             Some(Ok(Event::Resize(width, height))) => {
                 flush_pending_chars(&mut pending_chars, ctx, &mut outcome);
                 if let Some(prev) = pending_mouse.take() {
-                    dispatch_native_mouse(prev, ctx, &mut outcome);
+                    dispatch_native_mouse(prev, ctx, &mut outcome).await;
                 }
                 *ctx.cached_terminal_size = Some(ratatui::layout::Size::new(width, height));
                 ctx.app.screen_selection = None;
@@ -1573,7 +1544,7 @@ fn process_terminal_input_batch(
 
     flush_pending_chars(&mut pending_chars, ctx, &mut outcome);
     if let Some(prev) = pending_mouse.take() {
-        dispatch_native_mouse(prev, ctx, &mut outcome);
+        dispatch_native_mouse(prev, ctx, &mut outcome).await;
     }
 
     if outcome.update_pointer {
@@ -1587,7 +1558,7 @@ fn process_terminal_input_batch(
 
 fn effective_dream_config(
     base_config: &CodingConfig,
-    session: &pi_session::AgentSession,
+    session: &Session,
     active_workspace_preset: Option<&str>,
     project_trust: &ProjectTrustService,
 ) -> CodingConfig {
@@ -1615,8 +1586,7 @@ async fn sync_post_event_state(
     app: &mut App,
     terminal: &mut TerminalSession,
     events: &mut EventStream,
-    session: &Arc<pi_session::AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     clipboard: &mut SystemClipboard,
     external_editor: Option<&str>,
@@ -1668,7 +1638,7 @@ async fn sync_post_event_state(
     if let Some(request) = app.pending_auth.take() {
         match request.operation {
             AuthOperation::Logout => match auth::run_logout(agent_dir, &request.provider) {
-                Ok(status) => match session_handle.reload().await {
+                Ok(status) => match session.reload().await {
                     Ok(()) => {
                         let status = match app.refresh_auth_choices(agent_dir) {
                             Ok(()) => status,
@@ -1819,7 +1789,7 @@ fn tui_run_future_is_send() {
     fn assert_send<F: std::future::Future + Send>(_f: F) {}
     #[allow(dead_code)]
     fn check(
-        session_handle: PiSession,
+        session: Session,
         fullscreen: bool,
         initial_prompt: Option<SessionInput>,
         project_trust: ProjectTrustService,
@@ -1828,7 +1798,7 @@ fn tui_run_future_is_send() {
         dream_config: CodingConfig,
     ) {
         assert_send(run(
-            session_handle,
+            session,
             fullscreen,
             initial_prompt,
             false,
