@@ -55,6 +55,7 @@ use composition::{
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
 type SessionBinding = Arc<dyn Fn(&Arc<AgentSession>) + Send + Sync>;
+pub(super) type ExtraPluginFactory = Arc<dyn Fn() -> Arc<dyn pi_plugin::Plugin> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProductSessionFactory {
@@ -68,6 +69,7 @@ pub struct ProductSessionFactory {
     mcp_auth: pi_plugin_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
     session_bindings: Vec<SessionBinding>,
+    extra_plugins: Vec<ExtraPluginFactory>,
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
     dynamic_mcp: DynamicMcpRegistry,
@@ -100,6 +102,7 @@ impl ProductSessionFactory {
             mcp_auth,
             mcp_sessions: McpSessionCache::default(),
             session_bindings: Vec::new(),
+            extra_plugins: Vec::new(),
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
             dynamic_mcp: DynamicMcpRegistry::default(),
@@ -112,6 +115,19 @@ impl ProductSessionFactory {
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         }
+    }
+
+    /// Registers an additional product/app-owned plugin factory instantiated on every
+    /// candidate generation (including `/reload` and session switches).
+    pub fn with_extra_plugin_factory<F, P>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> P + Send + Sync + 'static,
+        P: pi_plugin::Plugin + 'static,
+    {
+        self.extra_plugins.push(Arc::new(move || {
+            Arc::new(factory()) as Arc<dyn pi_plugin::Plugin>
+        }));
+        self
     }
 
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
@@ -398,8 +414,18 @@ impl SessionGenerationFactory for ProductSessionFactory {
         })
         .await?;
 
-        let memory =
-            prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?;
+        let auto_dream_enabled = matches!(
+            self.presentation_mode,
+            PresentationMode::Tui | PresentationMode::Rpc
+        );
+        let memory = prepare_memory(
+            &config,
+            &settings,
+            project_trusted,
+            Some(&self.project_trust),
+            auto_dream_enabled,
+        )
+        .map_err(SessionError::Runtime)?;
         let package_reconciliations = if config.offline || !config.discover_native_plugins {
             Vec::new()
         } else {
@@ -439,6 +465,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             subagents: &self.subagents,
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
+            extra_plugins: &self.extra_plugins,
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 

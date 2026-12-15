@@ -20,7 +20,8 @@ serde_json.workspace = true
 sha2 = "0.10.9"
 tempfile = "3.21.0"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]

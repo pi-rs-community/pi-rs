@@ -16,8 +16,8 @@ use pi_core::ModelCost;
 use pi_plugin::PresentationMode;
 use pi_plugin_budget::{BudgetCheckRequest, BudgetService};
 use pi_plugin_memory::{
-    DreamRunRequest, DreamSessionHost, LocalAutoDreamLease, WikiDreamRunOutput, WikiMemoryError,
-    WikiMemoryStore, load_wiki_config_for_daemon, run_leased_local_auto_dream, run_wiki_dream,
+    DreamExecutionHint, DreamHostFactory, DreamRunRequest, DreamService, DreamSessionHost,
+    WikiDreamRunOutput, WikiMemoryError, WikiMemoryStore, load_wiki_memory_config,
 };
 use pi_settings::SettingsManager;
 use pi_workspace::CreateSessionOptionsWorkspaceExt;
@@ -196,8 +196,81 @@ impl DreamSessionHost for CodingDreamSessionHost {
     }
 }
 
-/// Runs the three-phase Wiki Dreaming orchestrator directly via `pi-coding` (used by Coding `/dream`
-/// and offline `pi memory dream` without any dependency on `pi-daemon`).
+/// Lazy [`DreamHostFactory`] constructing a [`CodingDreamSessionHost`] on demand from a
+/// session's live [`DreamExecutionHint`] (cwd, workspace preset, trust, provider/model).
+#[derive(Clone)]
+pub struct CodingDreamHostFactory {
+    base_config: Config,
+    project_trust: Option<ProjectTrustService>,
+}
+
+impl CodingDreamHostFactory {
+    pub fn new(base_config: Config, project_trust: Option<ProjectTrustService>) -> Self {
+        Self {
+            base_config,
+            project_trust,
+        }
+    }
+
+    fn resolve_config(&self, hint: &DreamExecutionHint) -> Config {
+        let mut cfg = self.base_config.clone();
+        if let Some(ref cwd) = hint.cwd {
+            cfg.cwd = cwd.clone();
+        }
+        if let Some(ref preset) = hint.workspace_preset {
+            cfg.workspace_preset = Some(preset.clone());
+        }
+        if cfg.trust_override.is_none() {
+            cfg.trust_override = hint.project_trusted.or_else(|| {
+                self.project_trust.as_ref().map(|trust| {
+                    matches!(
+                        trust.evaluate_resource_access(&cfg.cwd),
+                        Ok(crate::ProjectTrustEvaluation::Known(true))
+                    )
+                })
+            });
+        }
+        if let Some(ref provider) = hint.active_provider
+            && !provider.trim().is_empty()
+        {
+            cfg.provider = provider.clone();
+        }
+        if let Some(ref model) = hint.active_model
+            && !model.trim().is_empty()
+        {
+            cfg.model = Some(model.clone());
+        }
+        cfg
+    }
+}
+
+impl DreamHostFactory for CodingDreamHostFactory {
+    fn build_session_host(
+        &self,
+        store_dir: &Path,
+        hint: &DreamExecutionHint,
+    ) -> Result<Arc<dyn DreamSessionHost>, WikiMemoryError> {
+        let cfg = self.resolve_config(hint);
+        Ok(Arc::new(CodingDreamSessionHost::from_config(
+            cfg, store_dir,
+        )?))
+    }
+}
+
+/// Builds a domain-neutral [`DreamService`] backed by [`CodingDreamHostFactory`] for a Coding
+/// host (`WikiMemoryPlugin`, CLI `pi memory`, Desktop, RPC, ACP, or SDK embedders).
+pub fn build_coding_dream_service(
+    config: Config,
+    project_trust: Option<ProjectTrustService>,
+    store: Arc<WikiMemoryStore>,
+) -> Arc<DreamService> {
+    let agent_dir = config.agent_dir.clone();
+    let factory = Arc::new(CodingDreamHostFactory::new(config, project_trust));
+    Arc::new(DreamService::new(agent_dir, store, factory))
+}
+
+/// Runs the three-phase Wiki Dreaming orchestrator directly via `pi-coding` and [`DreamService`]
+/// without any dependency on `pi-daemon`.
 pub async fn run_coding_wiki_dream(
     config: Config,
     req: DreamRunRequest,
@@ -207,49 +280,19 @@ pub async fn run_coding_wiki_dream(
     let agent_dir = config.agent_dir.clone();
     fs::create_dir_all(&agent_dir)?;
 
-    let wiki_cfg = load_wiki_config_for_daemon(&agent_dir, None)?;
+    let wiki_cfg = load_wiki_memory_config(&agent_dir, None)?;
     let wiki_store = Arc::new(WikiMemoryStore::open(wiki_cfg)?);
-    let legacy_home = agent_dir.join("daemon").join("home");
-    let _ = wiki_store.migrate_legacy_daemon_home_if_needed(&legacy_home, now_ms);
-
-    let host = Arc::new(CodingDreamSessionHost::from_config(
-        config,
-        wiki_store.store_dir(),
-    )?);
-    run_wiki_dream(
-        &agent_dir,
-        &wiki_store,
-        host,
-        req,
-        &active_session_ids,
-        now_ms,
-    )
-    .await
-}
-
-/// Runs a leased Coding Auto-Dream pass while holding `<store_dir>/.dream.lock` and updates
-/// `<store_dir>/local-dream-state.json`.
-pub async fn run_coding_auto_dream_with_lease(
-    config: Config,
-    active_session_ids: BTreeSet<String>,
-    lease: LocalAutoDreamLease,
-    now_ms: i64,
-    finished_now_fn: impl FnOnce() -> i64,
-) -> Result<WikiDreamRunOutput, WikiMemoryError> {
-    let agent_dir = config.agent_dir.clone();
-    let host = Arc::new(CodingDreamSessionHost::from_config(
-        config,
-        lease.store.store_dir(),
-    )?);
-    run_leased_local_auto_dream(
-        &agent_dir,
-        host,
-        &active_session_ids,
-        lease,
-        now_ms,
-        finished_now_fn,
-    )
-    .await
+    let service = build_coding_dream_service(config, None, wiki_store);
+    let outcome = service
+        .run(
+            req,
+            &DreamExecutionHint::default(),
+            &active_session_ids,
+            false,
+            now_ms,
+        )
+        .await?;
+    Ok(outcome.output)
 }
 
 fn lookup_preflight_model_cost(

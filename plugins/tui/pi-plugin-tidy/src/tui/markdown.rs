@@ -8,54 +8,23 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::ratatui::style::{Modifier, Style};
+use pi_plugin::ratatui::style::Style;
 use pi_plugin::ratatui::text::{Line, Span};
 use pi_plugin::ratatui::{
-    DiffRenderRequest, MarkdownContext, MarkdownMiddleware, RenderedView, ThemeBgToken, ThemeToken,
-    TuiHost, TuiHoverBand, TuiTheme,
+    DiffRenderRequest, MarkdownContext, MarkdownMiddleware, RenderedView, ThemeToken, TuiHost,
+    TuiHoverBand, TuiTheme,
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::icons::{COPY_CHIP, chip_labels};
 
-use super::chrome::{
-    ACTION_QUOTE_CHIP, encode_copy_chip_payload, hovered_copy_chip_id, make_copy_chip_spot,
-    make_spot,
-};
+use super::chrome::{ACTION_QUOTE_CHIP, encode_copy_chip_payload, make_copy_chip_spot, make_spot};
 use super::state::TidyUiState;
 
 /// Swatch dot glyph (1 cell wide across monospace fonts).
 pub(crate) const SWATCH_GLYPH: &str = "●";
 
-const DISPLAY_MATH_ENVIRONMENTS: &[&str] = &[
-    "equation",
-    "equation*",
-    "align",
-    "align*",
-    "aligned",
-    "gather",
-    "gather*",
-    "multline",
-    "multline*",
-    "flalign",
-    "flalign*",
-    "alignat",
-    "alignat*",
-    "eqnarray",
-    "eqnarray*",
-    "split",
-    "cases",
-    "dcases",
-    "rcases",
-    "pmatrix",
-    "bmatrix",
-    "Bmatrix",
-    "vmatrix",
-    "Vmatrix",
-    "matrix",
-    "smallmatrix",
-    "array",
-];
+use pi_plugin::ratatui::chrome::DISPLAY_MATH_ENVIRONMENTS;
 
 /// Composable [`MarkdownMiddleware`] powering tidy's LaTeX, color swatch, code-block rule,
 /// split-diff, and blockquote copy-chip transforms.
@@ -134,19 +103,11 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
             .active_copied_chip(Instant::now())
             .map(|(id, _)| id);
         let is_copied = copied_id.as_deref() == Some(chip_id.as_str());
-        let is_hovered =
-            hovered_copy_chip_id(ctx.hovered_spot).as_deref() == Some(chip_id.as_str());
 
         let (copy_lbl, copied_lbl) = chip_labels(icons);
         let chip_text = if is_copied { copied_lbl } else { copy_lbl };
         let chip_style = if is_copied {
             theme.fg(ThemeToken::Success)
-        } else if is_hovered {
-            let mut st = theme.fg(ThemeToken::Accent).add_modifier(Modifier::BOLD);
-            if let Some(bg) = theme.bg(ThemeBgToken::SelectedBg) {
-                st = st.bg(bg);
-            }
-            st
         } else {
             theme.fg(ThemeToken::Muted)
         };

@@ -75,11 +75,16 @@ pub use serde_json::Value as PluginOptionsValue;
 pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 45;
 /// Ratatui companion plugin ABI version.
 ///
-/// ABI 2 adds interactive region pointer/lifecycle callbacks (`TuiRegionWidget::{hover_cursor,
+/// ABI 3 adds `TuiOverlayUpdate::{CompleteWithEffect, CancelWithEffect}`, `TuiOverlay::{handle_paste,
+/// hover_cursor}` + `area: Rect` on `handle_key`, `PopoverOutsideClick`, declarative `TuiSpotHover`,
+/// `TuiRegionWidget::{revision, drain_effects}`, `TuiRepaintHandle`, `ratatui::chrome`, panic
+/// boundaries across registry dispatch, and `PROFILE`/`OPT_LEVEL`/`DEBUG` fingerprint coverage;
+/// removes redundant `TuiLayoutEnv::cwd` and unused `hovered_spot` fields.
+/// ABI 2 added interactive region pointer/lifecycle callbacks (`TuiRegionWidget::{hover_cursor,
 /// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 2;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 3;
 /// Daemon touchpoint channel plugin ABI version.
 ///
 /// ABI 5 adds [`crate::channel::InboundKind::ObservedSignal`] for passive channel-observed signals.
@@ -271,4 +276,17 @@ pub fn plugin_options_schema<T: JsonSchema>() -> String {
 
 pub fn empty_plugin_options_schema() -> String {
     r#"{"type":"object","additionalProperties":false}"#.to_string()
+}
+
+#[cfg(all(test, feature = "ratatui"))]
+mod tests {
+    use super::RATATUI_PLUGIN_ABI_VERSION;
+
+    #[test]
+    fn build_rs_ratatui_abi_matches_constant() {
+        assert_eq!(
+            env!("PI_PLUGIN_RATATUI_ABI_EXPECTED"),
+            RATATUI_PLUGIN_ABI_VERSION.to_string()
+        );
+    }
 }

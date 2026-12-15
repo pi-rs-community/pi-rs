@@ -2,15 +2,12 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
-use pi_plugin::ActivityStatus;
 use pi_plugin::ratatui::{TuiLifecycleEvent, TuiOverlayLauncher, TuiResetReason};
+use pi_plugin::{ActivitySnapshot, ActivityStatus};
 
 use crate::config::{StarlineConfig, StarlineSegment};
 use crate::runtime_state::StarlineRuntimeState;
-
-const POPOVER_TOGGLE_COOLDOWN: Duration = Duration::from_millis(180);
 
 /// Hit-box recorded for one painted pill on the footer bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,31 +35,23 @@ pub(crate) struct SubagentRow {
 
 /// Shared UI state owned by one generation of [`crate::StarlinePlugin`].
 pub(crate) struct StarlineUiState {
-    config: RwLock<StarlineConfig>,
     launcher: RwLock<Option<TuiOverlayLauncher>>,
     tui_active: AtomicBool,
     revision: AtomicU64,
     runtime: Arc<StarlineRuntimeState>,
     subagents: RwLock<Vec<SubagentRow>>,
     pill_hits: RwLock<Vec<PillHitBox>>,
-    active_popover: RwLock<Option<(StarlineSegment, u64)>>,
-    last_closed_popover: RwLock<Option<(StarlineSegment, Instant)>>,
-    next_popover_id: AtomicU64,
 }
 
 impl StarlineUiState {
-    pub(crate) fn new(config: StarlineConfig, runtime: Arc<StarlineRuntimeState>) -> Self {
+    pub(crate) fn new(runtime: Arc<StarlineRuntimeState>) -> Self {
         Self {
-            config: RwLock::new(config),
             launcher: RwLock::new(None),
             tui_active: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             runtime,
             subagents: RwLock::new(Vec::new()),
             pill_hits: RwLock::new(Vec::new()),
-            active_popover: RwLock::new(None),
-            last_closed_popover: RwLock::new(None),
-            next_popover_id: AtomicU64::new(1),
         }
     }
 
@@ -93,43 +82,73 @@ impl StarlineUiState {
             .clone()
     }
 
-    pub(crate) fn config(&self) -> StarlineConfig {
-        self.config
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    pub(crate) fn config(&self) -> Arc<StarlineConfig> {
+        self.runtime.config()
     }
 
     pub(crate) fn set_config(&self, next: StarlineConfig) {
-        *self
-            .config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
-        self.bump_revision();
-    }
-
-    pub(crate) fn with_config_mut(&self, f: impl FnOnce(&mut StarlineConfig)) {
-        let mut guard = self
-            .config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut guard);
-        drop(guard);
-        self.bump_revision();
+        self.runtime.set_config(next);
     }
 
     pub(crate) fn bump_revision(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
             .load(Ordering::Relaxed)
             .wrapping_add(self.runtime.revision())
     }
 
-    pub(crate) fn update_subagents_snapshot(&self, rows: Vec<SubagentRow>) {
+    /// Synchronizes the cached subagent activity list only when entries actually changed,
+    /// avoiding per-frame allocations and write locks during steady-state rendering.
+    pub(crate) fn sync_subagents(&self, activities: &[&ActivitySnapshot], now_ms: i64) {
+        let now_u64 = u64::try_from(now_ms.max(0)).ok();
+        let elapsed_of = |a: &ActivitySnapshot| -> Option<u64> {
+            let start = a.started_at_ms?;
+            Some(now_u64?.saturating_sub(start) / 1000)
+        };
+
+        {
+            let guard = self
+                .subagents
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() == activities.len()
+                && guard.iter().zip(activities.iter()).all(|(row, a)| {
+                    row.kind == a.kind
+                        && row.status == a.status
+                        && row.elapsed_secs == elapsed_of(a)
+                        && match a
+                            .status_bar_label
+                            .as_deref()
+                            .or(a.status_bar_compact_label.as_deref())
+                        {
+                            Some(lbl) => row.label == lbl,
+                            None => row.label == a.id.to_string(),
+                        }
+                })
+            {
+                return;
+            }
+        }
+
+        let rows: Vec<SubagentRow> = activities
+            .iter()
+            .map(|a| {
+                let label = a
+                    .status_bar_label
+                    .clone()
+                    .or_else(|| a.status_bar_compact_label.clone())
+                    .unwrap_or_else(|| a.id.to_string());
+                SubagentRow {
+                    kind: a.kind.clone(),
+                    label,
+                    status: a.status,
+                    elapsed_secs: elapsed_of(a),
+                }
+            })
+            .collect();
         *self
             .subagents
             .write()
@@ -144,6 +163,15 @@ impl StarlineUiState {
     }
 
     pub(crate) fn set_pill_hits(&self, hits: Vec<PillHitBox>) {
+        {
+            let guard = self
+                .pill_hits
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == hits {
+                return;
+            }
+        }
         *self
             .pill_hits
             .write()
@@ -181,45 +209,5 @@ impl StarlineUiState {
             self.runtime.reset_turn_history();
             self.bump_revision();
         }
-    }
-
-    pub(crate) fn begin_popover(&self, segment: StarlineSegment) -> u64 {
-        let id = self.next_popover_id.fetch_add(1, Ordering::Relaxed);
-        *self
-            .active_popover
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((segment, id));
-        id
-    }
-
-    pub(crate) fn end_popover(&self, segment: StarlineSegment, id: u64) {
-        let mut active = self
-            .active_popover
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *active == Some((segment, id)) {
-            *active = None;
-            *self
-                .last_closed_popover
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((segment, Instant::now()));
-        }
-    }
-
-    /// Returns `true` when `segment`'s popover was just dismissed by an outside click on the same pill.
-    pub(crate) fn was_just_dismissed(&self, segment: StarlineSegment) -> bool {
-        let mut guard = self
-            .last_closed_popover
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((closed_seg, at)) = *guard
-            && closed_seg == segment
-            && at.elapsed() <= POPOVER_TOGGLE_COOLDOWN
-        {
-            *guard = None;
-            return true;
-        }
-        false
     }
 }

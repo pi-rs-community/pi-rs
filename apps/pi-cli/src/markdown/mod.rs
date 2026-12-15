@@ -17,6 +17,6 @@ pub mod parser;
 pub mod render;
 
 pub use render::{
-    Appearance, MarkdownRenderOptions, MarkdownTheme, RenderedImage, RenderedLink, render,
-    render_with_options,
+    Appearance, MarkdownRenderOptions, MarkdownTheme, RenderedImage, RenderedLink,
+    StreamingMarkdownCache, render, render_streaming_cached, render_with_options,
 };

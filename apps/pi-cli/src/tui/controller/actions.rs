@@ -1,0 +1,705 @@
+//! Keybinding action execution, clipboard copy/paste, and plugin overlay lifecycle dispatch.
+
+use std::sync::Arc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pi_coding::ProjectTrustService;
+use pi_session::{AgentSession, PiSession};
+
+use super::keys::{reindex_transcript_search, scroll_transcript_to_row};
+use crate::tui::bottom_pane::activate_bottom_view_for_command;
+use crate::tui::clipboard::ClipboardWriter;
+use crate::tui::commands::{EffectDone, EffectMode, completion_panel_visible, submit_editor};
+use crate::tui::keybindings::{self};
+use crate::tui::state::App;
+use crate::tui::text_selection::{ScreenSelection, ScreenTextSurface};
+use crate::tui::transcript::TranscriptItem;
+use pi_core::ModelSpec;
+
+pub(in crate::tui) fn can_paste_to_composer(app: &App) -> bool {
+    app.modal.trust_prompt.is_none()
+        && app.active_bottom_view().is_none()
+        && !app.has_active_plugin_popover()
+        && !app.viewport.search.active
+        && app.modal.pending_auth.is_none()
+}
+
+/// Routes terminal bracketed-paste text according to unified focus precedence so pastes never
+/// leak into the hidden composer while a modal, search overlay, or popover is active.
+pub(in crate::tui) fn handle_paste(app: &mut App, text: &str) -> bool {
+    if app.modal.trust_prompt.is_some() {
+        return false;
+    }
+    if app.active_bottom_view().is_some() {
+        return crate::tui::bottom_pane::paste_into_bottom_pane_view(app, text);
+    }
+    if app.has_active_plugin_popover() {
+        return dispatch_plugin_overlay_paste(app, text, PluginOverlaySlot::Popover);
+    }
+    if app.viewport.search.active {
+        let single_line: String = text
+            .chars()
+            .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+            .collect();
+        if !single_line.is_empty() {
+            app.viewport.search.query.push_str(&single_line);
+            app.viewport.search.active_index = 0;
+            reindex_transcript_search(app);
+            if let Some(row) = app.viewport.search.active_row() {
+                scroll_transcript_to_row(app, row);
+            }
+            return true;
+        }
+        return false;
+    }
+    paste_into_composer(app, text);
+    true
+}
+
+pub(in crate::tui) fn paste_into_composer(app: &mut App, text: &str) {
+    app.viewport.screen_selection = None;
+    app.composer
+        .input
+        .paste_text(text, app.host.ui_settings.paste_collapse_lines);
+    app.composer.history.reset_navigation();
+    app.composer.command_palette.get_mut().reset();
+    ensure_resume_choices_if_needed(app);
+}
+
+pub(in crate::tui) fn ensure_resume_choices_if_needed(app: &mut App) {
+    if app.composer.input.starts_with_trimmed("/resume ") {
+        app.ensure_session_choices();
+    }
+}
+
+pub(in crate::tui) fn set_tools_expanded(app: &mut App, expanded: bool) {
+    app.transcript.tools_expanded = expanded;
+    app.transcript.item_expanded_overrides.clear();
+    app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
+    if app.host.tui_registry.has_tui_event_listeners() {
+        let effects = app.host.tui_registry.dispatch_tui_event(
+            pi_plugin::ratatui::TuiLifecycleEvent::Reset(
+                pi_plugin::ratatui::TuiResetReason::ToolsExpandToggled(expanded),
+            ),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        app.host.pending_tui_effects.extend(effects);
+    }
+    app.host.transcript_ui_revision = app.host.transcript_ui_revision.wrapping_add(1);
+}
+
+pub(in crate::tui) fn toggle_tools_expanded(app: &mut App) {
+    set_tools_expanded(app, !app.transcript.tools_expanded);
+    app.status = format!(
+        "Tool output: {}",
+        if app.transcript.tools_expanded {
+            "expanded"
+        } else {
+            "collapsed"
+        }
+    );
+}
+
+pub(in crate::tui) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
+    if !app
+        .host
+        .keybindings
+        .matches(key, keybindings::AppAction::ToolsExpand)
+    {
+        return false;
+    }
+    toggle_tools_expanded(app);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tui) fn execute_app_action(
+    action: keybindings::AppAction,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    use keybindings::AppAction as A;
+    match action {
+        A::ToolsExpand => {
+            toggle_tools_expanded(app);
+            true
+        }
+        A::ThinkingToggle => {
+            app.transcript.hide_thinking_block = !app.transcript.hide_thinking_block;
+            app.host.ui_settings.hide_thinking_block = app.transcript.hide_thinking_block;
+            app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
+            app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
+                app.transcript.hide_thinking_block,
+            ));
+            app.status = format!(
+                "Thinking blocks: {}",
+                if app.transcript.hide_thinking_block {
+                    "hidden"
+                } else {
+                    "visible"
+                }
+            );
+            true
+        }
+        A::ThinkingCycle => {
+            let choices = app.thinking_choices();
+            if choices.len() <= 1 {
+                app.status = "Model does not support thinking levels".to_string();
+                return true;
+            }
+            let current = choices
+                .iter()
+                .position(|c| c.level.as_str() == app.session.thinking)
+                .unwrap_or(0);
+            let next = choices[(current + 1) % choices.len()].level;
+            if let Err(err) = session.set_thinking_level(next) {
+                app.status = format!("Error: {err}");
+            } else {
+                app.session.thinking = next.as_str().to_string();
+                app.status = format!("Thinking: {}", next.as_str());
+            }
+            true
+        }
+        A::ThinkingSave => {
+            if let Ok(level) = serde_json::from_value::<pi_settings::ThinkingLevelSetting>(
+                serde_json::Value::String(app.session.thinking.clone()),
+            ) {
+                let model_key = format!("{}/{}", app.session.provider, app.session.model);
+                app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
+                    model_key: model_key.clone(),
+                    level: Some(level),
+                });
+                app.status = format!(
+                    "Saved thinking level '{}' for {model_key}",
+                    app.session.thinking
+                );
+            }
+            true
+        }
+        A::ModelCycleForward => {
+            cycle_scoped_model(app, session, 1);
+            true
+        }
+        A::ModelCycleBackward => {
+            cycle_scoped_model(app, session, -1);
+            true
+        }
+        A::ModelSelect => {
+            let draft = app.composer.input.clone();
+            activate_bottom_view_for_command(app, "/model");
+            app.composer.input = draft;
+            true
+        }
+        A::ExternalEditor => {
+            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
+                text: app.composer.input.expand_text(),
+                command: None,
+            });
+            true
+        }
+        A::Suspend => {
+            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
+            true
+        }
+        A::CopyMessage => {
+            handle_copy_command(app, clipboard);
+            true
+        }
+        A::Dequeue => {
+            if let Ok(queue) = session.clear_queue() {
+                let restored = queue
+                    .steering
+                    .into_iter()
+                    .chain(queue.follow_up)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !restored.is_empty() {
+                    let combined = [restored, app.composer.input.take_expanded_text()]
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    app.composer.input.set_text(combined);
+                    app.status = "Restored queued messages".to_string();
+                } else {
+                    app.status = "No queued messages".to_string();
+                }
+            }
+            true
+        }
+        A::SessionTree => {
+            let draft = app.composer.input.clone();
+            activate_bottom_view_for_command(app, "/tree");
+            app.composer.input = draft;
+            true
+        }
+        A::SessionFork => {
+            let draft = app.composer.input.clone();
+            activate_bottom_view_for_command(app, "/fork");
+            app.composer.input = draft;
+            true
+        }
+        A::SessionResume => {
+            let draft = app.composer.input.clone();
+            activate_bottom_view_for_command(app, "/resume");
+            app.composer.input = draft;
+            true
+        }
+        A::SessionNew => {
+            let draft = app.composer.input.clone();
+            app.composer.input.set_text("/new");
+            submit_editor(
+                app,
+                session,
+                session_handle,
+                project_trust,
+                sender,
+                clipboard,
+                EffectMode::Submit,
+            );
+            app.composer.input = draft;
+            true
+        }
+        A::Interrupt
+        | A::Clear
+        | A::Exit
+        | A::FollowUp
+        | A::PasteImage
+        | A::EditorDeleteToLineEnd
+        | A::AltScreenSearch
+        | A::AltScreenSearchNext
+        | A::AltScreenSearchPrevious
+        | A::AltScreenSearchClose
+        | A::AltScreenPreviousPrompt
+        | A::AltScreenNextPrompt
+        | A::AltScreenBottom
+        | A::ModelsSave
+        | A::ModelsEnableAll
+        | A::ModelsClearAll
+        | A::ModelsToggleProvider
+        | A::ModelsReorderUp
+        | A::ModelsReorderDown
+        | A::SessionToggleNamedFilter
+        | A::SessionTogglePath
+        | A::SessionToggleSort
+        | A::SessionRename
+        | A::SessionDelete => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_app_action_key(
+    key: KeyEvent,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    if matches!(key.code, KeyCode::Char(_))
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+        && !app.host.keybindings.has_unmodified_char_binding()
+    {
+        return false;
+    }
+    use keybindings::AppAction as A;
+    let candidates = [
+        A::ThinkingToggle,
+        A::ThinkingCycle,
+        A::ThinkingSave,
+        A::ModelCycleForward,
+        A::ModelCycleBackward,
+        A::ModelSelect,
+        A::ExternalEditor,
+        A::Suspend,
+        A::CopyMessage,
+        A::Dequeue,
+        A::SessionTree,
+        A::SessionFork,
+        A::SessionResume,
+        A::SessionNew,
+    ];
+    for action in candidates {
+        if action == A::ThinkingCycle && completion_panel_visible(app) {
+            continue;
+        }
+        if app.host.keybindings.matches(key, action) {
+            return execute_app_action(
+                action,
+                app,
+                session,
+                session_handle,
+                project_trust,
+                sender,
+                clipboard,
+            );
+        }
+    }
+    false
+}
+
+fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
+    let candidates: Vec<&ModelSpec> = if let Some(enabled) =
+        app.host.ui_settings.enabled_models.as_ref()
+        && !enabled.is_empty()
+    {
+        app.session
+            .model_specs
+            .iter()
+            .filter(|m| {
+                let full = format!("{}/{}", m.provider, m.id);
+                enabled.iter().any(|p| p == &full || p == m.id.as_str())
+            })
+            .collect()
+    } else {
+        app.session.model_specs.iter().collect()
+    };
+    if candidates.is_empty() {
+        app.status = "No models available to cycle".to_string();
+        return;
+    }
+    let current = candidates
+        .iter()
+        .position(|m| {
+            m.provider.as_str() == app.session.provider && m.id.as_str() == app.session.model
+        })
+        .unwrap_or(0);
+    let len = candidates.len() as isize;
+    let next_idx = ((current as isize + delta).rem_euclid(len)) as usize;
+    let next = candidates[next_idx];
+    if let Err(err) = session.set_model(next.provider.clone(), next.id.clone()) {
+        app.status = format!("Error: {err}");
+    } else {
+        app.session.provider = next.provider.to_string();
+        app.session.model = next.id.to_string();
+        app.status = format!("Model: {}/{}", next.provider, next.id);
+    }
+}
+
+pub(in crate::tui) fn is_copy_shortcut(key: KeyEvent) -> bool {
+    let KeyCode::Char(character) = key.code else {
+        return false;
+    };
+    character.eq_ignore_ascii_case(&'c')
+        && (key.modifiers.contains(KeyModifiers::SUPER)
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.modifiers.contains(KeyModifiers::SHIFT)))
+}
+
+pub(in crate::tui) fn handle_copy_shortcut(
+    key: KeyEvent,
+    app: &mut App,
+    surface: &ScreenTextSurface,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    if !is_copy_shortcut(key) {
+        return false;
+    }
+    let Some(selection) = app.viewport.screen_selection else {
+        app.status = "No screen text selected".to_string();
+        return true;
+    };
+    let Some(text) = selected_text_for_copy(app, surface, selection) else {
+        app.status = "No screen text selected".to_string();
+        return true;
+    };
+    write_copied_text(app, clipboard, &text);
+    true
+}
+
+pub(super) fn selected_text_for_copy(
+    app: &App,
+    surface: &ScreenTextSurface,
+    selection: ScreenSelection,
+) -> Option<String> {
+    let raw = surface.selected_text(selection)?;
+    if app.modal.trust_prompt.is_none()
+        && app.active_bottom_view().is_none()
+        && let Some((start_row, start_col, end_row, end_col_excl)) =
+            surface.selection_row_col_bounds(selection)
+    {
+        let rows = surface.plain_rows();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let range = pi_plugin::ratatui::TuiCopyRange {
+            start_row,
+            start_col,
+            end_row,
+            end_col: end_col_excl,
+        };
+        return Some(app.host.tui_registry.apply_copy_filters(&raw, &refs, range));
+    }
+    Some(raw)
+}
+
+pub(super) fn write_copied_text(
+    app: &mut App,
+    clipboard: &mut impl ClipboardWriter,
+    payload: &str,
+) {
+    match clipboard.set_text(payload) {
+        Ok(()) => {
+            app.flash("Copied!");
+            app.status = format!("Copied {} characters", payload.chars().count());
+        }
+        Err(error) => app.status = format!("Copy failed: {error}"),
+    }
+}
+
+pub(in crate::tui) fn handle_copy_command(
+    app: &mut App,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    let Some(text) = app
+        .transcript
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TranscriptItem::Assistant {
+                text,
+                streaming: false,
+                ..
+            } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+    else {
+        app.status = "No assistant messages to copy yet".to_string();
+        return true;
+    };
+    match clipboard.set_text(text) {
+        Ok(()) => {
+            app.flash("Copied!");
+            app.status = "Copied last assistant message to clipboard".to_string();
+        }
+        Err(error) => app.status = format!("Copy failed: {error}"),
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum PluginOverlaySlot {
+    Popover,
+    BottomPane,
+}
+
+pub(in crate::tui) struct PluginOverlayOutcome {
+    pub(in crate::tui) consumed: bool,
+    pub(in crate::tui) dirty: bool,
+    pub(in crate::tui) effect: Option<pi_plugin::ratatui::TuiEffect>,
+}
+
+pub(super) fn clear_plugin_overlay_slot(app: &mut App, slot: PluginOverlaySlot) {
+    app.host.plugin_overlay_signal = None;
+    app.host.hovered_pointer_shape = crate::tui::terminal::PointerShape::Default;
+    match slot {
+        PluginOverlaySlot::Popover => {
+            app.host
+                .last_plugin_popover_area
+                .set(ratatui::layout::Rect::default());
+        }
+        PluginOverlaySlot::BottomPane => {
+            app.host
+                .last_plugin_bottom_pane_area
+                .set(ratatui::layout::Rect::default());
+            app.pop_bottom_view();
+        }
+    }
+}
+
+/// Single authoritative state transition for [`pi_plugin::ratatui::ErasedOverlayUpdate`] shared
+/// across Popover and BottomPane key, paste, and mouse handlers.
+pub(in crate::tui) fn apply_plugin_overlay_update(
+    app: &mut App,
+    mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
+    update: pi_plugin::ratatui::ErasedOverlayUpdate,
+    slot: PluginOverlaySlot,
+    hover_cursor: Option<pi_plugin::ratatui::TuiCursor>,
+    esc_cancels_ignored: bool,
+) -> PluginOverlayOutcome {
+    let apply_hover = |app: &mut App| -> bool {
+        let Some(cursor) = hover_cursor else {
+            return false;
+        };
+        let next = match cursor {
+            pi_plugin::ratatui::TuiCursor::Pointer => crate::tui::terminal::PointerShape::Pointer,
+            pi_plugin::ratatui::TuiCursor::Default => crate::tui::terminal::PointerShape::Default,
+        };
+        if app.host.hovered_pointer_shape != next {
+            app.host.hovered_pointer_shape = next;
+            true
+        } else {
+            false
+        }
+    };
+    match update {
+        pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+            if esc_cancels_ignored {
+                overlay.cancel();
+                drop(overlay);
+                clear_plugin_overlay_slot(app, slot);
+                app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+                PluginOverlayOutcome {
+                    consumed: true,
+                    dirty: true,
+                    effect: None,
+                }
+            } else {
+                app.host.plugin_overlay = Some(overlay);
+                let cursor_dirty = apply_hover(app);
+                PluginOverlayOutcome {
+                    consumed: false,
+                    dirty: cursor_dirty,
+                    effect: None,
+                }
+            }
+        }
+        pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+            app.host.plugin_overlay = Some(overlay);
+            apply_hover(app);
+            app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+            PluginOverlayOutcome {
+                consumed: true,
+                dirty: true,
+                effect: None,
+            }
+        }
+        pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+            let aborted = app
+                .host
+                .plugin_overlay_signal
+                .as_ref()
+                .is_some_and(pi_core::AbortSignal::is_aborted);
+            if aborted {
+                drop(overlay);
+                clear_plugin_overlay_slot(app, slot);
+            } else {
+                app.host.plugin_overlay = Some(overlay);
+                apply_hover(app);
+            }
+            app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+            PluginOverlayOutcome {
+                consumed: true,
+                dirty: true,
+                effect: (!effect.is_none()).then_some(effect),
+            }
+        }
+        pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+            drop(overlay);
+            clear_plugin_overlay_slot(app, slot);
+            app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+            PluginOverlayOutcome {
+                consumed: true,
+                dirty: true,
+                effect: (!effect.is_none()).then_some(effect),
+            }
+        }
+    }
+}
+
+pub(in crate::tui) fn dispatch_plugin_overlay_paste(
+    app: &mut App,
+    text: &str,
+    slot: PluginOverlaySlot,
+) -> bool {
+    let Some(mut overlay) = app.host.plugin_overlay.take() else {
+        return false;
+    };
+    if app
+        .host
+        .plugin_overlay_signal
+        .as_ref()
+        .is_some_and(pi_core::AbortSignal::is_aborted)
+    {
+        overlay.cancel();
+        drop(overlay);
+        clear_plugin_overlay_slot(app, slot);
+        app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+        return true;
+    }
+    let update = overlay.handle_paste(text);
+    let outcome = apply_plugin_overlay_update(app, overlay, update, slot, None, false);
+    if let Some(effect) = outcome.effect {
+        app.host.pending_tui_effects.push(effect);
+    }
+    outcome.dirty
+}
+
+pub(in crate::tui) fn handle_plugin_overlay_key<C: ClipboardWriter>(
+    key: KeyEvent,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut C,
+    slot: PluginOverlaySlot,
+) -> bool {
+    let Some(mut overlay) = app.host.plugin_overlay.take() else {
+        if slot == PluginOverlaySlot::BottomPane {
+            app.pop_bottom_view();
+            return true;
+        }
+        return false;
+    };
+    if app
+        .host
+        .plugin_overlay_signal
+        .as_ref()
+        .is_some_and(pi_core::AbortSignal::is_aborted)
+    {
+        overlay.cancel();
+        drop(overlay);
+        clear_plugin_overlay_slot(app, slot);
+        app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+        return true;
+    }
+    let Some(tui_key) = crate::tui::ratatui_host::to_tui_key_event(key) else {
+        app.host.plugin_overlay = Some(overlay);
+        return slot == PluginOverlaySlot::BottomPane;
+    };
+    let area = match slot {
+        PluginOverlaySlot::Popover => app.host.last_plugin_popover_area.get(),
+        PluginOverlaySlot::BottomPane => app.host.last_plugin_bottom_pane_area.get(),
+    };
+    let update = overlay.handle_key(tui_key, area);
+    let outcome = apply_plugin_overlay_update(
+        app,
+        overlay,
+        update,
+        slot,
+        None,
+        slot == PluginOverlaySlot::Popover && key.code == KeyCode::Esc,
+    );
+    if let Some(effect) = outcome.effect
+        && crate::tui::ratatui_host::execute_tui_effect(effect, app, Some(clipboard), Some(session))
+    {
+        crate::tui::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+    }
+    outcome.consumed || slot == PluginOverlaySlot::BottomPane
+}
+
+pub(super) fn handle_plugin_popover_key<C: ClipboardWriter>(
+    key: KeyEvent,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut C,
+) -> bool {
+    if !app.has_active_plugin_popover() {
+        return false;
+    }
+    handle_plugin_overlay_key(
+        key,
+        app,
+        session,
+        session_handle,
+        sender,
+        clipboard,
+        PluginOverlaySlot::Popover,
+    )
+}

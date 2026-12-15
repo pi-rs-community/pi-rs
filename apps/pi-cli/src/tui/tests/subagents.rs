@@ -15,10 +15,10 @@ fn app_with_subagents_presenter() -> App {
         .build()
         .expect("subagents plugin builds runtime");
     let mut app = demo_app();
-    app.presenters = runtime.presenters();
-    app.transcript.clear();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.host.presenters = runtime.presenters();
+    app.transcript.items.clear();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     app
 }
 
@@ -157,7 +157,7 @@ fn spawn_agent_renders_tree_card_streams_live_activity_and_updates_editor_border
     });
 
     // Verify per-item layout cache invalidates cleanly on generic ActivityUpdated events.
-    app.is_running = true;
+    app.session.is_running = true;
     let live_screen = render_app(&app, 96, 20);
     assert!(
         live_screen.contains("2 steps"),
@@ -366,7 +366,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
         details: Some(raw_json(json!({ "sourceRecordId": "evt-42" }))),
         timestamp_ms: 2_000,
     })));
-    push_history_entry(&mut app.transcript, &msg_entry);
+    app.transcript.items.push_history_entry(&msg_entry);
 
     let report_body = (1..=14)
         .map(|i| format!("{i}. Added assertion {i}"))
@@ -452,7 +452,7 @@ fn coordination_tools_followup_send_interrupt_and_list_render_clean_tree_cards()
         ),
     });
 
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::Tool {
             id: ToolCallId::new("c-follow"),
             name: "followup_task".to_string(),
@@ -512,7 +512,7 @@ fn coordination_tools_followup_send_interrupt_and_list_render_clean_tree_cards()
             })),
             state: ToolState::Succeeded,
         },
-    ];
+    ]);
 
     let screen = render_app(&app, 96, 30);
     assert!(
@@ -629,8 +629,8 @@ fn custom_theme_slots_override_plugin_role_and_rail_colors_with_256_quantization
     ));
 
     let mut app = app_with_subagents_presenter();
-    app.theme_override = Some(Arc::new(custom_theme));
-    app.transcript.push(TranscriptItem::Tool {
+    app.host.theme_override = Some(Arc::new(custom_theme));
+    app.transcript.items.push(TranscriptItem::Tool {
         id: ToolCallId::new("call-slot"),
         name: "spawn_agent".to_string(),
         detail: None,
@@ -722,8 +722,8 @@ fn third_party_tool_presenter_middleware_wraps_and_transforms_subagent_ir_via_ne
         .expect("stacked presenters build runtime");
 
     let mut app = demo_app();
-    app.presenters = runtime.presenters();
-    app.transcript = vec![TranscriptItem::Tool {
+    app.host.presenters = runtime.presenters();
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
         id: ToolCallId::new("call-wrapped"),
         name: "spawn_agent".to_string(),
         detail: None,
@@ -731,7 +731,7 @@ fn third_party_tool_presenter_middleware_wraps_and_transforms_subagent_ir_via_ne
         output: None,
         render_result: None,
         state: ToolState::Running,
-    }];
+    }]);
 
     let screen = render_app(&app, 96, 18);
     assert!(screen.contains("╭─ AUDIT "), "{screen}");
@@ -1066,6 +1066,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
     // Expanding the spawn_agent item shows the child tool step and final report.
     let spawn_index = app
         .transcript
+        .items
         .iter()
         .position(|item| matches!(item, TranscriptItem::Tool { name, .. } if name == "spawn_agent"))
         .expect("spawn_agent tool item in transcript");

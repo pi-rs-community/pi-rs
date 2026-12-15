@@ -3,11 +3,16 @@
 //! Never depends on `crossterm` or any OS terminal backend; `apps/pi-cli` translates raw
 //! terminal events into these types.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
+use ratatui_core::style::Modifier;
 use tokio::sync::oneshot;
 
 use crate::{NoticeLevel, PluginId};
+
+use super::ThemeToken;
 
 pub use crate::{
     UiMouseButton as TuiMouseButton, UiMouseEvent as TuiMouseEvent,
@@ -118,6 +123,54 @@ pub struct TuiSpotKey {
     pub payload: String,
 }
 
+/// Declarative hover visual transform applied at draw time by the host TUI without invalidating
+/// the transcript layout cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiSpotHover {
+    pub band: TuiHoverBand,
+    /// Optional foreground theme token applied across the hovered spot range.
+    pub fg: Option<ThemeToken>,
+    /// Skip applying `fg` / `add_modifiers` to cells whose current foreground already matches this
+    /// token (for example keeping a transient `Success` confirmation tint intact).
+    pub skip_fg_if: Option<ThemeToken>,
+    /// Additional modifiers (e.g. `Modifier::BOLD`) applied across the hovered spot range.
+    pub add_modifiers: Modifier,
+    /// Optional first-match glyph substitutions on the hovered line (e.g. `("▸", "▶")`).
+    pub glyph_swaps: Vec<(String, String)>,
+}
+
+impl TuiSpotHover {
+    pub const fn band(band: TuiHoverBand) -> Self {
+        Self {
+            band,
+            fg: None,
+            skip_fg_if: None,
+            add_modifiers: Modifier::empty(),
+            glyph_swaps: Vec::new(),
+        }
+    }
+
+    pub const fn with_fg(mut self, fg: ThemeToken) -> Self {
+        self.fg = Some(fg);
+        self
+    }
+
+    pub const fn skip_fg_if(mut self, token: ThemeToken) -> Self {
+        self.skip_fg_if = Some(token);
+        self
+    }
+
+    pub const fn with_modifiers(mut self, modifiers: Modifier) -> Self {
+        self.add_modifiers = modifiers;
+        self
+    }
+
+    pub fn with_glyph_swap(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        self.glyph_swaps.push((from.into(), to.into()));
+        self
+    }
+}
+
 /// Clickable / hoverable region recorded on a [`super::RenderedView`] or [`super::RenderedBlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiSpot {
@@ -135,8 +188,8 @@ pub struct TuiSpot {
     pub payload: String,
     /// Pointer cursor shape on hover.
     pub cursor: TuiCursor,
-    /// Optional hover highlight band.
-    pub hover_band: TuiHoverBand,
+    /// Declarative draw-time hover highlight & glyph transform.
+    pub hover: TuiSpotHover,
 }
 
 impl TuiSpot {
@@ -276,14 +329,35 @@ pub trait TuiRegionWidget: Send + Sync {
     ) -> TuiEffect {
         TuiEffect::None
     }
+    /// Monotonic revision bumped whenever region state changes (independent of transcript cache).
+    fn revision(&self) -> u64 {
+        0
+    }
     /// Observes session/agent lifecycle events without registering a [`super::TranscriptMiddleware`].
     fn on_tui_event(&self, _event: super::TuiLifecycleEvent<'_>, _now_ms: i64) {}
+    /// Drains any queued host effects produced during [`Self::on_tui_event`].
+    fn drain_effects(&self) -> Vec<TuiEffect> {
+        Vec::new()
+    }
 }
 
 /// Contributes an optional short right-aligned hint to the native composer's top border.
 pub trait TuiEditorHint: Send + Sync {
     fn id(&self) -> &str;
     fn hint(&self, env: &super::TuiLayoutEnv<'_>, host: &dyn super::TuiHost) -> Option<String>;
+}
+
+/// Outside-click dismissal policy for [`TuiOverlayPlacement::Popover`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PopoverOutsideClick {
+    /// Dismiss the popover and consume the triggering click without forwarding it.
+    #[default]
+    DismissAndConsume,
+    /// Dismiss the popover and forward the click to underlying regions ONLY when it lands
+    /// outside `anchor_rect` (prevents toggling the same trigger back open on dismiss).
+    DismissAndPassthroughExcept(Rect),
+    /// Leave the popover open on outside clicks.
+    Ignore,
 }
 
 /// Host placement strategy for a [`TuiOverlay`].
@@ -298,17 +372,19 @@ pub enum TuiOverlayPlacement {
         anchor_y: u16,
         max_width: u16,
         max_height: u16,
-        dismiss_on_outside_click: bool,
+        outside_click: PopoverOutsideClick,
     },
 }
 
-/// Outcome of handling one key or mouse event inside a [`TuiOverlay`].
+/// Outcome of handling one key, paste, or mouse event inside a [`TuiOverlay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiOverlayUpdate<O> {
     Ignored,
     Handled,
     Complete(O),
+    CompleteWithEffect(O, TuiEffect),
     Cancel,
+    CancelWithEffect(TuiEffect),
     Effect(TuiEffect),
 }
 
@@ -322,13 +398,20 @@ pub trait TuiOverlay: Send + 'static {
     }
     fn desired_height(&self, width: u16, max_height: u16) -> u16;
     fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn super::TuiHost);
-    fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output>;
+    fn handle_key(&mut self, key: TuiKeyEvent, area: Rect) -> TuiOverlayUpdate<Self::Output>;
+    fn handle_paste(&mut self, _text: &str) -> TuiOverlayUpdate<Self::Output> {
+        TuiOverlayUpdate::Ignored
+    }
     fn handle_mouse(
         &mut self,
         _mouse: TuiMouseEvent,
         _area: Rect,
     ) -> TuiOverlayUpdate<Self::Output> {
         TuiOverlayUpdate::Ignored
+    }
+    /// Pointer cursor shape when hovering inside `area`.
+    fn hover_cursor(&self, _mouse: TuiMouseEvent, _area: Rect) -> TuiCursor {
+        TuiCursor::Default
     }
     /// Invoked if the host cancels or drops the overlay before `Complete`.
     fn on_cancel(&mut self) {}
@@ -349,8 +432,10 @@ pub trait ErasedTuiOverlay: Send {
     fn placement(&self) -> TuiOverlayPlacement;
     fn desired_height(&self, width: u16, max_height: u16) -> u16;
     fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn super::TuiHost);
-    fn handle_key(&mut self, key: TuiKeyEvent) -> ErasedOverlayUpdate;
+    fn handle_key(&mut self, key: TuiKeyEvent, area: Rect) -> ErasedOverlayUpdate;
+    fn handle_paste(&mut self, text: &str) -> ErasedOverlayUpdate;
     fn handle_mouse(&mut self, mouse: TuiMouseEvent, area: Rect) -> ErasedOverlayUpdate;
+    fn hover_cursor(&self, mouse: TuiMouseEvent, area: Rect) -> TuiCursor;
     fn cancel(&mut self);
 }
 
@@ -375,11 +460,22 @@ impl<O: TuiOverlay> TypedOverlayAdapter<O> {
                     effect: TuiEffect::None,
                 }
             }
+            TuiOverlayUpdate::CompleteWithEffect(output, effect) => {
+                self.settled = true;
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(Some(output));
+                }
+                ErasedOverlayUpdate::Closed { effect }
+            }
             TuiOverlayUpdate::Cancel => {
                 self.cancel();
                 ErasedOverlayUpdate::Closed {
                     effect: TuiEffect::None,
                 }
+            }
+            TuiOverlayUpdate::CancelWithEffect(effect) => {
+                self.cancel();
+                ErasedOverlayUpdate::Closed { effect }
             }
         }
     }
@@ -391,31 +487,65 @@ impl<O: TuiOverlay> ErasedTuiOverlay for TypedOverlayAdapter<O> {
     }
 
     fn placement(&self) -> TuiOverlayPlacement {
-        self.overlay.placement()
+        catch_unwind(AssertUnwindSafe(|| self.overlay.placement())).unwrap_or_default()
     }
 
     fn desired_height(&self, width: u16, max_height: u16) -> u16 {
-        self.overlay.desired_height(width, max_height)
+        catch_unwind(AssertUnwindSafe(|| {
+            self.overlay.desired_height(width, max_height)
+        }))
+        .unwrap_or(0)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn super::TuiHost) {
-        self.overlay.render(area, buf, host);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.overlay.render(area, buf, host)));
     }
 
-    fn handle_key(&mut self, key: TuiKeyEvent) -> ErasedOverlayUpdate {
-        let update = self.overlay.handle_key(key);
-        self.map_update(update)
+    fn handle_key(&mut self, key: TuiKeyEvent, area: Rect) -> ErasedOverlayUpdate {
+        match catch_unwind(AssertUnwindSafe(|| self.overlay.handle_key(key, area))) {
+            Ok(update) => self.map_update(update),
+            Err(_) => {
+                self.cancel();
+                ErasedOverlayUpdate::Closed {
+                    effect: TuiEffect::None,
+                }
+            }
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) -> ErasedOverlayUpdate {
+        match catch_unwind(AssertUnwindSafe(|| self.overlay.handle_paste(text))) {
+            Ok(update) => self.map_update(update),
+            Err(_) => {
+                self.cancel();
+                ErasedOverlayUpdate::Closed {
+                    effect: TuiEffect::None,
+                }
+            }
+        }
     }
 
     fn handle_mouse(&mut self, mouse: TuiMouseEvent, area: Rect) -> ErasedOverlayUpdate {
-        let update = self.overlay.handle_mouse(mouse, area);
-        self.map_update(update)
+        match catch_unwind(AssertUnwindSafe(|| self.overlay.handle_mouse(mouse, area))) {
+            Ok(update) => self.map_update(update),
+            Err(_) => {
+                self.cancel();
+                ErasedOverlayUpdate::Closed {
+                    effect: TuiEffect::None,
+                }
+            }
+        }
+    }
+
+    fn hover_cursor(&self, mouse: TuiMouseEvent, area: Rect) -> TuiCursor {
+        catch_unwind(AssertUnwindSafe(|| self.overlay.hover_cursor(mouse, area)))
+            .unwrap_or(TuiCursor::Default)
     }
 
     fn cancel(&mut self) {
         if !self.settled {
             self.settled = true;
-            self.overlay.on_cancel();
+            let _ = catch_unwind(AssertUnwindSafe(|| self.overlay.on_cancel()));
             if let Some(tx) = self.tx.take() {
                 let _ = tx.send(None);
             }

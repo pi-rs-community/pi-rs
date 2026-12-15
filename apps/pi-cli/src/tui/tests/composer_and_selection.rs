@@ -190,7 +190,7 @@ fn transcript_page_navigation_tracks_the_rendered_viewport_height() {
 #[test]
 fn mouse_wheel_changes_the_visible_transcript_viewport() {
     let mut app = demo_app();
-    app.transcript = (0..20)
+    app.transcript.items = (0..20)
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!("message-{index:02}"),
@@ -199,8 +199,8 @@ fn mouse_wheel_changes_the_visible_transcript_viewport() {
             error: None,
         })
         .collect();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
 
     let bottom = render_app(&app, 80, 12);
     assert!(bottom.contains("message-19"));
@@ -219,15 +219,17 @@ fn mouse_wheel_changes_the_visible_transcript_viewport() {
 #[test]
 fn mouse_drag_release_requests_copy_of_visible_assistant_text() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "copy me".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "copy me".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let backend = TestBackend::new(40, 8);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -271,7 +273,7 @@ fn mouse_drag_release_requests_copy_of_visible_assistant_text() {
         &mut clipboard,
     );
 
-    let selection = app.screen_selection.expect("finished selection");
+    let selection = app.viewport.screen_selection.expect("finished selection");
     assert_eq!(surface.selected_text(selection).as_deref(), Some("copy"));
     assert_eq!(clipboard.text.as_deref(), Some("copy"));
     assert_eq!(app.status, "Copied 4 characters");
@@ -313,15 +315,17 @@ fn mouse_drag_release_reports_clipboard_failures() {
 #[test]
 fn dragged_screen_selection_is_visibly_highlighted() {
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "highlight me".to_string(),
-        segments: Vec::new(),
-        streaming: false,
-        error: None,
-    }];
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "highlight me".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        }]);
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let backend = TestBackend::new(40, 8);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -369,7 +373,7 @@ fn copy_shortcut_writes_the_visible_selection_to_the_clipboard() {
     let mut buffer = ratatui::buffer::Buffer::empty(area);
     buffer.set_string(0, 0, "copy me", Style::default());
     let surface = ScreenTextSurface::capture(&buffer);
-    app.screen_selection = Some(ScreenSelection::new(
+    app.viewport.screen_selection = Some(ScreenSelection::new(
         Position::new(0, 0),
         Position::new(3, 0),
     ));
@@ -390,7 +394,7 @@ fn copy_shortcut_writes_the_visible_selection_to_the_clipboard() {
 #[test]
 fn screen_selection_copies_composer_text_outside_the_transcript() {
     let mut app = demo_app();
-    app.input.set_text("draft to copy");
+    app.composer.input.set_text("draft to copy");
     let backend = TestBackend::new(80, 16);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -401,7 +405,7 @@ fn screen_selection_copies_composer_text_outside_the_transcript() {
 
     drag_screen_selection(&mut app, &surface, (x, y), (x + 4, y));
 
-    let selection = app.screen_selection.expect("composer selection");
+    let selection = app.viewport.screen_selection.expect("composer selection");
     assert_eq!(surface.selected_text(selection).as_deref(), Some("draft"));
 }
 
@@ -433,7 +437,7 @@ fn screen_selection_highlight_is_painted_after_the_footer() {
 #[test]
 fn screen_selection_copies_bottom_view_text() {
     let mut app = demo_app();
-    app.view_stack.push(BottomPaneView::Model);
+    app.push_bottom_view(BottomPaneView::Model);
     let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -444,7 +448,10 @@ fn screen_selection_copies_bottom_view_text() {
 
     drag_screen_selection(&mut app, &surface, (x, y), (x + 5, y));
 
-    let selection = app.screen_selection.expect("bottom view selection");
+    let selection = app
+        .viewport
+        .screen_selection
+        .expect("bottom view selection");
     assert_eq!(surface.selected_text(selection).as_deref(), Some("Select"));
 }
 
@@ -461,7 +468,7 @@ fn screen_selection_and_copy_work_on_the_trust_prompt() {
     )
     .unwrap();
     let mut app = demo_app();
-    app.trust_prompt = Some(TrustPromptState {
+    app.modal.trust_prompt = Some(TrustPromptState {
         cwd: project.clone(),
         options: service.manual_options(&project).unwrap(),
         selected: 0,
@@ -485,15 +492,15 @@ fn screen_selection_and_copy_work_on_the_trust_prompt() {
         &mut clipboard,
     ));
     assert_eq!(clipboard.text.as_deref(), Some("Trust"));
-    assert!(app.trust_prompt.is_some());
+    assert!(app.modal.trust_prompt.is_some());
 }
 
 #[test]
 fn active_screen_selection_suppresses_animation_ticks() {
     let mut app = demo_app();
-    app.awaiting_assistant = true;
+    app.transcript.awaiting_assistant = true;
     assert!(app.has_active_animation());
-    app.screen_selection = Some(ScreenSelection::new(
+    app.viewport.screen_selection = Some(ScreenSelection::new(
         Position::new(0, 0),
         Position::new(1, 0),
     ));
@@ -520,7 +527,7 @@ fn copy_shortcuts_support_command_and_ctrl_shift_without_stealing_ctrl_c() {
 #[test]
 fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
     let mut app = demo_app();
-    app.transcript = (0..20)
+    app.transcript.items = (0..20)
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!("message-{index:02}"),
@@ -530,7 +537,7 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
         })
         .collect();
     app.scroll_transcript_to_end();
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
 
     let backend = TestBackend::new(40, 10);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -555,7 +562,7 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
 #[test]
 fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
     let mut app = demo_app();
-    app.transcript = (0..30)
+    app.transcript.items = (0..30)
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!("line-{index:02}"),
@@ -564,10 +571,10 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
             error: None,
         })
         .collect();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     app.scroll_transcript_up(12);
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
 
     let backend = TestBackend::new(60, 14);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -576,7 +583,11 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
     let buffer = terminal.backend().buffer();
     let surface = ScreenTextSurface::capture(buffer);
 
-    let pill_rect = app.jump_to_latest_rect.get().expect("jump pill visible");
+    let pill_rect = app
+        .viewport
+        .jump_to_latest_rect
+        .get()
+        .expect("jump pill visible");
     assert!(find_buffer_row(buffer, 60, 14, "Jump to latest message").is_some());
 
     // Hover over scrollbar column activates bold block thumb (`█`).
@@ -590,7 +601,7 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
         &mut app,
         &surface,
     );
-    assert!(app.scrollbar_interaction.hovered);
+    assert!(app.viewport.scrollbar_interaction.hovered);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     assert!((0..14).any(|y| terminal.backend().buffer()[(59, y)].symbol() == "█"));
 
@@ -612,7 +623,7 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
 #[test]
 fn copy_shows_inverse_top_right_flash_toast_and_ctrl_up_jumps_prompts() {
     let mut app = demo_app();
-    app.transcript = (0..12)
+    app.transcript.items = (0..12)
         .flat_map(|i| {
             [
                 TranscriptItem::User(format!("prompt-{i:02}")),
@@ -626,8 +637,8 @@ fn copy_shows_inverse_top_right_flash_toast_and_ctrl_up_jumps_prompts() {
             ]
         })
         .collect();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let mut clipboard = RecordingClipboard::default();
     assert!(handle_copy_command(&mut app, &mut clipboard));
     assert_eq!(app.active_flash(Instant::now()), Some("Copied!"));
@@ -658,17 +669,17 @@ fn copy_shows_inverse_top_right_flash_toast_and_ctrl_up_jumps_prompts() {
 #[test]
 fn arrows_browse_input_history_but_preserve_command_navigation() {
     let mut app = demo_app();
-    app.input_history.record("/resume previous.jsonl");
-    app.input.clear();
+    app.composer.history.record("/resume previous.jsonl");
+    app.composer.input.clear();
 
     assert!(handle_vertical_navigation(KeyCode::Up, &mut app));
-    assert_eq!(app.input.text(), "/resume previous.jsonl");
+    assert_eq!(app.composer.input.text(), "/resume previous.jsonl");
     assert!(handle_vertical_navigation(KeyCode::Down, &mut app));
-    assert!(app.input.is_empty());
+    assert!(app.composer.input.is_empty());
 
-    app.input.set_text("/");
+    app.composer.input.set_text("/");
     assert!(handle_vertical_navigation(KeyCode::Down, &mut app));
-    assert_eq!(app.command_palette.borrow().selected(), Some(1));
+    assert_eq!(app.composer.command_palette.borrow().selected(), Some(1));
 }
 
 #[test]
@@ -691,7 +702,7 @@ fn composer_surface_is_applied_to_the_whole_input_area() {
         active_theme.fg_color(theme::FgToken::ThinkingHigh)
     );
 
-    app.input.set_text("!git status");
+    app.composer.input.set_text("!git status");
     terminal
         .draw(|frame| draw_composer(frame, frame.area(), &app, palette))
         .unwrap();
@@ -753,11 +764,11 @@ fn ctrl_c_clears_a_draft_interrupts_work_and_only_quits_when_idle() {
     let mut app = demo_app();
     assert_eq!(ctrl_c_action(&app), CtrlCAction::ClearComposer);
 
-    app.input.clear();
-    app.is_running = true;
+    app.composer.input.clear();
+    app.session.is_running = true;
     assert_eq!(ctrl_c_action(&app), CtrlCAction::Interrupt);
 
-    app.is_running = false;
+    app.session.is_running = false;
     assert_eq!(ctrl_c_action(&app), CtrlCAction::Quit);
 }
 
@@ -782,13 +793,13 @@ fn truncation_preserves_requested_display_width() {
 #[test]
 fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
     let mut app = demo_app();
-    app.input.clear();
-    app.queue = QueueSnapshot::default();
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
     let twelve_lines = (1..=12)
         .map(|i| format!("line-{i:02}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.transcript = vec![
+    app.transcript.items.replace_all(vec![
         TranscriptItem::Tool {
             render_result: None,
             id: ToolCallId::new("call-write"),
@@ -804,7 +815,7 @@ fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
             tokens_before: 42_000,
             summary: "Detailed compacted history body".to_string(),
         },
-    ];
+    ]);
 
     let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
@@ -845,7 +856,7 @@ fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
     let surface = ScreenTextSurface::capture(buffer);
     drag_screen_selection(&mut app, &surface, (comp_x, comp_y), (comp_x + 11, comp_y));
     assert!(!app.item_expanded(1));
-    let selected = app.screen_selection.expect("drag selection");
+    let selected = app.viewport.screen_selection.expect("drag selection");
     assert_eq!(
         surface.selected_text(selected).as_deref(),
         Some("[compaction]")
@@ -855,8 +866,8 @@ fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
 #[test]
 fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_editing() {
     let mut app = demo_app();
-    app.queue = QueueSnapshot::default();
-    app.input.set_text("你好");
+    app.session.queue = QueueSnapshot::default();
+    app.composer.input.set_text("你好");
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
     let area = Rect::new(0, 0, 40, 3);
 
@@ -867,9 +878,10 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
 
     // Delete '好' via Backspace: cursor moves to column 4 (x=2 + 2) and trailing half x=5 must
     // be explicitly emitted as an un-reversed space in BufferDiff (preventing xterm.js blocks).
-    app.input
+    app.composer
+        .input
         .handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-    assert_eq!(app.input.text(), "你");
+    assert_eq!(app.composer.input.text(), "你");
 
     let mut t2 = Terminal::new(TestBackend::new(40, 3)).unwrap();
     t2.draw(|frame| draw_composer(frame, area, &app, palette))
@@ -893,21 +905,22 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
     assert!(!col3.modifier.contains(Modifier::REVERSED));
 
     // Multiline cursor movement does not get hijacked by input_history until reaching row 0.
-    app.input_history.record("older prompt");
-    app.input.set_text("line1\\");
-    assert!(app.input.ends_line_with_backslash_before_cursor());
-    app.input.delete_char_before_cursor();
-    app.input.insert_newline();
-    app.input.insert_str("line2");
-    assert_eq!(app.input.text(), "line1\nline2");
+    app.composer.history.record("older prompt");
+    app.composer.input.set_text("line1\\");
+    assert!(app.composer.input.ends_line_with_backslash_before_cursor());
+    app.composer.input.delete_char_before_cursor();
+    app.composer.input.insert_newline();
+    app.composer.input.insert_str("line2");
+    assert_eq!(app.composer.input.text(), "line1\nline2");
     assert_eq!(ui_areas(Rect::new(0, 0, 80, 20), &app).composer.height, 4);
-    assert_eq!(app.input.cursor_row(), 1);
+    assert_eq!(app.composer.input.cursor_row(), 1);
     assert!(!handle_vertical_navigation(KeyCode::Up, &mut app));
-    app.input
+    app.composer
+        .input
         .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert_eq!(app.input.cursor_row(), 0);
+    assert_eq!(app.composer.input.cursor_row(), 0);
     assert!(handle_vertical_navigation(KeyCode::Up, &mut app));
-    assert_eq!(app.input.text(), "older prompt");
+    assert_eq!(app.composer.input.text(), "older prompt");
 }
 
 #[test]
@@ -917,8 +930,8 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     };
 
     let mut app = demo_app();
-    app.queue = QueueSnapshot::default();
-    app.input.clear();
+    app.session.queue = QueueSnapshot::default();
+    app.composer.input.clear();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
 
     // 1. Software-cursor mode (`show_hardware_cursor = false`, via `showHardwareCursor: false` or
@@ -989,7 +1002,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     );
 
     // 2. Typing wide CJK characters advances the IME cursor by display width (2 cells per char).
-    app.input.set_text("你好");
+    app.composer.input.set_text("你好");
     terminal
         .draw(|frame| {
             areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
@@ -1023,7 +1036,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     // 4. Passive JS extension status regions (e.g. Footer / BelowEditor without focus) must keep
     //    the IME cursor anchored to the main composer.
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    app.extension_surface.exchange(
+    app.host.extension_surface.exchange(
         UiSurfaceFrame {
             owner: "status-ext".into(),
             revision: 1,
@@ -1048,14 +1061,14 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
             ..UiSurfaceSnapshot::default()
         },
     );
-    app.extension_surface.begin_frame();
+    app.host.extension_surface.begin_frame();
     terminal
         .draw(|frame| {
             areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
         })
         .unwrap();
     sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
-    assert!(!app.extension_surface.has_focused_region());
+    assert!(!app.host.extension_surface.has_focused_region());
     assert_eq!(
         areas.ime_cursor,
         Some(Position::new(
@@ -1066,7 +1079,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
 
     // 5. Focused extension overlay Input moves the IME cursor to the overlay input field.
     let (tx2, _rx2) = tokio::sync::oneshot::channel();
-    app.extension_surface.exchange(
+    app.host.extension_surface.exchange(
         UiSurfaceFrame {
             owner: "dialog-ext".into(),
             revision: 1,
@@ -1092,14 +1105,14 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
             ..UiSurfaceSnapshot::default()
         },
     );
-    app.extension_surface.begin_frame();
+    app.host.extension_surface.begin_frame();
     terminal
         .draw(|frame| {
             areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
         })
         .unwrap();
     sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
-    assert!(app.extension_surface.has_focused_region());
+    assert!(app.host.extension_surface.has_focused_region());
     let overlay_cursor = areas.ime_cursor.expect("focused overlay input cursor");
     assert_ne!(
         overlay_cursor,
@@ -1138,7 +1151,7 @@ fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs
     }
 
     let mut app = demo_app();
-    app.queue = QueueSnapshot::default();
+    app.session.queue = QueueSnapshot::default();
     let palette = UiPalette::from_background(Some(RgbColor::new(25, 26, 27)));
 
     let sink = SharedBuf::default();
@@ -1152,7 +1165,7 @@ fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs
 
     let push_editor = |app: &mut App, revision: u64, draft: &str, cursor_col: u16| {
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        app.extension_surface.exchange(
+        app.host.extension_surface.exchange(
             UiSurfaceFrame {
                 owner: "starline".into(),
                 revision,
@@ -1191,7 +1204,7 @@ fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs
 
     // Frame 1: 4 wide CJK characters ("你好世界") occupying columns 2..10, REVERSED cursor at col 10.
     push_editor(&mut app, 1, "你好世界", 10);
-    app.extension_surface.begin_frame();
+    app.host.extension_surface.begin_frame();
     ansi_terminal
         .draw(|frame| {
             let _ = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
@@ -1203,7 +1216,7 @@ fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs
     // unless col 9 is explicitly redrawn with SGR 27 ("NoReverse") + space right after col 8.
     sink.0.lock().unwrap().clear();
     push_editor(&mut app, 2, "你好世", 8);
-    app.extension_surface.begin_frame();
+    app.host.extension_surface.begin_frame();
     ansi_terminal
         .draw(|frame| {
             let _ = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
@@ -1289,23 +1302,24 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
     std::fs::write(dir.path().join("src/tui/mod.rs"), "").unwrap();
 
     let mut app = demo_app();
-    app.cwd = dir.path().to_string_lossy().into_owned();
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
 
     // Plain typing takes the zero-allocation fast path without populating caches.
-    app.input.set_text("hello plain prompt");
+    app.composer.input.set_text("hello plain prompt");
     let plain = super::slash_commands::cached_suggestions_for_app(&app);
     assert!(plain.is_empty());
-    assert!(app.suggestions_cache.borrow().is_none());
-    assert!(app.workspace_files_cache.borrow().is_none());
+    assert!(app.caches.suggestions.borrow().is_none());
+    assert!(app.caches.workspace_files.borrow().is_none());
 
     // `@m` scans workspace once and caches both the file inventory and suggestions.
-    app.input.set_text("check @m");
+    app.composer.input.set_text("check @m");
     let first = super::slash_commands::cached_suggestions_for_app(&app);
     assert!(!first.is_empty());
     let second = super::slash_commands::cached_suggestions_for_app(&app);
     assert!(Arc::ptr_eq(&first, &second));
     let inventory_first = Arc::clone(
-        &app.workspace_files_cache
+        &app.caches
+            .workspace_files
             .borrow()
             .as_ref()
             .expect("workspace file cache populated")
@@ -1313,7 +1327,7 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
     );
 
     // Refining `@m` -> `@main` reuses the cached workspace file inventory without re-scanning disk.
-    app.input.insert_str("ain");
+    app.composer.input.insert_str("ain");
     let refined = super::slash_commands::cached_suggestions_for_app(&app);
     assert!(
         refined
@@ -1321,7 +1335,8 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
             .any(|s| s.label.as_deref() == Some("src/main.rs"))
     );
     let inventory_second = Arc::clone(
-        &app.workspace_files_cache
+        &app.caches
+            .workspace_files
             .borrow()
             .as_ref()
             .expect("workspace file cache still populated")
@@ -1333,8 +1348,8 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
 #[test]
 fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailing_cell() {
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.input.set_text("pure ascii draft");
+    app.transcript.show_startup_header = false;
+    app.composer.input.set_text("pure ascii draft");
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
 
@@ -1342,7 +1357,7 @@ fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailin
     let areas = ui_areas(Rect::new(0, 0, 80, 16), &app);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let buf = terminal.backend().buffer();
-    assert!(!app.composer_had_wide_glyphs.get());
+    assert!(!app.composer.had_wide_glyphs.get());
     let inner_y = areas.composer.y + 1;
     assert_eq!(
         buf[(areas.composer.x, inner_y)].diff_option,
@@ -1350,18 +1365,18 @@ fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailin
     );
 
     // 2. Typing CJK enables wide-glyph forced updates across composer cells.
-    app.input.set_text("你好");
+    app.composer.input.set_text("你好");
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    assert!(app.composer_had_wide_glyphs.get());
+    assert!(app.composer.had_wide_glyphs.get());
     assert_eq!(
         terminal.backend().buffer()[(areas.composer.x, inner_y)].diff_option,
         ratatui::buffer::CellDiffOption::AlwaysUpdate
     );
 
     // 3. Clearing CJK back to ASCII runs one final cleanup frame, then returns to normal diffing.
-    app.input.clear();
+    app.composer.input.clear();
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    assert!(!app.composer_had_wide_glyphs.get());
+    assert!(!app.composer.had_wide_glyphs.get());
     assert_eq!(
         terminal.backend().buffer()[(areas.composer.x, inner_y)].diff_option,
         ratatui::buffer::CellDiffOption::AlwaysUpdate
@@ -1377,9 +1392,9 @@ fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailin
 #[test]
 fn composer_paste_collapse_folds_arms_repaste_expand_and_expands_on_submit() {
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.queue = QueueSnapshot::default();
-    app.input.clear();
+    app.transcript.show_startup_header = false;
+    app.session.queue = QueueSnapshot::default();
+    app.composer.input.clear();
 
     // 1. Default threshold (11): 10 lines stay inline; 12 lines fold into `[paste #1 +12 lines]`.
     let ten_lines = (1..=10)
@@ -1387,21 +1402,21 @@ fn composer_paste_collapse_folds_arms_repaste_expand_and_expands_on_submit() {
         .collect::<Vec<_>>()
         .join("\n");
     paste_into_composer(&mut app, &ten_lines);
-    assert_eq!(app.input.text(), ten_lines);
-    assert!(app.input.paste_expand_hint().is_none());
-    app.input.clear();
+    assert_eq!(app.composer.input.text(), ten_lines);
+    assert!(app.composer.input.paste_expand_hint().is_none());
+    app.composer.input.clear();
 
     let twelve_lines = (1..=12)
         .map(|i| format!("row {i}"))
         .collect::<Vec<_>>()
         .join("\n");
     paste_into_composer(&mut app, &twelve_lines);
-    assert_eq!(app.input.text(), "[paste #1 +12 lines]");
+    assert_eq!(app.composer.input.text(), "[paste #1 +12 lines]");
     assert_eq!(
-        app.input.paste_expand_hint(),
+        app.composer.input.paste_expand_hint(),
         Some(super::super::components::PASTE_EXPAND_HINT)
     );
-    assert_eq!(app.input.expand_text(), twelve_lines);
+    assert_eq!(app.composer.input.expand_text(), twelve_lines);
 
     // Top composer border renders the armed expand hint without overflowing.
     let screen = render_app(&app, 80, 16);
@@ -1410,41 +1425,42 @@ fn composer_paste_collapse_folds_arms_repaste_expand_and_expands_on_submit() {
 
     // 2. Re-pasting the exact same content immediately expands in place and clears the hint.
     paste_into_composer(&mut app, &twelve_lines);
-    assert_eq!(app.input.text(), twelve_lines);
-    assert_eq!(app.input.expand_text(), twelve_lines);
-    assert!(app.input.paste_expand_hint().is_none());
+    assert_eq!(app.composer.input.text(), twelve_lines);
+    assert_eq!(app.composer.input.expand_text(), twelve_lines);
+    assert!(app.composer.input.paste_expand_hint().is_none());
 
     // 3. Lower custom threshold (`pasteCollapseLines = 3`) folds a 3-line paste, while single-line
     //    file paths stay inline and single-line >1000-char pastes fold with char count.
-    app.input.clear();
-    app.ui_settings.paste_collapse_lines = 3;
+    app.composer.input.clear();
+    app.host.ui_settings.paste_collapse_lines = 3;
     paste_into_composer(&mut app, "/Users/demo/project/file.rs");
-    assert_eq!(app.input.text(), "/Users/demo/project/file.rs");
-    app.input.clear();
+    assert_eq!(app.composer.input.text(), "/Users/demo/project/file.rs");
+    app.composer.input.clear();
 
     let three_lines = "alpha\nbeta\ngamma";
     paste_into_composer(&mut app, three_lines);
-    assert_eq!(app.input.text(), "[paste #1 +3 lines]");
+    assert_eq!(app.composer.input.text(), "[paste #1 +3 lines]");
     // Typing a key disarms the expand hint while keeping the paste stored for expansion.
-    app.input
+    app.composer
+        .input
         .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-    assert!(app.input.paste_expand_hint().is_none());
-    assert_eq!(app.input.expand_text(), format!("{three_lines} "));
+    assert!(app.composer.input.paste_expand_hint().is_none());
+    assert_eq!(app.composer.input.expand_text(), format!("{three_lines} "));
 
     // Single-line >1000 chars folds with char count and single-pass expansion avoids double-expansion.
     let long_single = format!("[paste #1 +3 lines] {}", "x".repeat(1005));
     paste_into_composer(&mut app, &long_single);
-    assert!(app.input.text().contains("[paste #2 "));
-    assert!(app.input.text().contains(" chars]"));
+    assert!(app.composer.input.text().contains("[paste #2 "));
+    assert!(app.composer.input.text().contains(" chars]"));
     assert_eq!(
-        app.input.expand_text(),
+        app.composer.input.expand_text(),
         format!("{three_lines} {long_single}")
     );
 
     // 4. Setting `pasteCollapseLines = 0` disables paste folding completely.
-    app.input.clear();
-    app.ui_settings.paste_collapse_lines = 0;
+    app.composer.input.clear();
+    app.host.ui_settings.paste_collapse_lines = 0;
     paste_into_composer(&mut app, &twelve_lines);
-    assert_eq!(app.input.text(), twelve_lines);
-    assert!(app.input.paste_expand_hint().is_none());
+    assert_eq!(app.composer.input.text(), twelve_lines);
+    assert!(app.composer.input.paste_expand_hint().is_none());
 }

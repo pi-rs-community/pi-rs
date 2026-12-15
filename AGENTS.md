@@ -7,33 +7,31 @@ product. Match observable Pi behavior where it is intentional, while keeping the
 plugin-first, generation-based, and strongly typed. The target is a usable CLI/TUI product, not
 only a library port.
 
-Treat `legacy/pi` as the local behavior oracle. Verify the relevant current TypeScript source before
-claiming Pi compatibility; do not implement from memory or from an older Pi shape.
+Treat `legacy/pi` as the local behavior oracle. User-visible behavior, the Pi v4 session wire format,
+hook contracts, commands, session rules, and resource precedence follow its current TypeScript
+source by default. Verify that source before claiming Pi compatibility; do not implement from
+memory or from an older Pi shape. Record any deliberate divergence in `docs/architecture.md`.
 
-## Current baseline
+## Breaking changes
 
-- A generation-based runtime registers unified Agent/Session plugins and independent provider/catalog
-  plugins and rebuilds factory-backed plugins on reload.
-- Version-locked native Plugin/ProviderPlugin implementations are exported through `pi-plugin`, loaded
-  from manifests or explicit paths, and adapted into those same generation factories.
-- Skills, `models.json`, project resources, OpenAI-compatible routing, production filesystem/shell
-  tools, and deterministic scripted-provider test support are integrated.
-- Pi-compatible project trust persists nearest-ancestor decisions, prompts interactively, and
-  gates project `.pi` resources and project skill roots before generation construction.
-- Pi v4 sessions support resume, queues, branching, compaction, context repair, recovery reduction,
-  and lazy first-response persistence through `AgentSessionRuntime`.
-- The Ratatui CLI provides interactive, print, and NDJSON modes with fullscreen operation, product
-  events, slash-command selectors, Markdown rendering, history, scrolling, selection, and IME input.
+`pi-rs` is an exploratory project. Breaking changes are allowed and preferred over carrying
+accidental complexity:
+
+- Rust public APIs, crate boundaries, module layout, type names, the native plugin ABI, and
+  `pi-rs`-internal formats may change freely when the result is simpler or better owned.
+- Update every in-workspace caller, test, and doc in the same change. Do not add deprecation
+  shims, compatibility aliases, legacy re-exports, or dual code paths for old shapes.
+- Bump version constants (for example `NATIVE_PLUGIN_ABI_VERSION`) when a contract changes, but do
+  not preserve the previous contract.
+- Pi conformance (see [Mission](#mission)) is a product goal, not a compatibility constraint.
 
 ## Context pointers
 
 - **Architecture changes:** read [`docs/architecture.md`](docs/architecture.md) before changing
   cross-crate boundaries, plugin lifecycles, runtime generations, prompt assembly, event ordering,
   model selection, or session persistence.
-- **Pi conformance:** inspect the corresponding implementation under `legacy/pi` before changing a
-  user-visible behavior, wire format, hook contract, command, session rule, or resource precedence.
 - **CLI/TUI changes:** read [`apps/pi-cli/README.md`](apps/pi-cli/README.md) and the focused tests in
-  `apps/pi-cli/src/tui.rs` before changing terminal modes, input behavior, commands, transcript
+  `apps/pi-cli/src/tui/tests/` before changing terminal modes, input behavior, commands, transcript
   rendering, scrolling, selection, or status presentation.
 - **Native plugins:** read [`crates/pi-plugin/docs/native.md`](crates/pi-plugin/docs/native.md) before
   changing export macros, descriptors, manifests, compatibility checks, discovery, or library
@@ -46,13 +44,13 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 ### Boundaries
 
 - Dependencies point inward. `pi-core` owns foundational values; `pi-plugin` owns executable
-  contracts (plus an opt-in, default-off `ratatui` feature backed by `ratatui-core` +
-  `ratatui-widgets` with zero `crossterm` or terminal I/O), not product policy, filesystem
-  discovery, vendor routing, session storage, or terminal setup/event-loop ownership.
+  contracts, not product policy, filesystem discovery, vendor routing, session storage, or
+  terminal setup/event-loop ownership.
 - Terminal setup, alternate-screen control, raw input decoding, clipboard/OSC emission, and the
-  Ratatui draw loop stay in `apps/pi-cli`. Both first-party (`pi-plugin-tidy`, `pi-plugin-starline`)
-  and external native `cdylib` TUI plugins implement `pi_plugin::ratatui::TuiPlugin` against
-  `pi-plugin` (`features = ["ratatui"]`) while keeping `apps/pi-cli` a thin, plugin-agnostic terminal shell.
+  Ratatui draw loop stay in `apps/pi-cli`, a thin, plugin-agnostic terminal shell. First-party
+  (`pi-plugin-tidy`, `pi-plugin-starline`) and external native TUI plugins implement
+  `pi_plugin::ratatui::TuiPlugin` through the default-off `ratatui` feature of `pi-plugin`
+  (`ratatui-core` + `ratatui-widgets`, no `crossterm` or terminal I/O).
 - Put policy in the module that owns the concept. Keep app wiring thin; avoid command-name,
   provider-name, tool-name, or skill-name switches in generic runtimes.
 
@@ -67,9 +65,9 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
   validate the complete generation before swapping it; a failed reload keeps the previous
   generation intact. Never mutate live registries in place.
 - Native dynamic-library loading stays behind the existing fallible generation factory seams. A
-  dynamic library exports exactly one unified Plugin or ProviderPlugin (optionally exporting a
-  companion `TuiPlugin` handle from the same `Arc<Self>` via `#[pi_plugin::native_plugin(ratatui)]`);
-  package metadata and pinned-library lifetime remain loader concerns rather than a fourth lifecycle.
+  dynamic library exports exactly one unified Plugin or ProviderPlugin, optionally with a companion
+  `TuiPlugin` via `#[pi_plugin::native_plugin(ratatui)]`; package metadata and pinned-library
+  lifetime remain loader concerns rather than a fourth lifecycle.
 - Provider plugins own provider implementations, routing overlays, and their model catalog entries.
   Keep the frozen `ModelRuntime` as the generation-local query surface; do not reintroduce a
   separate model-plugin lifecycle for catalog registration alone.
@@ -111,7 +109,8 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 
 ### Product UI
 
-- Drive every frontend mode from the same `AgentSessionRuntime` and semantic product-event stream.
+- Drive every frontend mode from the same session runtime (`PiSession` over `AgentSession`
+  generations) and semantic product-event stream.
   Provider errors, tool failures, queues, reloads, and resumed history must remain visible without
   writing application output outside the TUI renderer.
 - Fullscreen alternate-screen mode is the default. Preserve main-screen opt-out, Unicode/IME input,
@@ -133,21 +132,18 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 - The reducer reconstructs interrupted session state, but full operation replay/recovery execution
   orchestration is still separate from the live runtime.
 - Native plugin packaging is local and version-locked; signed content-addressed installation and a
-  remote registry are not implemented. Inspect Farm's loader and lifetime model under
-  `legacy/farm/crates/node/src/plugin_adapters/rust_plugin_adapter` and its build/distribution
-  conventions under `legacy/farm/packages/plugin-tools` before changing the ABI, manifest/version
-  checks, or unload seam.
+  remote registry are not implemented.
 
 ## Change workflow
 
-1. Locate the owning Rust module and the matching Pi source. State whether the change is conformance
-   or a deliberate Rust/product divergence.
+1. Locate the owning Rust module and the matching `legacy/pi` source. State whether the change is
+   conformance or a deliberate divergence.
 2. Write or identify a focused regression at the owning seam. For cross-layer behavior, add the
    smallest integration test that proves the handoff between layers.
-3. Implement in the deepest owning module, then adapt outward. Preserve unrelated work in the
-   worktree and keep protocol/storage compatibility explicit.
+3. Implement in the deepest owning module, then adapt outward (see
+   [Breaking changes](#breaking-changes)). Preserve unrelated work in the worktree.
 4. Update `docs/architecture.md` when an architectural invariant, lifecycle, persistence rule, or
-   deliberate Pi divergence changes.
+   Pi divergence changes.
 5. Validate proportionally, starting at the owning seam and expanding only when the change invalidates
    broader evidence:
 

@@ -54,10 +54,20 @@ pub enum StarlineSegment {
     Queue,
     Subagents,
     Tps,
-    Tree,
     Session,
     Duration,
     ExtensionStatuses,
+}
+
+/// Action triggered when a Starline pill is clicked in the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillClickAction {
+    /// Open the pill's anchored detail/picker popover.
+    Popover,
+    /// Dispatch a slash command to the active session.
+    Command(&'static str),
+    /// Non-interactive informational pill.
+    None,
 }
 
 impl StarlineSegment {
@@ -72,7 +82,6 @@ impl StarlineSegment {
         Self::Queue,
         Self::Subagents,
         Self::Tps,
-        Self::Tree,
         Self::Session,
         Self::Duration,
         Self::ExtensionStatuses,
@@ -88,7 +97,6 @@ impl StarlineSegment {
         Self::Queue,
         Self::Subagents,
         Self::Tps,
-        Self::Tree,
         Self::ExtensionStatuses,
     ];
 
@@ -104,7 +112,6 @@ impl StarlineSegment {
             Self::Queue => "queue",
             Self::Subagents => "subagents",
             Self::Tps => "tps",
-            Self::Tree => "tree",
             Self::Session => "session",
             Self::Duration => "duration",
             Self::ExtensionStatuses => "extension_statuses",
@@ -123,7 +130,6 @@ impl StarlineSegment {
             Self::Queue => "Message queue",
             Self::Subagents => "Subagents",
             Self::Tps => "Throughput (tok/s)",
-            Self::Tree => "Session tree",
             Self::Session => "Session name",
             Self::Duration => "Turn duration",
             Self::ExtensionStatuses => "Extension statuses",
@@ -142,7 +148,6 @@ impl StarlineSegment {
             "queue" => Some(Self::Queue),
             "subagents" | "agents" => Some(Self::Subagents),
             "tps" | "speed" => Some(Self::Tps),
-            "tree" => Some(Self::Tree),
             "session" => Some(Self::Session),
             "duration" | "elapsed" => Some(Self::Duration),
             "extension_statuses" | "extensions" | "statuses" => Some(Self::ExtensionStatuses),
@@ -150,33 +155,29 @@ impl StarlineSegment {
         }
     }
 
-    pub const fn is_clickable(self) -> bool {
-        matches!(
-            self,
+    /// Single source of truth for pill click interactivity and dispatch.
+    pub const fn click_action(self) -> PillClickAction {
+        match self {
             Self::Model
-                | Self::Thinking
-                | Self::Git
-                | Self::Context
-                | Self::Queue
-                | Self::Subagents
-                | Self::Tps
-                | Self::Tree
-                | Self::Session
-        )
+            | Self::Thinking
+            | Self::Git
+            | Self::Context
+            | Self::Queue
+            | Self::Subagents
+            | Self::Tps => PillClickAction::Popover,
+            Self::Session => PillClickAction::Command("/tree"),
+            Self::Cwd | Self::Runtime | Self::Cost | Self::Duration | Self::ExtensionStatuses => {
+                PillClickAction::None
+            }
+        }
+    }
+
+    pub const fn is_clickable(self) -> bool {
+        !matches!(self.click_action(), PillClickAction::None)
     }
 
     pub const fn has_popover(self) -> bool {
-        matches!(
-            self,
-            Self::Model
-                | Self::Thinking
-                | Self::Git
-                | Self::Context
-                | Self::Queue
-                | Self::Subagents
-                | Self::Tps
-                | Self::Tree
-        )
+        matches!(self.click_action(), PillClickAction::Popover)
     }
 
     /// Lower number means higher priority to remain visible when terminal width is tight.
@@ -193,9 +194,8 @@ impl StarlineSegment {
             Self::Tps => 8,
             Self::Duration => 9,
             Self::Runtime => 10,
-            Self::Tree => 11,
-            Self::Session => 12,
-            Self::ExtensionStatuses => 13,
+            Self::Session => 11,
+            Self::ExtensionStatuses => 12,
         }
     }
 }

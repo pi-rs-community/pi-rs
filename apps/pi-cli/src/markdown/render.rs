@@ -177,7 +177,6 @@ pub struct MarkdownRenderOptions<'a> {
     pub tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
     pub tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
     pub chip_prefix: &'a str,
-    pub hovered_spot: Option<&'a pi_plugin::ratatui::TuiSpotKey>,
 }
 
 impl Default for MarkdownRenderOptions<'_> {
@@ -198,7 +197,6 @@ impl Default for MarkdownRenderOptions<'_> {
             tui_registry: None,
             tui_host: None,
             chip_prefix: "md",
-            hovered_spot: None,
         }
     }
 }
@@ -249,73 +247,343 @@ pub fn render_with_options(
     if source.is_empty() {
         return RenderedMarkdown::default();
     }
-    let mut effective_owned: Option<String> = None;
-    if let (Some(reg), Some(host)) = (options.tui_registry, options.tui_host) {
-        let ctx = pi_plugin::ratatui::MarkdownContext {
-            width: options.width,
-            code_block_indent: options.code_block_indent,
-            chip_prefix: options.chip_prefix,
-            block_index: 0,
-            nested: false,
-            hovered_spot: options.hovered_spot,
-            theme: host.theme(),
-        };
-        if let Some(rewritten) = reg.preprocess_markdown(source, &ctx) {
-            effective_owned = Some(rewritten);
-        }
-    }
+    let effective_owned = preprocess_markdown_if_needed(source, &options);
     let effective_source = effective_owned.as_deref().unwrap_or(source);
     let mended = streaming
         .then(|| super::mend::close_hanging(effective_source))
         .flatten();
     let parsed_source = mended.as_deref().unwrap_or(effective_source);
     let tree = parser::parse(parsed_source);
-    let quote_sources = if options
-        .tui_registry
-        .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware)
-    {
-        extract_blockquote_sources(parsed_source)
-    } else {
-        Vec::new()
-    };
+    let quote_sources = blockquote_sources_from_tree(&tree.blocks, parsed_source, &options);
     let inner_width = options
         .width
         .map(|w| w.saturating_sub(options.padding_x.saturating_mul(2)).max(1));
     let base_style = options.default_style.unwrap_or(theme.body);
 
-    let mut renderer = Renderer {
-        theme,
-        base_style,
-        code_block_indent: options.code_block_indent,
-        hyperlinks: options.hyperlinks,
-        streaming,
-        mermaid_mode: options.mermaid_mode,
-        allow_mermaid: options.allow_mermaid,
-        show_images: options.show_images,
-        image_rows: options.image_rows.max(1),
-        ascii_only: options.ascii_only,
-        tui_registry: options.tui_registry,
-        tui_host: options.tui_host,
-        chip_prefix: options.chip_prefix,
-        hovered_spot: options.hovered_spot,
-        nested: false,
-        code_block_counter: 0,
-        quote_counter: 0,
-        quote_sources: &quote_sources,
-        lines: Vec::new(),
-        links: Vec::new(),
-        images: Vec::new(),
-        tui_spots: Vec::new(),
-    };
+    let mut renderer = Renderer::new(theme, base_style, streaming, &options, &quote_sources, 0, 0);
     let top_blocks = tree
         .blocks
         .iter()
         .map(|block| &block.block)
         .collect::<Vec<_>>();
     renderer.render_blocks(&top_blocks, inner_width);
+    finalize_rendered_markdown(renderer, options.padding_x, options.padding_y)
+}
 
-    let pad_x = options.padding_x;
-    let pad_y = options.padding_y;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamingRenderConfig {
+    width: Option<usize>,
+    padding_x: usize,
+    padding_y: usize,
+    code_block_indent: String,
+    default_style: Option<Style>,
+    hyperlinks: bool,
+    mermaid_mode: MermaidRenderingMode,
+    allow_mermaid: bool,
+    show_images: bool,
+    image_rows: u16,
+    quantize_256: bool,
+    ascii_only: bool,
+    chip_prefix: String,
+    has_tui_md_mw: bool,
+    tui_md_revision: u64,
+    theme: MarkdownTheme,
+}
+
+impl StreamingRenderConfig {
+    fn from_options(theme: MarkdownTheme, options: &MarkdownRenderOptions<'_>) -> Self {
+        let has_tui_md_mw = options
+            .tui_registry
+            .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware);
+        let tui_md_revision = options
+            .tui_registry
+            .map_or(0, pi_plugin::ratatui::TuiRegistry::transcript_revision);
+        Self {
+            width: options.width,
+            padding_x: options.padding_x,
+            padding_y: options.padding_y,
+            code_block_indent: options.code_block_indent.to_string(),
+            default_style: options.default_style,
+            hyperlinks: options.hyperlinks,
+            mermaid_mode: options.mermaid_mode,
+            allow_mermaid: options.allow_mermaid,
+            show_images: options.show_images,
+            image_rows: options.image_rows.max(1),
+            quantize_256: options.quantize_256,
+            ascii_only: options.ascii_only,
+            chip_prefix: options.chip_prefix.to_string(),
+            has_tui_md_mw,
+            tui_md_revision,
+            theme,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedTopBlockRender {
+    lines: Vec<Line<'static>>,
+    links: Vec<RenderedLink>,
+    images: Vec<RenderedImage>,
+    tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
+    code_blocks_after: usize,
+    quotes_after: usize,
+}
+
+/// Incremental streaming Markdown render cache backed by [`parser::IncrementalParser`].
+///
+/// Settled top-level blocks (`0..parser.stable_prefix()`) are parsed and rendered once; each
+/// appended streaming delta only reparses and re-renders the volatile tail (`O(last block)`).
+#[derive(Default)]
+pub struct StreamingMarkdownCache {
+    config: Option<StreamingRenderConfig>,
+    parser: parser::IncrementalParser,
+    reset_epoch: u64,
+    settled_blocks: Vec<CachedTopBlockRender>,
+    #[cfg(test)]
+    tail_render_calls: usize,
+}
+
+impl std::fmt::Debug for StreamingMarkdownCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamingMarkdownCache")
+            .field("settled_blocks", &self.settled_blocks.len())
+            .field("reset_epoch", &self.reset_epoch)
+            .finish()
+    }
+}
+
+impl StreamingMarkdownCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.config = None;
+        self.parser = parser::IncrementalParser::new();
+        self.reset_epoch = 0;
+        self.settled_blocks.clear();
+    }
+
+    pub fn settled_block_count(&self) -> usize {
+        self.settled_blocks.len()
+    }
+}
+
+/// Incrementally renders streaming Markdown using [`StreamingMarkdownCache`].
+///
+/// Reuses parsed and rendered top-level prefix blocks across streaming deltas and applies
+/// [`parser::IncrementalParser::display_tail`] mending strictly to the final volatile block.
+pub fn render_streaming_cached(
+    cache: &mut StreamingMarkdownCache,
+    source: &str,
+    theme: MarkdownTheme,
+    options: MarkdownRenderOptions<'_>,
+) -> RenderedMarkdown {
+    if source.is_empty() {
+        cache.clear();
+        return RenderedMarkdown::default();
+    }
+    let effective_owned = preprocess_markdown_if_needed(source, &options);
+    let effective_source = effective_owned.as_deref().unwrap_or(source);
+    let config = StreamingRenderConfig::from_options(theme, &options);
+    if cache.config.as_ref() != Some(&config) {
+        cache.settled_blocks.clear();
+        cache.parser.reset(effective_source);
+        cache.reset_epoch = cache.parser.reset_epoch();
+        cache.config = Some(config);
+    } else {
+        cache.parser.set_text(effective_source);
+        if cache.reset_epoch != cache.parser.reset_epoch() {
+            cache.settled_blocks.clear();
+            cache.reset_epoch = cache.parser.reset_epoch();
+        }
+    }
+
+    let inner_width = options
+        .width
+        .map(|w| w.saturating_sub(options.padding_x.saturating_mul(2)).max(1));
+    let base_style = options.default_style.unwrap_or(theme.body);
+    let stable_prefix = cache.parser.stable_prefix();
+    cache.settled_blocks.truncate(stable_prefix);
+
+    let full_text = cache.parser.text();
+    let all_blocks = &cache.parser.tree().blocks;
+
+    // Render any newly settled top-level blocks once and append to the settled cache.
+    while cache.settled_blocks.len() < stable_prefix {
+        let block_idx = cache.settled_blocks.len();
+        let (code_counter, quote_counter) = cache
+            .settled_blocks
+            .last()
+            .map_or((0, 0), |prev| (prev.code_blocks_after, prev.quotes_after));
+        let top = &all_blocks[block_idx];
+        let quote_sources =
+            blockquote_sources_from_tree(std::slice::from_ref(top), full_text, &options);
+        let mut r = Renderer::new(
+            theme,
+            base_style,
+            true,
+            &options,
+            &quote_sources,
+            code_counter,
+            quote_counter,
+        );
+        r.render_block(&top.block, inner_width);
+        cache.settled_blocks.push(CachedTopBlockRender {
+            lines: r.lines,
+            links: r.links,
+            images: r.images,
+            tui_spots: r.tui_spots,
+            code_blocks_after: r.code_block_counter,
+            quotes_after: r.quote_counter,
+        });
+    }
+
+    // Render only the volatile tail (typically 1 block), applying display_tail mending if needed.
+    #[cfg(test)]
+    {
+        cache.tail_render_calls += 1;
+    }
+    let (tail_code_counter, tail_quote_counter) = cache
+        .settled_blocks
+        .last()
+        .map_or((0, 0), |prev| (prev.code_blocks_after, prev.quotes_after));
+    let mended_tail = cache.parser.display_tail();
+    let tail_slice: Vec<parser::TopBlock> = if let Some(mended_blocks) = mended_tail {
+        let canonical_end = all_blocks.len().saturating_sub(1).max(stable_prefix);
+        let mut combined =
+            Vec::with_capacity(canonical_end.saturating_sub(stable_prefix) + mended_blocks.len());
+        combined.extend_from_slice(&all_blocks[stable_prefix..canonical_end]);
+        combined.extend(mended_blocks);
+        combined
+    } else {
+        all_blocks[stable_prefix..].to_vec()
+    };
+
+    let tail_quote_sources = blockquote_sources_from_tree(&tail_slice, full_text, &options);
+    let mut tail_renderer = Renderer::new(
+        theme,
+        base_style,
+        true,
+        &options,
+        &tail_quote_sources,
+        tail_code_counter,
+        tail_quote_counter,
+    );
+    let tail_refs: Vec<&Block> = tail_slice.iter().map(|tb| &tb.block).collect();
+    tail_renderer.render_blocks(&tail_refs, inner_width);
+
+    // Stitch settled blocks + volatile tail with identical inter-block blank-line spacing.
+    let total_lines = cache
+        .settled_blocks
+        .iter()
+        .map(|b| b.lines.len() + 1)
+        .sum::<usize>()
+        + tail_renderer.lines.len()
+        + 1;
+    let mut combined = Renderer::new(theme, base_style, true, &options, &[], 0, 0);
+    combined.lines.reserve(total_lines);
+
+    for (idx, block) in cache.settled_blocks.iter().enumerate() {
+        if idx > 0 && combined.lines.last().is_some_and(|l| !l.spans.is_empty()) {
+            combined.lines.push(Line::default());
+        }
+        let base_line = combined.lines.len();
+        combined.lines.extend(block.lines.iter().cloned());
+        combined
+            .links
+            .extend(block.links.iter().cloned().map(|mut link| {
+                link.line += base_line;
+                link
+            }));
+        combined
+            .images
+            .extend(block.images.iter().cloned().map(|mut img| {
+                img.line += base_line;
+                img
+            }));
+        combined
+            .tui_spots
+            .extend(block.tui_spots.iter().cloned().map(|mut spot| {
+                spot.line += base_line;
+                spot
+            }));
+    }
+    if !tail_renderer.lines.is_empty() || !tail_renderer.images.is_empty() {
+        if !cache.settled_blocks.is_empty()
+            && combined.lines.last().is_some_and(|l| !l.spans.is_empty())
+        {
+            combined.lines.push(Line::default());
+        }
+        let base_line = combined.lines.len();
+        combined.lines.extend(tail_renderer.lines);
+        combined
+            .links
+            .extend(tail_renderer.links.into_iter().map(|mut link| {
+                link.line += base_line;
+                link
+            }));
+        combined
+            .images
+            .extend(tail_renderer.images.into_iter().map(|mut img| {
+                img.line += base_line;
+                img
+            }));
+        combined
+            .tui_spots
+            .extend(tail_renderer.tui_spots.into_iter().map(|mut spot| {
+                spot.line += base_line;
+                spot
+            }));
+    }
+
+    finalize_rendered_markdown(combined, options.padding_x, options.padding_y)
+}
+
+fn preprocess_markdown_if_needed(
+    source: &str,
+    options: &MarkdownRenderOptions<'_>,
+) -> Option<String> {
+    let (reg, host) = (options.tui_registry?, options.tui_host?);
+    let ctx = pi_plugin::ratatui::MarkdownContext {
+        width: options.width,
+        code_block_indent: options.code_block_indent,
+        chip_prefix: options.chip_prefix,
+        block_index: 0,
+        nested: false,
+        theme: host.theme(),
+    };
+    reg.preprocess_markdown(source, &ctx)
+}
+
+fn blockquote_sources_from_tree(
+    blocks: &[parser::TopBlock],
+    source: &str,
+    options: &MarkdownRenderOptions<'_>,
+) -> Vec<String> {
+    if !options
+        .tui_registry
+        .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware)
+    {
+        return Vec::new();
+    }
+    blocks
+        .iter()
+        .filter(|tb| matches!(tb.block, Block::BlockQuote { .. }))
+        .map(|tb| {
+            let start = tb.range.start.min(source.len());
+            let end = tb.range.end.min(source.len()).max(start);
+            source[start..end].trim_end().to_string()
+        })
+        .collect()
+}
+
+fn finalize_rendered_markdown(
+    renderer: Renderer<'_>,
+    pad_x: usize,
+    pad_y: usize,
+) -> RenderedMarkdown {
     let mut lines = Vec::with_capacity(renderer.lines.len() + pad_y * 2);
     for _ in 0..pad_y {
         lines.push(Line::default());
@@ -385,7 +653,6 @@ struct Renderer<'a> {
     tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
     tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
     chip_prefix: &'a str,
-    hovered_spot: Option<&'a pi_plugin::ratatui::TuiSpotKey>,
     nested: bool,
     code_block_counter: usize,
     quote_counter: usize,
@@ -397,6 +664,40 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
+    fn new(
+        theme: MarkdownTheme,
+        base_style: Style,
+        streaming: bool,
+        options: &MarkdownRenderOptions<'a>,
+        quote_sources: &'a [String],
+        code_block_counter: usize,
+        quote_counter: usize,
+    ) -> Self {
+        Self {
+            theme,
+            base_style,
+            code_block_indent: options.code_block_indent,
+            hyperlinks: options.hyperlinks,
+            streaming,
+            mermaid_mode: options.mermaid_mode,
+            allow_mermaid: options.allow_mermaid,
+            show_images: options.show_images,
+            image_rows: options.image_rows.max(1),
+            ascii_only: options.ascii_only,
+            tui_registry: options.tui_registry,
+            tui_host: options.tui_host,
+            chip_prefix: options.chip_prefix,
+            nested: false,
+            code_block_counter,
+            quote_counter,
+            quote_sources,
+            lines: Vec::new(),
+            links: Vec::new(),
+            images: Vec::new(),
+            tui_spots: Vec::new(),
+        }
+    }
+
     fn child(&self, base_style: Style) -> Self {
         Self {
             theme: self.theme,
@@ -412,7 +713,6 @@ impl<'a> Renderer<'a> {
             tui_registry: self.tui_registry,
             tui_host: self.tui_host,
             chip_prefix: self.chip_prefix,
-            hovered_spot: self.hovered_spot,
             nested: true,
             code_block_counter: self.code_block_counter,
             quote_counter: self.quote_counter,
@@ -605,7 +905,6 @@ impl<'a> Renderer<'a> {
                 chip_prefix: self.chip_prefix,
                 block_index: quote_idx,
                 nested: self.nested,
-                hovered_spot: self.hovered_spot,
                 theme: host.theme(),
             };
             let decorated = reg.decorate_markdown_blockquote(
@@ -774,7 +1073,6 @@ impl<'a> Renderer<'a> {
                 chip_prefix: self.chip_prefix,
                 block_index: block_idx,
                 nested: self.nested,
-                hovered_spot: self.hovered_spot,
                 theme: host.theme(),
             };
             if let Some(view) = reg.render_markdown_code_block(lang_word, code, &ctx, host) {
@@ -801,46 +1099,15 @@ impl<'a> Renderer<'a> {
     }
 
     fn push_highlighted_code_body(&mut self, language: Option<&str>, code: &str) {
-        let highlighted_lang = language.and_then(highlight::lang_for_tag);
-        let highlighted = highlighted_lang.map(|lang| highlight::tokenize(lang, code));
-        let indent = self.code_block_indent;
-        for (line_index, text) in code.split('\n').enumerate() {
-            if let Some(tokens_per_line) = highlighted.as_ref() {
-                let tokens = tokens_per_line
-                    .get(line_index)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let mut spans = Vec::new();
-                if !indent.is_empty() {
-                    spans.push(Span::raw(indent.to_string()));
-                }
-                let mut cursor = 0usize;
-                for token in tokens {
-                    if cursor < token.range.start {
-                        spans.push(Span::styled(
-                            text[cursor..token.range.start].to_owned(),
-                            self.theme.body,
-                        ));
-                    }
-                    spans.push(Span::styled(
-                        text[token.range.clone()].to_owned(),
-                        self.theme.token_style(token.class),
-                    ));
-                    cursor = token.range.end;
-                }
-                if cursor < text.len() || spans.len() <= usize::from(!indent.is_empty()) {
-                    spans.push(Span::styled(text[cursor..].to_owned(), self.theme.body));
-                }
-                self.lines.push(Line::from(spans));
-            } else {
-                let mut spans = Vec::new();
-                if !indent.is_empty() {
-                    spans.push(Span::raw(indent.to_string()));
-                }
-                spans.push(Span::styled(text.to_owned(), self.theme.code_block));
-                self.lines.push(Line::from(spans));
-            }
-        }
+        let theme = self.theme;
+        self.lines.extend(highlight::render_highlighted_lines(
+            language,
+            code,
+            self.code_block_indent,
+            theme.body,
+            theme.code_block,
+            |class| theme.token_style(class),
+        ));
     }
 
     fn render_table(
@@ -1115,7 +1382,6 @@ impl<'a> Renderer<'a> {
                         chip_prefix: self.chip_prefix,
                         block_index: 0,
                         nested: self.nested,
-                        hovered_spot: self.hovered_spot,
                         theme: host.theme(),
                     };
                     for sw in reg
@@ -1167,7 +1433,6 @@ impl<'a> Renderer<'a> {
                             chip_prefix: self.chip_prefix,
                             block_index: 0,
                             nested: self.nested,
-                            hovered_spot: self.hovered_spot,
                             theme: host.theme(),
                         };
                         for sw in reg.transform_markdown_inline(
@@ -1438,70 +1703,6 @@ fn is_inlineable_image_url(url: &str) -> bool {
     )
 }
 
-fn parse_fence_opener(line: &str) -> Option<(u8, usize, usize)> {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    let ch = bytes[i];
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i] == ch {
-        i += 1;
-    }
-    let len = i - start;
-    (len >= 3).then_some((ch, len, i))
-}
-
-fn extract_blockquote_sources(markdown: &str) -> Vec<String> {
-    let mut quotes = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut current: Vec<&str> = Vec::new();
-    for line in markdown.split('\n') {
-        let opener = parse_fence_opener(line);
-        if let Some((fch, flen)) = fence {
-            if let Some((ch, len, end_col)) = opener
-                && ch == fch
-                && len >= flen
-                && line[end_col..].trim().is_empty()
-            {
-                fence = None;
-            }
-            if !current.is_empty() {
-                quotes.push(current.join("\n").trim_end().to_string());
-                current.clear();
-            }
-            continue;
-        }
-        if let Some((ch, len, _)) = opener {
-            if !current.is_empty() {
-                quotes.push(current.join("\n").trim_end().to_string());
-                current.clear();
-            }
-            fence = Some((ch, len));
-            continue;
-        }
-        let trimmed_start = line.trim_start_matches(' ');
-        let leading_spaces = line.len() - trimmed_start.len();
-        if leading_spaces <= 3 && trimmed_start.starts_with('>') {
-            current.push(line);
-        } else if !current.is_empty() {
-            quotes.push(current.join("\n").trim_end().to_string());
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        quotes.push(current.join("\n").trim_end().to_string());
-    }
-    quotes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1737,5 +1938,49 @@ mod tests {
             .expect("Docs rendered inside table row");
         assert_eq!(table_link.col_start, UnicodeWidthStr::width(before));
         assert_eq!(table_link.col_end, table_link.col_start + "Docs".len());
+    }
+
+    #[test]
+    fn render_streaming_cached_matches_oneshot_and_reuses_settled_blocks() {
+        let md_theme = MarkdownTheme::new(Appearance::Dark);
+        let opts = MarkdownRenderOptions {
+            width: Some(80),
+            padding_x: 1,
+            padding_y: 0,
+            hyperlinks: true,
+            ..Default::default()
+        };
+        let mut cache = StreamingMarkdownCache::new();
+        let deltas = [
+            "## Heading\n\nFirst paragraph with [Docs](https://docs.example).\n\n",
+            "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n",
+            "> A quoted note\n> second line\n\n",
+            "Now streaming **bold tail",
+            " still typing",
+            "** done.",
+        ];
+        let mut doc = String::new();
+        for delta in deltas {
+            doc.push_str(delta);
+            let incremental = render_streaming_cached(&mut cache, &doc, md_theme, opts);
+            let oneshot = render_with_options(&doc, true, md_theme, opts);
+            assert_eq!(
+                incremental.lines, oneshot.lines,
+                "lines mismatch for:\n{doc}"
+            );
+            assert_eq!(
+                incremental.links, oneshot.links,
+                "links mismatch for:\n{doc}"
+            );
+            assert_eq!(
+                incremental.images, oneshot.images,
+                "images mismatch for:\n{doc}"
+            );
+        }
+        assert!(
+            cache.settled_block_count() >= 4,
+            "expected heading, paragraph, code block, and quote to stay settled: {}",
+            cache.settled_block_count()
+        );
     }
 }

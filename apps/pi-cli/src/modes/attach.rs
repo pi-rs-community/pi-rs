@@ -1,11 +1,18 @@
-//! Lightweight `pi attach` Ratatui console over `daemon.sock` and `--takeover` local worktree resume handoff.
+//! Interactive `pi attach` Ratatui console over `daemon.sock` and `--takeover` local worktree resume handoff.
+//!
+//! Shares core TUI presentation and interaction primitives with the main interactive frontend:
+//! [`ComposerInput`], [`InputHistory`], [`UiPalette`]/[`Theme`], [`StreamingMarkdownCache`],
+//! [`ScreenTextSurface`]/[`ScreenSelection`], [`SystemClipboard`], [`ScrollInputNormalizer`],
+//! [`KeybindingsManager`], and synchronized updates + IME cursor sync.
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use pi_coding::{SessionHeaderWorkspaceExt, WorkspaceSpec};
 use pi_core::{ContentBlock, Message};
@@ -18,16 +25,30 @@ use pi_plugin::{
     EmptyActivityLookup, PresentationPreferences, PresentationRegistry, ToolPresentationContext,
 };
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::cli::Cli;
-use crate::markdown::{MarkdownRenderOptions, MarkdownTheme, render_with_options};
+use crate::markdown::{
+    MarkdownRenderOptions, MarkdownTheme, StreamingMarkdownCache, render_streaming_cached,
+    render_with_options,
+};
 use crate::tui::theme::{FgToken, Theme};
 use crate::tui::tool_renderers::{ToolRenderInput, render_tool_card_with_images};
-use crate::tui::{InputStream, TerminalSession, ToolState, render_standalone_tool_presentation};
+use crate::tui::{
+    ACTIVITY_ANIMATION_INTERVAL, ACTIVITY_FRAME_COUNT, AppAction, ClipboardWriter, ComposerInput,
+    InputHistory, InputStream, KeybindingsManager, MIN_FRAME_INTERVAL, ScreenSelection,
+    ScreenTextSurface, ScrollDirection, ScrollInputNormalizer, SystemClipboard, TerminalSession,
+    ToolState, UiPalette, hardware_cursor_enabled, render_standalone_tool_presentation,
+    sync_ime_cursor,
+};
+
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const PASTE_COLLAPSE_LINES: u8 = 6;
+const SPINNER_FRAMES: [&str; ACTIVITY_FRAME_COUNT] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Resolved local `--resume` handoff target returned after releasing a daemon session lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +137,22 @@ struct AttachSelectorView {
     takeover_on_select: bool,
 }
 
+struct CachedEntryLines {
+    revision: u64,
+    leading_blank: bool,
+    lines: Vec<Line<'static>>,
+}
+
+#[derive(Default)]
+struct AttachTranscriptCache {
+    width: usize,
+    tools_expanded: bool,
+    theme_revision: u64,
+    entries: Vec<CachedEntryLines>,
+    #[cfg(test)]
+    entry_renders: usize,
+}
+
 struct AttachSessionView {
     session_id: String,
     thread: ThreadKey,
@@ -125,13 +162,19 @@ struct AttachSessionView {
     branch: Option<String>,
     is_running: bool,
     entries: Vec<TranscriptEntry>,
+    entry_revisions: Vec<u64>,
+    next_revision: u64,
+    streaming_thinking: String,
     streaming_assistant: String,
     pending_approvals: Vec<PendingApproval>,
     modal_mode: ApprovalModalMode,
-    composer: String,
+    composer: ComposerInput,
+    history: InputHistory,
     tools_expanded: bool,
     scroll_from_bottom: usize,
     last_viewport_height: usize,
+    layout_cache: RefCell<AttachTranscriptCache>,
+    streaming_md_cache: RefCell<StreamingMarkdownCache>,
 }
 
 impl AttachSessionView {
@@ -145,18 +188,67 @@ impl AttachSessionView {
             branch: snapshot.branch,
             is_running: snapshot.is_running,
             entries: Vec::new(),
+            entry_revisions: Vec::new(),
+            next_revision: 1,
+            streaming_thinking: String::new(),
             streaming_assistant: String::new(),
             pending_approvals: snapshot.pending_approvals,
             modal_mode: ApprovalModalMode::Choice,
-            composer: String::new(),
+            composer: ComposerInput::default(),
+            history: InputHistory::default(),
             tools_expanded: false,
             scroll_from_bottom: 0,
             last_viewport_height: 20,
+            layout_cache: RefCell::new(AttachTranscriptCache::default()),
+            streaming_md_cache: RefCell::new(StreamingMarkdownCache::new()),
         };
         for message in &snapshot.messages {
             view.ingest_message(message);
         }
         view
+    }
+
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn push_entry(&mut self, entry: TranscriptEntry) {
+        let rev = self.alloc_revision();
+        self.entries.push(entry);
+        self.entry_revisions.push(rev);
+    }
+
+    fn bump_entry_revision(&mut self, idx: usize) {
+        let rev = self.alloc_revision();
+        if let Some(slot) = self.entry_revisions.get_mut(idx) {
+            *slot = rev;
+        }
+    }
+
+    fn clear_streaming(&mut self) {
+        self.streaming_thinking.clear();
+        self.streaming_assistant.clear();
+        self.streaming_md_cache.borrow_mut().clear();
+    }
+
+    fn find_tool_entry_index(&self, call_id: &str) -> Option<usize> {
+        self.entries.iter().rposition(|entry| {
+            matches!(entry, TranscriptEntry::Tool { tool_call_id, .. } if tool_call_id == call_id)
+        })
+    }
+
+    fn latest_assistant_text(&self) -> Option<String> {
+        if !self.streaming_assistant.trim().is_empty() {
+            return Some(self.streaming_assistant.clone());
+        }
+        self.entries.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
     }
 
     fn effective_worktree_display(&self) -> String {
@@ -173,7 +265,8 @@ impl AttachSessionView {
             Message::User(user) => {
                 let text = blocks_to_display_text(&user.content);
                 if !text.trim().is_empty() {
-                    self.entries.push(TranscriptEntry::User { text });
+                    self.history.record(&text);
+                    self.push_entry(TranscriptEntry::User { text });
                 }
             }
             Message::Custom(custom) => {
@@ -181,7 +274,7 @@ impl AttachSessionView {
                     let blocks = custom.content.to_blocks();
                     let text = blocks_to_display_text(&blocks);
                     if !text.trim().is_empty() {
-                        self.entries.push(TranscriptEntry::Notice {
+                        self.push_entry(TranscriptEntry::Notice {
                             text,
                             is_error: false,
                         });
@@ -189,10 +282,10 @@ impl AttachSessionView {
                 }
             }
             Message::Assistant(assistant) => {
-                self.streaming_assistant.clear();
+                self.clear_streaming();
                 let text = blocks_to_display_text(&assistant.content);
                 if !text.trim().is_empty() || assistant.error_message.is_some() {
-                    self.entries.push(TranscriptEntry::Assistant {
+                    self.push_entry(TranscriptEntry::Assistant {
                         text,
                         error_message: assistant.error_message.clone(),
                     });
@@ -201,17 +294,19 @@ impl AttachSessionView {
                     if let ContentBlock::ToolCall(call) = block {
                         let call_id = call.id.to_string();
                         let raw_args = call.arguments.get().to_owned();
-                        if let Some(TranscriptEntry::Tool { args_json, .. }) = self
-                            .entries
-                            .iter_mut()
-                            .rev()
-                            .find(|entry| matches!(entry, TranscriptEntry::Tool { tool_call_id, .. } if tool_call_id == &call_id))
-                        {
-                            if args_json.is_empty() || args_json == "{}" {
+                        if let Some(idx) = self.find_tool_entry_index(&call_id) {
+                            let mut changed = false;
+                            if let TranscriptEntry::Tool { args_json, .. } = &mut self.entries[idx]
+                                && (args_json.is_empty() || args_json == "{}")
+                            {
                                 *args_json = raw_args;
+                                changed = true;
+                            }
+                            if changed {
+                                self.bump_entry_revision(idx);
                             }
                         } else {
-                            self.entries.push(TranscriptEntry::Tool {
+                            self.push_entry(TranscriptEntry::Tool {
                                 tool_call_id: call_id,
                                 tool_name: call.name.clone(),
                                 args_json: raw_args,
@@ -232,21 +327,23 @@ impl AttachSessionView {
                 };
                 let call_id = result.tool_call_id.to_string();
                 let dur = result.duration_ms.map(|ms| ms as f64);
-                if let Some(TranscriptEntry::Tool {
-                    output,
-                    state,
-                    duration_ms,
-                    ..
-                }) = self.entries.iter_mut().rev().find(|entry| {
-                    matches!(entry, TranscriptEntry::Tool { tool_call_id, .. } if tool_call_id == &call_id)
-                }) {
-                    *output = (!output_text.is_empty()).then_some(output_text);
-                    *state = next_state;
-                    if dur.is_some() {
-                        *duration_ms = dur;
+                if let Some(idx) = self.find_tool_entry_index(&call_id) {
+                    if let TranscriptEntry::Tool {
+                        output,
+                        state,
+                        duration_ms,
+                        ..
+                    } = &mut self.entries[idx]
+                    {
+                        *output = (!output_text.is_empty()).then_some(output_text);
+                        *state = next_state;
+                        if dur.is_some() {
+                            *duration_ms = dur;
+                        }
                     }
+                    self.bump_entry_revision(idx);
                 } else {
-                    self.entries.push(TranscriptEntry::Tool {
+                    self.push_entry(TranscriptEntry::Tool {
                         tool_call_id: call_id,
                         tool_name: result.tool_name.clone(),
                         args_json: "{}".to_owned(),
@@ -287,43 +384,106 @@ struct StatusBanner {
     is_error: bool,
 }
 
-/// Decoupled lightweight Ratatui view state machine for `pi attach`.
+/// Decoupled interactive Ratatui view state machine for `pi attach`.
 pub(crate) struct AttachApp {
     screen: AttachScreen,
+    palette: UiPalette,
     theme: Theme,
+    theme_revision: u64,
+    keybindings: KeybindingsManager,
+    scroll_input: ScrollInputNormalizer,
     presenters: PresentationRegistry,
     status: Option<StatusBanner>,
+    animation_frame: usize,
+    screen_selection: Option<ScreenSelection>,
+    last_surface: ScreenTextSurface,
+    last_ime_cursor: Option<Position>,
+    last_click: Option<(Instant, Position, u8)>,
 }
 
 impl AttachApp {
-    pub(crate) fn from_snapshot(snapshot: DaemonSessionSnapshot) -> Self {
+    fn new_with_screen(screen: AttachScreen) -> Self {
         Self {
-            screen: AttachScreen::Session(Box::new(AttachSessionView::from_snapshot(snapshot))),
+            screen,
+            palette: UiPalette::from_background(None),
             theme: Theme::builtin_dark(),
+            theme_revision: 1,
+            keybindings: KeybindingsManager::default(),
+            scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
             presenters: pi_coding::builtin_tool_presenters(),
             status: None,
+            animation_frame: 0,
+            screen_selection: None,
+            last_surface: ScreenTextSurface::default(),
+            last_ime_cursor: None,
+            last_click: None,
         }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: DaemonSessionSnapshot) -> Self {
+        Self::new_with_screen(AttachScreen::Session(Box::new(
+            AttachSessionView::from_snapshot(snapshot),
+        )))
     }
 
     pub(crate) fn from_selector(
         sessions: Vec<DaemonSessionSummary>,
         takeover_on_select: bool,
     ) -> Self {
-        Self {
-            screen: AttachScreen::Selector(AttachSelectorView {
-                sessions,
-                selected: 0,
-                takeover_on_select,
-            }),
-            theme: Theme::builtin_dark(),
-            presenters: pi_coding::builtin_tool_presenters(),
-            status: None,
-        }
+        Self::new_with_screen(AttachScreen::Selector(AttachSelectorView {
+            sessions,
+            selected: 0,
+            takeover_on_select,
+        }))
+    }
+
+    pub(crate) fn with_palette(mut self, palette: UiPalette) -> Self {
+        self.set_palette(palette);
+        self
+    }
+
+    pub(crate) fn set_palette(&mut self, palette: UiPalette) {
+        self.palette = palette;
+        self.theme = palette.resolve_theme(false);
+        self.theme_revision = self.theme_revision.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn with_keybindings(mut self, keybindings: KeybindingsManager) -> Self {
+        self.keybindings = keybindings;
+        self
+    }
+
+    pub(crate) fn with_scroll_normalizer(mut self, scroll_input: ScrollInputNormalizer) -> Self {
+        self.scroll_input = scroll_input;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(&self.screen, AttachScreen::Session(view) if view.is_running)
+    }
+
+    pub(crate) fn tick_animation(&mut self) {
+        self.animation_frame = (self.animation_frame + 1) % ACTIVITY_FRAME_COUNT;
+    }
+
+    pub(crate) fn last_ime_cursor(&self) -> Option<Position> {
+        self.last_ime_cursor
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.screen_selection = None;
     }
 
     pub(crate) fn set_snapshot(&mut self, snapshot: DaemonSessionSnapshot) {
         self.screen = AttachScreen::Session(Box::new(AttachSessionView::from_snapshot(snapshot)));
         self.status = None;
+        self.screen_selection = None;
+        self.last_ime_cursor = None;
     }
 
     pub(crate) fn set_status_notice(&mut self, message: impl Into<String>) {
@@ -353,8 +513,9 @@ impl AttachApp {
                 view.is_running = true;
                 view.streaming_assistant.push_str(&delta);
             }
-            DaemonLiveEvent::ThinkingDelta { .. } => {
+            DaemonLiveEvent::ThinkingDelta { delta, .. } => {
                 view.is_running = true;
+                view.streaming_thinking.push_str(&delta);
             }
             DaemonLiveEvent::MessageAdded { message, .. } => {
                 view.ingest_message(&message);
@@ -366,19 +527,21 @@ impl AttachApp {
                 ..
             } => {
                 view.is_running = true;
-                if let Some(TranscriptEntry::Tool {
-                    args_json: existing_args,
-                    state,
-                    ..
-                }) = view.entries.iter_mut().rev().find(|entry| {
-                    matches!(entry, TranscriptEntry::Tool { tool_call_id: id, .. } if id == &tool_call_id)
-                }) {
-                    if !args_json.is_empty() {
-                        *existing_args = args_json;
+                if let Some(idx) = view.find_tool_entry_index(&tool_call_id) {
+                    if let TranscriptEntry::Tool {
+                        args_json: existing_args,
+                        state,
+                        ..
+                    } = &mut view.entries[idx]
+                    {
+                        if !args_json.is_empty() {
+                            *existing_args = args_json;
+                        }
+                        *state = ToolState::Running;
                     }
-                    *state = ToolState::Running;
+                    view.bump_entry_revision(idx);
                 } else {
-                    view.entries.push(TranscriptEntry::Tool {
+                    view.push_entry(TranscriptEntry::Tool {
                         tool_call_id,
                         tool_name,
                         args_json,
@@ -400,15 +563,14 @@ impl AttachApp {
                 } else {
                     ToolState::Succeeded
                 };
-                if let Some(TranscriptEntry::Tool { output, state, .. }) =
-                    view.entries.iter_mut().rev().find(|entry| {
-                        matches!(entry, TranscriptEntry::Tool { tool_call_id: id, .. } if id == &tool_call_id)
-                    })
-                {
-                    *output = (!output_preview.is_empty()).then_some(output_preview);
-                    *state = next_state;
+                if let Some(idx) = view.find_tool_entry_index(&tool_call_id) {
+                    if let TranscriptEntry::Tool { output, state, .. } = &mut view.entries[idx] {
+                        *output = (!output_preview.is_empty()).then_some(output_preview);
+                        *state = next_state;
+                    }
+                    view.bump_entry_revision(idx);
                 } else {
-                    view.entries.push(TranscriptEntry::Tool {
+                    view.push_entry(TranscriptEntry::Tool {
                         tool_call_id,
                         tool_name,
                         args_json: "{}".to_owned(),
@@ -442,9 +604,11 @@ impl AttachApp {
                 ..
             } => {
                 view.is_running = false;
+                view.streaming_thinking.clear();
+                view.streaming_md_cache.borrow_mut().clear();
                 if !view.streaming_assistant.trim().is_empty() {
                     let partial = std::mem::take(&mut view.streaming_assistant);
-                    view.entries.push(TranscriptEntry::Assistant {
+                    view.push_entry(TranscriptEntry::Assistant {
                         text: partial,
                         error_message: None,
                     });
@@ -452,7 +616,7 @@ impl AttachApp {
                     view.streaming_assistant.clear();
                 }
                 if let Some(err) = error {
-                    view.entries.push(TranscriptEntry::Notice {
+                    view.push_entry(TranscriptEntry::Notice {
                         text: err,
                         is_error: true,
                     });
@@ -468,33 +632,137 @@ impl AttachApp {
     }
 
     pub(crate) fn handle_paste(&mut self, text: &str) {
-        let sanitized = text.replace(['\r', '\n'], " ");
+        self.screen_selection = None;
         let AttachScreen::Session(view) = &mut self.screen else {
             return;
         };
         if !view.pending_approvals.is_empty() {
             if let ApprovalModalMode::ReviseInput { draft } = &mut view.modal_mode {
+                let sanitized = text.replace(['\r', '\n'], " ");
                 draft.push_str(&sanitized);
             }
             return;
         }
-        view.composer.push_str(&sanitized);
+        view.composer.paste_text(text, PASTE_COLLAPSE_LINES);
+        view.history.reset_navigation();
     }
 
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let AttachScreen::Session(view) = &mut self.screen else {
-            return;
-        };
+        let pos = Position::new(mouse.column, mouse.row);
         match mouse.kind {
-            MouseEventKind::ScrollUp => view.scroll_up(3),
-            MouseEventKind::ScrollDown => view.scroll_down(3),
+            MouseEventKind::ScrollUp => {
+                let lines = self.scroll_input.lines(ScrollDirection::Up);
+                if let AttachScreen::Session(view) = &mut self.screen {
+                    view.scroll_up(lines);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                let lines = self.scroll_input.lines(ScrollDirection::Down);
+                if let AttachScreen::Session(view) = &mut self.screen {
+                    view.scroll_down(lines);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let now = Instant::now();
+                let click_count = match self.last_click {
+                    Some((prev_time, prev_pos, count))
+                        if prev_pos == pos
+                            && now.saturating_duration_since(prev_time) <= MULTI_CLICK_WINDOW =>
+                    {
+                        (count % 3) + 1
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some((now, pos, click_count));
+                self.screen_selection = match click_count {
+                    2 => ScreenSelection::begin_word(&self.last_surface, pos),
+                    3 => ScreenSelection::begin_line(&self.last_surface, pos),
+                    _ => ScreenSelection::begin(&self.last_surface, pos),
+                };
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(sel) = &mut self.screen_selection {
+                    sel.drag_to(&self.last_surface, pos);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(mut sel) = self.screen_selection {
+                    if sel.finish(&self.last_surface, pos) {
+                        self.screen_selection = Some(sel);
+                    } else {
+                        self.screen_selection = None;
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    pub(crate) fn try_handle_copy_key(
+        &mut self,
+        key: KeyEvent,
+        clipboard: &mut impl ClipboardWriter,
+    ) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+        let is_explicit_copy = matches!(key.code, KeyCode::Char('c' | 'C'))
+            && ((ctrl && shift) || (alt && !ctrl) || (super_key && !ctrl));
+        let is_selection_ctrl_c = self.screen_selection.is_some()
+            && ctrl
+            && !alt
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
+        let in_revise_input = matches!(
+            &self.screen,
+            AttachScreen::Session(view)
+                if !view.pending_approvals.is_empty()
+                    && matches!(view.modal_mode, ApprovalModalMode::ReviseInput { .. })
+        );
+        let is_copy_action = !in_revise_input
+            && !matches!(&self.screen, AttachScreen::Session(view) if !view.pending_approvals.is_empty())
+            && self.keybindings.matches(key, AppAction::CopyMessage);
+
+        if !(is_explicit_copy || is_selection_ctrl_c || is_copy_action) {
+            return false;
+        }
+
+        if let Some(selection) = self.screen_selection
+            && let Some(text) = self.last_surface.selected_text(selection)
+        {
+            match clipboard.set_text(&text) {
+                Ok(()) => {
+                    self.screen_selection = None;
+                    self.set_status_notice("Copied selection");
+                }
+                Err(err) => self.set_status_error(format!("Copy failed: {err}")),
+            }
+            return true;
+        }
+
+        if let AttachScreen::Session(view) = &self.screen
+            && let Some(text) = view.latest_assistant_text()
+        {
+            match clipboard.set_text(&text) {
+                Ok(()) => self.set_status_notice("Copied latest assistant response"),
+                Err(err) => self.set_status_error(format!("Copy failed: {err}")),
+            }
+            return true;
+        }
+
+        self.set_status_notice("Nothing to copy");
+        true
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<AttachCommand> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if key.code == KeyCode::Esc && self.screen_selection.take().is_some() {
+            return None;
+        }
 
         match &mut self.screen {
             AttachScreen::Selector(selector) => match key.code {
@@ -544,7 +812,9 @@ impl AttachApp {
                     });
                 }
 
-                if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+                if self.keybindings.matches(key, AppAction::ToolsExpand)
+                    || (ctrl && matches!(key.code, KeyCode::Char('o' | 'O')))
+                {
                     view.tools_expanded = !view.tools_expanded;
                     return None;
                 }
@@ -643,14 +913,55 @@ impl AttachApp {
                     }
                 }
 
-                // Normal transcript + prompt/steer composer routing.
+                // Normal transcript + multiline ComposerInput / InputHistory routing.
+                if self.keybindings.matches(key, AppAction::AltScreenBottom)
+                    || (ctrl && key.code == KeyCode::End)
+                {
+                    view.scroll_from_bottom = 0;
+                    return None;
+                }
+
                 match key.code {
-                    KeyCode::Up => {
-                        view.scroll_up(1);
+                    KeyCode::Up if alt && !ctrl => {
+                        let current = view.composer.text();
+                        if let Some(older) = view.history.older(&current) {
+                            view.composer.set_text(older);
+                        }
                         None
                     }
-                    KeyCode::Down => {
-                        view.scroll_down(1);
+                    KeyCode::Down if alt && !ctrl => {
+                        if let Some(newer) = view.history.newer() {
+                            view.composer.set_text(newer);
+                        }
+                        None
+                    }
+                    KeyCode::Char('p') if ctrl && !alt => {
+                        let current = view.composer.text();
+                        if let Some(older) = view.history.older(&current) {
+                            view.composer.set_text(older);
+                        }
+                        None
+                    }
+                    KeyCode::Char('n') if ctrl && !alt => {
+                        if let Some(newer) = view.history.newer() {
+                            view.composer.set_text(newer);
+                        }
+                        None
+                    }
+                    KeyCode::Up if !ctrl && !alt => {
+                        if view.composer.cursor_row() > 0 {
+                            view.composer.handle_key(key);
+                        } else {
+                            view.scroll_up(1);
+                        }
+                        None
+                    }
+                    KeyCode::Down if !ctrl && !alt => {
+                        if !view.composer.is_cursor_on_last_line() {
+                            view.composer.handle_key(key);
+                        } else {
+                            view.scroll_down(1);
+                        }
                         None
                     }
                     KeyCode::PageUp => {
@@ -661,13 +972,10 @@ impl AttachApp {
                         view.scroll_down(page_step);
                         None
                     }
-                    KeyCode::End if ctrl => {
-                        view.scroll_from_bottom = 0;
-                        None
-                    }
-                    KeyCode::Char('c') if ctrl => {
+                    KeyCode::Char('c') if ctrl && !shift => {
                         if !view.composer.is_empty() {
                             view.composer.clear();
+                            view.history.reset_navigation();
                             None
                         } else if view.is_running {
                             Some(AttachCommand::Interrupt {
@@ -684,20 +992,27 @@ impl AttachApp {
                             None
                         }
                     }
-                    KeyCode::Char('u') if ctrl => {
-                        view.composer.clear();
+                    KeyCode::Esc => Some(AttachCommand::Detach),
+                    KeyCode::Enter if shift || alt => {
+                        self.screen_selection = None;
+                        view.composer.insert_newline();
+                        view.history.reset_navigation();
                         None
                     }
-                    KeyCode::Esc => Some(AttachCommand::Detach),
-                    KeyCode::Backspace => {
-                        view.composer.pop();
+                    KeyCode::Char('j') if ctrl && !alt => {
+                        self.screen_selection = None;
+                        view.composer.insert_newline();
+                        view.history.reset_navigation();
                         None
                     }
                     KeyCode::Enter => {
-                        let text = view.composer.trim().to_owned();
+                        self.screen_selection = None;
+                        let expanded = view.composer.expand_text();
+                        let text = expanded.trim().to_owned();
                         if text.is_empty() {
                             return None;
                         }
+                        view.history.record(&text);
                         view.composer.clear();
                         view.scroll_from_bottom = 0;
                         Some(AttachCommand::Steer {
@@ -705,11 +1020,13 @@ impl AttachApp {
                             text,
                         })
                     }
-                    KeyCode::Char(ch) if !ctrl && !alt => {
-                        view.composer.push(ch);
+                    _ => {
+                        self.screen_selection = None;
+                        if view.composer.handle_key(key) {
+                            view.history.reset_navigation();
+                        }
                         None
                     }
-                    _ => None,
                 }
             }
         }
@@ -817,22 +1134,28 @@ impl AttachApp {
     pub(crate) fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
+            self.last_ime_cursor = None;
             return;
         }
-        match &mut self.screen {
+        self.last_ime_cursor = match &mut self.screen {
             AttachScreen::Selector(selector) => {
                 render_selector_view(frame, area, selector, &self.theme, self.status.as_ref());
+                None
             }
-            AttachScreen::Session(view) => {
-                render_session_view(
-                    frame,
-                    area,
-                    view,
-                    &self.theme,
-                    &self.presenters,
-                    self.status.as_ref(),
-                );
-            }
+            AttachScreen::Session(view) => render_session_view(
+                frame,
+                area,
+                view,
+                &self.theme,
+                self.theme_revision,
+                self.animation_frame,
+                &self.presenters,
+                self.status.as_ref(),
+            ),
+        };
+        self.last_surface.capture_into(frame.buffer_mut());
+        if let Some(selection) = self.screen_selection {
+            self.last_surface.paint(frame.buffer_mut(), selection);
         }
     }
 }
@@ -941,28 +1264,44 @@ fn render_selector_view(
     frame.render_widget(Paragraph::new(footer_line), chunks[2]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_session_view(
     frame: &mut Frame<'_>,
     area: Rect,
     view: &mut AttachSessionView,
     theme: &Theme,
+    theme_revision: u64,
+    animation_frame: usize,
     presenters: &PresentationRegistry,
     status: Option<&StatusBanner>,
-) {
+) -> Option<Position> {
     let has_modal = !view.pending_approvals.is_empty();
+    let composer_inner_w = area.width.saturating_sub(2).max(1);
+    let desired_composer_h = if has_modal {
+        3u16
+    } else {
+        let visual_lines = view
+            .composer
+            .visual_max_row(composer_inner_w)
+            .saturating_add(1);
+        let max_h = area.height.saturating_sub(8).clamp(3, 8);
+        u16::try_from(visual_lines.saturating_add(2))
+            .unwrap_or(max_h)
+            .clamp(3, max_h)
+    };
     let constraints = if has_modal {
         vec![
             Constraint::Length(4),
             Constraint::Min(3),
             Constraint::Length(7),
-            Constraint::Length(3),
+            Constraint::Length(desired_composer_h),
             Constraint::Length(1),
         ]
     } else {
         vec![
             Constraint::Length(4),
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(desired_composer_h),
             Constraint::Length(1),
         ]
     };
@@ -986,8 +1325,9 @@ fn render_session_view(
             theme.fg(FgToken::Warning).add_modifier(Modifier::BOLD),
         )
     } else if view.is_running {
+        let spinner = SPINNER_FRAMES[animation_frame % SPINNER_FRAMES.len()];
         (
-            " ● Running ".to_owned(),
+            format!(" {spinner} Running "),
             theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
         )
     } else {
@@ -1036,12 +1376,12 @@ fn render_session_view(
         header_area,
     );
 
-    // 2. Historical + Live Streaming Transcript.
+    // 2. Historical (cached) + Live Streaming (incremental Markdown + thinking) Transcript.
     let width = usize::from(transcript_area.width.max(1));
     let viewport_height = usize::from(transcript_area.height);
     view.last_viewport_height = viewport_height.max(1);
 
-    let rendered_lines = render_transcript_lines(view, width, theme, presenters);
+    let rendered_lines = render_transcript_lines(view, width, theme, theme_revision, presenters);
     let total_lines = rendered_lines.len();
     let max_scroll = total_lines.saturating_sub(viewport_height);
     view.scroll_from_bottom = view.scroll_from_bottom.min(max_scroll);
@@ -1062,11 +1402,11 @@ fn render_session_view(
         );
     }
 
-    // 4. Prompt / Steer Composer.
+    // 4. Multiline Prompt / Steer Composer backed by shared ComposerInput.
     let composer_title = if view.is_running {
-        " Steer Active Run "
+        " Steer Active Run (Shift+Enter newline) "
     } else {
-        " Prompt Session "
+        " Prompt Session (Shift+Enter newline) "
     };
     let composer_border_style = if has_modal {
         theme.fg(FgToken::BorderMuted)
@@ -1077,39 +1417,50 @@ fn render_session_view(
         .title(Span::styled(composer_title, theme.fg(FgToken::Muted)))
         .borders(Borders::ALL)
         .border_style(composer_border_style);
+    let inner = composer_block.inner(composer_area);
+    frame.render_widget(composer_block, composer_area);
 
-    let composer_line = if has_modal {
-        Line::from(Span::styled(
-            " Resolve pending approval above ([y]/[n]/[x]/[r]), or press Ctrl-T for local takeover",
-            theme.fg(FgToken::Dim),
-        ))
-    } else if view.composer.is_empty() {
-        Line::from(vec![
-            Span::styled(" › ", theme.fg(FgToken::Accent)),
-            Span::styled(
-                "Type a message and press Enter to steer/prompt...",
+    let ime_cursor = if has_modal {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Resolve pending approval above ([y]/[n]/[x]/[r]), or press Ctrl-T for local takeover",
                 theme.fg(FgToken::Dim),
-            ),
-        ])
+            ))),
+            inner,
+        );
+        None
+    } else if view.composer.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" › ", theme.fg(FgToken::Accent)),
+                Span::styled(
+                    "Type a message and press Enter to steer/prompt (Alt+↑/↓ history)...",
+                    theme.fg(FgToken::Dim),
+                ),
+            ])),
+            inner,
+        );
+        (!inner.is_empty()).then_some(Position::new(
+            inner
+                .x
+                .saturating_add(3)
+                .min(inner.right().saturating_sub(1)),
+            inner.y,
+        ))
     } else {
-        Line::from(vec![
-            Span::styled(" › ", theme.fg(FgToken::Accent)),
-            Span::styled(view.composer.clone(), theme.fg(FgToken::Text)),
-            Span::styled("█", theme.fg(FgToken::Accent)),
-        ])
+        frame.render_widget(view.composer.widget(), inner);
+        view.composer
+            .rendered_cursor_position(inner, frame.buffer_mut())
     };
-    frame.render_widget(
-        Paragraph::new(composer_line).block(composer_block),
-        composer_area,
-    );
 
     // 5. Keybindings & Status Footer.
     let footer = build_footer_line(
-        "[Enter] Send/Steer  [↑/↓/PgUp/PgDn] Scroll  [Ctrl-O] Tools  [Ctrl-T] Takeover  [Ctrl-C] Interrupt/Detach  [Esc] Detach",
+        "[Enter] Send  [Shift+Enter] Newline  [↑/↓/PgUp/PgDn] Scroll  [Ctrl-O] Tools  [Ctrl-T] Takeover  [Esc] Detach",
         status,
         theme,
     );
     frame.render_widget(Paragraph::new(footer), footer_area);
+    ime_cursor
 }
 
 fn render_approval_modal(
@@ -1201,20 +1552,156 @@ fn render_approval_modal(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn render_single_entry(
+    entry: &TranscriptEntry,
+    width: usize,
+    tools_expanded: bool,
+    cwd_str: &str,
+    theme: &Theme,
+    md_theme: MarkdownTheme,
+    presenters: &PresentationRegistry,
+) -> (bool, Vec<Line<'static>>) {
+    let empty_activities = EmptyActivityLookup;
+    let preferences = PresentationPreferences::default();
+    let mut lines = Vec::new();
+    match entry {
+        TranscriptEntry::User { text } => {
+            let md = render_with_options(
+                text,
+                false,
+                md_theme,
+                MarkdownRenderOptions {
+                    width: Some(width.saturating_sub(3).max(1)),
+                    default_style: Some(theme.fg(FgToken::UserMessageText)),
+                    ..MarkdownRenderOptions::default()
+                },
+            );
+            for (idx, mut line) in md.lines.into_iter().enumerate() {
+                let prefix = if idx == 0 {
+                    Span::styled(
+                        " › ",
+                        theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("   ")
+                };
+                line.spans.insert(0, prefix);
+                lines.push(line);
+            }
+            (true, lines)
+        }
+        TranscriptEntry::Assistant {
+            text,
+            error_message,
+        } => {
+            if !text.is_empty() {
+                let md = render_with_options(
+                    text,
+                    false,
+                    md_theme,
+                    MarkdownRenderOptions {
+                        width: Some(width.saturating_sub(2).max(1)),
+                        padding_x: 1,
+                        ..MarkdownRenderOptions::default()
+                    },
+                );
+                lines.extend(md.lines);
+            }
+            if let Some(err) = error_message {
+                lines.push(Line::from(Span::styled(
+                    format!(" Error: {err}"),
+                    theme.fg(FgToken::Error),
+                )));
+            }
+            (true, lines)
+        }
+        TranscriptEntry::Tool {
+            tool_call_id,
+            tool_name,
+            args_json,
+            output,
+            state,
+            duration_ms,
+        } => {
+            let parsed_args = serde_json::from_str::<serde_json::Value>(args_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if presenters.has_tool_presenter(tool_name) {
+                let typed_call_id = pi_core::ToolCallId::from(tool_call_id.as_str());
+                let pres_ctx = ToolPresentationContext {
+                    tool_call_id: &typed_call_id,
+                    tool_name,
+                    args: &parsed_args,
+                    fallback_detail: None,
+                    fallback_output: output.as_deref(),
+                    render_result: None,
+                    preview: None,
+                    is_pending: matches!(state, ToolState::Pending),
+                    is_running: matches!(state, ToolState::Running),
+                    is_error: matches!(state, ToolState::Failed(_)),
+                    error_message: match state {
+                        ToolState::Failed(msg) => Some(msg.as_str()),
+                        _ => None,
+                    },
+                    duration_ms: *duration_ms,
+                    cwd: cwd_str,
+                    expanded: tools_expanded,
+                    expand_hint: "ctrl+o",
+                    width,
+                    activities: &empty_activities,
+                    preferences,
+                };
+                if let Some(doc) = presenters.present_tool(&pres_ctx) {
+                    lines.extend(render_standalone_tool_presentation(
+                        &doc, width, "ctrl+o", theme,
+                    ));
+                    return (true, lines);
+                }
+            }
+            let card = render_tool_card_with_images(
+                ToolRenderInput {
+                    name: tool_name,
+                    args: &parsed_args,
+                    fallback_output: output.as_deref(),
+                    render_result: None,
+                    state,
+                    expanded: tools_expanded,
+                    expand_key_hint: "ctrl+o",
+                    output_pad: 1,
+                    max_width: u16::try_from(width).ok(),
+                    theme,
+                },
+                false,
+            );
+            lines.extend(card.lines);
+            (false, lines)
+        }
+        TranscriptEntry::Notice { text, is_error } => {
+            let style = if *is_error {
+                theme.fg(FgToken::Error)
+            } else {
+                theme.fg(FgToken::Muted)
+            };
+            lines.push(Line::from(Span::styled(format!(" [{text}]"), style)));
+            (false, lines)
+        }
+    }
+}
+
 fn render_transcript_lines(
     view: &AttachSessionView,
     width: usize,
     theme: &Theme,
+    theme_revision: u64,
     presenters: &PresentationRegistry,
 ) -> Vec<Line<'static>> {
     let md_theme = MarkdownTheme::from_theme(theme);
-    let cwd_str = view.effective_worktree_display();
-    let empty_activities = EmptyActivityLookup;
-    let preferences = PresentationPreferences::default();
 
     let mut out: Vec<Line<'static>> = Vec::new();
 
-    if view.entries.is_empty() && view.streaming_assistant.is_empty() {
+    if view.entries.is_empty()
+        && view.streaming_thinking.is_empty()
+        && view.streaming_assistant.is_empty()
+    {
         out.push(Line::from(Span::styled(
             " (no messages in session transcript yet)",
             theme.fg(FgToken::Dim),
@@ -1222,135 +1709,83 @@ fn render_transcript_lines(
         return out;
     }
 
-    for entry in &view.entries {
-        match entry {
-            TranscriptEntry::User { text } => {
-                if !out.is_empty() {
-                    out.push(Line::default());
-                }
-                let md = render_with_options(
-                    text,
-                    false,
+    let cwd_str = view.effective_worktree_display();
+    {
+        let mut cache = view.layout_cache.borrow_mut();
+        if cache.width != width
+            || cache.tools_expanded != view.tools_expanded
+            || cache.theme_revision != theme_revision
+        {
+            cache.entries.clear();
+            cache.width = width;
+            cache.tools_expanded = view.tools_expanded;
+            cache.theme_revision = theme_revision;
+        }
+        cache.entries.truncate(view.entries.len());
+
+        for (idx, (entry, &rev)) in view.entries.iter().zip(&view.entry_revisions).enumerate() {
+            let needs_render = cache
+                .entries
+                .get(idx)
+                .is_none_or(|cached| cached.revision != rev);
+            if needs_render {
+                let (leading_blank, lines) = render_single_entry(
+                    entry,
+                    width,
+                    view.tools_expanded,
+                    &cwd_str,
+                    theme,
                     md_theme,
-                    MarkdownRenderOptions {
-                        width: Some(width.saturating_sub(3).max(1)),
-                        default_style: Some(theme.fg(FgToken::UserMessageText)),
-                        ..MarkdownRenderOptions::default()
-                    },
+                    presenters,
                 );
-                for (idx, mut line) in md.lines.into_iter().enumerate() {
-                    let prefix = if idx == 0 {
-                        Span::styled(
-                            " › ",
-                            theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        Span::raw("   ")
-                    };
-                    line.spans.insert(0, prefix);
-                    out.push(line);
+                #[cfg(test)]
+                {
+                    cache.entry_renders += 1;
                 }
-            }
-            TranscriptEntry::Assistant {
-                text,
-                error_message,
-            } => {
-                if !out.is_empty() {
-                    out.push(Line::default());
-                }
-                if !text.is_empty() {
-                    let md = render_with_options(
-                        text,
-                        false,
-                        md_theme,
-                        MarkdownRenderOptions {
-                            width: Some(width.saturating_sub(2).max(1)),
-                            padding_x: 1,
-                            ..MarkdownRenderOptions::default()
-                        },
-                    );
-                    out.extend(md.lines);
-                }
-                if let Some(err) = error_message {
-                    out.push(Line::from(Span::styled(
-                        format!(" Error: {err}"),
-                        theme.fg(FgToken::Error),
-                    )));
-                }
-            }
-            TranscriptEntry::Tool {
-                tool_call_id,
-                tool_name,
-                args_json,
-                output,
-                state,
-                duration_ms,
-            } => {
-                let parsed_args = serde_json::from_str::<serde_json::Value>(args_json)
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                let mut rendered_via_presenter = false;
-                if presenters.has_tool_presenter(tool_name) {
-                    let typed_call_id = pi_core::ToolCallId::from(tool_call_id.as_str());
-                    let pres_ctx = ToolPresentationContext {
-                        tool_call_id: &typed_call_id,
-                        tool_name,
-                        args: &parsed_args,
-                        fallback_detail: None,
-                        fallback_output: output.as_deref(),
-                        render_result: None,
-                        preview: None,
-                        is_pending: matches!(state, ToolState::Pending),
-                        is_running: matches!(state, ToolState::Running),
-                        is_error: matches!(state, ToolState::Failed(_)),
-                        error_message: match state {
-                            ToolState::Failed(msg) => Some(msg.as_str()),
-                            _ => None,
-                        },
-                        duration_ms: *duration_ms,
-                        cwd: &cwd_str,
-                        expanded: view.tools_expanded,
-                        expand_hint: "ctrl+o",
-                        width,
-                        activities: &empty_activities,
-                        preferences,
-                    };
-                    if let Some(doc) = presenters.present_tool(&pres_ctx) {
-                        if !out.is_empty() {
-                            out.push(Line::default());
-                        }
-                        out.extend(render_standalone_tool_presentation(
-                            &doc, width, "ctrl+o", theme,
-                        ));
-                        rendered_via_presenter = true;
-                    }
-                }
-                if !rendered_via_presenter {
-                    let card = render_tool_card_with_images(
-                        ToolRenderInput {
-                            name: tool_name,
-                            args: &parsed_args,
-                            fallback_output: output.as_deref(),
-                            render_result: None,
-                            state,
-                            expanded: view.tools_expanded,
-                            expand_key_hint: "ctrl+o",
-                            output_pad: 1,
-                            max_width: u16::try_from(width).ok(),
-                            theme,
-                        },
-                        false,
-                    );
-                    out.extend(card.lines);
-                }
-            }
-            TranscriptEntry::Notice { text, is_error } => {
-                let style = if *is_error {
-                    theme.fg(FgToken::Error)
-                } else {
-                    theme.fg(FgToken::Muted)
+                let updated = CachedEntryLines {
+                    revision: rev,
+                    leading_blank,
+                    lines,
                 };
-                out.push(Line::from(Span::styled(format!(" [{text}]"), style)));
+                if idx < cache.entries.len() {
+                    cache.entries[idx] = updated;
+                } else {
+                    cache.entries.push(updated);
+                }
             }
+            let cached = &cache.entries[idx];
+            if cached.leading_blank && !out.is_empty() && !cached.lines.is_empty() {
+                out.push(Line::default());
+            }
+            out.extend(cached.lines.iter().cloned());
+        }
+    }
+
+    if !view.streaming_thinking.is_empty() {
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        let thinking_style = theme
+            .fg(FgToken::ThinkingText)
+            .add_modifier(Modifier::ITALIC);
+        let md = render_with_options(
+            &view.streaming_thinking,
+            true,
+            md_theme,
+            MarkdownRenderOptions {
+                width: Some(width.saturating_sub(4).max(1)),
+                default_style: Some(thinking_style),
+                ..MarkdownRenderOptions::default()
+            },
+        );
+        for (idx, mut line) in md.lines.into_iter().enumerate() {
+            let prefix = if idx == 0 {
+                Span::styled(" ┄ ", theme.fg(FgToken::Dim))
+            } else {
+                Span::styled(" │ ", theme.fg(FgToken::Dim))
+            };
+            line.spans.insert(0, prefix);
+            out.push(line);
         }
     }
 
@@ -1358,9 +1793,10 @@ fn render_transcript_lines(
         if !out.is_empty() {
             out.push(Line::default());
         }
-        let md = render_with_options(
+        let mut md_cache = view.streaming_md_cache.borrow_mut();
+        let md = render_streaming_cached(
+            &mut md_cache,
             &view.streaming_assistant,
-            true,
             md_theme,
             MarkdownRenderOptions {
                 width: Some(width.saturating_sub(2).max(1)),
@@ -1551,6 +1987,12 @@ pub(crate) async fn run_attach(
 
     let trimmed_target = target.map(str::trim).filter(|s| !s.is_empty());
 
+    let configure_app = |app: AttachApp| -> AttachApp {
+        app.with_palette(UiPalette::detect())
+            .with_keybindings(KeybindingsManager::load(Some(&agent_dir)))
+            .with_scroll_normalizer(ScrollInputNormalizer::for_terminal())
+    };
+
     // Direct CLI `--takeover` without needing an interactive selector loop.
     if takeover {
         if let Some(explicit_target) = trimmed_target {
@@ -1568,7 +2010,7 @@ pub(crate) async fn run_attach(
             let resume = execute_takeover_handshake(&client, &sessions[0].session_id).await?;
             return Ok(AttachExit::Takeover(resume));
         }
-        let app = AttachApp::from_selector(sessions, true);
+        let app = configure_app(AttachApp::from_selector(sessions, true));
         return run_attach_terminal_loop(cli.fullscreen_enabled(), app, None, &client).await;
     }
 
@@ -1577,7 +2019,10 @@ pub(crate) async fn run_attach(
             .subscribe_session(explicit_target)
             .await
             .map_err(|err| format_ipc_error(&sock, err))?;
-        (AttachApp::from_snapshot(snapshot), Some(stream))
+        (
+            configure_app(AttachApp::from_snapshot(snapshot)),
+            Some(stream),
+        )
     } else {
         let sessions = client
             .list_sessions()
@@ -1586,7 +2031,10 @@ pub(crate) async fn run_attach(
         if sessions.is_empty() {
             return Err("no daemon sessions exist yet".to_owned());
         }
-        (AttachApp::from_selector(sessions, false), None)
+        (
+            configure_app(AttachApp::from_selector(sessions, false)),
+            None,
+        )
     };
 
     run_attach_terminal_loop(cli.fullscreen_enabled(), app, initial_stream, &client).await
@@ -1609,6 +2057,31 @@ async fn run_attach_terminal_loop(
     }
 }
 
+fn draw_attach_frame(
+    terminal: &mut TerminalSession,
+    app: &mut AttachApp,
+    show_hardware_cursor: bool,
+) -> Result<(), String> {
+    let term = terminal.terminal_mut();
+    let _ = crossterm::queue!(
+        term.backend_mut(),
+        crossterm::terminal::BeginSynchronizedUpdate
+    );
+    let draw_result = term
+        .draw(|frame| app.render(frame))
+        .map_err(|err| err.to_string());
+    let cursor_result = match draw_result {
+        Ok(_) => sync_ime_cursor(term, app.last_ime_cursor(), show_hardware_cursor)
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err),
+    };
+    let _ = crossterm::execute!(
+        term.backend_mut(),
+        crossterm::terminal::EndSynchronizedUpdate
+    );
+    cursor_result
+}
+
 async fn attach_event_loop(
     terminal: &mut TerminalSession,
     app: &mut AttachApp,
@@ -1616,15 +2089,31 @@ async fn attach_event_loop(
     client: &DaemonIpcClient,
 ) -> Result<AttachExit, String> {
     let mut input = InputStream::new();
+    let mut clipboard = SystemClipboard::default();
     let sock = client.socket_path().to_path_buf();
+    let show_hardware_cursor = hardware_cursor_enabled();
+    let mut animation_tick = tokio::time::interval(ACTIVITY_ANIMATION_INTERVAL);
+    animation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    draw_attach_frame(terminal, app, show_hardware_cursor)?;
+    let mut last_frame_at = Instant::now();
+    let mut redraw_pending = false;
 
     loop {
-        terminal
-            .terminal_mut()
-            .draw(|frame| app.render(frame))
-            .map_err(|err| err.to_string())?;
+        let next_frame_at = last_frame_at
+            .checked_add(MIN_FRAME_INTERVAL)
+            .unwrap_or(last_frame_at);
 
         tokio::select! {
+            _ = tokio::time::sleep_until(next_frame_at.into()), if redraw_pending => {
+                draw_attach_frame(terminal, app, show_hardware_cursor)?;
+                last_frame_at = Instant::now();
+                redraw_pending = false;
+            }
+            _ = animation_tick.tick(), if app.is_running() => {
+                app.tick_animation();
+                redraw_pending = true;
+            }
             maybe_input = input.next_native() => {
                 let Some(event_res) = maybe_input else {
                     return Ok(AttachExit::Detached);
@@ -1632,6 +2121,11 @@ async fn attach_event_loop(
                 let event = event_res.map_err(|err| err.to_string())?;
                 match event {
                     Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                        if app.try_handle_copy_key(key, &mut clipboard) {
+                            redraw_pending = true;
+                            continue;
+                        }
+                        redraw_pending = true;
                         let Some(command) = app.handle_key(key) else {
                             continue;
                         };
@@ -1653,9 +2147,19 @@ async fn attach_event_loop(
                             Err(err) => app.set_status_error(err),
                         }
                     }
-                    Event::Paste(text) => app.handle_paste(&text),
-                    Event::Mouse(mouse) => app.handle_mouse(mouse),
-                    Event::Resize(_, _) | Event::FocusGained | Event::FocusLost | Event::Key(_) => {}
+                    Event::Paste(text) => {
+                        app.handle_paste(&text);
+                        redraw_pending = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        app.handle_mouse(mouse);
+                        redraw_pending = true;
+                    }
+                    Event::Resize(_, _) => {
+                        app.clear_selection();
+                        redraw_pending = true;
+                    }
+                    Event::FocusGained | Event::FocusLost | Event::Key(_) => {}
                 }
             }
             live_res = async {
@@ -1665,17 +2169,28 @@ async fn attach_event_loop(
                 }
             } => {
                 match live_res {
-                    Ok(Some(live_event)) => app.apply_live_event(live_event),
+                    Ok(Some(live_event)) => {
+                        app.apply_live_event(live_event);
+                        redraw_pending = true;
+                    }
                     Ok(None) => {
                         *stream = None;
                         app.set_status_notice("Daemon closed live stream (Esc to detach)");
+                        redraw_pending = true;
                     }
                     Err(err) => {
                         *stream = None;
                         app.set_status_error(format!("Live stream closed: {err}"));
+                        redraw_pending = true;
                     }
                 }
             }
+        }
+
+        if redraw_pending && last_frame_at.elapsed() >= MIN_FRAME_INTERVAL {
+            draw_attach_frame(terminal, app, show_hardware_cursor)?;
+            last_frame_at = Instant::now();
+            redraw_pending = false;
         }
     }
 }
@@ -2338,5 +2853,266 @@ mod tests {
                 takeover: false,
             })
         ));
+    }
+
+    #[derive(Default)]
+    struct FakeClipboard {
+        copied: Vec<String>,
+    }
+
+    impl crate::tui::ClipboardWriter for FakeClipboard {
+        fn set_text(&mut self, text: &str) -> Result<(), String> {
+            self.copied.push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    fn minimal_snapshot(messages: Vec<Message>, is_running: bool) -> DaemonSessionSnapshot {
+        DaemonSessionSnapshot {
+            session_id: "sess-test".to_owned(),
+            thread: ThreadKey::new("local", "test"),
+            workspace: Some("demo".to_owned()),
+            cwd: PathBuf::from("/tmp/demo"),
+            worktree_path: Some(PathBuf::from("/tmp/demo")),
+            branch: Some("main".to_owned()),
+            session_jsonl_path: PathBuf::from("/tmp/sess-test.jsonl"),
+            is_running,
+            in_memory: true,
+            messages,
+            pending_approvals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn attach_composer_supports_multiline_paste_cursor_editing_and_input_history() {
+        let mut app = AttachApp::from_snapshot(minimal_snapshot(Vec::new(), false));
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+
+        for ch in "first prompt".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(AttachCommand::Steer {
+                target: "sess-test".to_owned(),
+                text: "first prompt".to_owned(),
+            })
+        );
+
+        // Multiline draft via Shift+Enter.
+        for ch in "line one".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None
+        );
+        for ch in "line two".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(
+            screen.contains("line one") && screen.contains("line two"),
+            "expected multiline composer lines rendered, got:\n{screen}"
+        );
+        assert!(
+            app.last_ime_cursor().is_some(),
+            "expected IME cursor position to be recorded while composer is active"
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(AttachCommand::Steer {
+                target: "sess-test".to_owned(),
+                text: "line one\nline two".to_owned(),
+            })
+        );
+
+        // InputHistory recall via Alt+Up / Alt+Down.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(AttachCommand::Steer {
+                target: "sess-test".to_owned(),
+                text: "first prompt".to_owned(),
+            })
+        );
+
+        // Multi-line paste collapses large paste into placeholder and expands cleanly on Enter.
+        let large_paste = "p1\np2\np3\np4\np5\np6\np7";
+        app.handle_paste(large_paste);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(AttachCommand::Steer {
+                target: "sess-test".to_owned(),
+                text: large_paste.to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn attach_palette_adapts_light_and_dark_themes() {
+        use crate::tui::{RgbColor, TerminalAppearance, UiPalette};
+
+        let light_palette = UiPalette::from_background(Some(RgbColor::new(250, 250, 250)));
+        let dark_palette = UiPalette::from_background(Some(RgbColor::new(20, 22, 26)));
+
+        let light_app = AttachApp::from_snapshot(minimal_snapshot(Vec::new(), false))
+            .with_palette(light_palette);
+        let dark_app = AttachApp::from_snapshot(minimal_snapshot(Vec::new(), false))
+            .with_palette(dark_palette);
+
+        assert_eq!(light_app.theme().appearance, TerminalAppearance::Light);
+        assert_eq!(dark_app.theme().appearance, TerminalAppearance::Dark);
+        assert_ne!(
+            light_app.theme().fg(crate::tui::theme::FgToken::Text),
+            dark_app.theme().fg(crate::tui::theme::FgToken::Text)
+        );
+    }
+
+    #[test]
+    fn attach_renders_thinking_deltas_and_caches_historical_entries_across_streaming() {
+        let history = vec![
+            Message::User(UserMessage::text("Summarize the diff", 1_700_000_000_000)),
+            sample_assistant_with_bash(),
+        ];
+        let mut app = AttachApp::from_snapshot(minimal_snapshot(history, true));
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let initial_renders = match &app.screen {
+            super::AttachScreen::Session(view) => view.layout_cache.borrow().entry_renders,
+            super::AttachScreen::Selector(_) => unreachable!(),
+        };
+        assert_eq!(
+            initial_renders, 3,
+            "expected user + assistant + bash tool entries rendered once on first frame"
+        );
+
+        // Stream thinking + multiple assistant text deltas; historical entries must stay cached.
+        app.apply_live_event(DaemonLiveEvent::ThinkingDelta {
+            session_id: "sess-test".to_owned(),
+            delta: "Inspecting retry jitter logic...".to_owned(),
+        });
+        app.apply_live_event(DaemonLiveEvent::TextDelta {
+            session_id: "sess-test".to_owned(),
+            delta: "First settled paragraph.\n\n".to_owned(),
+        });
+        app.tick_animation();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        app.apply_live_event(DaemonLiveEvent::TextDelta {
+            session_id: "sess-test".to_owned(),
+            delta: "Second live **chunk**.".to_owned(),
+        });
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        assert!(
+            screen.contains("Inspecting retry jitter logic..."),
+            "expected live thinking delta in transcript, got:\n{screen}"
+        );
+        assert!(
+            screen.contains("First settled paragraph.") && screen.contains("Second live chunk."),
+            "expected incremental streaming assistant Markdown, got:\n{screen}"
+        );
+        assert!(
+            screen.contains("⠙ Running"),
+            "expected animated spinner after tick_animation(), got:\n{screen}"
+        );
+
+        let after_streaming_renders = match &app.screen {
+            super::AttachScreen::Session(view) => view.layout_cache.borrow().entry_renders,
+            super::AttachScreen::Selector(_) => unreachable!(),
+        };
+        assert_eq!(
+            after_streaming_renders, initial_renders,
+            "streaming deltas must not re-render static historical transcript entries"
+        );
+    }
+
+    #[test]
+    fn attach_supports_screen_text_selection_drag_and_clipboard_copy() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let assistant = Message::assistant(AssistantMessage {
+            duration_ms: Some(42),
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: vec![ContentBlock::Text(TextContent::new(
+                "Output contains UNIQUE_COPY_TARGET for clipboard check.",
+            ))],
+            api: "openai-completions".to_owned(),
+            provider: ProviderId::from("openai"),
+            model: ModelId::from("gpt-4o"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 1_700_000_000_010,
+        });
+        let mut app = AttachApp::from_snapshot(minimal_snapshot(vec![assistant], false));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let screen = buffer_text(&terminal);
+        let target = "UNIQUE_COPY_TARGET";
+        let (row_idx, col_start) = screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| line.find(target).map(|x| (y as u16, x as u16)))
+            .expect("target token should be visible on screen");
+        let col_end = col_start + (target.len() as u16) - 1;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col_start,
+            row: row_idx,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col_end,
+            row: row_idx,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col_end,
+            row: row_idx,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let mut clipboard = FakeClipboard::default();
+        assert!(
+            app.try_handle_copy_key(ctrl('c'), &mut clipboard),
+            "Ctrl+C with active selection should copy selection"
+        );
+        assert_eq!(clipboard.copied, vec![target.to_owned()]);
+
+        // With no active selection, Alt+C copies the latest assistant response.
+        assert!(
+            app.try_handle_copy_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+                &mut clipboard
+            ),
+            "Alt+C without selection should copy latest assistant response"
+        );
+        assert_eq!(
+            clipboard.copied.last().map(String::as_str),
+            Some("Output contains UNIQUE_COPY_TARGET for clipboard check.")
+        );
     }
 }

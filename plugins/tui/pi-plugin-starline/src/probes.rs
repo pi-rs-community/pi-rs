@@ -6,12 +6,26 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const GIT_DEBOUNCE: Duration = Duration::from_secs(2);
 const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CHANGED_FILES: usize = 30;
+const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_INITIAL_POLL: Duration = Duration::from_millis(2);
+const PROBE_MAX_POLL: Duration = Duration::from_millis(20);
+const MAX_PROBE_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// RAII guard that guarantees an in-flight probe flag is released on normal exit,
+/// task abort, spawn failure, or panic unwind.
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// One changed file entry reported by `git status --porcelain=v2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,21 +72,57 @@ pub struct RuntimeProbeSnapshot {
 
 #[derive(Debug, Default)]
 struct ProbeStore {
-    git: Option<GitProbeSnapshot>,
+    git: Option<Arc<GitProbeSnapshot>>,
     git_last_cwd: String,
     git_last_started: Option<Instant>,
-    runtime: Option<RuntimeProbeSnapshot>,
+    runtime: Option<Arc<RuntimeProbeSnapshot>>,
     runtime_last_cwd: String,
     runtime_last_started: Option<Instant>,
 }
 
 /// Thread-safe coordinator for debounced background probes.
-#[derive(Debug, Default)]
 pub struct ProbeManager {
     state: RwLock<ProbeStore>,
-    git_in_flight: AtomicBool,
-    runtime_in_flight: AtomicBool,
+    git_in_flight: Arc<AtomicBool>,
+    runtime_in_flight: Arc<AtomicBool>,
     revision: AtomicU64,
+    cancelled: Arc<AtomicBool>,
+    repaint: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Default for ProbeManager {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(ProbeStore::default()),
+            git_in_flight: Arc::new(AtomicBool::new(false)),
+            runtime_in_flight: Arc::new(AtomicBool::new(false)),
+            revision: AtomicU64::new(0),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            repaint: RwLock::new(None),
+            tasks: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProbeManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProbeManager")
+            .field("revision", &self.revision.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for ProbeManager {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl ProbeManager {
@@ -80,11 +130,38 @@ impl ProbeManager {
         Arc::new(Self::default())
     }
 
+    pub fn set_repaint_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .repaint
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cb);
+    }
+
+    fn notify_repaint(&self) {
+        if let Some(cb) = self
+            .repaint
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            cb();
+        }
+    }
+
+    fn record_task(&self, handle: tokio::task::AbortHandle) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
 
-    pub fn git_snapshot(&self) -> Option<GitProbeSnapshot> {
+    pub fn git_snapshot(&self) -> Option<Arc<GitProbeSnapshot>> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -92,7 +169,7 @@ impl ProbeManager {
             .clone()
     }
 
-    pub fn runtime_snapshot(&self) -> Option<RuntimeProbeSnapshot> {
+    pub fn runtime_snapshot(&self) -> Option<Arc<RuntimeProbeSnapshot>> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -111,7 +188,7 @@ impl ProbeManager {
             guard.git_last_cwd = snap.cwd.clone();
             guard.git_last_started = Some(Instant::now());
         }
-        guard.git = snapshot;
+        guard.git = snapshot.map(Arc::new);
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -126,7 +203,7 @@ impl ProbeManager {
             guard.runtime_last_cwd = snap.cwd.clone();
             guard.runtime_last_started = Some(Instant::now());
         }
-        guard.runtime = snapshot;
+        guard.runtime = snapshot.map(Arc::new);
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -136,7 +213,7 @@ impl ProbeManager {
             return;
         }
         let now = Instant::now();
-        {
+        let in_flight_guard = {
             let mut guard = self
                 .state
                 .write()
@@ -157,28 +234,44 @@ impl ProbeManager {
             }
             guard.git_last_cwd = cwd.to_string();
             guard.git_last_started = Some(now);
-        }
+            InFlightGuard(Arc::clone(&self.git_in_flight))
+        };
 
         let manager = Arc::clone(self);
+        let cancelled = Arc::clone(&self.cancelled);
         let cwd_owned = cwd.to_string();
-        let spawn_result = std::thread::Builder::new()
-            .name("starline-git-probe".into())
-            .spawn(move || {
-                let result = probe_git_sync(&cwd_owned);
-                {
-                    let mut guard = manager
-                        .state
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.git_last_cwd == cwd_owned {
-                        guard.git = result;
-                        manager.revision.fetch_add(1, Ordering::Relaxed);
-                    }
+        let run = move || {
+            let _in_flight = in_flight_guard;
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = probe_git_sync(&cwd_owned, &cancelled).map(Arc::new);
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let mut updated = false;
+            {
+                let mut guard = manager
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.git_last_cwd == cwd_owned {
+                    guard.git = result;
+                    manager.revision.fetch_add(1, Ordering::Relaxed);
+                    updated = true;
                 }
-                manager.git_in_flight.store(false, Ordering::Release);
-            });
-        if spawn_result.is_err() {
-            self.git_in_flight.store(false, Ordering::Release);
+            }
+            if updated {
+                manager.notify_repaint();
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let join = rt.spawn_blocking(run);
+            self.record_task(join.abort_handle());
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("starline-git-probe".into())
+                .spawn(run);
         }
     }
 
@@ -188,7 +281,7 @@ impl ProbeManager {
             return;
         }
         let now = Instant::now();
-        {
+        let in_flight_guard = {
             let mut guard = self
                 .state
                 .write()
@@ -209,55 +302,131 @@ impl ProbeManager {
             }
             guard.runtime_last_cwd = cwd.to_string();
             guard.runtime_last_started = Some(now);
-        }
+            InFlightGuard(Arc::clone(&self.runtime_in_flight))
+        };
 
         let manager = Arc::clone(self);
+        let cancelled = Arc::clone(&self.cancelled);
         let cwd_owned = cwd.to_string();
-        let spawn_result = std::thread::Builder::new()
-            .name("starline-rt-probe".into())
-            .spawn(move || {
-                let result = probe_runtime_sync(&cwd_owned);
-                {
-                    let mut guard = manager
-                        .state
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.runtime_last_cwd == cwd_owned {
-                        guard.runtime = result;
-                        manager.revision.fetch_add(1, Ordering::Relaxed);
-                    }
+        let run = move || {
+            let _in_flight = in_flight_guard;
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = probe_runtime_sync(&cwd_owned, &cancelled).map(Arc::new);
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let mut updated = false;
+            {
+                let mut guard = manager
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.runtime_last_cwd == cwd_owned {
+                    guard.runtime = result;
+                    manager.revision.fetch_add(1, Ordering::Relaxed);
+                    updated = true;
                 }
-                manager.runtime_in_flight.store(false, Ordering::Release);
-            });
-        if spawn_result.is_err() {
-            self.runtime_in_flight.store(false, Ordering::Release);
+            }
+            if updated {
+                manager.notify_repaint();
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let join = rt.spawn_blocking(run);
+            self.record_task(join.abort_handle());
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("starline-rt-probe".into())
+                .spawn(run);
         }
     }
 }
 
-fn probe_git_sync(cwd: &str) -> Option<GitProbeSnapshot> {
-    let status_out = std::process::Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !status_out.status.success() {
+/// Executes a read-only probe command with a strict wall-clock timeout and cancellation check.
+///
+/// Drains stdout concurrently on a helper thread so large outputs never block the child
+/// against the OS pipe buffer while we wait for completion.
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if cancelled.load(Ordering::Acquire) {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&status_out.stdout);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut reader = stdout;
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_PROBE_STDOUT_BYTES.saturating_sub(out.len());
+            if remaining > 0 {
+                out.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+        }
+        out
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll = PROBE_INITIAL_POLL;
+    let status = loop {
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(poll.min(remaining));
+                poll = (poll * 2).min(PROBE_MAX_POLL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let bytes = reader.join().ok()?;
+    status.success().then_some(bytes)
+}
+
+fn probe_git_sync(cwd: &str, cancelled: &AtomicBool) -> Option<GitProbeSnapshot> {
+    let mut status_cmd = std::process::Command::new("git");
+    status_cmd
+        .args(["status", "--porcelain=v2", "--branch"])
+        .current_dir(cwd);
+    let status_bytes = run_command_with_timeout(status_cmd, PROBE_COMMAND_TIMEOUT, cancelled)?;
+    let stdout = String::from_utf8_lossy(&status_bytes);
     let mut snapshot = parse_git_porcelain_v2(cwd, &stdout);
 
-    if let Ok(stash_out) = std::process::Command::new("git")
-        .args(["stash", "list"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        && stash_out.status.success()
+    let mut stash_cmd = std::process::Command::new("git");
+    stash_cmd.args(["stash", "list"]).current_dir(cwd);
+    if let Some(stash_bytes) = run_command_with_timeout(stash_cmd, PROBE_COMMAND_TIMEOUT, cancelled)
     {
-        let stash_stdout = String::from_utf8_lossy(&stash_out.stdout);
+        let stash_stdout = String::from_utf8_lossy(&stash_bytes);
         snapshot.stashes = stash_stdout
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -454,21 +623,54 @@ pub fn parse_runtime_version(raw: &str) -> Option<String> {
     None
 }
 
-fn probe_runtime_sync(cwd: &str) -> Option<RuntimeProbeSnapshot> {
+fn probe_runtime_sync(cwd: &str, cancelled: &AtomicBool) -> Option<RuntimeProbeSnapshot> {
     let path = Path::new(cwd);
     let marker = detect_runtime_marker(path)?;
-    let version = std::process::Command::new(marker.command)
-        .arg(marker.arg)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| parse_runtime_version(&String::from_utf8_lossy(&out.stdout)));
+    let mut cmd = std::process::Command::new(marker.command);
+    cmd.arg(marker.arg).current_dir(cwd);
+    let version = run_command_with_timeout(cmd, PROBE_COMMAND_TIMEOUT, cancelled)
+        .and_then(|bytes| parse_runtime_version(&String::from_utf8_lossy(&bytes)));
     Some(RuntimeProbeSnapshot {
         cwd: cwd.to_string(),
         kind: marker.kind,
         version,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_guard_clears_flag_on_panic_unwind() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let flag_clone = Arc::clone(&flag);
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = InFlightGuard(flag_clone);
+            panic!("simulated probe failure");
+        });
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn command_runner_honors_cancellation_and_timeout() {
+        let cancelled = AtomicBool::new(true);
+        let cmd = std::process::Command::new("true");
+        assert!(run_command_with_timeout(cmd, Duration::from_secs(1), &cancelled).is_none());
+
+        #[cfg(unix)]
+        {
+            let active = AtomicBool::new(false);
+            let mut slow = std::process::Command::new("sleep");
+            slow.arg("10");
+            let started = Instant::now();
+            let result = run_command_with_timeout(slow, Duration::from_millis(60), &active);
+            assert!(result.is_none());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timed-out subprocess should be killed promptly"
+            );
+        }
+    }
 }

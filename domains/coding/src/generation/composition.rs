@@ -34,7 +34,7 @@ use pi_plugin_manager::loader::NativePluginDescriptor;
 use pi_plugin_manager::loader::NativePlugins;
 use pi_plugin_memory::{
     HERMES_MEMORY_PROVIDER_ID, WIKI_MEMORY_PROVIDER_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
-    WikiMemoryStore, load_memory_profile_for_terminal,
+    WikiMemoryStore, load_memory_profile,
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_models::ModelsPlugin;
@@ -172,6 +172,7 @@ pub(super) struct GenerationComponents<'a> {
     pub subagents: &'a SubagentRuntime,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
+    pub extra_plugins: &'a [super::ExtraPluginFactory],
 }
 
 pub(super) struct RuntimeBuildInput<'a> {
@@ -577,6 +578,10 @@ impl GenerationComponents<'_> {
             let plugin = Arc::clone(plugin);
             builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));
         }
+        for factory in self.extra_plugins {
+            let factory = Arc::clone(factory);
+            builder = builder.try_plugin_arc(move || Ok::<_, String>(factory()));
+        }
         if let Some(js_generation) = self.javascript {
             for plugin in js_generation.plugins() {
                 builder = builder.try_plugin_arc({
@@ -850,12 +855,14 @@ pub(super) fn prepare_memory(
     config: &Config,
     settings: &GenerationSettings,
     project_trusted: bool,
+    project_trust: Option<&crate::ProjectTrustService>,
+    auto_dream_enabled: bool,
 ) -> Result<Option<ActiveMemoryPlugin>, String> {
     if !config.effective_features(&settings.values).memory {
         return Ok(None);
     }
-    let profile = load_memory_profile_for_terminal(&config.agent_dir).map_err(|e| e.to_string())?;
-    if !profile.terminal_enabled {
+    let profile = load_memory_profile(&config.agent_dir).map_err(|e| e.to_string())?;
+    if !profile.enabled {
         return Ok(None);
     }
     match profile.provider.as_str() {
@@ -878,9 +885,14 @@ pub(super) fn prepare_memory(
             let wiki_cfg = profile.wiki.ok_or_else(|| {
                 "memory.json selects provider wiki without a resolved WikiMemoryConfig".to_owned()
             })?;
-            let store = WikiMemoryStore::open(wiki_cfg).map_err(|err| err.to_string())?;
+            let store = Arc::new(WikiMemoryStore::open(wiki_cfg).map_err(|err| err.to_string())?);
+            let dream_service = crate::build_coding_dream_service(
+                config.clone(),
+                project_trust.cloned(),
+                Arc::clone(&store),
+            );
             Ok(Some(ActiveMemoryPlugin::Wiki(Arc::new(
-                WikiMemoryPlugin::new(Arc::new(store)),
+                WikiMemoryPlugin::new(store).with_dream_service(dream_service, auto_dream_enabled),
             ))))
         }
         unknown => Err(format!(

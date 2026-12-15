@@ -1,20 +1,22 @@
-//! Thin `pi-daemon` host adapter over `pi-plugin-memory`'s three-phase Dreaming engine.
+//! Thin `pi-daemon` host adapter over `pi-plugin-memory`'s unified [`DreamService`].
 //!
 //! Owns ONLY Daemon-specific lifecycle wiring:
-//! - SQLite [`DreamingScheduler`] state persistence and Daemon Three-Gate idle polling,
-//! - Feishu `/panel` [`ControlPanel`] Digest & Review approval card enqueuing,
-//! - Stale Daemon checkpoint pruning (`prune_stale_checkpoints`).
+//! - Reusing `DaemonSessionRunner`'s `owner_manager` and `BudgetService` via [`DaemonDreamHostFactory`],
+//! - Daemon idle pre-gate (`active_ordinary_claims == 0 && DurableInbox` empty) & busy session IDs,
+//! - Post-Dreaming side effects via [`DaemonDreamObserver`]: Feishu `/panel` Digest & Review
+//!   approval cards, stale `task_checkpoints` pruning (`prune_stale_checkpoints`), and redacted logging.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use pi::MultiSessionManager;
-use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink, run_coding_wiki_dream};
+use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink};
 use pi_daemon_kernel::{
-    DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingScheduler, DreamingState,
-    DurableOutbox, OutboxEnqueueRequest, redact_sensitive_text,
+    DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
+    DreamingState, DurableInbox, DurableOutbox, OutboxEnqueueRequest, redact_sensitive_text,
 };
 use pi_plugin::channel::{
     ChannelLogLevel, ChannelLogSink, ControlPanel, ControlPanelButton, ControlPanelRow,
@@ -22,10 +24,10 @@ use pi_plugin::channel::{
 };
 use pi_plugin_budget::BudgetService;
 use pi_plugin_memory::{
-    CursorTable, PublishMode, RevisionManifest, WikiDreamOutcomeStatus, WikiDreamRunOutput,
-    WikiMemoryError, WikiMemoryStore, acquire_dream_run_lock, apply_staging_run, count_inbox_notes,
-    discard_staging_run, discover_incremental_sessions, find_pending_review_report,
-    inspect_wiki_store_status, rollback_wiki_revision, run_wiki_dream, try_acquire_dream_run_lock,
+    DreamExecutionHint, DreamHostFactory, DreamOutcomeEvent, DreamOutcomeObserver, DreamRunOutcome,
+    DreamService, DreamSessionHost, DreamState, PublishMode, RevisionManifest,
+    WikiDreamOutcomeStatus, WikiMemoryError, WikiMemoryStore, apply_staging_run,
+    discard_staging_run, inspect_wiki_store_status, rollback_wiki_revision,
 };
 pub use pi_plugin_memory::{DreamRunRequest, WikiDreamActionResult};
 use pi_settings::SettingsManager;
@@ -51,29 +53,227 @@ pub struct WikiDreamStatusSnapshot {
     pub dreaming_state: DreamingState,
 }
 
+struct DaemonDreamHostFactory {
+    agent_dir: PathBuf,
+    owner_config: Config,
+    settings: SettingsManager,
+    owner_manager: MultiSessionManager,
+    budget_service: Arc<BudgetService>,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
+}
+
+impl DreamHostFactory for DaemonDreamHostFactory {
+    fn build_session_host(
+        &self,
+        _store_dir: &Path,
+        _hint: &DreamExecutionHint,
+    ) -> Result<Arc<dyn DreamSessionHost>, WikiMemoryError> {
+        let settings_snapshot = self
+            .settings
+            .load(&self.owner_config.settings_context(false));
+        let has_hashline = self
+            .owner_config
+            .effective_features(settings_snapshot.effective())
+            .hashline;
+        let warn_sink: Option<DreamWarningSink> = self.log_sink.as_ref().map(|sink| {
+            let sink = Arc::clone(sink);
+            Arc::new(move |msg: &str| {
+                sink.log(ChannelLogLevel::Warn, "daemon.dream", msg);
+            }) as DreamWarningSink
+        });
+
+        Ok(Arc::new(CodingDreamSessionHost::new(
+            self.agent_dir.clone(),
+            self.owner_config.clone(),
+            self.owner_manager.clone(),
+            Arc::clone(&self.budget_service),
+            self.owner_config.provider.clone(),
+            self.owner_config.model.clone(),
+            has_hashline,
+            warn_sink,
+        )))
+    }
+}
+
+struct DaemonDreamObserver {
+    dreaming_scheduler: DreamingScheduler,
+    outbox: DurableOutbox,
+    last_pruned_checkpoints: Arc<AtomicUsize>,
+}
+
+impl DreamOutcomeObserver for DaemonDreamObserver {
+    fn on_outcome(&self, event: &DreamOutcomeEvent<'_>) {
+        match event.output.status {
+            WikiDreamOutcomeStatus::PendingReview => {
+                if !event.reused_existing_pending_review {
+                    let run_id = event.output.run_id.as_deref().unwrap_or("dream-pending");
+                    enqueue_review_approval_card(
+                        &self.outbox,
+                        run_id,
+                        event.output.reviewed_sessions,
+                        event.output.diff_preview.as_deref().unwrap_or(""),
+                        event.output.organizer_summary.as_deref(),
+                        event.now_ms,
+                    );
+                }
+            }
+            WikiDreamOutcomeStatus::Completed => {
+                let pruned = self
+                    .dreaming_scheduler
+                    .prune_stale_checkpoints(event.now_ms)
+                    .unwrap_or(0);
+                self.last_pruned_checkpoints
+                    .store(pruned, Ordering::Release);
+                let has_wiki_changes = event.output.index_changed
+                    || !event.output.added_pages.is_empty()
+                    || !event.output.modified_pages.is_empty()
+                    || !event.output.removed_pages.is_empty();
+                if has_wiki_changes && let Some(published_rev) = event.output.published_revision {
+                    enqueue_auto_publish_digest_card(
+                        &self.outbox,
+                        published_rev,
+                        event.output.base_revision,
+                        event.output.reviewed_sessions,
+                        event.output.diff_preview.as_deref().unwrap_or(""),
+                        event.output.organizer_summary.as_deref(),
+                        event.now_ms,
+                    );
+                }
+            }
+            WikiDreamOutcomeStatus::DryRun
+            | WikiDreamOutcomeStatus::SkippedNoActivity
+            | WikiDreamOutcomeStatus::SkippedBudget
+            | WikiDreamOutcomeStatus::Failed => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_daemon_dream_service(
+    agent_dir: PathBuf,
+    owner_config: Config,
+    settings: SettingsManager,
+    wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
+    dreaming_config: Arc<RwLock<DreamingConfig>>,
+    owner_manager: MultiSessionManager,
+    budget_service: Arc<BudgetService>,
+    dreaming_scheduler: DreamingScheduler,
+    inbox: DurableInbox,
+    outbox: DurableOutbox,
+    active_ordinary_claims: Arc<AtomicUsize>,
+    active_sessions_provider: pi_plugin_memory::ActiveSessionsProvider,
+    dream_lock: Arc<tokio::sync::Mutex<()>>,
+    last_pruned_checkpoints: Arc<AtomicUsize>,
+    log_sink: Option<Arc<dyn ChannelLogSink>>,
+) -> Arc<DreamService> {
+    let initial_store = Arc::clone(
+        &wiki_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let store_provider = {
+        let wiki_store = Arc::clone(&wiki_store);
+        Arc::new(move || {
+            Arc::clone(
+                &wiki_store
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        })
+    };
+    let config_provider = {
+        let wiki_store = Arc::clone(&wiki_store);
+        let dreaming_config = Arc::clone(&dreaming_config);
+        Arc::new(move || {
+            let mut cfg = wiki_store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .config()
+                .dreaming
+                .clone();
+            let d = dreaming_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            cfg.enabled = d.enabled;
+            cfg.interval_ms = d.interval_ms;
+            cfg.min_idle_ms = d.min_idle_ms;
+            cfg
+        })
+    };
+    let auto_gate = Arc::new(move || {
+        if active_ordinary_claims.load(Ordering::Acquire) > 0 {
+            return Ok(false);
+        }
+        let counts = inbox
+            .queue_counts()
+            .map_err(|err| WikiMemoryError::InvalidConfig(err.to_string()))?;
+        Ok(counts.pending == 0 && counts.claimed == 0)
+    });
+    let host_factory = Arc::new(DaemonDreamHostFactory {
+        agent_dir: agent_dir.clone(),
+        owner_config,
+        settings,
+        owner_manager,
+        budget_service,
+        log_sink,
+    });
+    let observer = Arc::new(DaemonDreamObserver {
+        dreaming_scheduler,
+        outbox,
+        last_pruned_checkpoints,
+    });
+
+    Arc::new(
+        DreamService::new(agent_dir, initial_store, host_factory)
+            .with_store_provider(store_provider)
+            .with_dreaming_config_provider(config_provider)
+            .with_active_sessions_provider(active_sessions_provider)
+            .with_auto_gate(auto_gate)
+            .with_observer(observer)
+            .with_run_mutex(dream_lock),
+    )
+}
+
 #[derive(Clone)]
-pub(super) struct DreamWorker {
-    pub(super) agent_dir: PathBuf,
-    pub(super) owner_config: Config,
-    pub(super) settings: SettingsManager,
-    pub(super) wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
-    pub(super) owner_manager: MultiSessionManager,
-    pub(super) budget_service: Arc<BudgetService>,
-    pub(super) dreaming_scheduler: DreamingScheduler,
+pub(super) struct BackgroundDreamHandle {
+    pub(super) dream_service: Arc<DreamService>,
+    pub(super) last_pruned_checkpoints: Arc<AtomicUsize>,
     pub(super) outbox: DurableOutbox,
     pub(super) log_sink: Option<Arc<dyn ChannelLogSink>>,
 }
 
+impl BackgroundDreamHandle {
+    pub(super) async fn run_with_guard(
+        &self,
+        guard: &tokio::sync::OwnedMutexGuard<()>,
+        req: DreamRunRequest,
+        now_ms: i64,
+        active_session_ids: BTreeSet<String>,
+    ) -> Result<DaemonDreamReport, DaemonError> {
+        self.last_pruned_checkpoints.store(0, Ordering::Release);
+        let outcome = self
+            .dream_service
+            .run_with_mutex_guard(
+                guard,
+                req,
+                &DreamExecutionHint::default(),
+                &active_session_ids,
+                true,
+                now_ms,
+            )
+            .await
+            .map_err(map_wiki_err)?;
+        let pruned = self.last_pruned_checkpoints.swap(0, Ordering::AcqRel);
+        Ok(outcome_to_daemon_report(outcome, pruned))
+    }
+}
+
 impl DaemonSessionRunner {
-    pub(super) fn dream_worker(&self) -> DreamWorker {
-        DreamWorker {
-            agent_dir: self.base_config.agent_dir.clone(),
-            owner_config: self.owner_config.clone(),
-            settings: self.settings.clone(),
-            wiki_store: Arc::clone(&self.wiki_store),
-            owner_manager: self.owner_manager.clone(),
-            budget_service: Arc::clone(&self.budget_service),
-            dreaming_scheduler: self.dreaming_scheduler.clone(),
+    pub(super) fn background_dream_handle(&self) -> BackgroundDreamHandle {
+        BackgroundDreamHandle {
+            dream_service: Arc::clone(&self.dream_service),
+            last_pruned_checkpoints: Arc::clone(&self.last_pruned_checkpoints),
             outbox: self.outbox.clone(),
             log_sink: self.log_sink.clone(),
         }
@@ -89,68 +289,13 @@ impl DaemonSessionRunner {
             .collect()
     }
 
-    fn check_automatic_three_gates(
-        &self,
-        now_ms: i64,
-        active_runs: usize,
-        last_ordinary_activity_ms: i64,
-    ) -> Result<bool, DaemonError> {
-        if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
-            return Ok(false);
-        }
-
-        // Gate 1: enabled, idle window, empty DurableInbox, cooldown, interval, 60s scan throttle.
-        if !self
-            .dreaming_scheduler
-            .poll_automatic_time_and_inbox_ready(now_ms, active_runs, last_ordinary_activity_ms)?
-        {
-            return Ok(false);
-        }
-
-        let wiki_store = self.wiki_store();
-        let wiki_cfg = wiki_store.config();
-        let store_dir = wiki_store.store_dir();
-
-        // Gate 3: `pending_review` guard in `review` mode + cross-process `.dream.lock` availability.
-        if wiki_cfg.dreaming.publish_mode == PublishMode::Review
-            && find_pending_review_report(store_dir)
-                .map_err(map_wiki_err)?
-                .is_some()
-        {
-            return Ok(false);
-        }
-
-        // Gate 2: evidence threshold (`inbox-notes/` non-empty OR `unanalyzed + pending_reduce >= min_sessions`).
-        let inbox_count = count_inbox_notes(store_dir).map_err(map_wiki_err)?;
-        if inbox_count == 0 {
-            let cursors = CursorTable::load(store_dir).map_err(map_wiki_err)?;
-            let active_ids = self.active_busy_session_ids();
-            let discovered = discover_incremental_sessions(
-                &self.base_config.agent_dir,
-                &wiki_cfg.dreaming,
-                &cursors,
-                &active_ids,
-                None,
-            )
-            .map_err(map_wiki_err)?;
-            let evidence_count = discovered
-                .len()
-                .saturating_add(cursors.pending_reduce_count());
-            if evidence_count < wiki_cfg.dreaming.min_sessions {
-                return Ok(false);
-            }
-        }
-
-        self.dreaming_scheduler.reset_scan_throttle();
-        Ok(true)
-    }
-
-    /// Loads the persisted [`DreamingState`] row from `state.db`.
+    /// Loads the unified [`DreamingState`] from `<store_dir>/dream-state.json` via [`DreamService`].
     pub fn dreaming_state(&self) -> Result<Option<DreamingState>, DaemonError> {
-        self.dreaming_scheduler.load_state().map(Some)
+        let state = self.dream_service.state().map_err(map_wiki_err)?;
+        Ok(Some(dream_state_to_daemon(state)))
     }
 
-    /// Evaluates the Three-Gate automatic Dreaming trigger (`0` LLM tokens).
+    /// Evaluates the Three-Gate automatic Dreaming trigger (`0` LLM tokens) via [`DreamService`].
     pub fn should_run_idle_dream(
         &self,
         now_ms: i64,
@@ -160,16 +305,12 @@ impl DaemonSessionRunner {
         if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
-        let Ok(_dream_guard) = self.dream_lock.try_lock() else {
-            return Ok(false);
-        };
-        let wiki_store = self.wiki_store();
-        let Some(_cross_proc_lock) =
-            try_acquire_dream_run_lock(wiki_store.store_dir()).map_err(map_wiki_err)?
-        else {
-            return Ok(false);
-        };
-        self.check_automatic_three_gates(now_ms, 0, last_ordinary_activity_ms)
+        let idle_elapsed = Duration::from_millis(
+            u64::try_from(now_ms.saturating_sub(last_ordinary_activity_ms).max(0)).unwrap_or(0),
+        );
+        self.dream_service
+            .is_auto_dream_due(idle_elapsed, &BTreeSet::new(), now_ms)
+            .map_err(map_wiki_err)
     }
 
     /// Runs an automatic idle Dreaming check under `dream_lock` and `<store_dir>/.dream.lock`.
@@ -182,21 +323,22 @@ impl DaemonSessionRunner {
         if active_runs > 0 || self.active_ordinary_claims.load(Ordering::Acquire) > 0 {
             return Ok(None);
         }
-        let _dream_guard = self.dream_lock.lock().await;
-        let wiki_store = self.wiki_store();
-        let Some(_cross_proc_lock) =
-            try_acquire_dream_run_lock(wiki_store.store_dir()).map_err(map_wiki_err)?
-        else {
-            return Ok(None);
-        };
-        if !self.check_automatic_three_gates(now_ms, active_runs, last_ordinary_activity_ms)? {
-            return Ok(None);
-        }
-        let active_ids = self.active_busy_session_ids();
-        self.dream_worker()
-            .run_dream_locked(DreamRunRequest::default(), now_ms, active_ids)
+        let idle_elapsed = Duration::from_millis(
+            u64::try_from(now_ms.saturating_sub(last_ordinary_activity_ms).max(0)).unwrap_or(0),
+        );
+        self.last_pruned_checkpoints.store(0, Ordering::Release);
+        let outcome = self
+            .dream_service
+            .poll_auto_dream(
+                idle_elapsed,
+                &BTreeSet::new(),
+                &DreamExecutionHint::default(),
+                now_ms,
+            )
             .await
-            .map(Some)
+            .map_err(map_wiki_err)?;
+        let pruned = self.last_pruned_checkpoints.swap(0, Ordering::AcqRel);
+        Ok(outcome.map(|o| outcome_to_daemon_report(o, pruned)))
     }
 
     /// Executes a serialized Wiki Dreaming consolidation pass (`force` convenience wrapper).
@@ -222,14 +364,20 @@ impl DaemonSessionRunner {
         req: DreamRunRequest,
         now_ms: i64,
     ) -> Result<DaemonDreamReport, DaemonError> {
-        let _dream_guard = self.dream_lock.lock().await;
-        let wiki_store = self.wiki_store();
-        let _cross_proc_lock =
-            acquire_dream_run_lock(wiki_store.store_dir()).map_err(map_wiki_err)?;
-        let active_ids = self.active_busy_session_ids();
-        self.dream_worker()
-            .run_dream_locked(req, now_ms, active_ids)
+        self.last_pruned_checkpoints.store(0, Ordering::Release);
+        let outcome = self
+            .dream_service
+            .run(
+                req,
+                &DreamExecutionHint::default(),
+                &BTreeSet::new(),
+                true,
+                now_ms,
+            )
             .await
+            .map_err(map_wiki_err)?;
+        let pruned = self.last_pruned_checkpoints.swap(0, Ordering::AcqRel);
+        Ok(outcome_to_daemon_report(outcome, pruned))
     }
 
     /// Atomically publishes a staged `pending_review` run (`run_id`) to a new immutable Wiki revision.
@@ -238,13 +386,12 @@ impl DaemonSessionRunner {
         run_id: &str,
         now_ms: i64,
     ) -> Result<WikiDreamActionResult, DaemonError> {
-        let _dream_guard = self.dream_lock.lock().await;
-        let wiki_store = self.wiki_store();
-        let result = apply_staging_run_in_store(&wiki_store, run_id, now_ms)?;
+        let result = self
+            .dream_service
+            .apply(Some(run_id), now_ms)
+            .await
+            .map_err(map_wiki_err)?;
         let _ = self.dreaming_scheduler.prune_stale_checkpoints(now_ms);
-        let _ =
-            self.dreaming_scheduler
-                .record_completed(now_ms, run_id, now_ms, Some(&result.message));
         Ok(result)
     }
 
@@ -254,13 +401,10 @@ impl DaemonSessionRunner {
         run_id: &str,
         now_ms: i64,
     ) -> Result<WikiDreamActionResult, DaemonError> {
-        let _dream_guard = self.dream_lock.lock().await;
-        let wiki_store = self.wiki_store();
-        let result = discard_staging_run_in_store(&wiki_store, run_id, now_ms)?;
-        let _ = self
-            .dreaming_scheduler
-            .record_completed(now_ms, run_id, 0, Some(&result.message));
-        Ok(result)
+        self.dream_service
+            .discard(Some(run_id), now_ms)
+            .await
+            .map_err(map_wiki_err)
     }
 
     /// Atomically switches `current-revision.json` back to `target_revision` (or previous revision).
@@ -269,50 +413,36 @@ impl DaemonSessionRunner {
         target_revision: Option<u64>,
         now_ms: i64,
     ) -> Result<WikiDreamActionResult, DaemonError> {
-        let _dream_guard = self.dream_lock.lock().await;
-        let wiki_store = self.wiki_store();
-        rollback_wiki_in_store(&wiki_store, target_revision, now_ms)
+        self.dream_service
+            .rollback(target_revision, now_ms)
+            .await
+            .map_err(map_wiki_err)
     }
 
     /// Returns a live snapshot of Wiki revision, pending inbox notes, pending review, and cursors.
     pub fn wiki_dream_status(&self) -> Result<WikiDreamStatusSnapshot, DaemonError> {
-        let wiki_store = self.wiki_store();
-        let active_ids = self.active_busy_session_ids();
-        let dreaming_state = self.dreaming_scheduler.load_state()?;
-        build_wiki_status_snapshot(
-            &self.base_config.agent_dir,
-            &wiki_store,
-            &active_ids,
-            dreaming_state,
-        )
+        let snap = self
+            .dream_service
+            .status(&BTreeSet::new())
+            .map_err(map_wiki_err)?;
+        Ok(WikiDreamStatusSnapshot {
+            current_revision: snap.store.current_revision,
+            page_count: snap.store.page_count,
+            pending_inbox_notes: snap.store.pending_inbox_notes,
+            pending_review_run_id: snap.store.pending_review_run_id,
+            pending_review_summary: snap.store.pending_review_summary,
+            unanalyzed_sessions: snap.store.unanalyzed_sessions,
+            analyzed_pending_reduce_sessions: snap.store.analyzed_pending_reduce_sessions,
+            publish_mode: snap.store.publish_mode,
+            dreaming_state: dream_state_to_daemon(snap.state),
+        })
     }
 
     /// Lists published immutable Wiki revision manifests (newest first).
     pub fn wiki_dream_history(&self) -> Result<Vec<RevisionManifest>, DaemonError> {
-        self.wiki_store().list_revisions().map_err(map_wiki_err)
+        let (_current, revisions) = self.dream_service.history().map_err(map_wiki_err)?;
+        Ok(revisions)
     }
-}
-
-/// Compatibility wrapper running Wiki Dreaming offline via `pi_coding::run_coding_wiki_dream`.
-pub async fn run_offline_wiki_dream(
-    config: Config,
-    req: DreamRunRequest,
-    now_ms: i64,
-) -> Result<DaemonDreamReport, DaemonError> {
-    run_offline_wiki_dream_with_active_sessions(config, req, BTreeSet::new(), now_ms).await
-}
-
-/// Compatibility wrapper running Wiki Dreaming offline with excluded `active_session_ids`.
-pub async fn run_offline_wiki_dream_with_active_sessions(
-    config: Config,
-    req: DreamRunRequest,
-    active_session_ids: BTreeSet<String>,
-    now_ms: i64,
-) -> Result<DaemonDreamReport, DaemonError> {
-    let out = run_coding_wiki_dream(config, req, active_session_ids, now_ms)
-        .await
-        .map_err(map_wiki_err)?;
-    Ok(to_daemon_report(out, 0, DreamingState::default()))
 }
 
 pub fn apply_staging_run_in_store(
@@ -360,133 +490,22 @@ pub fn build_wiki_status_snapshot(
     })
 }
 
-impl DreamWorker {
-    pub(super) async fn run_dream_locked(
-        &self,
-        req: DreamRunRequest,
-        now_ms: i64,
-        active_session_ids: BTreeSet<String>,
-    ) -> Result<DaemonDreamReport, DaemonError> {
-        let wiki_store = Arc::clone(
-            &self
-                .wiki_store
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let prior_pending_run_id = find_pending_review_report(wiki_store.store_dir())
-            .map_err(map_wiki_err)?
-            .map(|r| r.run_id);
-
-        let settings_snapshot = self
-            .settings
-            .load(&self.owner_config.settings_context(false));
-        let has_hashline = self
-            .owner_config
-            .effective_features(settings_snapshot.effective())
-            .hashline;
-
-        let warn_sink: Option<DreamWarningSink> = self.log_sink.as_ref().map(|sink| {
-            let sink = Arc::clone(sink);
-            Arc::new(move |msg: &str| {
-                sink.log(ChannelLogLevel::Warn, "daemon.dream", msg);
-            }) as DreamWarningSink
-        });
-
-        let host = Arc::new(CodingDreamSessionHost::new(
-            self.agent_dir.clone(),
-            self.owner_config.clone(),
-            self.owner_manager.clone(),
-            Arc::clone(&self.budget_service),
-            self.owner_config.provider.clone(),
-            self.owner_config.model.clone(),
-            has_hashline,
-            warn_sink,
-        ));
-
-        let current_state = self.dreaming_scheduler.load_state()?;
-        let out = run_wiki_dream(
-            &self.agent_dir,
-            &wiki_store,
-            host,
-            req.clone(),
-            &active_session_ids,
-            now_ms,
-        )
-        .await
-        .map_err(map_wiki_err)?;
-
-        let mut pruned_checkpoints = 0usize;
-        let next_state = match out.status {
-            WikiDreamOutcomeStatus::SkippedNoActivity | WikiDreamOutcomeStatus::DryRun => {
-                current_state
-            }
-            WikiDreamOutcomeStatus::SkippedBudget => {
-                self.dreaming_scheduler.record_skipped_budget(now_ms)?
-            }
-            WikiDreamOutcomeStatus::Failed => self.dreaming_scheduler.record_failed(
-                now_ms,
-                out.run_id.as_deref(),
-                out.summary.as_deref(),
-            )?,
-            WikiDreamOutcomeStatus::PendingReview => {
-                let is_existing_short_circuit = !req.force
-                    && !req.dry_run
-                    && prior_pending_run_id.is_some()
-                    && prior_pending_run_id == out.run_id;
-                if is_existing_short_circuit {
-                    current_state
-                } else {
-                    let run_id = out.run_id.as_deref().unwrap_or("dream-pending");
-                    enqueue_review_approval_card(
-                        &self.outbox,
-                        run_id,
-                        out.reviewed_sessions,
-                        out.diff_preview.as_deref().unwrap_or(""),
-                        out.organizer_summary.as_deref(),
-                        now_ms,
-                    );
-                    self.dreaming_scheduler.record_pending_review(
-                        now_ms,
-                        run_id,
-                        out.summary.as_deref(),
-                    )?
-                }
-            }
-            WikiDreamOutcomeStatus::Completed => {
-                pruned_checkpoints = self.dreaming_scheduler.prune_stale_checkpoints(now_ms)?;
-                let has_wiki_changes = out.index_changed
-                    || !out.added_pages.is_empty()
-                    || !out.modified_pages.is_empty()
-                    || !out.removed_pages.is_empty();
-                if has_wiki_changes && let Some(published_rev) = out.published_revision {
-                    enqueue_auto_publish_digest_card(
-                        &self.outbox,
-                        published_rev,
-                        out.base_revision,
-                        out.reviewed_sessions,
-                        out.diff_preview.as_deref().unwrap_or(""),
-                        out.organizer_summary.as_deref(),
-                        now_ms,
-                    );
-                }
-                self.dreaming_scheduler.record_completed(
-                    now_ms,
-                    out.run_id.as_deref().unwrap_or("dream-completed"),
-                    out.max_reviewed_mtime_ms,
-                    out.summary.as_deref(),
-                )?
-            }
-        };
-
-        Ok(to_daemon_report(out, pruned_checkpoints, next_state))
+fn dream_state_to_daemon(state: DreamState) -> DreamingState {
+    DreamingState {
+        last_dream_at_ms: state.last_dream_at_ms,
+        cooldown_until_ms: state.cooldown_until_ms,
+        last_dream_session_id: state.last_run_id,
+        last_reviewed_mtime_ms: state.last_reviewed_mtime_ms,
+        last_status: state.last_status,
+        last_summary: state.last_summary,
     }
 }
 
-fn to_daemon_report(
-    out: WikiDreamRunOutput,
+fn outcome_to_daemon_report(
+    outcome: DreamRunOutcome,
     pruned_checkpoints: usize,
-    state: DreamingState,
 ) -> DaemonDreamReport {
+    let out = outcome.output;
     let status = match out.status {
         WikiDreamOutcomeStatus::Completed => DreamOutcomeStatus::Completed,
         WikiDreamOutcomeStatus::PendingReview => DreamOutcomeStatus::PendingReview,
@@ -501,7 +520,7 @@ fn to_daemon_report(
         reviewed_sessions: out.reviewed_sessions,
         pruned_checkpoints,
         summary: out.summary,
-        state,
+        state: dream_state_to_daemon(outcome.state),
         run_id: out.run_id,
         published_revision: out.published_revision,
         diff_preview: out.diff_preview,

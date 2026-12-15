@@ -1,28 +1,20 @@
 //! Deterministic benchmark harness for TUI streaming layout, frame painting, and session discovery.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
 use pi_core::{Message, ToolCallId};
-use pi_session::QueueSnapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use termina::style::RgbColor;
 
-use super::components::{ComposerInput, SelectionList};
-use super::layout_cache::TranscriptLayoutCache;
 use super::session_catalog::discover_session_choices;
-use super::state::SelectorState;
-use super::terminal::{ScrollInputNormalizer, UiPalette};
+use super::state::App;
+use super::terminal::UiPalette;
 use super::text_selection::ScreenTextSurface;
 use super::transcript::{ToolState, TranscriptItem, latest_context_usage};
-use super::{
-    App, InputHistory, RegisteredPluginInventory, extensions, keybindings, settings_view, theme,
-    view,
-};
+use super::view;
 
 #[doc(hidden)]
 pub(crate) mod bench_support {
@@ -91,126 +83,25 @@ pub(crate) mod bench_support {
                 RgbColor::new(23, 23, 25)
             };
             let palette = UiPalette::from_background(Some(background));
-            let app = App {
-                extension_surface: extensions::ExtensionSurface::default(),
-                transcript,
-                transcript_meta: HashMap::new(),
-                show_startup_header: false,
-                transcript_layout_cache: RefCell::new(TranscriptLayoutCache::default()),
-                input: ComposerInput::default(),
-                input_history: InputHistory::default(),
-                status: "Working…".to_string(),
-                queue: QueueSnapshot::default(),
-                pending_recovery: None,
-                command_specs: Vec::new(),
-                command_catalog: Vec::new(),
-                command_completions: Vec::new(),
-                model_specs: Vec::new(),
-                registered_plugins: RegisteredPluginInventory::default(),
-                session_choices: Vec::new(),
-                session_choices_source: None,
-                active_workspace_preset: None,
-                tree_choices: Vec::new(),
-                fork_choices: Vec::new(),
-                login_providers: Vec::new(),
-                logout_providers: Vec::new(),
-                command_palette: RefCell::new(SelectionList::default()),
-                dismissed_completion: None,
-                view_stack: Vec::new(),
-                view_selection: RefCell::new(SelectionList::default()),
-                selector_state: SelectorState::default(),
-                streaming_assistant: Some(streaming_index),
-                awaiting_assistant: false,
-                working_started_at: Some(Instant::now()),
-                tool_started_at: HashMap::new(),
-                bash_line: None,
-                provider: "openai-compatible".to_string(),
-                model: "gpt-4o-mini".to_string(),
-                thinking: "off".to_string(),
-                cwd: "/workspace/project".to_string(),
-                session_name: None,
-                session_tokens: 12_450,
-                session_usage: pi_core::Usage {
-                    input: 8_450,
-                    output: 4_000,
-                    total_tokens: 12_450,
-                    ..pi_core::Usage::default()
-                },
-                latest_cache_hit_rate: None,
-                git_branch: Some("main".to_string()),
-                context_tokens: Some(8_192),
-                last_context_messages: None,
-                is_running: true,
-                compacting: false,
-                tools_expanded: false,
-                hide_thinking_block: false,
-                item_expanded_overrides: HashMap::new(),
-                overrides_revision: 0,
-                tool_edit_previews: HashMap::new(),
-                async_edit_previews: false,
-                pending_edit_preview_jobs: Vec::new(),
-                presenters: std::sync::Arc::new(pi_coding::builtin_tool_presenters()),
-                tui_registry: std::sync::Arc::new(pi_plugin::ratatui::TuiRegistry::default()),
-                runtime_env: pi_core::Environment::empty(),
-                plugin_overlay: None,
-                plugin_overlay_signal: None,
-                hovered_tui_spot: None,
-                hovered_pointer_shape: crate::tui::terminal::PointerShape::Default,
-                tui_ui_revision: 0,
-                tui_next_repaint_at: Cell::new(None),
-                tui_effect_repaint_at: None,
-                pending_tui_effects: Vec::new(),
-                pending_tui_commands: Vec::new(),
-                last_tui_region_areas: RefCell::new(Vec::new()),
-                last_plugin_popover_area: Cell::new(Rect::default()),
-                last_plugin_bottom_pane_area: Cell::new(Rect::default()),
-                activities: crate::tui::presentation::ActivityState::default(),
-                agent_dir: None,
-                theme_override: None,
-                theme_cache: RefCell::new(crate::tui::state::ThemeCache::default()),
-                startup_header_cache: RefCell::new(crate::tui::state::StartupHeaderCache::default()),
-                workspace_files_cache: RefCell::new(None),
-                suggestions_cache: RefCell::new(None),
-                composer_had_wide_glyphs: Cell::new(false),
-                theme_file_stamp: None,
-                theme_revision: 0,
-                theme_preview_backup: None,
-                available_themes: vec![
-                    theme::SYSTEM_THEME_NAME.to_string(),
-                    "dark".to_string(),
-                    "light".to_string(),
-                ],
-                quantize_256: false,
-                keybindings: keybindings::KeybindingsManager::default(),
-                ui_settings: settings_view::UiSettingsState::default(),
-                scoped_models_picker: settings_view::ScopedModelsPicker::default(),
-                last_transcript_area: Cell::new(Rect::default()),
-                jump_to_latest_rect: Cell::new(None),
-                fullscreen: true,
-                scrollbar_interaction:
-                    super::super::components::scrollbar::ScrollbarInteraction::default(),
-                flash_toast: None,
-                last_click: None,
-                suppress_next_left_mouse_up: false,
-                selection_auto_scroll: None,
-                appearance: Cell::new(palette.terminal_appearance),
-                has_terminal_background: Cell::new(palette.has_background()),
-                terminal_colors: Cell::new(palette.terminal_colors),
-                animation_frame: 0,
-                transcript_scroll: Cell::new(crate::tui::state::TranscriptScroll::new()),
-                scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
-                screen_selection: None,
-                search: super::super::search::TranscriptSearchState::default(),
-                image_cache: RefCell::new(HashMap::new()),
-                trust_prompt: None,
-                pending_auth: None,
-                login_dialog: None,
-                pending_host_op: None,
-                pending_dream: None,
-                dream_in_flight: false,
-                epoch: 1,
-                quit: false,
+            let mut app = App::for_test();
+            app.transcript.items = crate::tui::transcript::TranscriptStore::from_vec(transcript);
+            app.transcript.streaming_assistant = Some(streaming_index);
+            app.transcript.working_started_at = Some(Instant::now());
+            app.status = "Working…".to_string();
+            app.session.session_tokens = 12_450;
+            app.session.session_usage = pi_core::Usage {
+                input: 8_450,
+                output: 4_000,
+                total_tokens: 12_450,
+                ..pi_core::Usage::default()
             };
+            app.session.context_tokens = Some(8_192);
+            app.session.is_running = true;
+            app.viewport.appearance.set(palette.terminal_appearance);
+            app.viewport
+                .has_terminal_background
+                .set(palette.has_background());
+            app.viewport.terminal_colors.set(palette.terminal_colors);
             let terminal = Terminal::new(TestBackend::new(width, height))
                 .map_err(|error| error.to_string())?;
             let mut harness = Self {
@@ -234,9 +125,9 @@ pub(crate) mod bench_support {
         }
 
         pub fn reset_streaming_tail(&mut self) -> Result<(), String> {
-            if let Some(index) = self.app.streaming_assistant
+            if let Some(index) = self.app.transcript.streaming_assistant
                 && let Some(TranscriptItem::Assistant { text, .. }) =
-                    self.app.transcript.get_mut(index)
+                    self.app.transcript.items.get_mut(index)
             {
                 text.clone_from(&self.base_streaming_text);
             }
@@ -244,9 +135,9 @@ pub(crate) mod bench_support {
         }
 
         pub fn step_streaming_delta(&mut self, delta: &str) -> Result<usize, String> {
-            if let Some(index) = self.app.streaming_assistant
+            if let Some(index) = self.app.transcript.streaming_assistant
                 && let Some(TranscriptItem::Assistant { text, .. }) =
-                    self.app.transcript.get_mut(index)
+                    self.app.transcript.items.get_mut(index)
             {
                 text.push_str(delta);
             }
@@ -258,7 +149,7 @@ pub(crate) mod bench_support {
             self.terminal
                 .draw(|frame| view::draw(frame, &self.app, self.palette))
                 .map_err(|error| error.to_string())?;
-            Ok(self.app.transcript.len())
+            Ok(self.app.transcript.items.len())
         }
 
         pub fn draw_cached_frame(&mut self) -> Result<usize, String> {
@@ -272,6 +163,34 @@ pub(crate) mod bench_support {
             std::hint::black_box(&areas);
             std::hint::black_box(&surface);
             Ok(usize::from(completed.area.width) * usize::from(completed.area.height))
+        }
+
+        /// Simulates a plugin chrome/region/popover revision tick (e.g. footer probe or popover
+        /// interaction) and verifies transcript layout cache stays hit without rebuild.
+        pub fn step_plugin_chrome_tick(&mut self) -> Result<usize, String> {
+            self.app.host.chrome_ui_revision = self.app.host.chrome_ui_revision.wrapping_add(1);
+            let completed = self
+                .terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette))
+                .map_err(|error| error.to_string())?;
+            Ok(usize::from(completed.area.width) * usize::from(completed.area.height))
+        }
+
+        /// Prepares a multi-block streaming assistant message (settled code/prose blocks + volatile tail)
+        /// for benchmarking incremental streaming Markdown deltas.
+        pub fn seed_long_streaming_markdown(
+            &mut self,
+            settled_sections: usize,
+        ) -> Result<(), String> {
+            let mut body = String::new();
+            for i in 0..settled_sections {
+                body.push_str(&format!(
+                    "### Section {i}\n\nExplanation for section {i} with `inline_code` and **bold**.\n\n```rust\nfn section_{i}(x: usize) -> usize {{\n    x.saturating_add({i})\n}}\n```\n\n"
+                ));
+            }
+            body.push_str("Streaming tail paragraph:");
+            self.base_streaming_text = body;
+            self.reset_streaming_tail()
         }
     }
 }

@@ -528,7 +528,7 @@ domains/coding/plugins/features/pi-plugin-workspace
 domains/coding/plugins/features/pi-plugin-{hashline-edit,codemode,memory-hermes,schedule,session-transfer}
                                 Coding feature plugins: hashline edit, sandboxed script runtime, local memory, cron schedules, and session transfer
 plugins/features/pi-plugin-memory
-                                Domain-neutral immutable read-only Wiki memory library (`WikiMemoryStore`, `wiki_note_save`, two-phase `cursors.json`, staging verification & diff) and three-phase zero-shell Dreaming engine (`run_wiki_dream`, `DreamSessionHost`, `.dream.lock`, file-backed Three-Gate Auto-Dream)
+                                Domain-neutral immutable read-only Wiki memory library (`WikiMemoryStore`, `wiki_note_save`, two-phase `cursors.json`, staging verification & diff), three-phase zero-shell Dreaming engine (`run_wiki_dream`, `DreamService`, `DreamHostFactory`, `DreamOutcomeObserver`, `.dream.lock`, unified `<store_dir>/dream-state.json`), and `WikiMemoryPlugin` (`/dream` command + completions and session-lifecycle Auto-Dream)
 domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
@@ -539,8 +539,13 @@ crates/pi-bench                 deterministic, test-only performance workloads a
 crates/pi-rpc                   Pi JSON projector and stdin/stdout RPC adapter
 crates/pi-acp                   official stable-v1 ACP adapter and ACP session policy
 apps/pi-desktop                experimental Tauri/React shell with a Pi-to-thread event Adapter
-apps/pi-cli/src/{cli,commands,modes} CLI schema/bootstrap, non-session subcommands, and frontend mode runners
-apps/pi-cli/src/markdown       TUI-owned Markdown parsing, streaming repair, highlighting, and Ratatui rendering
+apps/pi-cli/src/{cli,commands,modes} CLI schema/bootstrap, non-session subcommands (`pi memory` local-only, `pi daemon` IPC), and frontend mode runners (including interactive `modes/attach.rs`)
+apps/pi-cli/src/tui/{platform,model,ui,commands,controller,host,event_loop.rs}
+                                layered pure-Ratatui interactive TUI shell (terminal/input/clipboard/keybindings, decomposed App model, layout/view/modals, unified command router, controllers, ABI v3 Ratatui plugin & JS extension hosts)
+apps/pi-cli/src/markdown       TUI-owned incremental Markdown parsing (`IncrementalParser` + `StreamingMarkdownCache`), streaming repair, highlighting, and Ratatui rendering
+plugins/tui/pi-tui-support     shared helper library for first-party TUI plugins (atomic JSON settings store, git branch probe, token/duration formatting, diff context extraction)
+plugins/tui/pi-plugin-{tidy,starline}
+                                first-party Ratatui ABI v3 TUI plugins (transcript chrome/folding/split diffs and Starship-style clickable footer/popovers)
 crates/pi-plugin-macros         static plugin preparation, agent hook-interest derivation, and native exports
 crates/pi-plugin-manager        native loading, installation/reconciliation, and optional authoring tools
 crates/pi-js-package-manager     Pi-compatible JS discovery and npm/git orchestration
@@ -570,7 +575,8 @@ plugins/features/pi-plugin-budget
 crates/pi-tool-support           shared path validation, argument, and truncation helpers
 e2e/                            in-process runtime acceptance and frontend example resources
 domains/coding/src/host/trust   product trust policy, resource gating, and persistence
-apps/pi-cli/src/tui/terminal.rs  terminal project-trust prompt and raw/fullscreen lifecycle Adapter
+apps/pi-cli/src/tui/platform/terminal.rs
+                                terminal project-trust prompt and raw/fullscreen lifecycle Adapter
 ```
 
 Dependencies point inward:
@@ -625,26 +631,55 @@ packages/pi          -> Node + jiti + platform pi-napi artifact
 ```
 
 `apps/pi-cli/src/markdown` is a private frontend module rather than a reusable crate. It owns the
-Ratatui-specific Markdown adapter used by `pi-cli`; no crate under `crates/` or plugin may depend on
-it. Keeping parsing, streaming repair, highlighting, and rendering behind its small `render`
+Ratatui-specific incremental Markdown adapter (`IncrementalParser` + `StreamingMarkdownCache`) used
+by `pi-cli`; no crate under `crates/` or plugin may depend on it. Settled top-level Markdown blocks
+are parsed and rendered once across streaming deltas while mending applies strictly to the volatile
+tail block. Keeping parsing, streaming repair, highlighting, and rendering behind its small `render`
 interface gives the supported TUI locality without moving terminal presentation into the core
 layers.
 
 The standalone Rust TUI deliberately adopts the Codex CLI 0.149 interaction shell while retaining
 Pi runtime and command semantics. Its composer is persistent application state; command and skill
-completion renders directly below it, queued input previews render above it, and focused model or
-resume selectors temporarily replace the composer through a bottom-pane view stack. Closing a view
-restores the unchanged draft. The frontend follows a tui-realm-style model/message/module split:
-`tui/mod.rs` owns the event loop, `tui/state.rs` owns the application model (`App`) and session-rebind
-transitions, semantic runtime notifications pass through `tui/message.rs` and `App::update`,
-`tui/controller.rs` owns input routing, `tui/slash_commands.rs` owns the unified built-in slash-command
-registry, completions, and async session effects, `tui/bottom_pane.rs` owns modal selector descriptors,
-actions, and rendering, `tui/view.rs` and `tui/layout_cache.rs` own transcript layout/rendering,
-`tui/transcript.rs` and `tui/session_catalog.rs` own transcript state and session discovery, and
-`tui/components` owns stateful input/selector adapters. This is an internal
-terminal-presentation seam, not a new core/runtime message protocol. This is a presentation and input-
-routing choice, not a claim that Pi implements Codex-only accounts, usage limits, permissions, or
-remote services. Terminal styling, view routing, and selector state remain owned by `apps/pi-cli`.
+completion renders directly below it, queued input previews render above it, and focused model,
+settings, or resume selectors temporarily replace the composer through a per-frame `ModalStack`
+(`ModalFrame { view, selection, selector }`) that preserves parent selection, scroll offset, and
+filter query across nested push/pop transitions and restores the unchanged composer draft on close.
+The frontend is pure Ratatui (no `tuirealm` dependency; `SelectionList` owns stateful list
+selection directly) organized into seven explicit layers under `apps/pi-cli/src/tui/`:
+- `platform/`: terminal setup, raw input decoding (including pre-coalesced Unix `MouseMoved`),
+  clipboard (`ClipboardWriter` / `SystemClipboard`), keybindings (`KeybindingsManager`), and
+  system/OSC appearance probes (`UiPalette`);
+- `model/`: `App` decomposed into seven lifecycle-scoped sub-structs (`SessionMirror`,
+  `TranscriptModel`, `ComposerState`, `ModalStack`, `ViewportState`, `HostUiState`, `RenderCaches`),
+  semantic `AppMessage` / `App::update`, versioned `TranscriptStore` / `TranscriptMetaStore`,
+  wrapped-line `search`, and non-blocking `spawn_blocking` `session_catalog` / workspace scanning
+  with stale `request_id` cancellation;
+- `ui/`: split `view/` (`layout`, `draw`, `startup_header`, `rich_items`, `exit_ansi`),
+  split `diff/` (`inline`, `split`), split `bottom_pane/` (`filter`, `input`, `render`),
+  width-aware `layout_cache` (split `transcript_ui_revision` vs `chrome_ui_revision` so chrome/modal
+  updates never invalidate transcript layout caches), themes, `presentation`, `tool_renderers`,
+  `text_selection`, and `components` (`ComposerInput`, `SelectionList`);
+- `commands/`: unified built-in slash-command `registry`, completion queries, async `effects`, and
+  a single `router` (`CommandDispatchSource`) ensuring picker confirmations and plugin
+  `TuiEffect::RunCommand` never clobber unsent composer drafts or pollute `InputHistory`;
+- `controller/`: split `keys`, `actions`, and `mouse` routing with unified focus precedence for
+  keyboard, bracketed paste, and overlay occlusion (`occlude_graphics`);
+- `host/`: Ratatui ABI v3 bridge (`ratatui_host`) and JS/native `extensions` surface;
+- `event_loop.rs`: async Tokio event loop, `PostEventContext` post-event sync, synchronized
+  updates, and 120Hz frame pacing (with a thin `tui/mod.rs` facade).
+
+`apps/pi-cli/src/tui/` stays domain- and plugin-agnostic: `/dream` and lifecycle-managed Auto-Dream
+live in `pi-plugin-memory`'s `WikiMemoryPlugin` (composed in `domains/coding` with
+`CodingDreamHostFactory` whenever `features.memory` is enabled and `memory.json` selects
+`provider: "wiki"`), with zero `pi-daemon` IPC forwarding in local CLI/TUI sessions; pre-execution
+edit diff previews flow through the injected `ToolPreviewProvider` trait; subscription badge checks
+use `auth::is_oauth_authenticated`; and Git branch refreshes run with 2s debouncing on tool
+completion without tool-name switches.
+`apps/pi-cli/src/modes/attach.rs` reuses the same TUI primitives (`ComposerInput`, `InputHistory`,
+`UiPalette`/`Theme`, per-entry cached transcript layout + `StreamingMarkdownCache`, live
+`ThinkingDelta` rendering, `ScreenTextSurface`/`ScreenSelection`, `SystemClipboard`,
+`ScrollInputNormalizer`, `KeybindingsManager`, animated working spinner, synchronized updates, and
+IME cursor sync) for live `daemon.sock` consoles and `--takeover` handoffs.
 Both editor and startup submissions defer the working indicator for slash commands until agent
 events arrive, matching Pi's separation of command handling from agent execution. Ordinary prompts
 retain immediate feedback; image-bearing startup input follows the prompt path. Command dispatch
@@ -3966,13 +4001,19 @@ pointer (`current-revision.json`), an online staging inbox (`inbox-notes/<ts>-<i
 (`fs2`). Online sessions mount published Wiki revisions strictly read-only (`before_agent_start` injects
 bounded `index.md` + pending `inbox-notes/`, while `tool_call` blocks direct mutations to `revisions/**`,
 `current-revision.json`, `cursors.json`, `staging/**`, and `.publish.lock`), and also owns the
-domain-neutral three-phase zero-shell Dreaming Map-Reduce engine (`run_wiki_dream` over
-`DreamSessionHost`, `AnalyzerSandboxPlugin` / `OrganizerSandboxPlugin`, unified cross-process
-`.dream.lock`, and file-backed Three-Gate local Auto-Dream scheduler). `domains/coding` supplies a
-thin `CodingDreamSessionHost` (`run_coding_wiki_dream`), `domains/daemon` adds SQLite
-`DreamingScheduler` persistence and Feishu `/panel` Digest/Review cards, and `apps/pi-cli` drives
-`pi daemon dream`, `pi memory`, interactive TUI `/dream`, and idle Coding Auto-Dream against this
-same store.
+domain-neutral three-phase zero-shell Dreaming Map-Reduce engine and orchestration service
+(`DreamService`, `run_wiki_dream` over host-neutral `DreamHostFactory`, `DreamOutcomeObserver`,
+`ActiveSessionsProvider`, and `AutoDreamGate` ports; `AnalyzerSandboxPlugin` /
+`OrganizerSandboxPlugin`; cross-process `.dream.lock`; unified Three-Gate state in
+`<store_dir>/dream-state.json`; `/dream` slash command + `parse_dream_command` + completions; and
+`WikiMemoryPlugin` lifecycle-managed Auto-Dream driven by `input`/`agent_start`/`agent_settled` and
+`session_start`/`session_shutdown` hooks). `domains/coding` wires `CodingDreamHostFactory` into
+`WikiMemoryPlugin` (`auto_dream_enabled` for `Tui`/`Rpc` sessions) without knowing `pi-daemon`;
+`domains/daemon` adapts `DreamService` with `DaemonDreamHostFactory`, `DaemonDreamObserver`
+(Feishu `/panel` Digest/Review cards, >7d `task_checkpoints` pruning, redacted logs), and IM
+`/dream` parsing via `parse_dream_command`; and `apps/pi-cli` keeps entrypoints strictly isolated
+(`pi memory ...` and local `/dream` operate strictly on local `wiki-store/` + `pi-coding`, while
+`pi daemon dream ...` targets a running daemon over `daemon.sock`).
 
 Tier 2 session search uses SQLite schema v5 (`sessions` with `source`, `parent_session_id`, and
 `title`; `messages` with monotonic `seq`, `role IN ('user','assistant','system','tool')`,
@@ -4961,61 +5002,74 @@ from first-class Rust Ratatui TUI plugins:
   `StyleColor::Semantic`, theme-customizable `StyleColor::Slot { key, fallback }` (resolved
   against optional `"slots"` in custom `theme.json`, with automatic semantic fallback and
   256-color quantization), or `StyleColor::Rgb`.
-- **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`):** Default-off feature
+- **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`, Ratatui ABI 3):** Default-off feature
   backed directly by `ratatui-core` + `ratatui-widgets` (zero `crossterm` or OS terminal I/O;
   default builds of `pi-plugin`, `pi-runtime`, `pi-plugin-manager`, `pi-plugin-tidy`,
   `pi-plugin-starline`, `pi`,
   `pi-coding`, `pi-session`, and `pi-eval` remain 100% `ratatui-core`-free). Plugins implement
   the companion `TuiPlugin` trait alongside `Plugin` without altering any core trait layout or
   vtable, registering composable hooks into an immutable generation-local `TuiRegistry` (stored in
-  `FrozenRegistries` via a feature-independent type-erased slot):
+  `FrozenRegistries` via a feature-independent type-erased slot). Every `TuiRegistry` dispatch seam
+  isolates plugin panics via `std::panic::catch_unwind` and exposes split
+  `transcript_revision()` vs `region_revision()` stamps so region-only updates do not invalidate
+  transcript caches:
   - `TranscriptMiddleware` (full-transcript layout composition, folding, grouping, custom gaps,
-    hover/click `TuiSpot` hit-testing returning `TuiEffect`, full `TuiLifecycleEvent` observation,
-    `state_revision()` + `item_dynamic_stamp()` cache keys, and `next_repaint_in_ms` scheduling),
+    declarative `TuiSpotHover` / click `TuiSpot` hit-testing returning `TuiEffect`, full
+    `TuiLifecycleEvent` observation, `state_revision()` + `item_dynamic_stamp()` cache keys, and
+    `next_repaint_in_ms` / `TuiRepaintHandle` async repaint wakeups),
   - `ToolWidgetRenderer` & `MessageWidgetRenderer` (composable direct-Ratatui tool/message cards
     with stock fallback),
   - `MarkdownMiddleware` (`preprocess`, `transform_inline`, `render_code_block`, `decorate_blockquote`),
   - `TuiCopyFilter` (post-processing screen selection copies, e.g. stripping box borders),
   - `TuiRegionWidget` (direct `&mut Buffer` rendering into `Header`, `AboveEditor`, `BelowEditor`,
-    and `Footer` host regions alongside JS `ExtensionSurface`, with optional `hover_cursor`,
-    `handle_mouse`, and `on_tui_event` lifecycle hooks; returning `desired_height == 0` for `Footer`
-    falls back cleanly to the stock Pi footer, and the host preserves transient error status rows
-    below active custom `Footer` regions automatically),
+    and `Footer` host regions alongside JS `ExtensionSurface`, with optional `revision()`,
+    `drain_effects()`, `hover_cursor`, `handle_mouse`, and `on_tui_event` lifecycle hooks;
+    returning `desired_height == 0` for `Footer` falls back cleanly to the stock Pi footer, and
+    the host preserves transient error status rows below active custom `Footer` regions
+    automatically),
   - `TuiEditorHint` (optional right-aligned composer top-border hint strings merged with native
-    composer hints such as `paste again to expand`), and
+    composer hints such as `paste again to expand`),
   - `TuiOverlay` launched asynchronously from commands or region interactions via
     `TuiOverlayLauncher`, declaring `TuiOverlayPlacement::BottomPane` (generic
     `BottomPaneView::PluginOverlay`) or `TuiOverlayPlacement::Popover` (anchored floating bubble
-    clamped to terminal bounds, rendered above the composer/footer with optional outside-click
-    dismissal + click passthrough).
+    clamped to terminal bounds, rendered above the composer/footer with declarative
+    `PopoverOutsideClick::{DismissAndConsume, DismissAndPassthroughExcept, Ignore}`), receiving
+    `handle_key(key, area)`, `handle_paste(text)`, and `hover_cursor`, and returning
+    `TuiOverlayUpdate::{Handled, Ignored, Complete, CompleteWithEffect, Cancel, CancelWithEffect}`,
+  - Shared chrome helpers in `pi_plugin::ratatui::chrome` (`DISPLAY_MATH_ENVIRONMENTS`,
+    `truncate_width`, `paint_line_with_bg`, `centered_window`, `selector_query_matches`, `BoxChars`).
   - Host services (`TuiHost`) expose host theme tokens, width-aware cached entry/tool rendering,
-    Markdown, unified/split diffs, syntax highlighting, LaTeX math rendering, and host-owned UI
-    `extension_statuses()` using `ratatui-core` types exclusively—without duplicating session or
-    domain metrics in `pi-plugin`. `TuiEffect` additionally supports HTTP(S)-only `OpenUrl`,
-    draft-preserving `RunCommand` (allowing plugins to invoke `/model`, `/thinking`, `/tree`, etc.
-    without hardcoding host view enums in `pi-plugin`), and `RequestRepaintAfterMs` timer repaints.
-- **Plugin-Owned State & Optional Settings Ports (ABI 44 / Ratatui ABI 2):** `pi-plugin` stays free
-  of host settings persistence (`PrepareContext` and `CommandContext` carry only domain-neutral
-  `Environment`) and free of Coding/Git/Workspace concepts. ABI 44 exposes domain-neutral
+    Markdown (backed by `StreamingMarkdownCache` when streaming), unified/split diffs honoring
+    `DiffRenderRequest::context_lines`, syntax highlighting, LaTeX math rendering, `TuiRepaintHandle`
+    wakers, and host-owned UI `extension_statuses()` using `ratatui-core` types exclusively—without
+    duplicating session or domain metrics in `pi-plugin`. `TuiEffect` additionally supports
+    HTTP(S)-only `OpenUrl`, draft-preserving `RunCommand` (allowing plugins to invoke `/model`,
+    `/thinking`, `/tree`, etc. without hardcoding host view enums in `pi-plugin`), and
+    `RequestRepaintAfterMs` timer repaints.
+- **Plugin-Owned State, Shared `pi-tui-support`, & Optional Settings Ports (ABI 45 / Ratatui ABI 3):**
+  `pi-plugin` stays free of host settings persistence (`PrepareContext` and `CommandContext` carry
+  only domain-neutral `Environment`) and free of Coding/Git/Workspace concepts.
   `SessionContext::context_budget()` and `SessionContext::pending_messages()` alongside existing
-  `context_usage()` / `entries()` / `header()` / `ModelsContext` capabilities so statusline plugins
+  `context_usage()` / `entries()` / `header()` / `ModelsContext` capabilities let statusline plugins
   maintain their own session/model/thinking/compaction/usage state directly through standard
-  `Plugin` lifecycle hooks. Plugins that support persistent preferences (such as `pi-plugin-tidy`'s
-  optional `TidySettingsStore` and `pi-plugin-starline`'s optional `StarlineSettingsStore`) define
-  their own domain-neutral port and work purely in memory when no store is injected; built-in
-  `pi-coding` (`ratatui` feature) and standalone `cdylib` builds both attach standalone file-backed
-  stores (`FileTidySettingsStore`, `FileStarlineSettingsStore`) persisting to
+  `Plugin` lifecycle hooks. Shared non-ABI utilities for first-party TUI plugins (atomic temp+rename
+  JSON settings store, `.git/HEAD` branch probe, token/duration formatting, diff context extraction)
+  live in `plugins/tui/pi-tui-support` (`pi-tui-support`, zero `ratatui` dependency). Plugins that
+  support persistent preferences (`TidySettingsStore` and `StarlineSettingsStore`) define their own
+  domain-neutral port and work purely in memory when no store is injected; built-in `pi-coding`
+  (`ratatui` feature) and standalone `cdylib` builds both attach file-backed stores persisting to
   `<agent_dir>/{tidy,starline}.json` and trusted `<cwd>/.pi/{tidy,starline}.json` without leaking
   settings concepts into `pi-plugin` or `pi-settings`.
-- **Native `cdylib` Ratatui Plugins (ABI 44 / Ratatui ABI 2):** External dynamic-library plugins enable
+- **Native `cdylib` Ratatui Plugins (ABI 45 / Ratatui ABI 3):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v44` (headless fallback)
-  and `pi_plugin_create_tui_v44` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v45` (headless fallback)
+  and `pi_plugin_create_tui_v45` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
-  (`RATATUI_PLUGIN_ABI_VERSION = 2`) and `ratatui_fingerprint` fields verified by
-  `pi-plugin-manager` before resolving the Ratatui constructor; plain native `cdylib` plugins
-  without `ratatui` load cleanly in TUI hosts, and Ratatui `cdylib` plugins load cleanly in
-  headless hosts.
+  (`RATATUI_PLUGIN_ABI_VERSION = 3`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
+  from `RATATUI_PLUGIN_ABI_VERSION`, `ratatui-core`/`ratatui-widgets` versions, and target/rustc
+  metadata) verified by `pi-plugin-manager` before resolving the Ratatui constructor; plain native
+  `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and Ratatui `cdylib` plugins load
+  cleanly in headless hosts.
 - **Composable Presenter middleware chain:** During generation construction, `RegisterContext`
   registers `ToolPresenter` and `MessagePresenter` instances into the frozen `PresentationRegistry`
   (exposed via `PiRuntime::presenters()` and `SessionCatalog::presenters()`). Later-registered
@@ -5081,9 +5135,9 @@ from first-class Rust Ratatui TUI plugins:
   optional `starline-cdylib` example (`features = ["native"]`) preserves native `cdylib` export
   parity. Under `features = ["ratatui"]`, `StarlinePlugin` implements `TuiPlugin` on the same shared `Arc<Self>`
   to render a Starship-style clickable pill `Footer` (`model`, `thinking`, `cwd`, `git`, `runtime`,
-  `context`, `cost`, `queue`, `subagents`, `tps`, `tree`, `session`, `duration`,
+  `context`, `cost`, `queue`, `subagents`, `tps`, `session`, `duration`,
   `extension_statuses`) with OSC 22 hover pointers, `TuiEffect::RunCommand` navigation, anchored
-  `TuiOverlayPlacement::Popover` detail cards (`context` breakdown via
+  `TuiOverlayPlacement::Popover` detail cards (`model`, `thinking`, `context` breakdown via
   `SessionContext::context_budget()`, `git` working-tree status, `queue` via
   `SessionContext::pending_messages()`, `subagents`, `tps` throughput history), optional
   `TuiEditorHint`, and a live-preview `/starline` settings overlay; JS `ExtensionSurface` custom
@@ -5195,8 +5249,8 @@ idle session RAM between discrete wakes:
      inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
      alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 8` and
      reset to `0` on any human `Prompt` or `ApprovalDecision`).
-  3. **Lean Wakeup Wiki memory, `wiki_note_save`, `checkpoint_save`, & Three-Phase Dynamic Dreaming (`WikiMemoryStore`, `DreamingScheduler`, `dreaming_runner`, `dreaming_sandbox`):**
-     `DaemonHomeMemory` retains `0700`/`0600` `<agent_dir>/daemon/home/instructions.md` (and optional playbooks), while `WikiMemoryStore` (`<agent_dir>/memory/wiki-store/`, auto-migrating legacy `daemon/home/{index.md, notes/}` losslessly into `rev-000001` on first startup without touching `instructions.md`) owns all Always-On Wiki knowledge. `DaemonSessionRunner` disables `pi-plugin-memory-hermes` (`features.memory = false`), reshapes the base system prompt into a lean Always-On prefix (freezing `<daemon_runtime>`, sanitized `SOUL.md`, `USER.md`, and `instructions.md` for Prefix Cache stability), and dynamically appends the live read-only Wiki `index.md` (bounded `<= maxIndexBytes`), pending `inbox-notes/`, and 48h Outbox/`TaskCheckpoint` context on every wake. Published Wiki revisions are strictly read-only in online sessions (readable even inside `read_only` workspaces); Owner sessions record durable notes into `inbox-notes/` via `wiki_note_save` (disabled in `Plan` mode and during untrusted signal wakes), while `instructions.md` remains constitutionally hard-denied on background wakes. Models persist progress before sleeping via `checkpoint_save` (`task_checkpoints` in `state.db`). Background Dreaming is gated by Three Gates (`Gate 1`: time/idle/empty-inbox/cooldown/60s throttle; `Gate 2`: non-empty `inbox-notes/` OR `unanalyzed + analyzed_pending_reduce >= minSessions`; `Gate 3`: `dream_lock` & no `pending_review` in `review` mode) and runs an ephemeral (`SessionPersistenceConfig::Ephemeral`, zero `.jsonl` persisted), zero-shell (`AnalyzerSandboxPlugin` / `OrganizerSandboxPlugin` with zero `bash`/`powershell`/`codemode`/`outbox_send`/`schedule`/`workspace_enter`) three-phase Map → Global Reduce → Deterministic Verification & Auto-Repair (`index.md` ceiling, relative Markdown link check with at most 1 repair turn, linear-time secret hard-reject) → Atomic Publish (`auto` with Digest + `[↩ 回滚]` button, or `review` with `[✅ 应用更新]` / `[❌ 丢弃]` ControlPanel card and Owner auth) pipeline with two-phase `cursors.json` resume across mid-batch `BudgetService` aborts.
+  3. **Lean Wakeup Wiki memory, `wiki_note_save`, `checkpoint_save`, & Three-Phase Dynamic Dreaming (`WikiMemoryStore`, `DreamService`, `dreaming_runner`, `dreaming_sandbox`):**
+     `DaemonHomeMemory` retains `0700`/`0600` `<agent_dir>/daemon/home/instructions.md` (and optional playbooks), while `WikiMemoryStore` (`<agent_dir>/memory/wiki-store/`, auto-migrating legacy `daemon/home/{index.md, notes/}` losslessly into `rev-000001` on first startup without touching `instructions.md`) owns all Always-On Wiki knowledge. `DaemonSessionRunner` disables `pi-plugin-memory-hermes` (`features.memory = false`), reshapes the base system prompt into a lean Always-On prefix (freezing `<daemon_runtime>`, sanitized `SOUL.md`, `USER.md`, and `instructions.md` for Prefix Cache stability), and dynamically appends the live read-only Wiki `index.md` (bounded `<= maxIndexBytes`), pending `inbox-notes/`, and 48h Outbox/`TaskCheckpoint` context on every wake. Published Wiki revisions are strictly read-only in online sessions (readable even inside `read_only` workspaces); Owner sessions record durable notes into `inbox-notes/` via `wiki_note_save` (disabled in `Plan` mode and during untrusted signal wakes), while `instructions.md` remains constitutionally hard-denied on background wakes. Models persist progress before sleeping via `checkpoint_save` (`task_checkpoints` in `state.db`). Background Dreaming delegates Three-Gate evaluation, unified `<store_dir>/dream-state.json` persistence, and ephemeral Map-Reduce execution directly to `pi-plugin-memory`'s `DreamService` (`Gate 1`: time/idle/empty-inbox/cooldown/60s throttle + Daemon `AutoDreamGate`; `Gate 2`: non-empty `inbox-notes/` OR `unanalyzed + analyzed_pending_reduce >= minSessions`; `Gate 3`: `.dream.lock` & no `pending_review` in `review` mode), running an ephemeral (`SessionPersistenceConfig::Ephemeral`, zero `.jsonl` persisted), zero-shell (`AnalyzerSandboxPlugin` / `OrganizerSandboxPlugin` with zero `bash`/`powershell`/`codemode`/`outbox_send`/`schedule`/`workspace_enter`) three-phase Map → Global Reduce → Deterministic Verification & Auto-Repair (`index.md` ceiling, relative Markdown link check with at most 1 repair turn, linear-time secret hard-reject) → Atomic Publish pipeline with two-phase `cursors.json` resume across mid-batch `BudgetService` aborts; `DaemonDreamObserver` handles daemon-only side effects (>7d `task_checkpoints` pruning, redacted logs, and `auto` Digest + `[↩ 回滚]` or `review` `[✅ 应用更新]` / `[❌ 丢弃]` Feishu ControlPanel cards with Owner auth).
   4. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
      wakes stay in `<agent_dir>/daemon/home` with zero Git overhead. Calling `workspace_enter`
      promotes an Owner session into `read_only` or `isolated_worktree` mode

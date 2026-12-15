@@ -104,6 +104,49 @@ fn main() -> BenchResult {
         },
     )?);
 
+    report.push(measure(
+        "tui_plugin_chrome_tick_256_pairs",
+        config,
+        fixture_hash("tui-plugin-chrome-tick:v1:256:dark:120x40"),
+        parameter_map(&[
+            ("history_pairs", "256"),
+            ("transcript_items", "769"),
+            ("viewport", "120x40"),
+        ]),
+        || {
+            let cells = cached_harness.step_plugin_chrome_tick()?;
+            if cells != 120 * 40 {
+                return Err(format!("expected 4800 cells, drew {cells}"));
+            }
+            black_box(cells);
+            Ok(())
+        },
+    )?);
+
+    let md_stream_harness =
+        std::cell::RefCell::new(TranscriptBenchHarness::new(32, false, 120, 40)?);
+    md_stream_harness
+        .borrow_mut()
+        .seed_long_streaming_markdown(20)?;
+    report.push(measure_with_setup(
+        "tui_incremental_streaming_markdown_20_blocks",
+        config,
+        fixture_hash("tui-incremental-streaming-markdown:v1:20:dark:120x40"),
+        parameter_map(&[("settled_sections", "20"), ("viewport", "120x40")]),
+        || md_stream_harness.borrow_mut().reset_streaming_tail(),
+        |_| {
+            md_stream_harness
+                .borrow_mut()
+                .step_streaming_delta(" token")
+        },
+        |_, item_count| {
+            if *item_count != 97 {
+                return Err(format!("expected 97 transcript items, got {item_count}"));
+            }
+            Ok(())
+        },
+    )?);
+
     for count in [256usize, 1_024] {
         let messages = build_mixed_messages(count);
         report.push(measure(

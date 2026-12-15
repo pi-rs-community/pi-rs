@@ -27,7 +27,7 @@ use pi_plugin::channel::{
 use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_plugin_memory::{LegacyDreamingFallback, WikiMemoryConfig, load_wiki_config_for_daemon};
+use pi_plugin_memory::{DreamingConfigOverrides, WikiMemoryConfig, load_wiki_memory_config};
 use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
@@ -716,7 +716,7 @@ pub(super) struct LoadedChannelsConfig {
     pub(super) feishu: Option<FeishuOptions>,
     pub(super) daemon_permission_mode: Option<OwnerPermissionMode>,
     pub(super) dreaming: DreamingConfig,
-    pub(super) dreaming_fallback: Option<LegacyDreamingFallback>,
+    pub(super) dreaming_fallback: Option<DreamingConfigOverrides>,
 }
 
 pub(super) fn load_channels_config(agent_dir: &Path) -> Result<LoadedChannelsConfig, String> {
@@ -747,7 +747,7 @@ where
         .filter(|v| !v.is_empty());
     let mut daemon_permission_mode = None;
     let mut daemon_dreaming = DreamingConfig::default();
-    let mut daemon_dreaming_fallback: Option<LegacyDreamingFallback> = None;
+    let mut daemon_dreaming_fallback: Option<DreamingConfigOverrides> = None;
 
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -857,7 +857,7 @@ where
                     .and_then(|d| d.get("dreaming"))
                     .and_then(serde_json::Value::as_object)
                 {
-                    let fb = LegacyDreamingFallback {
+                    let fb = DreamingConfigOverrides {
                         enabled: dream_obj
                             .get("enabled")
                             .and_then(serde_json::Value::as_bool),
@@ -1145,11 +1145,9 @@ impl ChannelDiscoveryConfig {
             load_channels_config(&self.agent_dir).map_err(DaemonError::InvalidInput)?;
         let signal_config =
             load_signals_config(&self.agent_dir)?.unwrap_or_else(SignalConfig::empty);
-        let wiki_config = load_wiki_config_for_daemon(
-            &self.agent_dir,
-            loaded_channels.dreaming_fallback.as_ref(),
-        )
-        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let wiki_config =
+            load_wiki_memory_config(&self.agent_dir, loaded_channels.dreaming_fallback.as_ref())
+                .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         let mut effective_dreaming = loaded_channels.dreaming;
         effective_dreaming.enabled = wiki_config.dreaming.enabled;
         effective_dreaming.interval_ms = wiki_config.dreaming.interval_ms;
@@ -1789,7 +1787,7 @@ fn format_dreaming_timestamp(ts_ms: i64) -> String {
 }
 
 fn count_daemon_notes(agent_dir: &Path) -> usize {
-    if let Ok(cfg) = load_wiki_config_for_daemon(agent_dir, None)
+    if let Ok(cfg) = load_wiki_memory_config(agent_dir, None)
         && let Ok(store) = pi_plugin_memory::WikiMemoryStore::open(cfg)
         && let Ok(Some(_)) = store.current_revision()
         && let Ok(pages) = store.current_page_count()
@@ -1845,7 +1843,7 @@ async fn run_dream_command(
                 .trigger_dream_with_options(force, focus.map(str::to_owned), dry_run)
                 .await
                 .map_err(|err| format_ipc_error(&agent_dir, err))?;
-            super::memory::print_dream_report(&report, json_output, "pi daemon dream")?;
+            print_daemon_dream_report(&report, json_output, "pi daemon dream")?;
             Ok(if report.status == DreamOutcomeStatus::Failed {
                 1
             } else {
@@ -1864,7 +1862,7 @@ async fn run_dream_command(
                     serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
                 );
             } else {
-                super::memory::print_daemon_dream_status_human(&status);
+                print_daemon_dream_status_human(&status);
             }
             Ok(0)
         }
@@ -1874,7 +1872,7 @@ async fn run_dream_command(
                 .dream_apply(run_id)
                 .await
                 .map_err(|err| format_ipc_error(&agent_dir, err))?;
-            super::memory::print_dream_action(&res, effective_json)?;
+            print_daemon_dream_action(&res, effective_json)?;
             Ok(0)
         }
         Some(DaemonDreamSubcommand::Discard { run_id, json }) => {
@@ -1883,7 +1881,7 @@ async fn run_dream_command(
                 .dream_discard(run_id)
                 .await
                 .map_err(|err| format_ipc_error(&agent_dir, err))?;
-            super::memory::print_dream_action(&res, effective_json)?;
+            print_daemon_dream_action(&res, effective_json)?;
             Ok(0)
         }
         Some(DaemonDreamSubcommand::History { json }) => {
@@ -1892,7 +1890,7 @@ async fn run_dream_command(
                 .dream_history()
                 .await
                 .map_err(|err| format_ipc_error(&agent_dir, err))?;
-            super::memory::print_dream_history(&revisions, effective_json)?;
+            print_daemon_dream_history(&revisions, effective_json)?;
             Ok(0)
         }
         Some(DaemonDreamSubcommand::Rollback {
@@ -1904,10 +1902,126 @@ async fn run_dream_command(
                 .dream_rollback(*target_revision)
                 .await
                 .map_err(|err| format_ipc_error(&agent_dir, err))?;
-            super::memory::print_dream_action(&res, effective_json)?;
+            print_daemon_dream_action(&res, effective_json)?;
             Ok(0)
         }
     }
+}
+
+fn print_daemon_dream_report(
+    report: &pi_daemon::DaemonDreamReport,
+    json_output: bool,
+    cmd_prefix: &str,
+) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let rev_hint = report
+        .published_revision
+        .map(|r| format!(" -> Wiki rev-{r}"))
+        .unwrap_or_default();
+    let run_hint = report
+        .run_id
+        .as_deref()
+        .or(report.session_id.as_deref())
+        .map(|id| format!(" (run {id})"))
+        .unwrap_or_default();
+    println!(
+        "Dreaming {}{rev_hint}: reviewed {} session(s), pruned {} stale checkpoint(s){run_hint}.",
+        report.status.as_str(),
+        report.reviewed_sessions,
+        report.pruned_checkpoints,
+    );
+    if let Some(ref summary) = report.summary {
+        println!("  Summary: {summary}");
+    }
+    if report.status == DreamOutcomeStatus::PendingReview
+        && let Some(ref run_id) = report.run_id
+    {
+        println!("  Next: run `{cmd_prefix} apply {run_id}` or `{cmd_prefix} discard {run_id}`.");
+    }
+    Ok(())
+}
+
+fn print_daemon_dream_status_human(status: &pi_daemon::DaemonDreamStatusReport) {
+    let rev_str = status
+        .current_revision
+        .map(|r| format!("rev-{r}"))
+        .unwrap_or_else(|| "none (rev-0)".to_owned());
+    println!(
+        "Wiki revision:              {rev_str} ({} page(s))",
+        status.page_count
+    );
+    println!("Publish mode:               {}", status.publish_mode);
+    println!("Pending inbox-notes:        {}", status.pending_inbox_notes);
+    println!(
+        "Session queue:              {} unanalyzed, {} analyzed-pending-reduce",
+        status.unanalyzed_sessions, status.analyzed_pending_reduce_sessions
+    );
+    if let Some(ref rid) = status.pending_review_run_id {
+        println!("Pending review proposal:    {rid}");
+        if let Some(ref summary) = status.pending_review_summary {
+            println!("  Preview: {summary}");
+        }
+    } else {
+        println!("Pending review proposal:    none");
+    }
+    println!(
+        "Last Dreaming status:       {}",
+        status.dreaming.last_status
+    );
+}
+
+fn print_daemon_dream_action(
+    res: &pi_daemon::DaemonDreamActionReport,
+    json_output: bool,
+) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(res).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", res.message);
+    }
+    Ok(())
+}
+
+fn print_daemon_dream_history(
+    revisions: &[pi_daemon::DaemonWikiRevisionSummary],
+    json_output: bool,
+) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "revisions": revisions }))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if revisions.is_empty() {
+        println!("No published Wiki revisions yet.");
+        return Ok(());
+    }
+    for rev in revisions {
+        let parent = rev
+            .parent_revision
+            .map(|p| format!(" (parent rev-{p})"))
+            .unwrap_or_default();
+        println!(
+            "rev-{}{parent}  pages={}  run={}  published_ms={}  sha256={}",
+            rev.revision,
+            rev.page_count,
+            rev.run_id,
+            rev.published_at_ms,
+            &rev.sha256[..rev.sha256.len().min(12)]
+        );
+    }
+    Ok(())
 }
 
 async fn run_stop(cli: &Cli, json_output: bool) -> Result<i32, String> {
@@ -2581,7 +2695,7 @@ mod tests {
         }
         let loaded = load_channels_config(dir.path()).unwrap();
         let wiki_cfg =
-            load_wiki_config_for_daemon(dir.path(), loaded.dreaming_fallback.as_ref()).unwrap();
+            load_wiki_memory_config(dir.path(), loaded.dreaming_fallback.as_ref()).unwrap();
         assert_eq!(wiki_cfg.dreaming.interval_ms, 120_000);
         assert_eq!(wiki_cfg.dreaming.min_idle_ms, 5_000);
     }

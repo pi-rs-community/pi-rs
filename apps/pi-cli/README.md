@@ -377,7 +377,7 @@ Common commands:
 | `/import <file.jsonl>`        | Import and resume a Pi v1/v2/v3 or pi-rs v4 session                   |
 | `/share`                      | Share an HTML snapshot through a secret GitHub Gist                    |
 | `/compact [instructions]`     | Compact the current context, optionally with guidance                 |
-| `/dream [status\|dry-run\|force\|focus <topic>\|apply\|discard\|history\|rollback]` | Inspect or run Wiki memory consolidation (Dreaming); uses daemon IPC when online or runs locally offline, with optional idle Auto-Dream in coding sessions when `provider: "wiki"` and `dreaming.enabled: true` |
+| `/dream [status\|dry-run\|force\|focus <topic>\|apply\|discard\|history\|rollback]` | Inspect or run local Wiki memory consolidation (Dreaming); registered by `WikiMemoryPlugin` when `features.memory: true` and `provider: "wiki"` (with lifecycle-managed idle Auto-Dream when `dreaming.enabled: true`). Strictly local (use `pi daemon dream ...` or IM `/dream` to target a running daemon) |
 | `/fork`                       | Branch before a selected previous user message                        |
 | `/clone`                      | Clone the session at its current position                             |
 | `/tree`                       | Navigate the current session tree                                     |

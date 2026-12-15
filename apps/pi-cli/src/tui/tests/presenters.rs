@@ -389,8 +389,8 @@ fn presentation_density_and_ascii_icon_set_affect_coding_and_subagent_cards() {
         .plugin(pi_plugin_subagents::SubagentsPlugin::default())
         .build()
         .expect("build runtime");
-    app.presenters = runtime.presenters();
-    app.transcript = vec![TranscriptItem::Tool {
+    app.host.presenters = runtime.presenters();
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
         id: ToolCallId::new("call-sub-ascii"),
         name: "list_agents".to_string(),
         detail: None,
@@ -408,14 +408,14 @@ fn presentation_density_and_ascii_icon_set_affect_coding_and_subagent_cards() {
             }
         })),
         state: ToolState::Succeeded,
-    }];
+    }]);
 
-    app.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Unicode;
+    app.host.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Unicode;
     let unicode_screen = render_app(&app, 90, 12);
     assert!(unicode_screen.contains('◈'), "{unicode_screen}");
     assert!(unicode_screen.contains('└'), "{unicode_screen}");
 
-    app.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Ascii;
+    app.host.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Ascii;
     let ascii_screen = render_app(&app, 90, 12);
     assert!(ascii_screen.contains("* subagents"), "{ascii_screen}");
     assert!(ascii_screen.contains("`- + scout"), "{ascii_screen}");
@@ -431,26 +431,30 @@ fn settings_cycle_updates_presentation_density_and_icon_set_and_persists_to_disk
     std::fs::create_dir_all(&cwd).unwrap();
 
     let mut app = demo_app();
-    app.agent_dir = Some(agent_dir.clone());
-    app.cwd = cwd.display().to_string();
+    app.host.agent_dir = Some(agent_dir.clone());
+    app.session.cwd = cwd.display().to_string();
 
     assert_eq!(
-        app.ui_settings
+        app.host
+            .ui_settings
             .value_label(settings_view::SettingRowKind::PresentationDensity, "high"),
         "comfortable"
     );
     assert_eq!(
-        app.ui_settings
+        app.host
+            .ui_settings
             .value_label(settings_view::SettingRowKind::PresentationIconSet, "high"),
         "unicode"
     );
 
     let density_update = app
+        .host
         .ui_settings
         .cycle_row(settings_view::SettingRowKind::PresentationDensity)
         .expect("density update");
     app.persist_ui_setting(density_update);
     let icon_update = app
+        .host
         .ui_settings
         .cycle_row(settings_view::SettingRowKind::PresentationIconSet)
         .expect("icon set update");
@@ -951,10 +955,10 @@ fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animate
 
     // 2. Rust transcript snapshot projects built-in `basePresentation` and user preferences to JS.
     let mut app = demo_app();
-    app.presenters = Arc::new(pi_coding::builtin_tool_presenters());
-    app.ui_settings.presentation_density = pi_settings::PresentationDensitySetting::Compact;
-    app.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Ascii;
-    app.transcript = vec![TranscriptItem::Tool {
+    app.host.presenters = Arc::new(pi_coding::builtin_tool_presenters());
+    app.host.ui_settings.presentation_density = pi_settings::PresentationDensitySetting::Compact;
+    app.host.ui_settings.presentation_icon_set = pi_settings::PresentationIconSetSetting::Ascii;
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
         id: ToolCallId::new("call-read-bridge"),
         name: "read".to_string(),
         detail: Some("src/main.rs".to_string()),
@@ -964,7 +968,7 @@ fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animate
             "content": [{ "type": "text", "text": "fn main() {}" }]
         })),
         state: ToolState::Succeeded,
-    }];
+    }]);
 
     let items = super::extensions::transcript_snapshot(&app);
     assert_eq!(items.len(), 1);
@@ -1081,26 +1085,28 @@ fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animate
         TerminalAppearance::Dark,
     )
     .expect("load js-slot-theme");
-    app.theme_override = Some(Arc::new(custom_theme));
+    app.host.theme_override = Some(Arc::new(custom_theme));
 
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let surface_snapshot = UiSurfaceSnapshot {
         columns: 80,
         rows: 24,
         transcript: items,
-        presentation_preferences: app.ui_settings.presentation_preferences(),
+        presentation_preferences: app.host.ui_settings.presentation_preferences(),
         ..UiSurfaceSnapshot::default()
     };
-    app.extension_surface.refresh(&surface_snapshot);
-    app.extension_surface.exchange(frame, tx, &surface_snapshot);
-    app.extension_surface.begin_frame();
+    app.host.extension_surface.refresh(&surface_snapshot);
+    app.host
+        .extension_surface
+        .exchange(frame, tx, &surface_snapshot);
+    app.host.extension_surface.begin_frame();
 
     assert!(
         app.has_active_animation(),
         "JS Presentation containing StatusIcon::Spinner must enable Rust-side animation ticks"
     );
 
-    app.animation_frame = 0;
+    app.viewport.animation_frame = 0;
     let frame0 = render_app(&app, 90, 20);
     assert!(frame0.contains("js-audited"), "{frame0}");
     assert!(frame0.contains("[js-ir]"), "{frame0}");
@@ -1108,7 +1114,7 @@ fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animate
     // ASCII icon set spinner frame 0 is `-` and frame 1 is `\`.
     assert!(frame0.contains("- read"), "{frame0}");
 
-    app.animation_frame = 1;
+    app.viewport.animation_frame = 1;
     let frame1 = render_app(&app, 90, 20);
     assert!(frame1.contains("\\ read"), "{frame1}");
     assert_ne!(
@@ -1177,7 +1183,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
                 action_id: "toggle_banner".to_string(),
                 payload: "copied-payload".to_string(),
                 cursor: TuiCursor::Pointer,
-                hover_band: TuiHoverBand::SpanRange,
+                hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::SpanRange),
             };
             let banner = RenderedBlock::from_view(
                 None,
@@ -1236,11 +1242,13 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
         .expect("register banner plugin");
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
-    app.transcript = vec![TranscriptItem::User("hello".to_string())];
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::User("hello".to_string())]);
     let area = Rect::new(0, 0, 80, 20);
-    app.last_transcript_area.set(area);
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.viewport.last_transcript_area.set(area);
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
 
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -1251,7 +1259,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
     assert_eq!(layout.blocks.len(), 2);
     assert_eq!(join_lines(&layout.blocks[0].lines), "▸ banner closed");
     assert!(
-        app.tui_next_repaint_at.get().is_some(),
+        app.host.tui_next_repaint_at.get().is_some(),
         "next_repaint_in_ms should schedule host repaint deadline"
     );
 
@@ -1272,11 +1280,12 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
         &mut clipboard,
     );
     assert!(matches!(
-        app.hovered_tui_spot,
+        app.host.hovered_tui_spot,
         Some((_, TuiCursor::Pointer))
     ));
     assert_eq!(
-        app.hovered_tui_spot
+        app.host
+            .hovered_tui_spot
             .as_ref()
             .map(|(k, _)| k.action_id.as_str()),
         Some("toggle_banner")
@@ -1334,7 +1343,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
         &surface,
         &mut clipboard,
     );
-    assert!(app.hovered_tui_spot.is_none());
+    assert!(app.host.hovered_tui_spot.is_none());
 }
 
 #[test]
@@ -1396,16 +1405,18 @@ fn tui_markdown_middleware_rewrites_inline_and_code_blocks() {
         .unwrap();
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
-    app.transcript = vec![TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: "REPLACE_ME\n\n```rust\nfn x() {}\n```".to_string(),
-        segments: vec![super::transcript::AssistantSegment::Text(
-            "REPLACE_ME\n\n```rust\nfn x() {}\n```".to_string(),
-        )],
-        streaming: false,
-        error: None,
-    }];
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "REPLACE_ME\n\n```rust\nfn x() {}\n```".to_string(),
+            segments: vec![super::transcript::AssistantSegment::Text(
+                "REPLACE_ME\n\n```rust\nfn x() {}\n```".to_string(),
+            )],
+            streaming: false,
+            error: None,
+        }]);
 
     let layout =
         super::layout_cache::cached_transcript_layout(&app, 80, 0, TerminalAppearance::Dark);
@@ -1485,8 +1496,8 @@ fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
         .unwrap();
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
-    app.transcript = vec![
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.transcript.items.replace_all(vec![
         TranscriptItem::Tool {
             id: ToolCallId::new("call-bash"),
             name: "bash".to_string(),
@@ -1510,7 +1521,7 @@ fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
             fallback: "raw".to_string(),
             message: true,
         },
-    ];
+    ]);
 
     let layout =
         super::layout_cache::cached_transcript_layout(&app, 80, 0, TerminalAppearance::Dark);
@@ -1564,13 +1575,13 @@ fn tui_copy_filter_transforms_screen_selection_copy() {
         .unwrap();
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
+    app.host.tui_registry = Arc::new(builder.freeze());
     let area = Rect::new(0, 0, 24, 2);
     let mut buffer = ratatui::buffer::Buffer::empty(area);
     buffer.set_string(0, 0, "| alpha line", Style::default());
     buffer.set_string(0, 1, "| beta line", Style::default());
     let surface = ScreenTextSurface::capture(&buffer);
-    app.screen_selection = Some(ScreenSelection::new(
+    app.viewport.screen_selection = Some(ScreenSelection::new(
         Position::new(0, 0),
         Position::new(23, 1),
     ));
@@ -1652,7 +1663,7 @@ fn tui_region_widget_renders_in_header_and_above_editor_slots() {
         .unwrap();
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
+    app.host.tui_registry = Arc::new(builder.freeze());
     let rendered = render_app(&app, 80, 24);
     assert!(rendered.contains("PLUGIN-HEADER-BANNER"), "{rendered}");
     assert!(rendered.contains("PLUGIN-ABOVE-EDITOR"), "{rendered}");
@@ -1682,7 +1693,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
             buf.set_string(area.x, area.y, &self.label, Style::default());
         }
 
-        fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+        fn handle_key(&mut self, key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
             match key.code {
                 TuiKeyCode::Enter => TuiOverlayUpdate::Complete(self.label.clone()),
                 TuiKeyCode::Esc => TuiOverlayUpdate::Cancel,
@@ -1740,7 +1751,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut clipboard = RecordingClipboard::default();
 
-    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (launcher, mut overlay_rx, _repaint) = super::ratatui_host::tui_overlay_channel();
     let (_abort, signal) = AbortHandle::new();
     let handle = tokio::spawn({
         let launcher = launcher.clone();
@@ -1758,8 +1769,8 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
 
     let req = overlay_rx.recv().await.expect("overlay request received");
     let mut app = demo_app();
-    app.plugin_overlay = Some(req.overlay);
-    app.plugin_overlay_signal = Some(req.signal);
+    app.host.plugin_overlay = Some(req.overlay);
+    app.host.plugin_overlay_signal = Some(req.signal);
     app.push_bottom_view(super::bottom_pane::BottomPaneView::PluginOverlay);
     assert_eq!(
         app.active_bottom_view(),
@@ -1835,15 +1846,11 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
         fn layout(
             &self,
             _entries: &[TranscriptEntry],
-            env: &TuiLayoutEnv<'_>,
+            _env: &TuiLayoutEnv<'_>,
             _host: &dyn TuiHost,
             _next: NextTranscriptLayout<'_>,
         ) -> TranscriptLayout {
             self.layout_calls.fetch_add(1, Ordering::Relaxed);
-            assert!(
-                env.hovered_spot.is_none(),
-                "layout cache must stay hover-independent"
-            );
             let block = RenderedBlock::from_view(
                 None,
                 RenderedView {
@@ -1860,7 +1867,9 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
                             col_start: 0,
                             col_end: 13,
                             cursor: TuiCursor::Pointer,
-                            hover_band: TuiHoverBand::FullLine,
+                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine)
+                                .with_glyph_swap("▸", "▶")
+                                .with_glyph_swap("▾", "▼"),
                         },
                         TuiSpot {
                             owner: self.owner.clone(),
@@ -1870,7 +1879,10 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
                             col_start: 9,
                             col_end: 13,
                             cursor: TuiCursor::Pointer,
-                            hover_band: TuiHoverBand::SpanRange,
+                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::SpanRange)
+                                .with_fg(pi_plugin::ratatui::ThemeToken::Accent)
+                                .skip_fg_if(pi_plugin::ratatui::ThemeToken::Success)
+                                .with_modifiers(ratatui::style::Modifier::BOLD),
                         },
                     ],
                     ..RenderedView::default()
@@ -1907,16 +1919,18 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
         .expect("register hover plugin");
 
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.tui_registry = Arc::new(builder.freeze());
-    app.transcript = vec![TranscriptItem::User("hello".to_string())];
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.transcript.show_startup_header = false;
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.transcript
+        .items
+        .replace_all(vec![TranscriptItem::User("hello".to_string())]);
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
 
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     assert!(!area.is_empty());
 
     let content_width = area.width;
@@ -2025,7 +2039,7 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
         &surface,
         &mut clipboard,
     ));
-    assert!(app.hovered_tui_spot.is_none());
+    assert!(app.host.hovered_tui_spot.is_none());
     assert!(!handle_mouse_event(
         MouseEvent {
             kind: MouseEventKind::Moved,
@@ -2055,10 +2069,10 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
 
     // 2. Stock TUI without any middleware: tool card, collapsed thinking, link, prose, jump pill, scrollbar.
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.hide_thinking_block = true;
-    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
-    app.transcript = vec![
+    app.transcript.show_startup_header = false;
+    app.transcript.hide_thinking_block = true;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
+    app.transcript.items.replace_all(vec![
         TranscriptItem::Tool {
             id: pi_core::ToolCallId::new("call-1"),
             name: "read".to_string(),
@@ -2076,7 +2090,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
             error: None,
         },
         TranscriptItem::User("extra filler\n".repeat(25)),
-    ];
+    ]);
 
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
@@ -2086,10 +2100,10 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     app.scroll_transcript_to(0, max_scroll, false);
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.ui_settings.fullscreen_scrollbar,
+        app.host.ui_settings.fullscreen_scrollbar,
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -2167,7 +2181,11 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     assert_eq!(effective_pointer_shape(&app), PointerShape::Default);
 
     // Hovering "Jump to latest" pill -> PointerShape::Pointer.
-    let pill = app.jump_to_latest_rect.get().expect("jump pill visible");
+    let pill = app
+        .viewport
+        .jump_to_latest_rect
+        .get()
+        .expect("jump pill visible");
     handle_mouse_event(
         MouseEvent {
             kind: MouseEventKind::Moved,
@@ -2251,7 +2269,9 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
                             col_start: 0,
                             col_end: 16,
                             cursor: TuiCursor::Pointer,
-                            hover_band: TuiHoverBand::FullLine,
+                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine)
+                                .with_glyph_swap("▸", "▶")
+                                .with_glyph_swap("▾", "▼"),
                         }],
                         ..RenderedView::default()
                     },
@@ -2276,11 +2296,11 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
             pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
-    app.tui_registry = Arc::new(builder.freeze());
+    app.host.tui_registry = Arc::new(builder.freeze());
     app.scroll_transcript_to_end();
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     handle_mouse_event(
         MouseEvent {
             kind: MouseEventKind::Moved,
@@ -2404,8 +2424,8 @@ fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
         .unwrap();
 
     let mut app = demo_app();
-    app.tui_registry = Arc::new(builder.freeze());
-    app.input.set_text("keep my draft");
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.composer.input.set_text("keep my draft");
 
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
@@ -2475,10 +2495,10 @@ fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
         &mut clipboard,
     );
     assert_eq!(
-        app.pending_tui_commands,
+        app.host.pending_tui_commands,
         vec!["/starline context".to_string(), "/model".to_string()]
     );
-    assert_eq!(app.input.text(), "keep my draft");
+    assert_eq!(app.composer.input.text(), "keep my draft");
 
     // Host renders transient error status below a custom footer region so errors stay visible.
     app.status = "Provider error: rate limited".to_string();
@@ -2535,7 +2555,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
                 anchor_y: 19,
                 max_width: 24,
                 max_height: 4,
-                dismiss_on_outside_click: true,
+                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -2548,7 +2568,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
             );
         }
 
-        fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+        fn handle_key(&mut self, key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
             match key.code {
                 TuiKeyCode::Esc => TuiOverlayUpdate::Cancel,
                 TuiKeyCode::Enter => TuiOverlayUpdate::Complete(self.clicks),
@@ -2570,7 +2590,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
         }
     }
 
-    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (launcher, mut overlay_rx, _repaint) = super::ratatui_host::tui_overlay_channel();
     let (_abort, signal) = AbortHandle::new();
     let handle = tokio::spawn({
         let launcher = launcher.clone();
@@ -2583,10 +2603,10 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
 
     let req = overlay_rx.recv().await.expect("popover request received");
     let mut app = demo_app();
-    app.input.set_text("composer visible");
+    app.composer.input.set_text("composer visible");
     // Popover does NOT push BottomPaneView::PluginOverlay.
-    app.plugin_overlay = Some(req.overlay);
-    app.plugin_overlay_signal = Some(req.signal);
+    app.host.plugin_overlay = Some(req.overlay);
+    app.host.plugin_overlay_signal = Some(req.signal);
     assert!(app.active_bottom_view().is_none());
     assert!(app.has_active_plugin_popover());
 
@@ -2600,7 +2620,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
         rendered.contains("gpt-5.6-sol"),
         "footer must remain visible behind popover:\n{rendered}"
     );
-    let pop_area = app.last_plugin_popover_area.get();
+    let pop_area = app.host.last_plugin_popover_area.get();
     assert!(!pop_area.is_empty());
     assert_eq!(
         pop_area.bottom(),
@@ -2680,8 +2700,16 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
             }
         }
 
-        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+        fn handle_key(&mut self, _key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
             TuiOverlayUpdate::Ignored
+        }
+
+        fn hover_cursor(
+            &self,
+            _mouse: TuiMouseEvent,
+            _area: Rect,
+        ) -> pi_plugin::ratatui::TuiCursor {
+            pi_plugin::ratatui::TuiCursor::Pointer
         }
 
         fn handle_mouse(
@@ -2700,7 +2728,7 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
         }
     }
 
-    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (launcher, mut overlay_rx, _repaint) = super::ratatui_host::tui_overlay_channel();
     let (_abort, signal) = AbortHandle::new();
     let handle = tokio::spawn({
         let launcher = launcher.clone();
@@ -2712,15 +2740,15 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
     });
     let req = overlay_rx.recv().await.expect("bottom overlay received");
     let mut app = demo_app();
-    app.plugin_overlay = Some(req.overlay);
-    app.plugin_overlay_signal = Some(req.signal);
+    app.host.plugin_overlay = Some(req.overlay);
+    app.host.plugin_overlay_signal = Some(req.signal);
     app.push_bottom_view(super::bottom_pane::BottomPaneView::PluginOverlay);
 
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
-    let area = app.last_plugin_bottom_pane_area.get();
+    let area = app.host.last_plugin_bottom_pane_area.get();
     assert!(!area.is_empty());
 
     let mut clipboard = RecordingClipboard::default();
@@ -2773,7 +2801,7 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
                 anchor_y: 19,
                 max_width: 30,
                 max_height: 4,
-                dismiss_on_outside_click: true,
+                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -2787,7 +2815,7 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
             }
         }
 
-        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+        fn handle_key(&mut self, _key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
             TuiOverlayUpdate::Ignored
         }
 
@@ -2822,11 +2850,11 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
         }
     });
     let pop_req = overlay_rx.recv().await.expect("popover received");
-    app.plugin_overlay = Some(pop_req.overlay);
-    app.plugin_overlay_signal = Some(pop_req.signal);
+    app.host.plugin_overlay = Some(pop_req.overlay);
+    app.host.plugin_overlay_signal = Some(pop_req.signal);
     let completed2 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface2 = ScreenTextSurface::capture(completed2.buffer);
-    let pop_area = app.last_plugin_popover_area.get();
+    let pop_area = app.host.last_plugin_popover_area.get();
     assert!(!pop_area.is_empty());
 
     handle_mouse_event(
@@ -2842,7 +2870,7 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
     );
     assert!(!app.has_active_plugin_popover());
     assert_eq!(
-        app.pending_tui_commands,
+        app.host.pending_tui_commands,
         vec!["/thinking medium".to_string()]
     );
     let _ = pop_handle.await;
@@ -2873,7 +2901,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
                 anchor_y: 12,
                 max_width: 24,
                 max_height: 4,
-                dismiss_on_outside_click: true,
+                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -2887,7 +2915,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
             }
         }
 
-        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+        fn handle_key(&mut self, _key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
             TuiOverlayUpdate::Ignored
         }
 
@@ -2905,7 +2933,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
     }
 
     let mut app = demo_app();
-    app.transcript = vec![TranscriptItem::Tool {
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
         id: "call-behind-popover".into(),
         name: "bash".to_string(),
         detail: Some("echo hi".to_string()),
@@ -2915,11 +2943,11 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
         ),
         render_result: None,
         state: ToolState::Succeeded,
-    }];
+    }]);
 
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (launcher, mut overlay_rx, _repaint) = super::ratatui_host::tui_overlay_channel();
     let mut clipboard = RecordingClipboard::default();
 
     // First draw without popover to locate the collapsible tool row in the transcript.
@@ -2939,11 +2967,11 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
         async move { launcher.run_overlay(ClosingPopover, sig1).await }
     });
     let req1 = overlay_rx.recv().await.expect("popover 1");
-    app.plugin_overlay = Some(req1.overlay);
-    app.plugin_overlay_signal = Some(req1.signal);
+    app.host.plugin_overlay = Some(req1.overlay);
+    app.host.plugin_overlay_signal = Some(req1.signal);
     let c1 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let s1 = ScreenTextSurface::capture(c1.buffer);
-    let pop_area = app.last_plugin_popover_area.get();
+    let pop_area = app.host.last_plugin_popover_area.get();
     assert!(!pop_area.is_empty());
 
     let click_col = pop_area.x + 1;
@@ -2985,8 +3013,8 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
         async move { launcher.run_overlay(ClosingPopover, sig2).await }
     });
     let req2 = overlay_rx.recv().await.expect("popover 2");
-    app.plugin_overlay = Some(req2.overlay);
-    app.plugin_overlay_signal = Some(req2.signal);
+    app.host.plugin_overlay = Some(req2.overlay);
+    app.host.plugin_overlay_signal = Some(req2.signal);
     let c2 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let s2 = ScreenTextSurface::capture(c2.buffer);
     let outside_col = 40;
@@ -3002,7 +3030,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
         &mut clipboard,
     );
     assert!(!app.has_active_plugin_popover());
-    assert!(app.screen_selection.is_none());
+    assert!(app.viewport.screen_selection.is_none());
     handle_mouse_event(
         MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
@@ -3151,25 +3179,25 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
     let mut regs = pi_plugin::RegistriesBuilder::new();
     tui_builder.install_into(&mut regs);
     let mut app = demo_app();
-    app.show_startup_header = false;
-    app.tui_registry = regs.freeze().tui_registry();
-    app.transcript = vec![TranscriptItem::Assistant {
+    app.transcript.show_startup_header = false;
+    app.host.tui_registry = regs.freeze().tui_registry();
+    app.transcript.items.replace_all(vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "[查看 Goofy 部署单 #38212465](https://goofy.example/38212465) · [查看 `ppe_tool_switch_r3` 频道](https://chat.example/ppe)".to_string(),
         segments: Vec::new(),
         streaming: false,
         error: None,
-    }];
+    }]);
 
     let backend = TestBackend::new(96, 20);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
-    let area = app.last_transcript_area.get();
+    let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.ui_settings.fullscreen_scrollbar,
+        app.host.ui_settings.fullscreen_scrollbar,
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -3236,4 +3264,439 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
         &mut clipboard,
     );
     assert_eq!(effective_pointer_shape(&app), PointerShape::Pointer);
+}
+
+#[tokio::test]
+async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_complete_with_effect()
+{
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use pi_core::AbortHandle;
+    use pi_plugin::PluginId;
+    use pi_plugin::ratatui::layout::Rect;
+    use pi_plugin::ratatui::{
+        PopoverOutsideClick, TuiEffect, TuiHost, TuiKeyEvent, TuiLayoutEnv, TuiMouseEvent,
+        TuiOverlay, TuiOverlayPlacement, TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement,
+        TuiRegionWidget, TuiRegisterContext, TuiRegistryBuilder,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FooterPills {
+        left_clicks: AtomicUsize,
+        right_clicks: AtomicUsize,
+    }
+    impl TuiRegionWidget for FooterPills {
+        fn id(&self) -> &str {
+            "pills"
+        }
+        fn placement(&self) -> TuiRegionPlacement {
+            TuiRegionPlacement::Footer
+        }
+        fn desired_height(&self, _width: u16, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> u16 {
+            1
+        }
+        fn render(
+            &self,
+            area: Rect,
+            buf: &mut ratatui::buffer::Buffer,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) {
+            buf.set_string(area.x, area.y, "[LEFT]  [RIGHT]", Style::default());
+        }
+        fn handle_mouse(
+            &self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) -> TuiEffect {
+            if mouse.kind == pi_plugin::ratatui::TuiMouseEventKind::Press {
+                if mouse.x < 6 {
+                    self.left_clicks.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.right_clicks.fetch_add(1, Ordering::Relaxed);
+                }
+                TuiEffect::Handled
+            } else {
+                TuiEffect::None
+            }
+        }
+    }
+    struct PillsPlugin(Arc<FooterPills>);
+    impl TuiPlugin for PillsPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tui_region(Arc::clone(&self.0) as Arc<dyn TuiRegionWidget>);
+            Ok(())
+        }
+    }
+
+    struct PastePopover {
+        anchor: Rect,
+        pasted: String,
+    }
+    impl TuiOverlay for PastePopover {
+        type Output = String;
+        fn title(&self) -> &str {
+            "PastePopover"
+        }
+        fn placement(&self) -> TuiOverlayPlacement {
+            TuiOverlayPlacement::Popover {
+                anchor_x: self.anchor.x,
+                anchor_y: self.anchor.y,
+                max_width: 24,
+                max_height: 3,
+                outside_click: PopoverOutsideClick::DismissAndPassthroughExcept(self.anchor),
+            }
+        }
+        fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+            3u16.min(max_height)
+        }
+        fn render(&self, area: Rect, buf: &mut ratatui::buffer::Buffer, _host: &dyn TuiHost) {
+            buf.set_string(area.x, area.y, &self.pasted, Style::default());
+        }
+        fn handle_key(&mut self, _key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
+            TuiOverlayUpdate::Ignored
+        }
+        fn handle_paste(&mut self, text: &str) -> TuiOverlayUpdate<Self::Output> {
+            self.pasted.push_str(text);
+            TuiOverlayUpdate::CompleteWithEffect(
+                self.pasted.clone(),
+                TuiEffect::RunCommand("/status".to_string()),
+            )
+        }
+    }
+
+    let pills = Arc::new(FooterPills {
+        left_clicks: AtomicUsize::new(0),
+        right_clicks: AtomicUsize::new(0),
+    });
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            PluginId::new("test.pills"),
+            &PillsPlugin(Arc::clone(&pills)),
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let (launcher, mut overlay_rx, repaint_notify) = super::ratatui_host::tui_overlay_channel();
+    let repaint_waiter = tokio::spawn({
+        let notify = Arc::clone(&repaint_notify);
+        async move {
+            notify.notified().await;
+            true
+        }
+    });
+    tokio::task::yield_now().await;
+    launcher.repaint_handle().request_repaint();
+    assert!(repaint_waiter.await.unwrap());
+
+    let mut app = demo_app();
+    app.host.tui_registry = Arc::new(builder.freeze());
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let mut clipboard = RecordingClipboard::default();
+
+    // First draw to locate the footer row.
+    let c0 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let s0 = ScreenTextSurface::capture(c0.buffer);
+    let footer_row = s0
+        .plain_rows()
+        .iter()
+        .position(|line| line.contains("[LEFT]"))
+        .expect("footer pills rendered") as u16;
+    let left_anchor = Rect::new(0, footer_row, 6, 1);
+
+    // 1. Click on anchor rect dismisses popover WITHOUT re-firing [LEFT].
+    let (_a1, sig1) = AbortHandle::new();
+    let h1 = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(
+                    PastePopover {
+                        anchor: left_anchor,
+                        pasted: String::new(),
+                    },
+                    sig1,
+                )
+                .await
+        }
+    });
+    let req1 = overlay_rx.recv().await.unwrap();
+    app.host.plugin_overlay = Some(req1.overlay);
+    app.host.plugin_overlay_signal = Some(req1.signal);
+    let c1 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let s1 = ScreenTextSurface::capture(c1.buffer);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s1,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    assert_eq!(pills.left_clicks.load(Ordering::Relaxed), 0);
+    assert_eq!(h1.await.unwrap().unwrap(), None);
+
+    // 2. Click outside anchor on [RIGHT] dismisses popover AND passes through to [RIGHT].
+    let (_a2, sig2) = AbortHandle::new();
+    let h2 = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(
+                    PastePopover {
+                        anchor: left_anchor,
+                        pasted: String::new(),
+                    },
+                    sig2,
+                )
+                .await
+        }
+    });
+    let req2 = overlay_rx.recv().await.unwrap();
+    app.host.plugin_overlay = Some(req2.overlay);
+    app.host.plugin_overlay_signal = Some(req2.signal);
+    let c2 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let s2 = ScreenTextSurface::capture(c2.buffer);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s2,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    assert_eq!(pills.right_clicks.load(Ordering::Relaxed), 1);
+    assert_eq!(h2.await.unwrap().unwrap(), None);
+
+    // 3. Paste into popover invokes handle_paste and atomically completes + queues effect.
+    let (_a3, sig3) = AbortHandle::new();
+    let h3 = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(
+                    PastePopover {
+                        anchor: left_anchor,
+                        pasted: String::new(),
+                    },
+                    sig3,
+                )
+                .await
+        }
+    });
+    let req3 = overlay_rx.recv().await.unwrap();
+    app.host.plugin_overlay = Some(req3.overlay);
+    app.host.plugin_overlay_signal = Some(req3.signal);
+    assert!(super::controller::handle_paste(&mut app, "pasted-value"));
+    assert!(!app.has_active_plugin_popover());
+    assert_eq!(h3.await.unwrap().unwrap(), Some("pasted-value".to_string()));
+    assert!(
+        app.host
+            .pending_tui_effects
+            .contains(&TuiEffect::RunCommand("/status".to_string()))
+    );
+}
+
+#[test]
+fn cli_tui_host_render_diff_honors_context_lines() {
+    use pi_plugin::ratatui::{DiffRenderRequest, TuiHost};
+
+    let app = demo_app();
+    let appearance = app.effective_appearance();
+    let theme = app.active_theme(appearance);
+    let md_app = app.effective_markdown_appearance(appearance);
+    let host = super::ratatui_host::CliTuiHost::new(&app, &theme, appearance, md_app, None);
+    let unified =
+        "@@ -1,9 +1,9 @@\n ctx1\n ctx2\n ctx3\n ctx4\n-old\n+new\n ctx5\n ctx6\n ctx7\n ctx8\n";
+    let rendered = host
+        .render_diff(DiffRenderRequest {
+            diff: unified,
+            file_path: Some("demo.rs"),
+            width: 80,
+            split: false,
+            split_min_width: 0,
+            max_lines: None,
+            context_lines: Some(1),
+            show_expand_hint: false,
+        })
+        .expect("diff lines rendered");
+    let text: Vec<String> = rendered.iter().map(ToString::to_string).collect();
+    let joined = text.join("\n");
+    assert!(joined.contains("old"), "{joined}");
+    assert!(joined.contains("new"), "{joined}");
+    assert!(joined.contains("ctx4"), "{joined}");
+    assert!(joined.contains("ctx5"), "{joined}");
+    assert!(
+        !joined.contains("ctx1"),
+        "outer context must be trimmed:\n{joined}"
+    );
+    assert!(
+        !joined.contains("ctx8"),
+        "outer context must be trimmed:\n{joined}"
+    );
+}
+
+#[test]
+fn chrome_and_region_revisions_do_not_invalidate_transcript_layout_cache() {
+    use pi_plugin::PluginId;
+    use pi_plugin::ratatui::layout::Rect;
+    use pi_plugin::ratatui::{
+        NextTranscriptLayout, TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiHost,
+        TuiLayoutEnv, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
+        TuiRegistryBuilder,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct CountingMw(AtomicUsize);
+    impl TranscriptMiddleware for CountingMw {
+        fn layout(
+            &self,
+            entries: &[TranscriptEntry],
+            env: &TuiLayoutEnv<'_>,
+            host: &dyn TuiHost,
+            next: NextTranscriptLayout<'_>,
+        ) -> TranscriptLayout {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            next(entries, env, host)
+        }
+    }
+
+    struct TickingFooter(AtomicU64);
+    impl TuiRegionWidget for TickingFooter {
+        fn id(&self) -> &str {
+            "ticking-footer"
+        }
+        fn placement(&self) -> TuiRegionPlacement {
+            TuiRegionPlacement::Footer
+        }
+        fn desired_height(&self, _w: u16, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> u16 {
+            1
+        }
+        fn render(
+            &self,
+            area: Rect,
+            buf: &mut ratatui::buffer::Buffer,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) {
+            let rev = self.0.load(Ordering::Relaxed);
+            buf.set_string(area.x, area.y, format!("rev={rev}"), Style::default());
+        }
+        fn revision(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    struct SplitCachePlugin(Arc<CountingMw>, Arc<TickingFooter>);
+    impl TuiPlugin for SplitCachePlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
+            ctx.register_tui_region(Arc::clone(&self.1) as Arc<dyn TuiRegionWidget>);
+            Ok(())
+        }
+    }
+
+    let mw = Arc::new(CountingMw(AtomicUsize::new(0)));
+    let footer = Arc::new(TickingFooter(AtomicU64::new(1)));
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            PluginId::new("test.split-cache"),
+            &SplitCachePlugin(Arc::clone(&mw), Arc::clone(&footer)),
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let mut app = demo_app();
+    app.host.tui_registry = Arc::new(builder.freeze());
+    let layout1 =
+        super::layout_cache::cached_transcript_layout(&app, 80, 1, app.effective_appearance());
+    assert_eq!(mw.0.load(Ordering::Relaxed), 1);
+
+    // Region revision + chrome_ui_revision advance -> transcript layout cache MUST stay hot.
+    footer.0.fetch_add(1, Ordering::Relaxed);
+    app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+    let layout2 =
+        super::layout_cache::cached_transcript_layout(&app, 80, 1, app.effective_appearance());
+    assert!(Arc::ptr_eq(&layout1, &layout2));
+    assert_eq!(mw.0.load(Ordering::Relaxed), 1);
+
+    // Transcript-affecting revision bump DOES rebuild layout cleanly.
+    app.host.transcript_ui_revision = app.host.transcript_ui_revision.wrapping_add(1);
+    let layout3 =
+        super::layout_cache::cached_transcript_layout(&app, 80, 1, app.effective_appearance());
+    assert!(!Arc::ptr_eq(&layout2, &layout3));
+    assert_eq!(mw.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn background_scans_complete_off_ui_thread_and_discard_stale_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.rs"), "fn alpha() {}\n").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let current_session = sessions_dir.join("current.jsonl");
+
+    let mut app = demo_app();
+    app.session.cwd = dir.path().display().to_string();
+    app.session.session_choices_source = Some((current_session, dir.path().to_path_buf()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_background_scan_tx(tx);
+
+    // 1. Triggering `@a` completion returns immediately without blocking and dispatches spawn_blocking.
+    app.composer.input.set_text("@a");
+    let immediate = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(
+        immediate.is_empty(),
+        "initial async workspace scan should not block UI thread"
+    );
+    let scan_msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("workspace scan finishes in background")
+        .expect("scan payload");
+    assert!(app.apply_background_scan(scan_msg));
+    let populated = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(
+        populated
+            .iter()
+            .any(|s| s.label.as_deref() == Some("alpha.rs")),
+        "populated suggestions={populated:?}"
+    );
+
+    // 2. Stale session scan result is discarded when a newer request_id was issued.
+    app.refresh_session_choices(false);
+    assert!(app.host.session_scan_loading);
+    let stale_id = app.host.session_scan_request_id.get();
+    app.refresh_session_choices(true);
+    let current_id = app.host.session_scan_request_id.get();
+    assert_ne!(stale_id, current_id);
+    assert!(
+        !app.apply_background_scan(super::state::BackgroundScanResult::SessionChoices {
+            request_id: stale_id,
+            epoch: app.session.epoch,
+            choices: Vec::new(),
+        })
+    );
+    assert!(app.host.session_scan_loading);
+
+    // Drain spawned scans and apply the matching current_id result.
+    while let Ok(Some(msg)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await
+    {
+        if app.apply_background_scan(msg) {
+            break;
+        }
+    }
+    assert!(!app.host.session_scan_loading);
 }

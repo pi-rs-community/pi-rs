@@ -5,8 +5,7 @@ use pi_core::PluginId;
 use pi_plugin::ratatui::style::{Modifier, Style};
 use pi_plugin::ratatui::text::{Line, Span};
 use pi_plugin::ratatui::{
-    AttachmentTransform, ThemeBgToken, ThemeToken, TuiCursor, TuiHoverBand, TuiSpot, TuiSpotKey,
-    TuiTheme,
+    AttachmentTransform, ThemeToken, TuiCursor, TuiHoverBand, TuiSpot, TuiSpotHover, TuiTheme,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -48,24 +47,6 @@ pub(crate) fn decode_copy_chip_payload(payload: &str) -> Option<(String, String)
     Some((id, text))
 }
 
-pub(crate) fn hovered_copy_chip_id(hovered: Option<&TuiSpotKey>) -> Option<String> {
-    let key = hovered?;
-    if key.owner.as_str() != TIDY_PLUGIN_ID || key.action_id != ACTION_COPY_CHIP {
-        return None;
-    }
-    decode_copy_chip_payload(&key.payload).map(|(id, _)| id)
-}
-
-pub(crate) fn is_spot_hovered(
-    hovered: Option<&TuiSpotKey>,
-    action_id: &str,
-    payload: &str,
-) -> bool {
-    hovered.is_some_and(|key| {
-        key.owner.as_str() == TIDY_PLUGIN_ID && key.action_id == action_id && key.payload == payload
-    })
-}
-
 pub(crate) fn make_spot(
     line: usize,
     col_start: usize,
@@ -74,6 +55,10 @@ pub(crate) fn make_spot(
     payload: String,
     hover_band: TuiHoverBand,
 ) -> TuiSpot {
+    let mut hover = TuiSpotHover::band(hover_band);
+    if hover_band == TuiHoverBand::FullLine {
+        hover = hover.with_glyph_swap("▸", "▶").with_glyph_swap("▾", "▼");
+    }
     TuiSpot {
         line,
         col_start,
@@ -82,7 +67,7 @@ pub(crate) fn make_spot(
         action_id: action_id.to_string(),
         payload,
         cursor: TuiCursor::Pointer,
-        hover_band,
+        hover,
     }
 }
 
@@ -93,14 +78,19 @@ pub(crate) fn make_copy_chip_spot(
     chip_id: &str,
     text: &str,
 ) -> TuiSpot {
-    make_spot(
+    TuiSpot {
         line,
         col_start,
         col_end,
-        ACTION_COPY_CHIP,
-        encode_copy_chip_payload(chip_id, text),
-        TuiHoverBand::SpanRange,
-    )
+        owner: tidy_owner(),
+        action_id: ACTION_COPY_CHIP.to_string(),
+        payload: encode_copy_chip_payload(chip_id, text),
+        cursor: TuiCursor::Pointer,
+        hover: TuiSpotHover::band(TuiHoverBand::SpanRange)
+            .with_fg(ThemeToken::Accent)
+            .skip_fg_if(ThemeToken::Success)
+            .with_modifiers(Modifier::BOLD),
+    }
 }
 
 /// Parameters controlling [`render_tidy_frame_lines`].
@@ -131,8 +121,6 @@ pub(crate) struct TidyFrameOptions {
     pub(crate) padding_y: usize,
     /// Whether to apply a `copied` flash label for `copy_chip` right now.
     pub(crate) chip_copied: bool,
-    /// Whether `copy_chip` is currently hovered.
-    pub(crate) chip_hovered: bool,
 }
 
 impl TidyFrameOptions {
@@ -151,7 +139,6 @@ impl TidyFrameOptions {
             ascii: false,
             padding_y: 0,
             chip_copied: false,
-            chip_hovered: false,
         }
     }
 
@@ -418,8 +405,6 @@ pub(crate) fn render_tidy_frame_lines(
         };
         let chip_style = if opts.chip_copied {
             theme.fg(ThemeToken::Success)
-        } else if opts.chip_hovered {
-            theme.fg(ThemeToken::Accent)
         } else {
             theme.fg(ThemeToken::Dim)
         };
@@ -582,31 +567,6 @@ pub(crate) fn render_tidy_frame_lines(
     out.push(Line::from(bottom));
 
     (out, spots)
-}
-
-/// Applies a full-width hover highlight band (`SelectedBg`) across a rendered line,
-/// matching TS `hoverBand`.
-pub(crate) fn hover_band_line(
-    line: Line<'static>,
-    width: usize,
-    theme: &dyn TuiTheme,
-) -> Line<'static> {
-    let clipped = clip_spans_to_width(line.spans, width, false);
-    let Some(bg) = theme.bg(ThemeBgToken::SelectedBg) else {
-        return Line::from(clipped);
-    };
-    let used = spans_width(&clipped);
-    let mut out: Vec<Span<'static>> = clipped
-        .into_iter()
-        .map(|span| Span::styled(span.content, span.style.bg(bg)))
-        .collect();
-    if width > used {
-        out.push(Span::styled(
-            " ".repeat(width - used),
-            Style::default().bg(bg),
-        ));
-    }
-    Line::from(out)
 }
 
 /// Joins an open vertical rail cleanly onto a framed or ruled box's top and/or bottom edges.

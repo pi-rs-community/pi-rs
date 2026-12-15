@@ -164,7 +164,7 @@ impl TuiOverlay for DemoCounterOverlay {
         buf.set_string(area.x, area.y, text, accent);
     }
 
-    fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+    fn handle_key(&mut self, key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
         match key.code {
             TuiKeyCode::Char('+') | TuiKeyCode::Up | TuiKeyCode::Right => {
                 self.count = self.count.saturating_add(1);

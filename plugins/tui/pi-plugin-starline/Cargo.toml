@@ -24,6 +24,7 @@ native = ["pi-plugin/native", "ratatui"]
 async-trait.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
+pi-tui-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

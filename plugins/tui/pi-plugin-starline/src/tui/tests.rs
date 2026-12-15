@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use pi_core::{
     AssistantMessage, ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage,
-    Environment, Message, StopReason, Usage, UsageCost,
+    Environment, Message, StopReason, ThinkingLevel, Usage, UsageCost,
 };
-use pi_plugin::EmptyActivityLookup;
 use pi_plugin::ratatui::buffer::Buffer;
 use pi_plugin::ratatui::layout::Rect;
 use pi_plugin::ratatui::style::{Color, Style};
@@ -18,10 +17,14 @@ use pi_plugin::ratatui::{
     TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
     TuiOverlayPlacement, TuiOverlayUpdate, TuiRegionWidget, TuiTheme,
 };
+use pi_plugin::{ContextUsage, EmptyActivityLookup, ScopedModel};
 
 use crate::config::{StarlineConfig, StarlineIconMode, StarlineSegment};
 use crate::probes::{GitFileChange, GitProbeSnapshot, RuntimeProbeSnapshot};
-use crate::runtime_state::{StarlineRuntimeState, StarlineSessionSnapshot};
+use crate::runtime_state::StarlineRuntimeState;
+use crate::runtime_state::test_support::{
+    FakeSessionData, FakeSessionHost, assistant_usage_entry, test_model,
+};
 
 use super::footer::{StarlineEditorHint, StarlineFooterRegion};
 use super::overlays::{PillPopoverOverlay, StarlineSettingsOverlay};
@@ -125,63 +128,77 @@ fn buffer_text(buf: &Buffer) -> String {
     out
 }
 
-fn sample_runtime() -> Arc<StarlineRuntimeState> {
-    let runtime = Arc::new(StarlineRuntimeState::new());
-    runtime.set_snapshot_for_test(StarlineSessionSnapshot {
-        provider: "openai-compatible".to_string(),
-        model: "gpt-5.6-sol".to_string(),
-        context_window: Some(200_000),
-        thinking: "high".to_string(),
+fn sample_runtime_with_config(cfg: StarlineConfig) -> (Arc<StarlineRuntimeState>, FakeSessionHost) {
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(cfg)));
+    let usage = Usage {
+        input: 6_000,
+        output: 2_500,
+        cache_read: 4_000,
+        cache_write: 0,
+        total_tokens: 12_500,
+        cost: UsageCost {
+            input: 0.01,
+            output: 0.02,
+            cache_read: 0.002,
+            cache_write: 0.0,
+            total: 0.032,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let mut model = test_model("openai-compatible", "gpt-5.6-sol", true, 200_000);
+    // Exclude `minimal` so supported levels are `[off, low, medium, high]`.
+    model.thinking_level_map.insert("minimal".to_string(), None);
+
+    let host = FakeSessionHost::new(FakeSessionData {
+        cwd: std::path::PathBuf::from("/Users/dev/work/pi-rs"),
         session_name: Some("starline-dev".to_string()),
-        workspace_preset: None,
-        usage: Usage {
-            input: 10_000,
-            output: 2_500,
-            cache_read: 4_000,
-            cache_write: 0,
-            total_tokens: 16_500,
-            cost: UsageCost {
-                input: 0.01,
-                output: 0.02,
-                cache_read: 0.002,
-                cache_write: 0.0,
-                total: 0.032,
-                ..UsageCost::default()
+        entries: vec![assistant_usage_entry(&usage)],
+        context_usage: Some(ContextUsage {
+            tokens: Some(48_000),
+            context_window: 200_000,
+            percent: Some(24.0),
+        }),
+        context_budget: Some(ContextBudget {
+            context_window: Some(200_000),
+            reserve_tokens: 16_000,
+            free_tokens: Some(136_000),
+            request: ContextRequestUsage {
+                model: "gpt-5.6-sol".to_string(),
+                estimated_tokens: 48_000,
+                categories: vec![
+                    ContextCategoryUsage {
+                        category: ContextCategory::SystemPrompt,
+                        tokens: 6_000,
+                        items: Vec::new(),
+                    },
+                    ContextCategoryUsage {
+                        category: ContextCategory::Messages,
+                        tokens: 42_000,
+                        items: Vec::new(),
+                    },
+                ],
+                undeclared_mcp_tools: Vec::new(),
             },
-            ..Usage::default()
-        },
-        latest_cache_hit_rate: Some(40.0),
-        context_tokens: Some(48_000),
-        is_compacting: false,
-        working_started_at_ms: None,
-        last_turn_duration_ms: None,
-        last_tps: None,
-        tps_samples: Vec::new(),
+        }),
+        pending_messages: (vec!["Check error handling".to_string()], Vec::new()),
+        current_model: Some(model),
+        thinking_level: Some(ThinkingLevel::High),
+        ..Default::default()
     });
-    runtime.set_context_budget_for_test(Some(ContextBudget {
-        context_window: Some(200_000),
-        reserve_tokens: 16_000,
-        free_tokens: Some(136_000),
-        request: ContextRequestUsage {
-            model: "gpt-5.6-sol".to_string(),
-            estimated_tokens: 48_000,
-            categories: vec![
-                ContextCategoryUsage {
-                    category: ContextCategory::SystemPrompt,
-                    tokens: 6_000,
-                    items: Vec::new(),
-                },
-                ContextCategoryUsage {
-                    category: ContextCategory::Messages,
-                    tokens: 42_000,
-                    items: Vec::new(),
-                },
-            ],
-            undeclared_mcp_tools: Vec::new(),
-        },
-    }));
-    runtime.set_pending_messages_for_test(vec!["Check error handling".to_string()], Vec::new());
-    runtime
+    host.bind_to(&runtime);
+    (runtime, host)
+}
+
+fn sample_runtime() -> Arc<StarlineRuntimeState> {
+    sample_runtime_with_config(StarlineConfig::default()).0
+}
+
+fn sample_runtime_env() -> Environment {
+    Environment::builder()
+        .metadata("cwd", &"/Users/dev/work/pi-rs")
+        .expect("cwd metadata")
+        .build()
 }
 
 fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
@@ -193,7 +210,6 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         is_running: false,
         animation_frame: 0,
         now_ms: 10_000,
-        hovered_spot: None,
         activities: &EmptyActivityLookup,
         density: pi_plugin::PresentationDensity::Comfortable,
         icon_set: pi_plugin::PresentationIconSet::Unicode,
@@ -203,7 +219,6 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         code_block_indent: "  ",
         hyperlinks: false,
         show_images: false,
-        cwd: "/Users/dev/work/pi-rs",
         env: runtime_env,
     }
 }
@@ -211,9 +226,9 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
 #[test]
 fn disabled_starline_reports_zero_height_for_clean_fallback() {
     let runtime = sample_runtime();
-    let ui_state = Arc::new(StarlineUiState::new(StarlineConfig::default(), runtime));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
     let region = StarlineFooterRegion::new(ui_state);
-    let runtime_env = Environment::empty();
+    let runtime_env = sample_runtime_env();
     let env = sample_env(&runtime_env);
     let host = FakeHost {
         theme: FakeTheme { ascii_only: false },
@@ -229,7 +244,7 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
         icon_mode: StarlineIconMode::Ascii,
         ..StarlineConfig::default()
     };
-    let runtime = sample_runtime();
+    let (runtime, _) = sample_runtime_with_config(cfg);
     runtime
         .probes()
         .set_git_snapshot_for_test(Some(GitProbeSnapshot {
@@ -254,10 +269,10 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
             kind: "rust",
             version: Some("1.98.0".to_string()),
         }));
-    let ui_state = Arc::new(StarlineUiState::new(cfg, runtime));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
 
     let region = StarlineFooterRegion::new(Arc::clone(&ui_state));
-    let runtime_env = Environment::empty();
+    let runtime_env = sample_runtime_env();
     let env = sample_env(&runtime_env);
     let host = FakeHost {
         theme: FakeTheme { ascii_only: true },
@@ -279,18 +294,6 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
     );
     assert!(line.contains("24%"), "{line}");
     assert!(line.contains("1 queued"), "{line}");
-
-    // Opting in to Runtime renders the probed toolchain pill.
-    let mut opt_in_cfg = ui_state.config();
-    opt_in_cfg.segments.push(StarlineSegment::Runtime);
-    let opt_in_state = Arc::new(StarlineUiState::new(opt_in_cfg, ui_state.runtime().clone()));
-    let opt_in_region = StarlineFooterRegion::new(opt_in_state);
-    let mut opt_in_buf = Buffer::empty(Rect::new(0, 0, 120, 20));
-    opt_in_region.render(area, &mut opt_in_buf, &env, &host);
-    assert!(
-        buffer_text(&opt_in_buf).contains("rust 1.98.0"),
-        "explicitly enabled runtime pill should render"
-    );
 
     // Model pill is clickable -> Pointer hover + RunCommand("/model").
     let (model_x, _) = ui_state.anchor_for_segment(StarlineSegment::Model);
@@ -346,6 +349,17 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
         click_ctx,
         TuiEffect::RunCommand("/starline context".to_string())
     );
+
+    // Opting in to Runtime via live config renders the probed toolchain pill.
+    ui_state
+        .runtime()
+        .with_config_mut(|c| c.segments.push(StarlineSegment::Runtime));
+    let mut opt_in_buf = Buffer::empty(Rect::new(0, 0, 120, 20));
+    region.render(area, &mut opt_in_buf, &env, &host);
+    assert!(
+        buffer_text(&opt_in_buf).contains("rust 1.98.0"),
+        "explicitly enabled runtime pill should render"
+    );
 }
 
 #[test]
@@ -357,10 +371,10 @@ fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
         show_editor_hint: true,
         ..StarlineConfig::default()
     };
-    let runtime = sample_runtime();
-    let ui_state = Arc::new(StarlineUiState::new(cfg, Arc::clone(&runtime)));
+    let (runtime, _) = sample_runtime_with_config(cfg);
+    let ui_state = Arc::new(StarlineUiState::new(Arc::clone(&runtime)));
     let hint = StarlineEditorHint::new(Arc::clone(&ui_state));
-    let runtime_env = Environment::empty();
+    let runtime_env = sample_runtime_env();
     let env = sample_env(&runtime_env);
     let host = FakeHost {
         theme: FakeTheme { ascii_only: true },
@@ -411,38 +425,46 @@ fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
     assert!(matches!(
         pop.placement(),
         TuiOverlayPlacement::Popover {
-            dismiss_on_outside_click: true,
+            outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndPassthroughExcept(_),
             ..
         }
     ));
-    let mut buf = Buffer::empty(Rect::new(0, 0, 60, 14));
-    pop.render(Rect::new(0, 0, 56, 12), &mut buf, &host);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 66, 14));
+    pop.render(Rect::new(0, 0, 66, 14), &mut buf, &host);
     let pop_text = buffer_text(&buf);
     assert!(pop_text.contains("System prompt"), "{pop_text}");
+    assert!(pop_text.contains("Autocompact buffer"), "{pop_text}");
     assert!(pop_text.contains("24.0%"), "{pop_text}");
 }
 
 #[test]
 fn settings_overlay_previews_live_and_restores_on_cancel_or_emits_patch_on_save() {
     let runtime = sample_runtime();
-    let ui_state = Arc::new(StarlineUiState::new(StarlineConfig::default(), runtime));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
     let mut overlay = StarlineSettingsOverlay::new(
         Arc::clone(&ui_state),
         Some("global".into()),
         "global".into(),
     );
 
-    let upd = overlay.handle_key(TuiKeyEvent {
-        code: TuiKeyCode::Char(' '),
-        modifiers: TuiKeyModifiers::default(),
-    });
+    let area = Rect::new(0, 0, 72, 12);
+    let upd = overlay.handle_key(
+        TuiKeyEvent {
+            code: TuiKeyCode::Char(' '),
+            modifiers: TuiKeyModifiers::default(),
+        },
+        area,
+    );
     assert!(matches!(upd, TuiOverlayUpdate::Handled));
     assert!(ui_state.config().enabled);
 
-    let cancel = overlay.handle_key(TuiKeyEvent {
-        code: TuiKeyCode::Esc,
-        modifiers: TuiKeyModifiers::default(),
-    });
+    let cancel = overlay.handle_key(
+        TuiKeyEvent {
+            code: TuiKeyCode::Esc,
+            modifiers: TuiKeyModifiers::default(),
+        },
+        area,
+    );
     assert!(matches!(cancel, TuiOverlayUpdate::Cancel));
     assert!(!ui_state.config().enabled);
 
@@ -451,14 +473,20 @@ fn settings_overlay_previews_live_and_restores_on_cancel_or_emits_patch_on_save(
         Some("global".into()),
         "global".into(),
     );
-    overlay2.handle_key(TuiKeyEvent {
-        code: TuiKeyCode::Char(' '),
-        modifiers: TuiKeyModifiers::default(),
-    });
-    let done = overlay2.handle_key(TuiKeyEvent {
-        code: TuiKeyCode::Enter,
-        modifiers: TuiKeyModifiers::default(),
-    });
+    overlay2.handle_key(
+        TuiKeyEvent {
+            code: TuiKeyCode::Char(' '),
+            modifiers: TuiKeyModifiers::default(),
+        },
+        area,
+    );
+    let done = overlay2.handle_key(
+        TuiKeyEvent {
+            code: TuiKeyCode::Enter,
+            modifiers: TuiKeyModifiers::default(),
+        },
+        area,
+    );
     match done {
         TuiOverlayUpdate::Complete(outcome) => {
             assert_eq!(outcome.target_scope.as_deref(), Some("global"));
@@ -489,19 +517,15 @@ fn mouse_event(kind: TuiMouseEventKind, x: i32, y: i32, area: Rect) -> TuiMouseE
 
 #[test]
 fn context_popover_renders_10x8_grid_and_live_fallback_without_context_budget() {
-    use crate::runtime_state::TestLiveContext;
     use pi_core::ToolSpec;
     use serde_json::value::RawValue;
 
-    let runtime = Arc::new(StarlineRuntimeState::new());
-    runtime.set_snapshot_for_test(StarlineSessionSnapshot {
-        provider: "anthropic".to_string(),
-        model: "claude-sonnet-4".to_string(),
-        context_window: Some(200_000),
-        thinking: "high".to_string(),
-        context_tokens: None, // No model turn yet!
-        ..StarlineSessionSnapshot::default()
-    });
+    let cfg = StarlineConfig {
+        enabled: true,
+        icon_mode: StarlineIconMode::Ascii,
+        ..StarlineConfig::default()
+    };
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(cfg)));
     let raw_schema = Arc::from(
         RawValue::from_string(
             r#"{"type":"object","properties":{"path":{"type":"string"}}}"#.into(),
@@ -519,7 +543,11 @@ fn context_popover_renders_10x8_grid_and_live_fallback_without_context_budget() 
         prompt_snippet: None,
         prompt_guidelines: Vec::new(),
     };
-    runtime.set_live_context_for_test(Some(TestLiveContext {
+    let session_host = FakeSessionHost::new(FakeSessionData {
+        current_model: Some(test_model("anthropic", "claude-sonnet-4", true, 200_000)),
+        thinking_level: Some(ThinkingLevel::High),
+        context_usage: None, // No model turn yet!
+        context_budget: None,
         system_prompt: format!(
             "{}\n\n<project_context>\n{}\n</project_context>\n\n<skills>\n{}\n</skills>",
             "Base instructions. ".repeat(300),
@@ -531,20 +559,14 @@ fn context_popover_renders_10x8_grid_and_live_fallback_without_context_budget() 
             make_tool("mcp__docs__search", &"Search docs via MCP. ".repeat(40)),
         ],
         active_tools: vec!["read".to_string(), "mcp__docs__search".to_string()],
-        context_entries: Vec::new(),
-        reserve_tokens: 16_000,
-    }));
-
-    let cfg = StarlineConfig {
-        enabled: true,
-        icon_mode: StarlineIconMode::Ascii,
-        ..StarlineConfig::default()
-    };
-    let ui_state = Arc::new(StarlineUiState::new(cfg, Arc::clone(&runtime)));
+        ..Default::default()
+    });
+    session_host.bind_to(&runtime);
+    let ui_state = Arc::new(StarlineUiState::new(Arc::clone(&runtime)));
 
     // Footer pill displays estimated `~` percentage before turn 1 instead of `--`.
     let region = StarlineFooterRegion::new(Arc::clone(&ui_state));
-    let runtime_env = Environment::empty();
+    let runtime_env = sample_runtime_env();
     let env = sample_env(&runtime_env);
     let host = FakeHost {
         theme: FakeTheme { ascii_only: true },
@@ -566,14 +588,15 @@ fn context_popover_renders_10x8_grid_and_live_fallback_without_context_budget() 
     assert!(text.contains("MCP tools"), "{text}");
     assert!(text.contains("Memory"), "{text}");
     assert!(text.contains("Skills"), "{text}");
-    assert!(text.contains("Autocompact buffer"), "{text}");
     assert!(text.contains("Free space"), "{text}");
     assert!(text.contains("estimated, no turn yet"), "{text}");
     assert!(text.contains("S "), "expected ASCII grid cells:\n{text}");
     assert!(text.contains("· "), "expected ASCII free cells:\n{text}");
 
     // Nerd font mode renders Nerd Font category glyphs in grid & legend.
-    ui_state.with_config_mut(|c| c.icon_mode = StarlineIconMode::Nerd);
+    ui_state
+        .runtime()
+        .with_config_mut(|c| c.icon_mode = StarlineIconMode::Nerd);
     let nerd_host = FakeHost {
         theme: FakeTheme { ascii_only: false },
         extension_statuses: Vec::new(),
@@ -587,79 +610,61 @@ fn context_popover_renders_10x8_grid_and_live_fallback_without_context_budget() 
 
 #[test]
 fn model_and_thinking_popovers_support_mouse_hover_click_and_keyboard_selection() {
-    use crate::runtime_state::{ModelPickerChoice, ModelPickerChoices, ThinkingPickerChoices};
-    use pi_core::{AbortHandle, ThinkingLevel};
-
-    let runtime = sample_runtime();
-    runtime.set_model_choices_for_test(Some(ModelPickerChoices {
-        choices: vec![
-            ModelPickerChoice {
-                provider: "openai-compatible".to_string(),
-                id: "gpt-5.6-sol".to_string(),
+    let (runtime, session_host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    session_host.mutate(|d| {
+        d.scoped_models = vec![
+            ScopedModel {
+                model: test_model("openai-compatible", "gpt-5.6-sol", true, 200_000),
                 thinking_level: None,
-                current: true,
             },
-            ModelPickerChoice {
-                provider: "anthropic".to_string(),
-                id: "claude-sonnet-4".to_string(),
+            ScopedModel {
+                model: test_model("anthropic", "claude-sonnet-4", true, 200_000),
                 thinking_level: Some(ThinkingLevel::Medium),
-                current: false,
             },
-        ],
-        more: 3,
-    }));
-    runtime.set_thinking_choices_for_test(Some(ThinkingPickerChoices {
-        levels: vec![
-            ThinkingLevel::Off,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-        ],
-        current: Some(ThinkingLevel::High),
-        reasoning_supported: true,
-    }));
+        ];
+    });
 
-    let ui_state = Arc::new(StarlineUiState::new(
-        StarlineConfig {
-            enabled: true,
-            ..StarlineConfig::default()
-        },
-        runtime,
-    ));
+    let ui_state = Arc::new(StarlineUiState::new(Arc::clone(&runtime)));
     let host = FakeHost {
         theme: FakeTheme { ascii_only: false },
         extension_statuses: Vec::new(),
     };
 
-    // --- Model picker popover ---
-    let (abort, signal) = AbortHandle::new();
+    // --- Scoped Model picker popover ---
     let mut model_pop =
-        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Model, 2, 19)
-            .with_abort(abort);
+        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Model, 2, 19);
     let area = Rect::new(0, 12, 58, 6);
     let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
     model_pop.render(area, &mut buf, &host);
     let rendered = buffer_text(&buf);
     assert!(rendered.contains("gpt-5.6-sol"), "{rendered}");
     assert!(rendered.contains("claude-sonnet-4"), "{rendered}");
-    assert!(rendered.contains("+3 more — open /model"), "{rendered}");
+    assert!(rendered.contains("Open full /model selector"), "{rendered}");
 
-    // Hovering row 1 (y = 2: top border=0, row0=1, row1=2) selects claude-sonnet-4.
-    let hover = model_pop.handle_mouse(mouse_event(TuiMouseEventKind::Move, 4, 2, area), area);
+    // Hovering row 1 (y = 2: top border=0, row0=1, row1=2) selects claude-sonnet-4 and requests Pointer cursor.
+    let hover_ev = mouse_event(TuiMouseEventKind::Move, 4, 2, area);
+    let hover = model_pop.handle_mouse(hover_ev.clone(), area);
     assert_eq!(hover, TuiOverlayUpdate::Handled);
+    assert_eq!(model_pop.hover_cursor(hover_ev, area), TuiCursor::Pointer);
+    assert_eq!(
+        model_pop.hover_cursor(mouse_event(TuiMouseEventKind::Move, 4, 0, area), area),
+        TuiCursor::Default
+    );
 
-    // Clicking row 1 emits Batch([/model ..., /thinking medium]) and aborts to close popover.
+    // Clicking row 1 atomically closes popover and emits Batch([/model ..., /thinking medium]).
     let click = model_pop.handle_mouse(mouse_event(TuiMouseEventKind::Press, 4, 2, area), area);
     assert_eq!(
         click,
-        TuiOverlayUpdate::Effect(TuiEffect::Batch(vec![
-            TuiEffect::RunCommand("/model anthropic/claude-sonnet-4".to_string()),
-            TuiEffect::RunCommand("/thinking medium".to_string()),
-        ]))
-    );
-    assert!(
-        signal.is_aborted(),
-        "selecting a model should close the popover"
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::Batch(vec![
+                TuiEffect::RunCommand("/model anthropic/claude-sonnet-4".to_string()),
+                TuiEffect::RunCommand("/thinking medium".to_string()),
+            ])
+        )
     );
 
     // Clicking the already-current model closes without running a command.
@@ -669,24 +674,37 @@ fn model_and_thinking_popovers_support_mouse_hover_click_and_keyboard_selection(
         model_pop_cur.handle_mouse(mouse_event(TuiMouseEventKind::Press, 4, 1, area), area);
     assert_eq!(click_cur, TuiOverlayUpdate::Complete(()));
 
-    // Clicking the "+3 more — open /model" row runs `/model`.
-    let (abort_more, signal_more) = AbortHandle::new();
+    // Unscoped `available` models (> 8) display `+3 more — open /model` and clicking it runs `/model`.
+    session_host.mutate(|d| {
+        d.scoped_models.clear();
+        d.available_models = (0..11)
+            .map(|i| test_model("openai-compatible", &format!("model-{i}"), true, 128_000))
+            .collect();
+    });
+    ui_state.bump_revision();
     let mut model_pop_more =
-        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Model, 2, 19)
-            .with_abort(abort_more);
-    let click_more =
-        model_pop_more.handle_mouse(mouse_event(TuiMouseEventKind::Press, 4, 3, area), area);
+        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Model, 2, 19);
+    let wide_area = Rect::new(0, 6, 58, 12);
+    let mut wide_buf = Buffer::empty(Rect::new(0, 0, 60, 20));
+    model_pop_more.render(wide_area, &mut wide_buf, &host);
+    let wide_rendered = buffer_text(&wide_buf);
+    assert!(
+        wide_rendered.contains("+3 more — open /model"),
+        "{wide_rendered}"
+    );
+    // Row 9 (current model inserted at 0 + 8 available = 9 rows -> footer hint at row 9, local_y = 10).
+    let click_more = model_pop_more.handle_mouse(
+        mouse_event(TuiMouseEventKind::Press, 4, 10, wide_area),
+        wide_area,
+    );
     assert_eq!(
         click_more,
-        TuiOverlayUpdate::Effect(TuiEffect::RunCommand("/model".to_string()))
+        TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand("/model".to_string()))
     );
-    assert!(signal_more.is_aborted());
 
     // --- Thinking picker popover ---
-    let (t_abort, t_signal) = AbortHandle::new();
     let mut think_pop =
-        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Thinking, 20, 19)
-            .with_abort(t_abort);
+        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Thinking, 20, 19);
     let t_area = Rect::new(16, 12, 34, 6);
     // Row 2 (y = 3: border=0, off=1, low=2, medium=3) -> `/thinking medium`.
     assert_eq!(
@@ -695,30 +713,32 @@ fn model_and_thinking_popovers_support_mouse_hover_click_and_keyboard_selection(
     );
     assert_eq!(
         think_pop.handle_mouse(mouse_event(TuiMouseEventKind::Press, 4, 3, t_area), t_area),
-        TuiOverlayUpdate::Effect(TuiEffect::RunCommand("/thinking medium".to_string()))
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::RunCommand("/thinking medium".to_string())
+        )
     );
-    assert!(t_signal.is_aborted());
 
     // Keyboard Up + Enter from pre-selected `high` (row 3) selects `medium` (row 2).
-    let (k_abort, k_signal) = AbortHandle::new();
     let mut think_pop_kb =
-        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Thinking, 20, 19)
-            .with_abort(k_abort);
+        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Thinking, 20, 19);
     assert_eq!(
-        think_pop_kb.handle_key(TuiKeyEvent::plain(TuiKeyCode::Up)),
+        think_pop_kb.handle_key(TuiKeyEvent::plain(TuiKeyCode::Up), t_area),
         TuiOverlayUpdate::Handled
     );
     assert_eq!(
-        think_pop_kb.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter)),
-        TuiOverlayUpdate::Effect(TuiEffect::RunCommand("/thinking medium".to_string()))
+        think_pop_kb.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), t_area),
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::RunCommand("/thinking medium".to_string())
+        )
     );
-    assert!(k_signal.is_aborted());
 }
 
 #[test]
 fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
     let runtime = sample_runtime();
-    let ui_state = Arc::new(StarlineUiState::new(StarlineConfig::default(), runtime));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
     let mut overlay = StarlineSettingsOverlay::new(
         Arc::clone(&ui_state),
         Some("global".into()),
@@ -735,11 +755,25 @@ fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
     assert!(rendered.contains("[Save]"), "{rendered}");
     assert!(rendered.contains("[Cancel]"), "{rendered}");
 
-    // Hover + click row 0 (`Enabled` at local_y = 3) toggles live config.
+    // Moving over the already-selected row 0 is a no-op (no redraw storm).
+    assert_eq!(
+        overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, 6, 3, area), area),
+        TuiOverlayUpdate::Ignored
+    );
+    // Moving to row 1 changes selection (Handled), horizontal move stays Ignored, back to row 0 is Handled.
+    assert_eq!(
+        overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, 6, 4, area), area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, 12, 4, area), area),
+        TuiOverlayUpdate::Ignored
+    );
     assert_eq!(
         overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, 6, 3, area), area),
         TuiOverlayUpdate::Handled
     );
+    // Clicking row 0 (`Enabled` at local_y = 3) toggles live config.
     assert_eq!(
         overlay.handle_mouse(mouse_event(TuiMouseEventKind::Press, 6, 3, area), area),
         TuiOverlayUpdate::Handled
@@ -751,8 +785,24 @@ fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
     wheel.wheel_delta = Some(1);
     assert_eq!(overlay.handle_mouse(wheel, area), TuiOverlayUpdate::Handled);
 
-    // Click `[Save]` on title row (local_y = 1, right-aligned before `[Cancel]`).
+    // Hovering `[Save]` highlights it (Handled), moving inside it is Ignored, leaving to hint row clears it (Handled).
     let save_x = i32::from(area.width - 1 - 8 - 1 - 3);
+    assert_eq!(
+        overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, save_x, 1, area), area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        overlay.handle_mouse(
+            mouse_event(TuiMouseEventKind::Move, save_x + 1, 1, area),
+            area
+        ),
+        TuiOverlayUpdate::Ignored
+    );
+    assert_eq!(
+        overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, save_x, 2, area), area),
+        TuiOverlayUpdate::Handled
+    );
+    // Re-hover and click `[Save]` on title row.
     assert_eq!(
         overlay.handle_mouse(mouse_event(TuiMouseEventKind::Move, save_x, 1, area), area),
         TuiOverlayUpdate::Handled
@@ -835,5 +885,111 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
     assert!(
         !interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::Subagent)),
         "managed subagent sessions must never spawn Starline background probes"
+    );
+}
+
+#[test]
+fn fit_pills_to_width_drops_lowest_priority_preserving_display_order() {
+    use super::footer::{RenderedPill, fit_pills_to_width};
+
+    // Priorities: Model(0) < Context(1) < Git(5) < Cost(7) < ExtensionStatuses(12)
+    let mk = |seg: StarlineSegment, text: &str| {
+        RenderedPill::new(seg, text.to_string(), Color::Cyan, false)
+    };
+    let pills = vec![
+        mk(StarlineSegment::Model, "gpt-5"),           // w = 7
+        mk(StarlineSegment::Git, "main"),              // w = 6
+        mk(StarlineSegment::Context, "24%"),           // w = 5
+        mk(StarlineSegment::Cost, "$0.032"),           // w = 8
+        mk(StarlineSegment::ExtensionStatuses, "ext"), // w = 5
+    ];
+    // Total = 7 + 1 + 6 + 1 + 5 + 1 + 8 + 1 + 5 = 35
+    // Budget = 20 should drop ExtensionStatuses (p=12 -> total 29), then Cost (p=7 -> total 20).
+    let fitted = fit_pills_to_width(pills.clone(), 20);
+    let kept: Vec<StarlineSegment> = fitted.iter().map(|p| p.segment).collect();
+    assert_eq!(
+        kept,
+        vec![
+            StarlineSegment::Model,
+            StarlineSegment::Git,
+            StarlineSegment::Context,
+        ]
+    );
+
+    // Extremely tight width still keeps the single highest-priority pill (Model).
+    let minimal = fit_pills_to_width(pills, 3);
+    assert_eq!(minimal.len(), 1);
+    assert_eq!(minimal[0].segment, StarlineSegment::Model);
+}
+
+#[test]
+fn popover_clamps_readonly_scroll_at_bottom_and_ignores_noop_picker_hover() {
+    let (runtime, session_host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    let changed_files: Vec<GitFileChange> = (0..12)
+        .map(|i| GitFileChange {
+            status: ".M".to_string(),
+            path: format!("src/file_{i:02}.rs"),
+        })
+        .collect();
+    runtime
+        .probes()
+        .set_git_snapshot_for_test(Some(GitProbeSnapshot {
+            cwd: "/repo".to_string(),
+            branch: Some("main".to_string()),
+            modified: 12,
+            changed_files,
+            ..Default::default()
+        }));
+    session_host.mutate(|d| {
+        d.available_models = vec![
+            test_model("openai-compatible", "gpt-5.6-sol", true, 200_000),
+            test_model("openai", "m2", true, 128_000),
+        ];
+    });
+
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+
+    // 1. Read-only Git popover clamps scroll at `max_scroll` instead of accumulating overshoot.
+    let mut git_pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Git, 0, 10);
+    let area = Rect::new(0, 0, 48, 6); // 4 visible body rows out of 14 total lines -> max_scroll = 10
+    let mut buf = Buffer::empty(area);
+    git_pop.render(area, &mut buf, &host);
+
+    for _ in 0..40 {
+        git_pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Down), area);
+    }
+    let mut bottom_buf = Buffer::empty(area);
+    git_pop.render(area, &mut bottom_buf, &host);
+    let bottom_text = buffer_text(&bottom_buf);
+    assert!(bottom_text.contains("src/file_11.rs"), "{bottom_text}");
+
+    // One Up press immediately moves off the bottom line (no 30-tick dead zone).
+    git_pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Up), area);
+    let mut up_buf = Buffer::empty(area);
+    git_pop.render(area, &mut up_buf, &host);
+    let up_text = buffer_text(&up_buf);
+    assert!(
+        !up_text.contains("src/file_11.rs") && up_text.contains("src/file_10.rs"),
+        "expected single Up press to scroll immediately:\n{up_text}"
+    );
+
+    // 2. Picker popover ignores redundant hover moves on the already-selected row.
+    let mut model_pop =
+        PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Model, 0, 10);
+    let p_area = Rect::new(0, 0, 40, 6);
+    assert_eq!(
+        model_pop.handle_mouse(mouse_event(TuiMouseEventKind::Move, 4, 2, p_area), p_area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        model_pop.handle_mouse(mouse_event(TuiMouseEventKind::Move, 8, 2, p_area), p_area),
+        TuiOverlayUpdate::Ignored
     );
 }

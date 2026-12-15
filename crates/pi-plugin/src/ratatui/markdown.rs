@@ -3,7 +3,7 @@
 use ratatui_core::style::Style;
 use ratatui_core::text::Span;
 
-use super::{RenderedView, TuiHost, TuiSpotKey, TuiTheme};
+use super::{RenderedView, TuiHost, TuiTheme};
 
 /// Options passed to [`TuiHost::render_markdown`].
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +50,6 @@ pub struct MarkdownContext<'a> {
     pub block_index: usize,
     /// True when rendering inside a nested container (such as a blockquote).
     pub nested: bool,
-    pub hovered_spot: Option<&'a TuiSpotKey>,
     pub theme: &'a dyn TuiTheme,
 }
 

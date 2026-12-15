@@ -761,6 +761,8 @@ pub struct IncrementalParser {
     stable_prefix: usize,
     /// A link reference definition anywhere forces full reparses.
     full_reparse_only: bool,
+    /// Incremented whenever `reset()` discards prior settled blocks.
+    reset_epoch: u64,
 }
 
 impl Default for IncrementalParser {
@@ -776,6 +778,7 @@ impl IncrementalParser {
             tree: BlockTree::default(),
             stable_prefix: 0,
             full_reparse_only: false,
+            reset_epoch: 0,
         }
     }
 
@@ -785,6 +788,14 @@ impl IncrementalParser {
 
     pub fn tree(&self) -> &BlockTree {
         &self.tree
+    }
+
+    pub fn stable_prefix(&self) -> usize {
+        self.stable_prefix
+    }
+
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch
     }
 
     /// Point the parser at `text`. Appends reparse incrementally; any other
@@ -808,6 +819,7 @@ impl IncrementalParser {
         self.tree = parse(&self.text);
         self.full_reparse_only = has_link_definition(&self.text);
         self.stable_prefix = self.settled_prefix();
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
     }
 
     /// Append `delta`, reparsing only from the last stable block boundary.

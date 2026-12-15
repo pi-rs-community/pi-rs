@@ -127,18 +127,18 @@ impl WikiMemoryConfig {
     }
 }
 
-/// Explicitly present legacy `channels.json` `daemon.dreaming` overrides (preserving sub-hour ms precision).
+/// Optional runtime overrides for Dreaming cadence/enablement (preserving sub-hour ms precision).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LegacyDreamingFallback {
+pub struct DreamingConfigOverrides {
     pub enabled: Option<bool>,
     pub interval_ms: Option<i64>,
     pub min_idle_ms: Option<i64>,
 }
 
-/// Result of reading `<agent_dir>/memory.json` for interactive terminal (`domains/coding`) startup.
+/// Result of reading `<agent_dir>/memory.json` for memory provider selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryProfileSelection {
-    pub terminal_enabled: bool,
+pub struct MemoryProfile {
+    pub enabled: bool,
     pub provider: String,
     pub has_explicit_wiki_block: bool,
     pub wiki: Option<WikiMemoryConfig>,
@@ -253,7 +253,7 @@ fn read_memory_document(agent_dir: &Path) -> Result<RawMemoryConfigDocument, Wik
 fn resolve_wiki_provider_config(
     agent_dir: &Path,
     raw_value: Option<&Value>,
-    legacy_fallback: Option<&LegacyDreamingFallback>,
+    overrides: Option<&DreamingConfigOverrides>,
 ) -> Result<WikiMemoryConfig, WikiMemoryError> {
     let raw: RawWikiProviderConfig = match raw_value {
         Some(value) if !value.is_null() => {
@@ -290,7 +290,7 @@ fn resolve_wiki_provider_config(
 
     let enabled = raw_dream
         .enabled
-        .or_else(|| legacy_fallback.and_then(|fb| fb.enabled))
+        .or_else(|| overrides.and_then(|fb| fb.enabled))
         .unwrap_or(true);
 
     let mut session_sources = Vec::new();
@@ -335,7 +335,7 @@ fn resolve_wiki_provider_config(
                 "providers.wiki.dreaming.intervalHours overflows i64 milliseconds".to_owned(),
             )
         })?
-    } else if let Some(ms) = legacy_fallback.and_then(|fb| fb.interval_ms) {
+    } else if let Some(ms) = overrides.and_then(|fb| fb.interval_ms) {
         ms
     } else {
         DEFAULT_DREAMING_INTERVAL_MS
@@ -354,7 +354,7 @@ fn resolve_wiki_provider_config(
                 "providers.wiki.dreaming.minIdleMinutes overflows i64 milliseconds".to_owned(),
             )
         })?
-    } else if let Some(ms) = legacy_fallback.and_then(|fb| fb.min_idle_ms) {
+    } else if let Some(ms) = overrides.and_then(|fb| fb.min_idle_ms) {
         ms
     } else {
         DEFAULT_DREAMING_MIN_IDLE_MS
@@ -435,13 +435,11 @@ pub fn memory_json_has_explicit_wiki_dreaming(agent_dir: &Path) -> Result<bool, 
         .is_some_and(|val| !val.is_null()))
 }
 
-/// Loads `<agent_dir>/memory.json` for interactive terminal (`domains/coding`) provider selection.
+/// Loads `<agent_dir>/memory.json` for memory provider selection.
 ///
 /// Validates `providers.wiki` fail-fast whenever `provider == "wiki"` OR `providers.wiki` is
 /// explicitly present in `memory.json`.
-pub fn load_memory_profile_for_terminal(
-    agent_dir: &Path,
-) -> Result<MemoryProfileSelection, WikiMemoryError> {
+pub fn load_memory_profile(agent_dir: &Path) -> Result<MemoryProfile, WikiMemoryError> {
     let doc = read_memory_document(agent_dir)?;
     let explicit_wiki = doc
         .providers
@@ -458,29 +456,26 @@ pub fn load_memory_profile_for_terminal(
         None
     };
 
-    Ok(MemoryProfileSelection {
-        terminal_enabled: doc.enabled,
+    Ok(MemoryProfile {
+        enabled: doc.enabled,
         provider: doc.provider,
         has_explicit_wiki_block,
         wiki,
     })
 }
 
-/// Loads `WikiMemoryConfig` for Always-On `pi-daemon` and offline `pi memory` CLI.
-///
-/// Top-level `memory.json` `"enabled": false` only disables interactive terminal injection and
-/// does NOT disable Daemon Wiki or Dreaming; Daemon Dreaming is governed by
-/// `providers.wiki.dreaming.enabled` with optional explicit-presence fallback from `channels.json`.
-pub fn load_wiki_config_for_daemon(
+/// Loads `WikiMemoryConfig` directly from `<agent_dir>/memory.json` (with optional Dreaming
+/// cadence/enablement overrides), independent of top-level `memory.json` provider switching.
+pub fn load_wiki_memory_config(
     agent_dir: &Path,
-    legacy_fallback: Option<&LegacyDreamingFallback>,
+    overrides: Option<&DreamingConfigOverrides>,
 ) -> Result<WikiMemoryConfig, WikiMemoryError> {
     let doc = read_memory_document(agent_dir)?;
     let explicit_wiki = doc
         .providers
         .get(WIKI_MEMORY_PROVIDER_ID)
         .filter(|value| !value.is_null());
-    resolve_wiki_provider_config(agent_dir, explicit_wiki, legacy_fallback)
+    resolve_wiki_provider_config(agent_dir, explicit_wiki, overrides)
 }
 
 #[cfg(test)]
@@ -488,7 +483,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_terminal_disabled_does_not_disable_daemon_wiki_and_preserves_legacy_ms_fallback() {
+    fn test_profile_disabled_does_not_disable_direct_wiki_config_and_preserves_ms_overrides() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("memory.json"),
@@ -496,27 +491,27 @@ mod tests {
         )
         .unwrap();
 
-        let term = load_memory_profile_for_terminal(dir.path()).unwrap();
-        assert!(!term.terminal_enabled);
-        assert_eq!(term.provider, "wiki");
-        assert!(term.wiki.is_some());
+        let profile = load_memory_profile(dir.path()).unwrap();
+        assert!(!profile.enabled);
+        assert_eq!(profile.provider, "wiki");
+        assert!(profile.wiki.is_some());
 
-        let fallback = LegacyDreamingFallback {
+        let overrides = DreamingConfigOverrides {
             enabled: Some(true),
             interval_ms: Some(120_000),
             min_idle_ms: Some(5_000),
         };
-        let daemon_cfg = load_wiki_config_for_daemon(dir.path(), Some(&fallback)).unwrap();
-        assert!(daemon_cfg.dreaming.enabled);
-        assert_eq!(daemon_cfg.dreaming.interval_ms, 120_000);
-        assert_eq!(daemon_cfg.dreaming.min_idle_ms, 5_000);
+        let direct_cfg = load_wiki_memory_config(dir.path(), Some(&overrides)).unwrap();
+        assert!(direct_cfg.dreaming.enabled);
+        assert_eq!(direct_cfg.dreaming.interval_ms, 120_000);
+        assert_eq!(direct_cfg.dreaming.min_idle_ms, 5_000);
     }
 
     #[test]
-    fn test_missing_or_partial_memory_json_defaults_terminal_provider_to_wiki() {
+    fn test_missing_or_partial_memory_json_defaults_provider_to_wiki() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = load_memory_profile_for_terminal(dir.path()).unwrap();
-        assert!(missing.terminal_enabled);
+        let missing = load_memory_profile(dir.path()).unwrap();
+        assert!(missing.enabled);
         assert_eq!(missing.provider, "wiki");
         assert!(missing.wiki.is_some());
 
@@ -525,8 +520,8 @@ mod tests {
             r#"{"version":1,"providers":{"hermes":{"memoryCharLimit":99}}}"#,
         )
         .unwrap();
-        let partial = load_memory_profile_for_terminal(dir.path()).unwrap();
-        assert!(partial.terminal_enabled);
+        let partial = load_memory_profile(dir.path()).unwrap();
+        assert!(partial.enabled);
         assert_eq!(partial.provider, "wiki");
         assert!(partial.wiki.is_some());
     }
@@ -539,14 +534,14 @@ mod tests {
             r#"{"version":1,"enabled":true,"provider":"hermes","providers":{"wiki":{"maxIndexBytes":128}}}"#,
         )
         .unwrap();
-        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
+        assert!(load_memory_profile(dir.path()).is_err());
 
         std::fs::write(
             dir.path().join("memory.json"),
             r#"{"version":1,"enabled":true,"provider":"wiki","providers":{"wiki":{"dreaming":{"maxParallelAnalyzers":9,"maxSnapshots":1}}}}"#,
         )
         .unwrap();
-        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
+        assert!(load_memory_profile(dir.path()).is_err());
     }
 
     #[test]
@@ -571,7 +566,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let sel = load_memory_profile_for_terminal(dir.path()).unwrap();
+        let sel = load_memory_profile(dir.path()).unwrap();
         let wiki = sel.wiki.unwrap();
         assert_eq!(wiki.dreaming.interval_ms, 12 * 3_600_000);
         assert_eq!(wiki.dreaming.min_idle_ms, 10 * 60_000);
@@ -593,12 +588,12 @@ mod tests {
 
         // Standard Linux `umask 0002` creates `0664` — must be accepted for `memory.json`.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
-        let sel = load_memory_profile_for_terminal(dir.path()).unwrap();
+        let sel = load_memory_profile(dir.path()).unwrap();
         assert_eq!(sel.provider, "wiki");
 
         // World-writable `0666` must still be rejected.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
+        assert!(load_memory_profile(dir.path()).is_err());
 
         // Symlinked `memory.json` must still be rejected.
         let outside = dir.path().join("outside.json");
@@ -610,6 +605,6 @@ mod tests {
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&outside, &path).unwrap();
-        assert!(load_memory_profile_for_terminal(dir.path()).is_err());
+        assert!(load_memory_profile(dir.path()).is_err());
     }
 }

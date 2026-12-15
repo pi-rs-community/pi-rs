@@ -15,6 +15,17 @@ pub(crate) struct AuthProviderInfo {
     pub(crate) stored_kind: Option<&'static str>,
 }
 
+/// Returns `true` when `provider` is authenticated via a stored OAuth/subscription credential.
+pub(crate) fn is_oauth_authenticated(agent_dir: Option<&Path>, provider: &str) -> bool {
+    let Some(dir) = agent_dir else {
+        return false;
+    };
+    read_credentials(dir)
+        .ok()
+        .and_then(|creds| creds.get(provider).cloned())
+        .is_some_and(|cred| matches!(cred, StoredCredential::Oauth { .. }))
+}
+
 /// Interactive prompt abstraction shared between CLI stdio (`pi auth login`) and the
 /// inline TUI `/login` dialog (`apps/pi-cli/src/tui/login_dialog.rs`).
 #[async_trait::async_trait]

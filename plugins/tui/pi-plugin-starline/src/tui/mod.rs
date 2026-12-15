@@ -18,8 +18,13 @@ use self::footer::{StarlineEditorHint, StarlineFooterRegion};
 impl TuiPlugin for StarlinePlugin {
     fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
         let launcher = ctx.overlay_launcher();
+        let repaint = ctx.repaint_handle();
         if launcher.is_available() {
             self.ui_state.mark_tui_active();
+            self.ui_state
+                .runtime()
+                .probes()
+                .set_repaint_callback(Arc::new(move || repaint.request_repaint()));
         }
         self.ui_state.set_launcher(launcher);
         ctx.register_tui_region(Arc::new(StarlineFooterRegion::new(Arc::clone(

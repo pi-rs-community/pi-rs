@@ -294,21 +294,7 @@ fn status_icon_for_tool(ctx: &ToolPresentationContext<'_>, ascii: bool) -> Statu
     }
 }
 
-fn format_compact_duration(ms: f64) -> Option<String> {
-    if !ms.is_finite() || ms < 0.0 {
-        return None;
-    }
-    if ms < 1_000.0 {
-        Some(format!("{}ms", ms.round() as u64))
-    } else if ms < 60_000.0 {
-        Some(format!("{:.1}s", ms / 1_000.0))
-    } else {
-        let secs = (ms / 1_000.0).round() as u64;
-        let mins = secs / 60;
-        let rem = secs % 60;
-        Some(format!("{mins}m{rem:02}s"))
-    }
-}
+use pi_tui_support::format::format_compact_duration;
 
 fn duration_badge(ctx: &ToolPresentationContext<'_>) -> Option<String> {
     let formatted = format_compact_duration(ctx.duration_ms?)?;

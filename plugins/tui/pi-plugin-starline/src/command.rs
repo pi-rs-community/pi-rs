@@ -10,6 +10,7 @@ use pi_plugin::{
 };
 
 use crate::config::{StarlineConfig, StarlineConfigPatch, StarlineIconMode, StarlineSegment};
+use crate::runtime_state::StarlineRuntimeState;
 use crate::store::{StarlineSettingsScopeInfo, StarlineSettingsStore};
 
 pub(crate) fn starline_completions() -> Vec<UiCompletion> {
@@ -49,7 +50,6 @@ pub(crate) fn starline_completions() -> Vec<UiCompletion> {
         item("tps", "tps", "Open the Throughput (tok/s) history popover"),
         item("model", "model", "Switch active model"),
         item("thinking", "thinking", "Switch thinking level"),
-        item("tree", "tree", "Browse session tree"),
         item(
             "global ",
             "global",
@@ -112,39 +112,28 @@ fn resolve_target_scope(
 
 #[derive(Clone)]
 pub(crate) struct StarlineCommand {
-    #[cfg(not(feature = "ratatui"))]
-    config: StarlineConfig,
+    runtime_state: Arc<StarlineRuntimeState>,
     #[cfg(feature = "ratatui")]
     ui_state: Arc<crate::tui::state::StarlineUiState>,
     store: Option<Arc<dyn StarlineSettingsStore>>,
 }
 
 impl StarlineCommand {
-    #[cfg(feature = "ratatui")]
     pub(crate) fn new(
-        ui_state: Arc<crate::tui::state::StarlineUiState>,
+        runtime_state: Arc<StarlineRuntimeState>,
+        #[cfg(feature = "ratatui")] ui_state: Arc<crate::tui::state::StarlineUiState>,
         store: Option<Arc<dyn StarlineSettingsStore>>,
     ) -> Self {
-        Self { ui_state, store }
+        Self {
+            runtime_state,
+            #[cfg(feature = "ratatui")]
+            ui_state,
+            store,
+        }
     }
 
-    #[cfg(not(feature = "ratatui"))]
-    pub(crate) fn new(
-        config: StarlineConfig,
-        store: Option<Arc<dyn StarlineSettingsStore>>,
-    ) -> Self {
-        Self { config, store }
-    }
-
-    fn current_config(&self) -> StarlineConfig {
-        #[cfg(feature = "ratatui")]
-        {
-            self.ui_state.config()
-        }
-        #[cfg(not(feature = "ratatui"))]
-        {
-            self.config.clone()
-        }
+    fn current_config(&self) -> Arc<StarlineConfig> {
+        self.runtime_state.config()
     }
 
     async fn apply_patch(
@@ -160,22 +149,13 @@ impl StarlineCommand {
                     "No settings store is configured for scope `{scope_name}`"
                 )));
             }
-            #[cfg(feature = "ratatui")]
-            {
-                self.ui_state.with_config_mut(|cfg| cfg.apply_patch(&patch));
-                context.ui.notify(
-                    NoticeLevel::Info,
-                    "Starline settings updated (in-memory only; no settings store attached)",
-                )?;
-                return Ok(CommandOutcome::Handled);
-            }
-            #[cfg(not(feature = "ratatui"))]
-            {
-                let _ = (patch, reload);
-                return Err(CommandError::Execution(
-                    "No settings store is configured for /starline persistence".into(),
-                ));
-            }
+            self.runtime_state
+                .with_config_mut(|cfg| cfg.apply_patch(&patch));
+            context.ui.notify(
+                NoticeLevel::Info,
+                "Starline settings updated (in-memory only; no settings store attached)",
+            )?;
+            return Ok(CommandOutcome::Handled);
         };
 
         let json_patch = patch.to_json_value();
@@ -186,15 +166,13 @@ impl StarlineCommand {
             .map_err(CommandError::Execution)?;
         let effective_after = store.get_effective().map_err(CommandError::Execution)?;
 
-        #[cfg(feature = "ratatui")]
         if let Some(val) = effective_after.as_ref() {
-            self.ui_state
+            self.runtime_state
                 .set_config(StarlineConfig::from_settings(Some(val)));
         } else {
-            self.ui_state.with_config_mut(|cfg| cfg.apply_patch(&patch));
+            self.runtime_state
+                .with_config_mut(|cfg| cfg.apply_patch(&patch));
         }
-        #[cfg(not(feature = "ratatui"))]
-        let _ = effective_after;
 
         let target_suffix = target_info
             .location
@@ -311,14 +289,13 @@ impl StarlineCommand {
             )));
         };
         let (anchor_x, anchor_y) = self.ui_state.anchor_for_segment(segment);
-        let (abort, signal) = pi_core::AbortHandle::new();
+        let (_abort, signal) = pi_core::AbortHandle::new();
         let overlay = crate::tui::overlays::PillPopoverOverlay::new(
             Arc::clone(&self.ui_state),
             segment,
             anchor_x,
             anchor_y,
-        )
-        .with_abort(abort);
+        );
         let parent_signal = context.signal().clone();
         tokio::select! {
             result = launcher.run_overlay(overlay, signal) => {
@@ -347,8 +324,9 @@ impl Command for StarlineCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "starline".to_string(),
-            description: "Configure the native Starship-style pill footer and inspect pill popovers"
-                .to_string(),
+            description:
+                "Configure the native Starship-style pill footer and inspect pill popovers"
+                    .to_string(),
             argument_hint: Some(
                 "[global|project] [settings|on|off|status|icons nerd|ascii|model|thinking|context|git|queue|subagents|tps]"
                     .to_string(),
@@ -455,26 +433,8 @@ impl Command for StarlineCommand {
                 self.open_pill_popover(context, StarlineSegment::Thinking)
                     .await
             }
-            ["tree"] => self.open_pill_popover(context, StarlineSegment::Tree).await,
-            ["tree", "goto", entry_id] => {
-                let navigated = context
-                    .session
-                    .navigate(*entry_id, pi_plugin::NavigateTreeOptions::default())
-                    .await
-                    .map_err(|err| CommandError::Execution(err.to_string()))?;
-                if navigated {
-                    context
-                        .ui
-                        .notify(NoticeLevel::Info, format!("Navigated to entry {entry_id}"))?;
-                } else {
-                    context
-                        .ui
-                        .notify(NoticeLevel::Info, "Tree navigation cancelled")?;
-                }
-                Ok(CommandOutcome::Handled)
-            }
             _ => Err(CommandError::InvalidArguments(
-                "usage: /starline [global|project] [settings|on|off|status|icons nerd|ascii|model|thinking|context|git|queue|subagents|tps|tree]"
+                "usage: /starline [global|project] [settings|on|off|status|icons nerd|ascii|model|thinking|context|git|queue|subagents|tps]"
                     .into(),
             )),
         }

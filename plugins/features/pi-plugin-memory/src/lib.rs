@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
 
-//! Domain-neutral immutable read-only Wiki memory library and dynamic Dreaming primitives.
+//! Domain-neutral immutable read-only Wiki memory library, `/dream` command, and dynamic Dreaming primitives.
 
+pub mod command;
 pub mod config;
 pub mod cursors;
 pub mod dream_ops;
@@ -16,11 +17,15 @@ pub mod store;
 pub mod transcripts;
 pub mod verify;
 
+pub use command::{
+    DreamCommand, DreamCommandAction, dream_command_completions, dream_command_usage,
+    format_auto_dream_notice, format_dream_history, format_dream_run_result, format_dream_status,
+    parse_dream_command,
+};
 pub use config::{
-    HERMES_MEMORY_PROVIDER_ID, LegacyDreamingFallback, MemoryProfileSelection, PublishMode,
+    DreamingConfigOverrides, HERMES_MEMORY_PROVIDER_ID, MemoryProfile, PublishMode,
     SessionSourceKind, WIKI_MEMORY_PROVIDER_ID, WikiDreamingConfig, WikiMemoryConfig,
-    load_memory_profile_for_terminal, load_wiki_config_for_daemon,
-    memory_json_has_explicit_wiki_dreaming,
+    load_memory_profile, load_wiki_memory_config, memory_json_has_explicit_wiki_dreaming,
 };
 pub use cursors::{
     CursorTable, SessionCursorEntry, SessionCursorStatus, StagingReport, StagingRunStatus,
@@ -34,10 +39,11 @@ pub use dream_ops::{
     rollback_wiki_revision, try_acquire_dream_run_lock,
 };
 pub use dreaming::{
-    ANALYZER_ALLOWED_TOOLS, DreamSessionHost, LocalAutoDreamLease, LocalDreamState,
-    build_analyzer_overlay, build_organizer_overlay, evaluate_local_auto_dream_readiness,
-    load_local_dream_state, organizer_allowed_tools, record_local_dream_outcome,
-    run_leased_local_auto_dream, run_wiki_dream,
+    ANALYZER_ALLOWED_TOOLS, ActiveSessionsProvider, AutoDreamGate, DREAM_SCAN_THROTTLE_MS,
+    DreamExecutionHint, DreamHostFactory, DreamOutcomeEvent, DreamOutcomeObserver, DreamRunOutcome,
+    DreamService, DreamSessionHost, DreamState, DreamStatusSnapshot, DreamingConfigProvider,
+    StaticDreamHostFactory, WikiStoreProvider, build_analyzer_overlay, build_organizer_overlay,
+    load_dream_state, organizer_allowed_tools, run_wiki_dream, save_dream_state,
 };
 pub use error::WikiMemoryError;
 pub use fs_guard::{
@@ -49,7 +55,8 @@ pub use inbox_notes::{
     render_inbox_notes_prompt_section, save_inbox_note, snapshot_inbox_notes,
 };
 pub use plugin::{
-    WIKI_MEMORY_PLUGIN_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiNoteSaveTool,
+    AUTO_DREAM_POLL_INTERVAL, WIKI_MEMORY_PLUGIN_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
+    WikiNoteSaveTool,
 };
 pub use prompts::{build_analyzer_prompt, build_organizer_prompt, build_repair_prompt};
 pub use store::{CurrentRevisionPointer, RevisionManifest, WikiMemoryStore, WikiPathKind};
