@@ -462,17 +462,16 @@ impl<'a> IsolatedSessions<'a> {
         expected_session_id: Option<&str>,
     ) -> Result<IsolatedSessionId, SessionManagerError> {
         let locator = locator.into_session_locator();
+        let manager = self.session.manager()?;
+        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
+        manager.ensure_open()?;
+        manager.ensure_managed(self.session)?;
         let parent_generation = self.session.current();
         let storage_key = parent_generation
             .store()
             .validate_isolated_child_locator(&locator)
             .map_err(|error| SessionManagerError::InvalidIsolatedRequest(error.to_string()))?;
-
-        let manager = self.session.manager()?;
-        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
-        manager.ensure_open()?;
-        manager.ensure_managed(self.session)?;
-        let parent_session_id = self.session.id();
+        let parent_session_id = parent_generation.store().id().to_owned();
 
         if let Some(active) = manager.session_by_storage_key(&storage_key) {
             if let Some(expected) = expected_session_id
