@@ -147,7 +147,7 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
         let session = sessions
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(&path),
+                    pi_coding::jsonl_session_options(&path).unwrap(),
                     directory.path(),
                 )
                 .unwrap(),
@@ -227,7 +227,7 @@ async fn name_and_session_commands_use_the_active_session_log() {
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -345,7 +345,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -766,11 +766,10 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        pi_session::SessionPersistenceConfig::Backend(
-            pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-                directory.path().join("session.jsonl"),
-            ),
-        ),
+        pi_session::SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
+        )),
         Default::default(),
     )
     .await
@@ -1119,15 +1118,19 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let log = pi_session_jsonl::create_jsonl(
+    let opened = pi_session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("usage-resume"),
             directory.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let assistant = Message::assistant(pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -1148,8 +1151,9 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         timestamp_ms: 2,
     });
     log.append_message(Message::User(pi_core::UserMessage::text("hello", 1)))
+        .await
         .unwrap();
-    log.append_message(assistant.clone()).unwrap();
+    log.append_message(assistant.clone()).await.unwrap();
     log.append_message(Message::tool_result(pi_core::ToolResultMessage {
         duration_ms: None,
         tool_call_id: ToolCallId::new("metered-call"),
@@ -1161,6 +1165,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         is_error: false,
         timestamp_ms: 3,
     }))
+    .await
     .unwrap();
     log.append(SessionEntry::Compaction(CompactionEntry {
         first_kept_entry_id: None,
@@ -1173,6 +1178,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         details: None,
         usage: Some(billed_usage(30, 8, 9, 10)),
     }))
+    .await
     .unwrap();
     drop(log);
 
@@ -1194,7 +1200,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         .unwrap();
     let session = Session::open_standalone(
         runtime,
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         Default::default(),
     )
     .await
@@ -1249,11 +1255,10 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        pi_session::SessionPersistenceConfig::Backend(
-            pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-                directory.path().join("session.jsonl"),
-            ),
-        ),
+        pi_session::SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
+        )),
         Default::default(),
     )
     .await
@@ -1275,8 +1280,8 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     session.close().await.unwrap();
 }
 
-#[test]
-fn resume_catalog_discovers_session_information_for_the_current_cwd() {
+#[tokio::test]
+async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     let directory = tempfile::tempdir().unwrap();
     let sessions = directory.path().join("sessions");
     let cwd = directory.path().join("workspace");
@@ -1286,50 +1291,65 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     std::fs::create_dir_all(&other_cwd).unwrap();
 
     let current_path = sessions.join("current.jsonl");
-    let current = pi_session_jsonl::create_jsonl(
+    let current_opened = pi_session_jsonl::create_jsonl_journal(
         &current_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("current"),
             &cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let current =
+        pi_session::SessionLog::from_opened(current_opened, tokio::runtime::Handle::current())
+            .unwrap();
     current
         .append_message(Message::User(pi_core::UserMessage::text(
             "Current conversation",
             0,
         )))
+        .await
         .unwrap();
 
     let previous_path = sessions.join("previous.jsonl");
-    let previous = pi_session_jsonl::create_jsonl(
+    let previous_opened = pi_session_jsonl::create_jsonl_journal(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
             &cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let previous =
+        pi_session::SessionLog::from_opened(previous_opened, tokio::runtime::Handle::current())
+            .unwrap();
     previous
         .append_message(Message::User(pi_core::UserMessage::text(
             "Fix the resume selector",
             0,
         )))
+        .await
         .unwrap();
     previous
         .set_name(Some("Resume polish".to_string()))
+        .await
         .unwrap();
 
-    pi_session_jsonl::create_jsonl(
+    pi_session_jsonl::create_jsonl_journal(
         sessions.join("other.jsonl"),
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("other"),
             &other_cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
 
     let choices = discover_session_choices(&current_path, &cwd);
@@ -1346,8 +1366,8 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     assert_eq!(previous.path, previous_path);
 }
 
-#[test]
-fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_toggle() {
+#[tokio::test]
+async fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_toggle() {
     use crate::tui::session_catalog::discover_session_choices_for_workspace;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1365,25 +1385,32 @@ fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_t
     let impl_path = impl_dir.join("impl.jsonl");
     let plain_path = cwd_dir.join("plain.jsonl");
 
-    let write_session = |path: &PathBuf, id: &str, preset: Option<&str>| {
-        let mut header = pi_coding::SessionHeaderWorkspaceExt::with_cwd(
-            pi_session::SessionHeader::new(id),
-            &cwd,
-        )
-        .unwrap();
-        if let Some(preset) = preset {
-            let encoded = std::sync::Arc::from(
-                serde_json::value::to_raw_value(&serde_json::json!(preset)).unwrap(),
+    let write_session = |path: PathBuf, id: String, preset: Option<&'static str>| {
+        let cwd = cwd.clone();
+        async move {
+            let mut header = pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+                pi_session::SessionHeader::new(id),
+                &cwd,
+            )
+            .unwrap();
+            if let Some(preset) = preset {
+                let encoded = std::sync::Arc::from(
+                    serde_json::value::to_raw_value(&serde_json::json!(preset)).unwrap(),
+                );
+                header
+                    .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
+                    .unwrap();
+            }
+            drop(
+                pi_session_jsonl::create_jsonl_journal(path, header, &[])
+                    .await
+                    .unwrap(),
             );
-            header
-                .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
-                .unwrap();
         }
-        drop(pi_session_jsonl::create_jsonl(path, header).unwrap());
     };
-    write_session(&review_path, "s-review", Some("review"));
-    write_session(&impl_path, "s-impl", Some("impl"));
-    write_session(&plain_path, "s-plain", None);
+    write_session(review_path.clone(), "s-review".into(), Some("review")).await;
+    write_session(impl_path.clone(), "s-impl".into(), Some("impl")).await;
+    write_session(plain_path.clone(), "s-plain".into(), None).await;
 
     let review_only =
         discover_session_choices_for_workspace(&review_path, &cwd, Some("review"), false);
@@ -1580,7 +1607,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(cwd.join("session.jsonl")),
+                pi_coding::jsonl_session_options(cwd.join("session.jsonl")).unwrap(),
                 &cwd,
             )
             .unwrap(),
@@ -1692,8 +1719,8 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     );
 }
 
-#[test]
-fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
+#[tokio::test]
+async fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = std::fs::canonicalize(directory.path()).unwrap();
     let sessions = cwd.join("sessions");
@@ -1703,27 +1730,31 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     // both the `message_start + 128` slice boundary and the `256` head slice boundary.
     for pad in 0..80 {
         let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
-        let store = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &candidate_path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 pi_session::SessionHeader::new(format!("cjk-{pad}")),
                 &cwd,
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let prefix = "a".repeat(pad);
         let cjk_prompt = format!("{prefix}tui 这部分的功能OK吗？diff信息为啥不在tui中展示呢？");
-        store
-            .append_message(Message::System(pi_core::SystemMessage::text(
-                format!("{prefix}系统提示词检查吗？"),
-                1,
-            )))
+        log.append_message(Message::System(pi_core::SystemMessage::text(
+            format!("{prefix}系统提示词检查吗？"),
+            1,
+        )))
+        .await
+        .unwrap();
+        log.append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
+            .await
             .unwrap();
-        store
-            .append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
-            .unwrap();
-        drop(store);
+        drop(log);
         use std::io::Write as _;
         let mut raw = std::fs::OpenOptions::new()
             .append(true)
@@ -1878,7 +1909,7 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -1978,7 +2009,7 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -2334,7 +2365,7 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -2467,7 +2498,7 @@ async fn effective_dream_config_propagates_live_cwd_workspace_preset_and_session
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("session.jsonl")).unwrap(),
                 &switched_cwd,
             )
             .unwrap(),
@@ -2543,7 +2574,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     use pi_runtime::PiRuntime;
     use pi_session::{
         InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
-        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionStore, StepKind,
+        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionLog, StepKind,
     };
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use serde_json::json;
@@ -2634,7 +2665,11 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }
 
-    let store = SessionStore::ephemeral(SessionHeader::new("tui-interrupted")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("tui-interrupted"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -2652,35 +2687,35 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         id: "u1".to_string(),
         entry: Arc::new(user_entry),
     };
-    store
-        .append_record(NewLaneRecord {
-            id: "run-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user_msg],
-                    initial_messages: vec![user_prov.clone()],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
-    store.append_entry(user_prov, MAIN_LANE).unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "step-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::StepAttempt {
-                run_id: "run-tui-1".to_string(),
-                step: StepKind::Assistant,
-                attempt: 1,
-                result_entry_id: "a1".to_string(),
-                compaction_reason: None,
-            }),
-        })
-        .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "run-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: vec![user_msg],
+                initial_messages: vec![user_prov.clone()],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+    log.append_record(NewLaneRecord {
+        id: "step-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::StepAttempt {
+            run_id: "run-tui-1".to_string(),
+            step: StepKind::Assistant,
+            attempt: 1,
+            result_entry_id: "a1".to_string(),
+            compaction_reason: None,
+        }),
+    })
+    .await
+    .unwrap();
     let assistant_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -2703,31 +2738,31 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }))
     .unwrap();
-    store
-        .append_entry(
-            ProvisionedEntry {
-                id: "a1".to_string(),
-                entry: Arc::new(assistant_entry),
-            },
-            MAIN_LANE,
-        )
-        .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "ts-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::ToolStarted {
-                run_id: "run-tui-1".to_string(),
-                assistant_entry_id: "a1".to_string(),
-                tool_index: 0,
-                tool_call_id: "call-read-1".to_string(),
-                tool_name: "read".to_string(),
-                effective_args: raw_json(json!({"path": "README.md"})),
-                replay: ToolReplay::Safe,
-                result_entry_id: "tr1".to_string(),
-            }),
-        })
-        .unwrap();
+    log.append_entry(
+        ProvisionedEntry {
+            id: "a1".to_string(),
+            entry: Arc::new(assistant_entry),
+        },
+        MAIN_LANE,
+    )
+    .await
+    .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "ts-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::ToolStarted {
+            run_id: "run-tui-1".to_string(),
+            assistant_entry_id: "a1".to_string(),
+            tool_index: 0,
+            tool_call_id: "call-read-1".to_string(),
+            tool_name: "read".to_string(),
+            effective_args: raw_json(json!({"path": "README.md"})),
+            replay: ToolReplay::Safe,
+            result_entry_id: "tr1".to_string(),
+        }),
+    })
+    .await
+    .unwrap();
 
     let read_runs = Arc::new(AtomicUsize::new(0));
     let read_runs_for_factory = Arc::clone(&read_runs);
@@ -2761,7 +2796,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     ));
     let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await

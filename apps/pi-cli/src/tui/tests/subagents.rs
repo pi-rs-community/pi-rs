@@ -902,6 +902,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     #[derive(Clone)]
     struct SubagentProgressFactory {
+        sessions_root: PathBuf,
         subagents: SubagentRuntime,
         binding: PluginContextBinding,
         parent_turns: Vec<ScriptedTurn>,
@@ -910,6 +911,12 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     #[async_trait::async_trait]
     impl SessionGenerationFactory for SubagentProgressFactory {
+        fn session_repository(&self) -> Option<Arc<dyn pi_session::SessionRepository>> {
+            Some(Arc::new(pi_session_jsonl::JsonlSessionRepo::new(
+                &self.sessions_root,
+            )))
+        }
+
         fn session_registered(&self, session: &pi_session::Session) {
             self.binding.bind(session.clone());
         }
@@ -967,6 +974,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     let dir = tempfile::tempdir().unwrap();
     let factory = SubagentProgressFactory {
+        sessions_root: dir.path().to_path_buf(),
         subagents: SubagentRuntime::default(),
         binding: PluginContextBinding::default(),
         parent_turns: vec![
@@ -999,6 +1007,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
     let parent_handle = manager
         .create_session(
             pi_coding::jsonl_session_options(dir.path().join("parent.jsonl"))
+                .unwrap()
                 .with_cwd(dir.path())
                 .unwrap(),
         )

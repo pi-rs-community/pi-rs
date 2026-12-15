@@ -1448,13 +1448,19 @@ fn format_ipc_error(sock_path: &Path, err: DaemonError) -> String {
 /// Synchronizes line 0 (`SessionHeader`) of an existing Pi v4 `.jsonl` session file to
 /// `effective_cwd` when a daemon session started in `<agent_dir>/daemon/home` and later
 /// promoted to an isolated Git worktree via `workspace_enter`.
-fn sync_jsonl_header_cwd(jsonl_path: &Path, effective_cwd: &Path) -> Result<(), String> {
-    if !jsonl_path.is_file() {
+async fn sync_jsonl_header_cwd(jsonl_path: &Path, effective_cwd: &Path) -> Result<(), String> {
+    let check_path = jsonl_path.to_path_buf();
+    let is_file = tokio::task::spawn_blocking(move || check_path.is_file())
+        .await
+        .map_err(|error| format!("session header probe task failed: {error}"))?;
+    if !is_file {
         return Ok(());
     }
-    let store = pi_session_jsonl::open_jsonl_handle(jsonl_path).map_err(|e| e.to_string())?;
-    let mut header = store.header();
-    drop(store);
+    let opened = pi_session_jsonl::open_jsonl_journal(jsonl_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut header = opened.loaded.header;
+    drop(opened.journal);
 
     let current_cwd = header.cwd().map_err(|e| e.to_string())?;
     let current_ws = header.workspace().map_err(|e| e.to_string())?;
@@ -1468,49 +1474,54 @@ fn sync_jsonl_header_cwd(jsonl_path: &Path, effective_cwd: &Path) -> Result<(), 
         .set_workspace(&WorkspaceSpec::from_cwd(effective_cwd))
         .map_err(|e| e.to_string())?;
 
-    let raw_bytes = fs::read(jsonl_path).map_err(|e| {
-        format!(
-            "failed reading session JSONL {} during takeover: {e}",
-            jsonl_path.display()
-        )
-    })?;
-    let tail = raw_bytes
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(&[][..], |idx| &raw_bytes[idx + 1..]);
+    let jsonl_path = jsonl_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let raw_bytes = fs::read(&jsonl_path).map_err(|e| {
+            format!(
+                "failed reading session JSONL {} during takeover: {e}",
+                jsonl_path.display()
+            )
+        })?;
+        let tail = raw_bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(&[][..], |idx| &raw_bytes[idx + 1..]);
 
-    let mut tmp_name = jsonl_path
-        .file_name()
-        .map_or_else(|| "session.jsonl".into(), |name| name.to_os_string());
-    tmp_name.push(".takeover.tmp");
-    let tmp_path = jsonl_path.with_file_name(tmp_name);
+        let mut tmp_name = jsonl_path
+            .file_name()
+            .map_or_else(|| "session.jsonl".into(), |name| name.to_os_string());
+        tmp_name.push(".takeover.tmp");
+        let tmp_path = jsonl_path.with_file_name(tmp_name);
 
-    let write_res = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let mode = fs::metadata(jsonl_path)
-                .map(|m| m.mode() & 0o777)
-                .unwrap_or(0o600);
-            opts.mode(mode);
+        let write_res = (|| -> Result<(), String> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                let mode = fs::metadata(&jsonl_path)
+                    .map(|m| m.mode() & 0o777)
+                    .unwrap_or(0o600);
+                opts.mode(mode);
+            }
+            let file = opts.open(&tmp_path).map_err(|e| e.to_string())?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            pi_session::write_json_line(&mut writer, &header, 1).map_err(|e| e.to_string())?;
+            writer.write_all(tail).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+            drop(writer);
+            fs::rename(&tmp_path, &jsonl_path).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        let file = opts.open(&tmp_path).map_err(|e| e.to_string())?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        pi_session::write_json_line(&mut writer, &header, 1).map_err(|e| e.to_string())?;
-        writer.write_all(tail).map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())?;
-        writer.get_ref().sync_all().map_err(|e| e.to_string())?;
-        drop(writer);
-        fs::rename(&tmp_path, jsonl_path).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+        write_res
+    })
+    .await
+    .map_err(|error| format!("session header rewrite task failed: {error}"))?
 }
 
 /// Releases the daemon's in-memory session lease over `daemon.sock` and prepares the exact
@@ -1524,8 +1535,11 @@ pub(crate) async fn execute_takeover_handshake(
         .await
         .map_err(|err| format_ipc_error(client.socket_path(), err))?;
     let raw_cwd = release.worktree_path.unwrap_or(release.cwd);
-    let worktree_cwd = fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
-    sync_jsonl_header_cwd(&release.session_jsonl_path, &worktree_cwd)?;
+    let worktree_cwd =
+        tokio::task::spawn_blocking(move || fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd))
+            .await
+            .map_err(|error| format!("takeover cwd canonicalization task failed: {error}"))?;
+    sync_jsonl_header_cwd(&release.session_jsonl_path, &worktree_cwd).await?;
 
     Ok(TakeoverResumeTarget {
         session_id: release.session_id,
@@ -2107,14 +2121,18 @@ mod tests {
         let initial_header = SessionHeader::new("sess-9ef2a1b")
             .with_workspace(&WorkspaceSpec::from_cwd(&daemon_home))
             .unwrap();
-        let store = pi_session_jsonl::create_jsonl(&jsonl_path, initial_header).unwrap();
-        store
-            .append_message(Message::User(UserMessage::text(
-                "Fix retry jitter in isolated worktree",
-                1_700_000_000_100,
-            )))
+        let opened = pi_session_jsonl::create_jsonl_journal(&jsonl_path, initial_header, &[])
+            .await
             .unwrap();
-        drop(store);
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        log.append_message(Message::User(UserMessage::text(
+            "Fix retry jitter in isolated worktree",
+            1_700_000_000_100,
+        )))
+        .await
+        .unwrap();
+        drop(log);
 
         let sock_path = canonical_root.join("d.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -2177,16 +2195,15 @@ mod tests {
         ])
         .unwrap();
         let mut config = resolve_app_config(&cli).unwrap();
-        let launch = prepare_session_launch(&cli, &mut config, None).unwrap();
+        let launch = prepare_session_launch(&cli, &mut config, None)
+            .await
+            .unwrap();
         assert_eq!(config.cwd, worktree_dir);
-        let resumed = launch.resumed_store.expect("resumed JSONL store");
-        assert_eq!(resumed.header().cwd().unwrap(), Some(worktree_dir));
-        let messages = resumed
-            .load()
-            .unwrap()
-            .context()
-            .unwrap()
-            .runtime_messages();
+        let resumed = launch.resumed_journal.expect("resumed JSONL journal");
+        assert_eq!(resumed.loaded.header.cwd().unwrap(), Some(worktree_dir));
+        let log = pi_session::SessionLog::from_opened(resumed, tokio::runtime::Handle::current())
+            .unwrap();
+        let messages = log.load().unwrap().context().unwrap().runtime_messages();
         assert_eq!(messages.len(), 1);
     }
 

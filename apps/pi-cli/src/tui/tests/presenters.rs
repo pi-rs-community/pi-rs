@@ -1722,7 +1722,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
     let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(cwd.join("session.jsonl")),
+                pi_coding::jsonl_session_options(cwd.join("session.jsonl")).unwrap(),
                 cwd,
             )
             .unwrap(),

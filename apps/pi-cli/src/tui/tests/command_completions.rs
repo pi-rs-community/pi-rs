@@ -144,7 +144,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     let handle = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -224,7 +224,7 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent_dir.join("sessions/tui-ws.jsonl")),
+                pi_coding::jsonl_session_options(agent_dir.join("sessions/tui-ws.jsonl")).unwrap(),
                 &ws_a,
             )
             .unwrap(),

@@ -1628,20 +1628,26 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let cwd = std::fs::canonicalize(directory.path()).unwrap();
     let sessions = cwd.join("sessions");
     let previous_path = sessions.join("previous.jsonl");
-    let previous = pi_session_jsonl::create_jsonl(
+    let previous_opened = pi_session_jsonl::create_jsonl_journal(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
             &cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let previous =
+        pi_session::SessionLog::from_opened(previous_opened, tokio::runtime::Handle::current())
+            .unwrap();
     previous
         .append_message(Message::User(pi_core::UserMessage::text(
             "First   user\n\tmessage",
             1,
         )))
+        .await
         .unwrap();
     previous
         .append_message(Message::assistant(pi_core::AssistantMessage {
@@ -1663,10 +1669,17 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
             end_turn: None,
             timestamp_ms: 2,
         }))
+        .await
         .unwrap();
-    previous.set_name(Some("Initial".to_string())).unwrap();
-    previous.set_name(None).unwrap();
-    previous.set_name(Some("Final name".to_string())).unwrap();
+    previous
+        .set_name(Some("Initial".to_string()))
+        .await
+        .unwrap();
+    previous.set_name(None).await.unwrap();
+    previous
+        .set_name(Some("Final name".to_string()))
+        .await
+        .unwrap();
     drop(previous);
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
@@ -1690,9 +1703,9 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let current_path = sessions.join("current.jsonl");
     let session = Session::create_standalone(
         runtime,
-        pi_session::SessionPersistenceConfig::Backend(
-            pi_session_jsonl::JsonlJournalBackend::deferred_spec(&current_path),
-        ),
+        pi_session::SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(&current_path).unwrap(),
+        )),
         Default::default(),
     )
     .await

@@ -6,6 +6,7 @@ use pi_coding::{AuthCheckOptions, AuthCheckStatus, ProjectTrustService, check_au
 use pi_plugin::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
+use pi_session::SessionRepository;
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
 use serde::Serialize;
@@ -108,7 +109,7 @@ pub(crate) async fn collect_report(cli: &Cli) -> Result<DoctorReport, String> {
         .await,
     );
     checks.push(check_auth_readiness(&config, cli).await);
-    checks.push(check_recent_sessions(&config.agent_dir, &config.cwd));
+    checks.push(check_recent_sessions(&config.agent_dir, &config.cwd).await);
 
     let log_dir = config.agent_dir.join("logs");
     let recent_error_spans = pi_telemetry::read_recent_error_spans(&log_dir, 10)
@@ -291,70 +292,89 @@ async fn check_auth_readiness(config: &pi_coding::Config, cli: &Cli) -> DoctorCh
     }
 }
 
-fn check_recent_sessions(agent_dir: &Path, cwd: &Path) -> DoctorCheck {
+async fn check_recent_sessions(agent_dir: &Path, cwd: &Path) -> DoctorCheck {
     let sessions_dir = agent_dir.join("sessions");
-    if !sessions_dir.is_dir() {
-        return DoctorCheck {
-            name: "sessions",
-            status: CheckLevel::Ok,
-            summary: "no persisted sessions yet".to_string(),
-            details: Vec::new(),
-        };
-    }
+    let cwd = cwd.to_path_buf();
     let repo = JsonlSessionRepo::new(&sessions_dir);
-    let project_dir = match repo.allocate_new(cwd) {
-        Ok(target) => target.path.parent().map(Path::to_path_buf),
+    let scan_repo = repo.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        if !sessions_dir.is_dir() {
+            return Ok(None);
+        }
+        let project_dir = match scan_repo.allocate_new(&cwd) {
+            Ok(target) => target.path.parent().map(Path::to_path_buf),
+            Err(error) => {
+                return Err(DoctorCheck {
+                    name: "sessions",
+                    status: CheckLevel::Error,
+                    summary: "failed to resolve workspace session directory".to_string(),
+                    details: vec![error.to_string()],
+                });
+            }
+        };
+        let Some(project_dir) = project_dir.filter(|dir| dir.is_dir()) else {
+            return Ok(Some(Vec::new()));
+        };
+        match fs::read_dir(&project_dir) {
+            Ok(entries) => {
+                let mut files: Vec<_> = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                    .collect();
+                files.sort();
+                files.reverse();
+                Ok(Some(files))
+            }
+            Err(error) => Err(DoctorCheck {
+                name: "sessions",
+                status: CheckLevel::Error,
+                summary: "failed to scan workspace session directory".to_string(),
+                details: vec![error.to_string()],
+            }),
+        }
+    })
+    .await;
+
+    let files = match scan {
+        Ok(Ok(None)) => {
+            return DoctorCheck {
+                name: "sessions",
+                status: CheckLevel::Ok,
+                summary: "no persisted sessions yet".to_string(),
+                details: Vec::new(),
+            };
+        }
+        Ok(Ok(Some(files))) => files,
+        Ok(Err(check)) => return check,
         Err(error) => {
             return DoctorCheck {
                 name: "sessions",
                 status: CheckLevel::Error,
-                summary: "failed to resolve workspace session directory".to_string(),
+                summary: "failed to inspect workspace session directory".to_string(),
                 details: vec![error.to_string()],
             };
         }
     };
-    let Some(project_dir) = project_dir.filter(|dir| dir.is_dir()) else {
-        return DoctorCheck {
-            name: "sessions",
-            status: CheckLevel::Ok,
-            summary: "0 session(s) persisted for current workspace".to_string(),
-            details: Vec::new(),
-        };
-    };
-    match fs::read_dir(&project_dir) {
-        Ok(entries) => {
-            let mut files: Vec<_> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-                .collect();
-            files.sort();
-            files.reverse();
-            let count = files.len();
-            let mut details = Vec::new();
-            let mut status = CheckLevel::Ok;
-            for path in files.iter().take(3) {
-                if let Err(error) = pi_session_jsonl::read_jsonl(path) {
-                    status = CheckLevel::Error;
-                    details.push(format!(
-                        "session {} failed validation: {error}",
-                        path.display()
-                    ));
-                }
-            }
-            DoctorCheck {
-                name: "sessions",
-                status,
-                summary: format!("{count} session(s) persisted for current workspace"),
-                details,
-            }
+
+    let count = files.len();
+    let mut details = Vec::new();
+    let mut status = CheckLevel::Ok;
+    for path in files.iter().take(3) {
+        let locator = path.to_string_lossy();
+        if let Err(error) = repo.read_document(&locator).await {
+            status = CheckLevel::Error;
+            details.push(format!(
+                "session {} failed validation: {error}",
+                path.display()
+            ));
         }
-        Err(error) => DoctorCheck {
-            name: "sessions",
-            status: CheckLevel::Error,
-            summary: "failed to scan workspace session directory".to_string(),
-            details: vec![error.to_string()],
-        },
+    }
+    DoctorCheck {
+        name: "sessions",
+        status,
+        summary: format!("{count} session(s) persisted for current workspace"),
+        details,
     }
 }
 
