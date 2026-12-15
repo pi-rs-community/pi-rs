@@ -2347,3 +2347,81 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn new_session_allocates_deferred_sibling_file_and_preserves_ephemeral() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let custom_dir = directory.path().join("custom-sessions");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+
+    // 1. Persistent file-backed session allocates a fresh deferred sibling in the same directory.
+    let initial_path = custom_dir.join("initial.jsonl");
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                crate::jsonl_session_options(&initial_path).unwrap(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let initial_id = session.id();
+    session
+        .new_session(pi_plugin::NewSessionOptions::default())
+        .await
+        .unwrap();
+    let next_path = session
+        .location()
+        .file_path()
+        .expect("new session should remain file-backed")
+        .to_path_buf();
+    assert_ne!(session.id(), initial_id);
+    assert_ne!(next_path, initial_path);
+    assert_eq!(
+        next_path.parent(),
+        Some(custom_dir.as_path()),
+        "ordinary /new must preserve the current session's parent directory"
+    );
+    assert!(
+        !next_path.exists(),
+        "allocated sibling journal must stay deferred before conversation"
+    );
+
+    // 2. Ephemeral session stays ephemeral across new_session.
+    let ephemeral = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ephemeral_id = ephemeral.id();
+    ephemeral
+        .new_session(pi_plugin::NewSessionOptions::default())
+        .await
+        .unwrap();
+    assert_ne!(ephemeral.id(), ephemeral_id);
+    assert!(!ephemeral.location().is_persistent());
+
+    manager.shutdown().await.unwrap();
+}
