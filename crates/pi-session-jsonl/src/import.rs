@@ -3,18 +3,25 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use pi_session_store::{HistoryError, SessionStore};
+use pi_session_store::{HistoryError, StagedJournal};
 
-use crate::backend::JsonlJournalBackend;
+use crate::journal::build_staged_journal;
 use crate::store::open_created_handle_preserving_bytes;
 
 #[derive(Debug)]
-struct OwnedDestination {
+pub(crate) struct OwnedDestination {
     path: PathBuf,
     identity: Option<same_file::Handle>,
 }
 
 impl OwnedDestination {
+    pub(crate) fn from_existing(path: PathBuf, identity: same_file::Handle) -> Self {
+        Self {
+            path,
+            identity: Some(identity),
+        }
+    }
+
     fn create(path: &Path) -> Result<(File, Self), HistoryError> {
         Self::create_with_identity(path, same_file::Handle::from_file)
     }
@@ -53,13 +60,13 @@ impl OwnedDestination {
         ))
     }
 
-    fn identity(&self) -> &same_file::Handle {
+    pub(crate) fn identity(&self) -> &same_file::Handle {
         self.identity
             .as_ref()
             .expect("owned destination identity is available until disarmed")
     }
 
-    fn disarm(mut self) -> same_file::Handle {
+    pub(crate) fn disarm(mut self) -> same_file::Handle {
         self.identity
             .take()
             .expect("owned destination identity is available until disarmed")
@@ -102,7 +109,10 @@ impl QuarantinedDestination {
     fn preserve(self) {}
 }
 
-fn remove_file_if_owned(path: &Path, expected: same_file::Handle) -> std::io::Result<bool> {
+pub(crate) fn remove_file_if_owned(
+    path: &Path,
+    expected: same_file::Handle,
+) -> std::io::Result<bool> {
     remove_file_if_owned_with(path, expected, || {}, || {})
 }
 
@@ -181,7 +191,7 @@ fn quarantine_path(path: &Path) -> PathBuf {
     parent.join(format!(".pi-rollback-{}", uuid::Uuid::now_v7()))
 }
 
-fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     let source = tempfile::TempPath::try_from_path(source.to_path_buf())?;
     match source.persist_noclobber(destination) {
         Ok(()) => Ok(()),
@@ -204,62 +214,24 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A validated v4 destination that is deleted unless explicitly committed.
-#[derive(Debug)]
-pub struct StagedSessionImport {
-    store: SessionStore,
-    destination: PathBuf,
-    destination_identity: Option<same_file::Handle>,
-}
-
-impl StagedSessionImport {
-    pub fn store(&self) -> &SessionStore {
-        &self.store
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.destination
-    }
-
-    /// Revalidates the staged owner, shared writer, and current destination
-    /// pathname as one filesystem object at the publication boundary.
-    #[doc(hidden)]
-    pub fn validate_publication(&self) -> Result<(), HistoryError> {
-        let identity = self.destination_identity.as_ref().ok_or_else(|| {
-            HistoryError::Storage("staged session import is no longer publication-owned".into())
-        })?;
-        self.store.inspect_backend(|backend| {
-            let Some(jsonl) = backend
-                .and_then(|backend| backend.as_any())
-                .and_then(|any| any.downcast_ref::<JsonlJournalBackend>())
-            else {
-                return Err(HistoryError::Storage(
-                    "staged session writer is not backed by a materialized JSONL file".to_string(),
-                ));
-            };
-            jsonl.validate_staged_identity(identity)
-        })
-    }
-
-    pub fn commit(mut self) {
-        drop(self.destination_identity.take());
-    }
-}
-
-impl Drop for StagedSessionImport {
-    fn drop(&mut self) {
-        if let Some(identity) = self.destination_identity.take() {
-            self.store.retire_for_rollback();
-            let _ = remove_file_if_owned(&self.destination, identity);
-        }
-    }
-}
-
-/// Copies a native v4 source into a new validated destination.
-pub fn stage_session_import(
+/// Copies a native v4 source into a new validated destination on Tokio's blocking
+/// thread pool, returning a [`StagedJournal`] with publication validation and
+/// identity-checked rollback.
+pub async fn stage_session_import(
     source: &Path,
     destination: &Path,
-) -> Result<StagedSessionImport, HistoryError> {
+) -> Result<StagedJournal, HistoryError> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || stage_session_import_sync(&source, &destination))
+        .await
+        .map_err(|error| HistoryError::Storage(format!("session import task failed: {error}")))?
+}
+
+pub(crate) fn stage_session_import_sync(
+    source: &Path,
+    destination: &Path,
+) -> Result<StagedJournal, HistoryError> {
     stage_session_import_with(source, destination, || {})
 }
 
@@ -267,19 +239,23 @@ fn stage_session_import_with(
     source: &Path,
     destination: &Path,
     after_bytes_written: impl FnOnce(),
-) -> Result<StagedSessionImport, HistoryError> {
-    if let Some(parent) = destination.parent() {
+) -> Result<StagedJournal, HistoryError> {
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let (mut file, ownership) = OwnedDestination::create(destination)?;
     copy_v4(source, &mut file)?;
     after_bytes_written();
-    let store = open_created_handle_preserving_bytes(destination, file, ownership.identity())?;
-    Ok(StagedSessionImport {
-        store,
-        destination: destination.to_path_buf(),
-        destination_identity: Some(ownership.disarm()),
-    })
+    let (loaded, journal) =
+        open_created_handle_preserving_bytes(destination, file, ownership.identity())?;
+    Ok(build_staged_journal(
+        loaded,
+        journal,
+        destination.to_path_buf(),
+        ownership.disarm(),
+    ))
 }
 
 fn copy_v4(source: &Path, destination: &mut File) -> Result<(), HistoryError> {
@@ -297,12 +273,12 @@ mod tests {
     use pi_session_store::SessionHeader;
 
     use super::*;
-    use crate::store::create_jsonl;
+    use crate::store::create_jsonl_journal_parts;
 
     fn create_source(path: &Path, cwd: &Path, id: &str) {
         let mut header = SessionHeader::new(id);
         header.set_wire_field_value("cwd", Some(&cwd)).unwrap();
-        create_jsonl(path, header).unwrap();
+        create_jsonl_journal_parts(path.to_path_buf(), header, &[]).unwrap();
     }
 
     #[cfg(unix)]
@@ -338,10 +314,10 @@ mod tests {
         let (mut actual_file, actual) = OwnedDestination::create(&actual_path).unwrap();
         copy_v4(&source, &mut actual_file).unwrap();
 
-        let store =
+        let opened =
             open_created_handle_preserving_bytes(&actual_path, actual_file, expected.identity());
 
-        assert!(store.is_err());
+        assert!(opened.is_err());
         drop(actual);
         drop(expected);
         assert!(!actual_path.exists());
@@ -435,16 +411,16 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn rollback_of_near_name_max_destination_is_clean_and_retryable() {
+    #[tokio::test]
+    async fn rollback_of_near_name_max_destination_is_clean_and_retryable() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("x".repeat(240));
         create_source(&source, directory.path(), "source");
 
-        drop(stage_session_import(&source, &destination).unwrap());
+        drop(stage_session_import(&source, &destination).await.unwrap());
         assert!(!destination.exists());
-        drop(stage_session_import(&source, &destination).unwrap());
+        drop(stage_session_import(&source, &destination).await.unwrap());
         assert!(!destination.exists());
     }
 

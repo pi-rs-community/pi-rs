@@ -4461,6 +4461,7 @@ dependencies = [
 name = "pi-session-jsonl"
 version = "2.0.0"
 dependencies = [
+ "async-trait",
  "pi-core",
  "pi-session-store",
  "pi-utils",
@@ -4468,6 +4469,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

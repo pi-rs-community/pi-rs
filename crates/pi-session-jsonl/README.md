@@ -2,11 +2,11 @@
 
 Optional local `.jsonl` session storage adapter built on [`pi-session-store`](../pi-session-store/README.md).
 
-This crate owns all filesystem-specific Pi v4 JSONL persistence:
+This crate owns all filesystem-specific Pi v4 JSONL persistence, executing all blocking file I/O in async trait methods on `tokio::task::spawn_blocking`:
 
-- **`JsonlJournalBackend`**: deferred-materialization local `.jsonl` implementation of `SessionJournalBackend` with atomic fork staging, sibling path allocation, isolated child session directories, and `sync_data` durability.
-- **`JsonlSessionRepo`**: bucketed local directory catalog implementing `SessionRepository`, plus exact-ID resolution and new-session path allocation.
-- **File Helpers**: `create_jsonl`, `create_deferred_jsonl`, `open_jsonl`, `open_jsonl_handle`, `read_jsonl`, `read_jsonl_transcript`, `fork_jsonl_to_path`, `jsonl_metadata`, `comparable_path`, and `isolated_session_path`.
-- **Atomic Import Staging**: `stage_session_import` and `StagedSessionImport` using `same-file` handle identity verification to guarantee rollback removes only the file created by that stage.
+- **`JsonlJournal`**: deferred-materialization local `.jsonl` implementation of `SessionJournal` with `same-file` identity verification, torn-tail repair, and `sync_data` durability.
+- **`JsonlSessionRepo`**: bucketed local directory catalog implementing async `SessionRepository` (`list`, `create`, `open`, `read_document`, `fork`, `create_child`, `open_child`, `validate_child_locator`, `import`, `normalize_locator`, `delete`), plus exact-ID resolution and new-session path allocation.
+- **Read-Only & Direct File Helpers**: `read_jsonl`, `read_jsonl_transcript`, `jsonl_metadata`, `create_jsonl_journal`, `open_jsonl_journal`, `stage_jsonl_fork`, `comparable_path`, `isolated_session_directory`, and `isolated_session_path`.
+- **Atomic Import Staging**: `stage_session_import` returning `pi_session_store::StagedJournal` with `same-file` handle identity validation and rollback cleanup that removes only the file created by that stage.
 
 Generic SDK embedders that do not want local `.jsonl` files should depend on `pi` / `pi-session` / `pi-session-store` directly rather than this crate.
