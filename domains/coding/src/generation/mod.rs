@@ -465,7 +465,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 telemetry: telemetry_context,
                 base_tool_lease: Some(base_tool_lease),
                 #[cfg(feature = "ratatui")]
-                tui_overlay_launcher: self.tui_overlay_launcher.clone(),
+                tui_overlay_launcher: match execution_origin {
+                    pi_plugin::SessionExecutionOrigin::User => self.tui_overlay_launcher.clone(),
+                    pi_plugin::SessionExecutionOrigin::Subagent => {
+                        pi_plugin::ratatui::TuiOverlayLauncher::unavailable()
+                    }
+                },
             })
         })
         .map_err(SessionError::from)

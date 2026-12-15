@@ -333,9 +333,20 @@ impl FileStarlineSettingsStore {
 
     fn read_json(path: &Path) -> Result<Option<Value>, String> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str::<Value>(&raw)
-                .map(Some)
-                .map_err(|error| format!("failed to parse {}: {error}", path.display())),
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    return Ok(None);
+                }
+                let value = serde_json::from_str::<Value>(&raw)
+                    .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
+                if !value.is_object() {
+                    return Err(format!(
+                        "failed to parse {}: top-level JSON value must be an object",
+                        path.display()
+                    ));
+                }
+                Ok(Some(value))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("failed to read {}: {error}", path.display())),
         }
@@ -545,5 +556,25 @@ mod tests {
             plugin.config().segments,
             vec![StarlineSegment::Model, StarlineSegment::Git]
         );
+    }
+
+    #[test]
+    fn file_starline_store_treats_whitespace_as_empty_and_rejects_non_object_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_file = dir.path().join("agent").join("starline.json");
+        std::fs::create_dir_all(agent_file.parent().unwrap()).unwrap();
+
+        std::fs::write(&agent_file, "   \n\t ").unwrap();
+        let empty_store = FileStarlineSettingsStore::new(Some(agent_file.clone()), None, false);
+        assert_eq!(empty_store.get_effective().unwrap(), None);
+
+        for invalid in ["null", "[]", "true", "\"ascii\""] {
+            std::fs::write(&agent_file, invalid).unwrap();
+            let err = empty_store.get_effective().unwrap_err();
+            assert!(
+                err.contains("starline.json") && err.contains("object"),
+                "expected path-attributed object error for {invalid}, got: {err}"
+            );
+        }
     }
 }

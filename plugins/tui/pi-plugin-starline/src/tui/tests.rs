@@ -782,3 +782,58 @@ fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
     );
     assert!(ui_state.config().enabled);
 }
+
+#[test]
+fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_is_available() {
+    struct NoopOverlayHost;
+
+    impl pi_plugin::ratatui::TuiOverlayHost for NoopOverlayHost {
+        fn open_overlay(
+            &self,
+            mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
+            _signal: pi_plugin::AbortSignal,
+        ) -> pi_plugin::PluginContextResult<()> {
+            overlay.cancel();
+            Ok(())
+        }
+    }
+
+    let enabled_cfg = StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    };
+
+    let headless = crate::StarlinePlugin::new(enabled_cfg.clone());
+    let mut headless_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    headless_builder
+        .register_plugin(
+            pi_plugin::PluginId::new("starline"),
+            &headless,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+    assert!(
+        !headless.ui_state.is_tui_active(),
+        "unavailable overlay launcher must not mark Starline TUI active"
+    );
+    assert!(
+        !headless.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)),
+        "background probes must stay suppressed outside interactive TUI"
+    );
+
+    let interactive = crate::StarlinePlugin::new(enabled_cfg);
+    let mut interactive_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    interactive_builder
+        .register_plugin(
+            pi_plugin::PluginId::new("starline"),
+            &interactive,
+            pi_plugin::ratatui::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
+        )
+        .unwrap();
+    assert!(interactive.ui_state.is_tui_active());
+    assert!(interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)));
+    assert!(
+        !interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::Subagent)),
+        "managed subagent sessions must never spawn Starline background probes"
+    );
+}
