@@ -330,7 +330,10 @@ async fn concurrent_standalone_close_serializes_and_keeps_weak_upgrade_alive_dur
             self.release.notified().await;
             // Must succeed even though a second concurrent `session.close()` is waiting:
             // the slot must not be marked closed until shutdown completes or is cancelled.
-            context.session.append_entry("shutdown-checkpoint", None)?;
+            context
+                .session
+                .append_entry("shutdown-checkpoint", None)
+                .await?;
             Ok(())
         }
     }

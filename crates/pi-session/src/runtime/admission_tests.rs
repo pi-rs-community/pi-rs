@@ -78,7 +78,12 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
     };
     entered.notified().await;
     assert!(session.runtime().agent().state().is_running);
-    assert!(session.set_model("missing".into(), "model".into()).is_err());
+    assert!(
+        session
+            .set_model("missing".into(), "model".into())
+            .await
+            .is_err()
+    );
     assert_eq!(session.runtime().agent().state().model_id.as_str(), "test");
     let cancelled = session
         .runtime()
@@ -92,8 +97,14 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
         .unwrap();
     drop(cancelled);
     assert_eq!(session.runtime().agent().state().model_id.as_str(), "test");
-    session.set_model("scripted".into(), "next".into()).unwrap();
-    session.set_thinking_level(ThinkingLevel::High).unwrap();
+    session
+        .set_model("scripted".into(), "next".into())
+        .await
+        .unwrap();
+    session
+        .set_thinking_level(ThinkingLevel::High)
+        .await
+        .unwrap();
     session
         .queue_user_input("second prompt", pi_plugin::InputStreamingBehavior::FollowUp)
         .await
@@ -111,7 +122,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
     assert_eq!(state.messages.len(), 4);
     assert_eq!(state.model_id.as_str(), "next");
     assert_eq!(state.thinking_level, ThinkingLevel::High);
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     let context = document.context().unwrap();
     assert_eq!(context.messages.len(), 4);
     assert_eq!(context.model.unwrap().model_id.as_str(), "next");
@@ -270,7 +281,7 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
         .await
         .unwrap();
     assert_eq!(session.snapshot().queue.follow_up, ["expanded rewritten"]);
-    session.clear_queue().unwrap();
+    session.clear_queue().await.unwrap();
     let (sender, started) = tokio::sync::oneshot::channel();
     let running = {
         let session = session.clone();

@@ -59,16 +59,20 @@ impl Plugin for CheckpointPlugin {
         if self.0.checkpoint {
             context
                 .session
-                .append_entry("checkpoint-fixture", Some(raw_json(json!({"saved": true}))))?;
+                .append_entry("checkpoint-fixture", Some(raw_json(json!({"saved": true}))))
+                .await?;
         }
-        context.session.record_usage(
-            Usage {
-                input: 7,
-                total_tokens: 7,
-                ..Usage::default()
-            },
-            Some(raw_json(json!({"source": "shutdown-fixture"}))),
-        )?;
+        context
+            .session
+            .record_usage(
+                Usage {
+                    input: 7,
+                    total_tokens: 7,
+                    ..Usage::default()
+                },
+                Some(raw_json(json!({"source": "shutdown-fixture"}))),
+            )
+            .await?;
         if let Some(entered) = &self.0.pause_shutdown {
             entered.notify_one();
             std::future::pending::<()>().await;
@@ -108,16 +112,21 @@ async fn fixture_session(
     id: &str,
     materialized: bool,
 ) -> Session {
+    let header = SessionHeader::new(id);
     if materialized {
-        let log = repo.create_store(SessionHeader::new(id)).unwrap();
+        let mut journal = repo.create(&header).await.unwrap();
+        journal.materialize(&header, &[]).await.unwrap();
+        let log =
+            pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
+                .unwrap();
         manager
-            .open_session(pi_session::SessionSource::Store(log), Default::default())
+            .open_session(pi_session::SessionSource::Log(log), Default::default())
             .await
             .unwrap()
     } else {
         manager
-            .create_session(pi_session::CreateSessionOptions::backend_spec(
-                repo.create_backend_spec(id).unwrap(),
+            .create_session(pi_session::CreateSessionOptions::journal(
+                repo.create(&header).await.unwrap(),
             ))
             .await
             .unwrap()
@@ -174,6 +183,7 @@ async fn reload_retains_shutdown_records_and_continuous_log_sequences() {
         assert_eq!(session.history().is_materialized(), materialized);
         if materialized {
             repo.open("checkpoint-session")
+                .await
                 .expect("reload must not reuse an already written sequence");
         }
         manager.shutdown().await.unwrap();
@@ -254,6 +264,7 @@ async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
         retained
             .session
             .append_entry("retired-write", None)
+            .await
             .is_err()
     );
     session.close().await.unwrap();
@@ -298,7 +309,7 @@ async fn resuming_the_current_file_keeps_shutdown_writes_and_sequence_ownership(
             .append_custom_entry("after-resume", None)
             .await
             .unwrap();
-        repo.open("checkpoint-session").unwrap();
+        repo.open("checkpoint-session").await.unwrap();
         manager.shutdown().await.unwrap();
     }
 }

@@ -51,8 +51,8 @@ use crate::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CompactionSettings, CustomEntry,
     InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, ModelChangeEntry, NewLaneRecord,
     QueueKind, SessionBeforeCompactEvent, SessionBeforeTreeEvent, SessionCompactEvent,
-    SessionEntry, SessionError, SessionRepository, SessionShutdownEvent, SessionStore,
-    ThinkingLevelEntry, now_ms,
+    SessionEntry, SessionError, SessionJournal, SessionLocation, SessionLog, SessionMutation,
+    SessionRepository, SessionShutdownEvent, ThinkingLevelEntry, now_ms,
 };
 use crate::{
     AgentSessionEvent, EntryOrder, EntryQuery, GenericCompactionPolicy, OperationError,
@@ -211,103 +211,71 @@ impl Plugin for PersistMessageEndReplacement {
     }
 }
 
-pub(super) struct ToggleableFailBackend {
-    inner: Box<dyn crate::SessionJournalBackend>,
+pub(super) struct ToggleableFailJournal {
+    inner: Box<dyn SessionJournal>,
     fail_writes: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl crate::SessionJournalBackend for ToggleableFailBackend {
-    fn append_mutations(
-        &mut self,
-        mutations: &[crate::SessionMutation],
-    ) -> Result<(), crate::HistoryError> {
-        if self.fail_writes.load(Ordering::Acquire) {
-            return Err(crate::HistoryError::Storage(
-                "injected write failure".to_string(),
-            ));
-        }
-        self.inner.append_mutations(mutations)
-    }
-
-    fn materialize(&mut self, header: &SessionHeader) -> Result<bool, crate::HistoryError> {
-        self.inner.materialize(header)
+#[async_trait]
+impl SessionJournal for ToggleableFailJournal {
+    fn location(&self) -> &SessionLocation {
+        self.inner.location()
     }
 
     fn is_materialized(&self) -> bool {
         self.inner.is_materialized()
     }
 
-    fn load(&mut self) -> Result<crate::LoadedSessionJournal, crate::HistoryError> {
-        self.inner.load()
-    }
-
-    fn storage_key(&self) -> Option<String> {
-        self.inner.storage_key()
-    }
-
-    fn session_file(&self) -> Option<&std::path::Path> {
-        self.inner.session_file()
-    }
-
-    fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
-        self.inner.modified_at_ms()
-    }
-
-    fn fork_staged(
-        &self,
+    async fn materialize(
+        &mut self,
         header: &SessionHeader,
-        mutations: &[crate::SessionMutation],
-    ) -> Result<Option<crate::StagedSessionFork>, crate::HistoryError> {
-        self.inner.fork_staged(header, mutations)
+        mutations: &[SessionMutation],
+    ) -> Result<bool, crate::HistoryError> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(crate::HistoryError::Storage(
+                "injected write failure".to_string(),
+            ));
+        }
+        self.inner.materialize(header, mutations).await
     }
 
-    fn allocate_sibling_backend_spec(
-        &self,
-        new_session_id: &str,
-    ) -> Result<Option<crate::SessionBackendSpec>, crate::HistoryError> {
-        self.inner.allocate_sibling_backend_spec(new_session_id)
+    async fn append(&mut self, mutations: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(crate::HistoryError::Storage(
+                "injected write failure".to_string(),
+            ));
+        }
+        self.inner.append(mutations).await
     }
 
-    fn spawn_isolated_backend_spec(
-        &self,
-        child_session_id: &str,
-    ) -> Result<Option<crate::SessionBackendSpec>, crate::HistoryError> {
-        self.inner.spawn_isolated_backend_spec(child_session_id)
-    }
-
-    fn open_isolated_child(&self, locator: &str) -> Result<SessionStore, crate::HistoryError> {
-        self.inner.open_isolated_child(locator)
-    }
-
-    fn validate_isolated_child_locator(
-        &self,
-        locator: &str,
-    ) -> Result<String, crate::HistoryError> {
-        self.inner.validate_isolated_child_locator(locator)
-    }
-
-    fn retire_for_rollback(&mut self) {
-        self.inner.retire_for_rollback();
+    async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        self.inner.modified_at_ms().await
     }
 }
 
-pub(super) fn fail_toggle_backend_spec(
+pub(super) async fn fail_toggle_journal(
     repo: &InMemorySessionRepository,
     session_id: &str,
     fail_writes: Arc<std::sync::atomic::AtomicBool>,
-) -> crate::SessionBackendSpec {
-    let base = repo.create_backend_spec(session_id).unwrap();
-    let storage_key = base.storage_key().map(str::to_owned);
-    let mut spec = crate::SessionBackendSpec::new(move || {
-        Ok(ToggleableFailBackend {
-            inner: base.build()?,
-            fail_writes: Arc::clone(&fail_writes),
-        })
-    });
-    if let Some(key) = storage_key {
-        spec = spec.with_storage_key(key);
-    }
-    spec
+) -> Box<dyn SessionJournal> {
+    let inner = repo.create(&SessionHeader::new(session_id)).await.unwrap();
+    Box::new(ToggleableFailJournal { inner, fail_writes })
+}
+
+pub(super) async fn open_repo_log(repo: &InMemorySessionRepository, locator: &str) -> SessionLog {
+    SessionLog::from_opened(
+        repo.open(locator).await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+}
+
+pub(super) async fn create_repo_log(
+    repo: &InMemorySessionRepository,
+    header: SessionHeader,
+) -> SessionLog {
+    let journal = repo.create(&header).await.unwrap();
+    SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap()
 }
 
 pub(super) fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {

@@ -29,11 +29,11 @@ impl Generation {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
         self.abandon_interrupted_locked().await?;
-        let document = self.store.shared_document()?;
+        let document = self.log.shared_document()?;
         let context = self
-            .store
+            .log
             .context_at_with_options(leaf_id, self.context_updates.options())?;
-        let previous_leaf = self.store.leaf_id();
+        let previous_leaf = self.log.leaf_id();
         if previous_leaf.as_deref() == leaf_id {
             return Ok(context);
         }
@@ -51,11 +51,14 @@ impl Generation {
         if signal.is_aborted() || before.as_ref().is_some_and(|result| result.cancel) {
             return Err(SessionError::Cancelled("session tree navigation"));
         }
-        self.context_updates.checkout(leaf_id, &context)?;
+        self.context_updates.checkout(leaf_id, &context).await?;
         if let Some(label) = before.and_then(|result| result.label)
             && let Some(target_id) = leaf_id
         {
-            let entry = self.store.set_label_with_entry(target_id, Some(label))?;
+            let entry = self
+                .log
+                .set_label_with_entry(target_id, Some(label))
+                .await?;
             self.events
                 .publish_entry(entry, crate::EntryAppendOrigin::Configuration);
         }
@@ -71,10 +74,10 @@ impl Generation {
         let _operation = self.activity.begin(ActivityPhase::Updating).await;
         self.ensure_open()?;
         self.abandon_interrupted_locked().await?;
-        let document = self.store.shared_document()?;
-        self.store
+        let document = self.log.shared_document()?;
+        self.log
             .context_at_with_options(leaf_id, self.context_updates.options())?;
-        let previous_leaf = self.store.leaf_id();
+        let previous_leaf = self.log.leaf_id();
         let (_cancellation, signal) = self.tree_cancellation();
         let before = self
             .plugin_driver()
@@ -152,10 +155,10 @@ impl Generation {
         label: Option<String>,
         resumed_summary_entry_id: Option<String>,
     ) -> Result<String, SessionError> {
-        let document = self.store.shared_document()?;
-        self.store
+        let document = self.log.shared_document()?;
+        self.log
             .context_at_with_options(Some(leaf_id), self.context_updates.options())?;
-        let previous_leaf = self.store.leaf_id();
+        let previous_leaf = self.log.leaf_id();
         let mut preparation = tree_preparation(&document, Some(leaf_id), true)?;
         preparation.custom_instructions = custom_instructions;
         preparation.replace_instructions = replace_instructions;
@@ -198,39 +201,41 @@ impl Generation {
         } else {
             if provisioned_summary_id.is_none()
                 && self
-                    .store
+                    .log
                     .find_open_operations(crate::MAIN_LANE, Some(1))?
                     .is_empty()
             {
                 let op_id = crate::next_unique_id("navigation");
                 let summary_id = crate::next_unique_id("entry");
-                self.store.append_records_batch([
-                    crate::NewLaneRecord {
-                        id: op_id.clone(),
-                        lane: crate::MAIN_LANE.to_string(),
-                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
-                            source_leaf_id: previous_leaf.clone(),
-                            intent: crate::OperationIntent::Navigation {
-                                target_id: Some(leaf_id.to_string()),
-                                summarize: true,
-                                custom_instructions: preparation.custom_instructions.clone(),
-                                label: preparation.label.clone(),
-                                summary_entry_id: Some(summary_id.clone()),
-                            },
-                        }),
-                    },
-                    crate::NewLaneRecord {
-                        id: crate::next_unique_id("step"),
-                        lane: crate::MAIN_LANE.to_string(),
-                        record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
-                            run_id: op_id.clone(),
-                            step: crate::StepKind::BranchSummary,
-                            attempt: 1,
-                            result_entry_id: summary_id.clone(),
-                            compaction_reason: None,
-                        }),
-                    },
-                ])?;
+                self.log
+                    .append_records_batch([
+                        crate::NewLaneRecord {
+                            id: op_id.clone(),
+                            lane: crate::MAIN_LANE.to_string(),
+                            record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
+                                source_leaf_id: previous_leaf.clone(),
+                                intent: crate::OperationIntent::Navigation {
+                                    target_id: Some(leaf_id.to_string()),
+                                    summarize: true,
+                                    custom_instructions: preparation.custom_instructions.clone(),
+                                    label: preparation.label.clone(),
+                                    summary_entry_id: Some(summary_id.clone()),
+                                },
+                            }),
+                        },
+                        crate::NewLaneRecord {
+                            id: crate::next_unique_id("step"),
+                            lane: crate::MAIN_LANE.to_string(),
+                            record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
+                                run_id: op_id.clone(),
+                                step: crate::StepKind::BranchSummary,
+                                attempt: 1,
+                                result_entry_id: summary_id.clone(),
+                                compaction_reason: None,
+                            }),
+                        },
+                    ])
+                    .await?;
                 standalone_operation_id = Some(op_id);
                 provisioned_summary_id = Some(summary_id);
             }
@@ -252,17 +257,20 @@ impl Generation {
                                 }),
                             )
                         };
-                        let _ = self.store.append_record(crate::NewLaneRecord {
-                            id: crate::next_unique_id("navigation-finish"),
-                            lane: crate::MAIN_LANE.to_string(),
-                            record: std::sync::Arc::new(
-                                crate::LaneRecordEntry::OperationFinished {
-                                    run_id: op_id.clone(),
-                                    outcome,
-                                    error: op_err,
-                                },
-                            ),
-                        });
+                        let _ = self
+                            .log
+                            .append_record(crate::NewLaneRecord {
+                                id: crate::next_unique_id("navigation-finish"),
+                                lane: crate::MAIN_LANE.to_string(),
+                                record: std::sync::Arc::new(
+                                    crate::LaneRecordEntry::OperationFinished {
+                                        run_id: op_id.clone(),
+                                        outcome,
+                                        error: op_err,
+                                    },
+                                ),
+                            })
+                            .await;
                     }
                     return Err(error);
                 }
@@ -270,15 +278,18 @@ impl Generation {
         };
         if signal.is_aborted() {
             if let Some(op_id) = &standalone_operation_id {
-                let _ = self.store.append_record(crate::NewLaneRecord {
-                    id: crate::next_unique_id("navigation-finish"),
-                    lane: crate::MAIN_LANE.to_string(),
-                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                        run_id: op_id.clone(),
-                        outcome: crate::OperationOutcome::Aborted,
-                        error: None,
-                    }),
-                });
+                let _ = self
+                    .log
+                    .append_record(crate::NewLaneRecord {
+                        id: crate::next_unique_id("navigation-finish"),
+                        lane: crate::MAIN_LANE.to_string(),
+                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                            run_id: op_id.clone(),
+                            outcome: crate::OperationOutcome::Aborted,
+                            error: None,
+                        }),
+                    })
+                    .await;
             }
             return Err(SessionError::Cancelled("session tree navigation"));
         }
@@ -303,15 +314,17 @@ impl Generation {
                     }),
                 ),
             };
-            self.store.append_record(crate::NewLaneRecord {
-                id: crate::next_unique_id("navigation-finish"),
-                lane: crate::MAIN_LANE.to_string(),
-                record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                    run_id: op_id.clone(),
-                    outcome,
-                    error: op_err,
-                }),
-            })?;
+            self.log
+                .append_record(crate::NewLaneRecord {
+                    id: crate::next_unique_id("navigation-finish"),
+                    lane: crate::MAIN_LANE.to_string(),
+                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                        run_id: op_id.clone(),
+                        outcome,
+                        error: op_err,
+                    }),
+                })
+                .await?;
         }
         committed_id
     }
@@ -454,11 +467,14 @@ impl Generation {
         let record = match summary_entry_id {
             Some(id) => {
                 self.context_updates
-                    .branch_provisioned(leaf_id, id, committed_summary, label)?
+                    .branch_provisioned(leaf_id, id, committed_summary, label)
+                    .await?
             }
-            None => self
-                .context_updates
-                .branch(leaf_id, committed_summary, label)?,
+            None => {
+                self.context_updates
+                    .branch(leaf_id, committed_summary, label)
+                    .await?
+            }
         };
         self.finish_tree_change(previous_leaf, Some(summary), Some(from_extension))
             .await?;
@@ -474,12 +490,12 @@ impl Generation {
         // Publish immutable native history on the ordered event stream. Command
         // replies must never drive transcript replacement or revision cursors.
         self.events
-            .publish_tree(self.store.shared_document()?, self.runtime.agent().state());
+            .publish_tree(self.log.shared_document()?, self.runtime.agent().state());
         self.plugin_driver()
             .session_tree(
                 self.session_dispatch_context(),
                 &SessionTreeEvent {
-                    new_leaf_id: self.store.leaf_id(),
+                    new_leaf_id: self.log.leaf_id(),
                     old_leaf_id,
                     summary_entry,
                     from_extension,

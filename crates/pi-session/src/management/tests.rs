@@ -212,7 +212,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     assert!(!session.current().history().is_persistent());
     assert!(!session.current().history().is_materialized());
     assert!(session.location().storage_key().is_none());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     let first_user = document
         .entries
         .iter()
@@ -270,7 +270,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
         2
     );
     manager.shutdown().await.unwrap();
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -288,7 +288,7 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     assert!(!session.current().history().is_materialized());
 
     session.current().prompt("request").await.unwrap();
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     let document = session.current().history().load().unwrap();
     let first_user = document
         .entries
@@ -306,14 +306,14 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     session.reload().await.unwrap();
     assert_eq!(session.id(), "requested-id");
     assert!(!session.current().history().is_persistent());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
 
     session
         .fork_session(first_user, crate::ForkPosition::Before)
         .await
         .unwrap();
     assert!(!session.current().history().is_persistent());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
 
     session
         .new_session(pi_plugin::NewSessionOptions::default())
@@ -321,22 +321,50 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
         .unwrap();
     assert!(!session.current().history().is_persistent());
     session.current().prompt("after new session").await.unwrap();
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
 
     manager.shutdown().await.unwrap();
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesystem_paths() {
-    #[derive(Default)]
-    struct RecordingBackend {
+    struct RecordingJournal {
+        location: crate::SessionLocation,
         materialized: bool,
         lines: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    impl crate::SessionJournalBackend for RecordingBackend {
-        fn append_mutations(
+    #[async_trait]
+    impl crate::SessionJournal for RecordingJournal {
+        fn location(&self) -> &crate::SessionLocation {
+            &self.location
+        }
+
+        fn is_materialized(&self) -> bool {
+            self.materialized
+        }
+
+        async fn materialize(
+            &mut self,
+            header: &crate::SessionHeader,
+            mutations: &[crate::SessionMutation],
+        ) -> Result<bool, crate::HistoryError> {
+            if self.materialized {
+                return Ok(false);
+            }
+            self.materialized = true;
+            let mut lines = self.lines.lock().unwrap();
+            lines.push(serde_json::to_string(header).unwrap());
+            if !mutations.is_empty() {
+                let encoded_lines = crate::encode_mutations_jsonl(mutations)?;
+                let chunk = std::str::from_utf8(&encoded_lines).unwrap();
+                lines.extend(chunk.lines().map(str::to_owned));
+            }
+            Ok(true)
+        }
+
+        async fn append(
             &mut self,
             mutations: &[crate::SessionMutation],
         ) -> Result<(), crate::HistoryError> {
@@ -349,23 +377,8 @@ async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesyst
             Ok(())
         }
 
-        fn materialize(
-            &mut self,
-            header: &crate::SessionHeader,
-        ) -> Result<bool, crate::HistoryError> {
-            if self.materialized {
-                return Ok(false);
-            }
-            self.materialized = true;
-            self.lines
-                .lock()
-                .unwrap()
-                .insert(0, serde_json::to_string(header).unwrap());
-            Ok(true)
-        }
-
-        fn is_materialized(&self) -> bool {
-            self.materialized
+        async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+            Ok(None)
         }
     }
 
@@ -399,14 +412,14 @@ async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesyst
     );
 
     let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let lines_for_factory = Arc::clone(&recorded);
     let custom = manager
-        .create_session(CreateSessionOptions::backend(move || {
-            Ok(RecordingBackend {
-                materialized: false,
-                lines: Arc::clone(&lines_for_factory),
-            })
-        }))
+        .create_session(CreateSessionOptions::journal(Box::new(RecordingJournal {
+            location: crate::SessionLocation::Opaque {
+                key: "recording://custom".to_string(),
+            },
+            materialized: false,
+            lines: Arc::clone(&recorded),
+        })))
         .await
         .unwrap();
     assert!(custom.current().history().is_persistent());
@@ -432,14 +445,18 @@ async fn cancelling_launch_before_readiness_stops_the_unclaimed_child() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("owner").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("owner"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
     let child = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("child").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("child"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -472,13 +489,15 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     let manager = test_manager_with_repo(&repo, [text_turn_with_usage("isolated answer", 37)]);
     let owner_key = InMemorySessionRepository::storage_key_for("primary");
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
     let owner_id = owner.id();
-    let owner_leaf = owner.current().store().leaf_id();
+    let owner_leaf = owner.current().log().leaf_id();
 
     let isolated_id = owner
         .children()
@@ -491,7 +510,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
 
     assert_eq!(owner.id(), owner_id);
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
-    assert_eq!(owner.current().store().leaf_id(), owner_leaf);
+    assert_eq!(owner.current().log().leaf_id(), owner_leaf);
     assert!(!owner.current().runtime().agent().is_running());
     assert!(!outcome.aborted);
     assert_eq!(outcome.usage.total_tokens, 37);
@@ -548,9 +567,9 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     let child_key = child.location().storage_key().unwrap().to_owned();
     assert!(child_key.starts_with(&format!("{owner_key}/isolated/")));
     assert!(child.current().history().is_materialized());
-    assert!(repo.open(&child_key).is_ok());
+    assert!(repo.open(&child_key).await.is_ok());
     assert!(!owner.current().history().is_materialized());
-    assert!(repo.open(&owner_key).is_err());
+    assert!(repo.open(&owner_key).await.is_err());
 
     manager.shutdown().await.unwrap();
 }
@@ -566,8 +585,10 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         ],
     );
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -584,6 +605,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
     let message = owner
         .children()
         .send(&id, CustomMessageContent::Text("mailbox context".into()))
+        .await
         .unwrap();
     assert_eq!(
         message.accepted_as,
@@ -602,6 +624,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
                 )),
             },
         )
+        .await
         .unwrap();
     assert_eq!(
         custom.accepted_as,
@@ -636,7 +659,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().store().load().unwrap();
+    let document = child.current().log().load().unwrap();
     let context = document.context().unwrap();
     assert!(format!("{:?}", context.messages).contains("mailbox context"));
     let context = format!("{:?}", context.messages);
@@ -650,8 +673,10 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -680,7 +705,7 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
     assert_eq!(child_state.model_id, ModelId::new("child-model"));
     assert_eq!(child_state.thinking_level, pi_core::ThinkingLevel::High);
     assert!(child_state.active_tools.is_empty());
-    let child_context = child.current().store().load().unwrap().context().unwrap();
+    let child_context = child.current().log().load().unwrap().context().unwrap();
     assert_eq!(
         child_context.model,
         Some(crate::SessionModel {
@@ -706,8 +731,10 @@ async fn fork_context_rejects_an_unsaved_parent_before_creating_a_child() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager(&repo);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("unsaved").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("unsaved"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -726,7 +753,7 @@ async fn fork_context_rejects_an_unsaved_parent_before_creating_a_child() {
     assert!(error.to_string().contains("cannot fork an unsaved session"));
     assert_eq!(manager.sessions().len(), 1);
     assert!(!owner.current().history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     manager.shutdown().await.unwrap();
 }
 
@@ -743,8 +770,10 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         ],
     );
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("parent").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("parent"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -773,7 +802,7 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         .unwrap();
     let inherited = child
         .current()
-        .store()
+        .log()
         .load()
         .unwrap()
         .inherited_context()
@@ -820,8 +849,10 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::Text("answer".into())]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("parent").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("parent"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -830,7 +861,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     let fork_point = owner.current().isolated_fork_point().unwrap().unwrap();
     let expected = owner
         .current()
-        .store()
+        .log()
         .load()
         .unwrap()
         .context()
@@ -838,7 +869,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         .messages;
     owner
         .current()
-        .store()
+        .log()
         .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
@@ -850,6 +881,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
             details: None,
             usage: None,
         }))
+        .await
         .unwrap();
     let id = owner
         .children()
@@ -870,7 +902,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().store().load().unwrap();
+    let document = child.current().log().load().unwrap();
     let inherited = document.inherited_context().unwrap().unwrap();
     assert_eq!(inherited.parent_session_id, owner.id());
     assert_eq!(
@@ -930,8 +962,10 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::Text("answer".into())]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("parent").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("parent"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -944,7 +978,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     .unwrap();
     owner
         .current()
-        .store()
+        .log()
         .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
@@ -956,8 +990,9 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
             details: None,
             usage: None,
         }))
+        .await
         .unwrap();
-    let before = owner.current().store().load().unwrap();
+    let before = owner.current().log().load().unwrap();
     let expected = before.context().unwrap().messages;
     let id = owner
         .children()
@@ -979,7 +1014,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().store().load().unwrap();
+    let document = child.current().log().load().unwrap();
     assert_eq!(
         serde_json::to_value(&document.context().unwrap().messages[..expected.len()]).unwrap(),
         serde_json::to_value(&expected).unwrap()
@@ -1003,7 +1038,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
             .is_empty()
     );
     assert_eq!(
-        owner.current().store().load().unwrap().entries,
+        owner.current().log().load().unwrap().entries,
         before.entries
     );
     manager.shutdown().await.unwrap();
@@ -1014,8 +1049,10 @@ async fn isolated_tools_cannot_exceed_the_calling_session_ceiling() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager(&repo);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1047,8 +1084,10 @@ async fn isolated_session_abort_finishes_with_an_aborted_outcome() {
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::WaitForAbort]);
     let owner_key = InMemorySessionRepository::storage_key_for("primary");
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1072,14 +1111,18 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
     let other = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("other").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("other"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1133,8 +1176,10 @@ async fn closing_an_owner_closes_its_isolated_sessions() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager_with_repo(&repo, [ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("primary").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("primary"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1164,14 +1209,18 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager(&repo);
     let first = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("first"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
     let second = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("second"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1193,8 +1242,10 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
     assert!(manager.sessions().is_empty());
     assert!(matches!(
         manager
-            .create_session(CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("third").unwrap(),
+            .create_session(CreateSessionOptions::journal(
+                repo.create(&crate::SessionHeader::new("third"))
+                    .await
+                    .unwrap(),
             ))
             .await,
         Err(SessionManagerError::Closed)
@@ -1206,8 +1257,10 @@ async fn weak_session_handle_does_not_keep_the_manager_or_session_alive() {
     let repo = InMemorySessionRepository::new();
     let manager = test_manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("session"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1226,12 +1279,14 @@ async fn opening_an_active_path_reuses_its_handle() {
     let key = InMemorySessionRepository::storage_key_for("session");
     let manager = test_manager(&repo);
     let created = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("session"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
-    created.current().store().materialize().unwrap();
+    created.current().log().materialize().await.unwrap();
 
     let opened = manager
         .open_session(&key, Default::default())
@@ -1246,23 +1301,30 @@ async fn opening_an_active_path_reuses_its_handle() {
 #[tokio::test]
 async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(crate::SessionHeader::new("preloaded-session"))
-        .unwrap();
-    let key = store.storage_key().unwrap().to_owned();
-    let entry_id = store
+    let header = crate::SessionHeader::new("preloaded-session");
+    let journal = repo.create(&header).await.unwrap();
+    let log =
+        crate::SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let key = log.storage_key().unwrap().to_owned();
+    let entry_id = log
         .append_custom_entry(
             "preloaded",
             Some(crate::test_raw_json(serde_json::json!({ "ready": true }))),
         )
+        .await
         .unwrap();
-    drop(store);
+    log.materialize().await.unwrap();
+    drop(log);
 
-    let replayed = repo.open(&key).unwrap();
+    let replayed = crate::SessionLog::from_opened(
+        repo.open(&key).await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let manager = test_manager(&repo);
     let opened = manager
         .open_session(
-            SessionSource::Store(replayed),
+            SessionSource::Log(replayed),
             OpenSessionOptions {
                 generation_overlay: SessionGenerationOverlay::new()
                     .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
@@ -1277,7 +1339,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
         opened.current().catalog().execution_origin(),
         pi_plugin::SessionExecutionOrigin::Subagent
     );
-    let document = opened.current().store().load().unwrap();
+    let document = opened.current().log().load().unwrap();
     assert!(document.entries.iter().any(|entry| entry.id == entry_id));
     manager.shutdown().await.unwrap();
 }
@@ -1289,8 +1351,10 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
     let original_key = InMemorySessionRepository::storage_key_for("original");
     let replacement_key = InMemorySessionRepository::storage_key_for("replacement");
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("original").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("original"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1300,10 +1364,13 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
     gates.pause_at(phase);
     let replacement = tokio::spawn({
         let owner = owner.clone();
-        let spec = repo.create_backend_spec("replacement").unwrap();
+        let journal = repo
+            .create(&crate::SessionHeader::new("replacement"))
+            .await
+            .unwrap();
         async move {
             owner
-                .replace_session(CreateSessionOptions::backend_spec(spec))
+                .replace_session(CreateSessionOptions::journal(journal))
                 .await
         }
     });
@@ -1317,10 +1384,13 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
 
     let mut contender = tokio::spawn({
         let manager = manager.clone();
-        let spec = repo.create_backend_spec("replacement").unwrap();
+        let journal = repo
+            .create(&crate::SessionHeader::new("replacement"))
+            .await
+            .unwrap();
         async move {
             manager
-                .create_session(CreateSessionOptions::backend_spec(spec))
+                .create_session(CreateSessionOptions::journal(journal))
                 .await
         }
     });
@@ -1365,8 +1435,10 @@ async fn close_cancels_activated_unpublished_replacement_without_publishing_cand
     let gates = ReplacementGates::default();
     let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("session"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1409,8 +1481,10 @@ async fn manager_gate_serializes_replacements_before_runtime_snapshot() {
     let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
     let replacement_key = InMemorySessionRepository::storage_key_for("replacement");
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("original").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("original"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1418,10 +1492,13 @@ async fn manager_gate_serializes_replacements_before_runtime_snapshot() {
     gates.pause_at(ReplacementPause::Prepare);
     let first = tokio::spawn({
         let owner = owner.clone();
-        let spec = repo.create_backend_spec("replacement").unwrap();
+        let journal = repo
+            .create(&crate::SessionHeader::new("replacement"))
+            .await
+            .unwrap();
         async move {
             owner
-                .replace_session(CreateSessionOptions::backend_spec(spec))
+                .replace_session(CreateSessionOptions::journal(journal))
                 .await
         }
     });
@@ -1476,10 +1553,13 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 
     let acquisition = tokio::spawn({
         let manager = manager.clone();
-        let spec = repo.create_backend_spec("session").unwrap();
+        let journal = repo
+            .create(&crate::SessionHeader::new("session"))
+            .await
+            .unwrap();
         async move {
             manager
-                .create_session(CreateSessionOptions::backend_spec(spec))
+                .create_session(CreateSessionOptions::journal(journal))
                 .await
         }
     });
@@ -1498,10 +1578,13 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 
     let mut contender = tokio::spawn({
         let manager = manager.clone();
-        let spec = repo.create_backend_spec("session").unwrap();
+        let journal = repo
+            .create(&crate::SessionHeader::new("session"))
+            .await
+            .unwrap();
         async move {
             manager
-                .create_session(CreateSessionOptions::backend_spec(spec))
+                .create_session(CreateSessionOptions::journal(journal))
                 .await
         }
     });
@@ -1542,10 +1625,15 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 async fn assert_cancelled_isolated_acquisition_closes_unclaimed_child(phase: ReplacementPause) {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        GatedGenerationFactory(gates.clone()),
+    ));
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("owner").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("owner"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1612,10 +1700,15 @@ async fn cancelling_isolated_acquisition_during_start_closes_the_unclaimed_child
 async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers() {
     let repo = InMemorySessionRepository::new();
     let gates = ReplacementGates::default();
-    let manager = SessionManager::new(GatedGenerationFactory(gates.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        GatedGenerationFactory(gates.clone()),
+    ));
     let owner = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("owner").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("owner"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1668,8 +1761,10 @@ async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers(
     assert!(owner.current().is_closed());
     assert!(manager.sessions().is_empty());
     let sibling = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("sibling").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("sibling"))
+                .await
+                .unwrap(),
         ))
         .await
         .expect("tree close must leave the manager open");
@@ -1683,14 +1778,18 @@ async fn transition_rejects_a_path_owned_by_another_handle() {
     let second_key = InMemorySessionRepository::storage_key_for("second");
     let manager = test_manager(&repo);
     let first = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("first"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
     let _second = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("second"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();

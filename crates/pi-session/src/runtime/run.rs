@@ -163,6 +163,7 @@ impl Generation {
         };
         self.activity
             .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)
+            .await
     }
 
     /// Commands may switch the current session, so they run before activity
@@ -249,12 +250,15 @@ impl Generation {
                 if self.activity.is_aborted() {
                     return Ok(None);
                 }
-                let run_id = self.activity.begin_text(
-                    prepared.generation(),
-                    prepared.display_text(),
-                    prepared.text(),
-                    prepared.user_message(),
-                )?;
+                let run_id = self
+                    .activity
+                    .begin_text(
+                        prepared.generation(),
+                        prepared.display_text(),
+                        prepared.text(),
+                        prepared.user_message(),
+                    )
+                    .await?;
                 (PreparedSessionPrompt::Text(prepared), run_id)
             }
             SessionSubmission::Messages(messages) => {
@@ -268,7 +272,8 @@ impl Generation {
                 }
                 let run_id = self
                     .activity
-                    .begin_messages(prepared.generation(), prepared.messages())?;
+                    .begin_messages(prepared.generation(), prepared.messages())
+                    .await?;
                 (PreparedSessionPrompt::Messages(prepared), run_id)
             }
             SessionSubmission::Queued => {
@@ -285,14 +290,15 @@ impl Generation {
                 }
                 let run_id = self
                     .activity
-                    .begin_queued(prepared.generation(), &entry_id)?;
+                    .begin_queued(prepared.generation(), &entry_id)
+                    .await?;
                 (PreparedSessionPrompt::Messages(prepared), run_id)
             }
             SessionSubmission::ContinueStopped => {
                 if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
                     return Ok(None);
                 }
-                self.omit_trailing_stopped_assistants()?;
+                self.omit_trailing_stopped_assistants().await?;
                 if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
                     return Ok(None);
                 }
@@ -304,11 +310,16 @@ impl Generation {
                 if self.activity.is_aborted() {
                     return Err(SessionError::Cancelled("session continuation"));
                 }
-                let run_id = self.activity.begin_continuation(prepared.generation())?;
+                let run_id = self
+                    .activity
+                    .begin_continuation(prepared.generation())
+                    .await?;
                 (PreparedSessionPrompt::Continue(prepared), run_id)
             }
         };
-        self.activity.activate_idle_queue(self.runtime.agent())?;
+        self.activity
+            .activate_idle_queue(self.runtime.agent())
+            .await?;
         admitted();
         let telemetry = self.runtime.agent().telemetry_context();
         let run_span = telemetry.start_span::<RunSpan>(RunStart {
@@ -347,7 +358,8 @@ impl Generation {
         }
         let finish_result = self
             .activity
-            .finish_run(self.runtime.agent(), &run_id, &result);
+            .finish_run(self.runtime.agent(), &run_id, &result)
+            .await;
         self.emit_agent_settled().await;
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
@@ -380,7 +392,7 @@ impl Generation {
     /// a batch that did commit remains authoritative even if a later listener
     /// failed. This is an in-memory repair and appends no history entry.
     pub(super) fn restore_discovery_selection_after_failure(&self) -> Result<(), SessionError> {
-        if let Some(selected) = self.store.selected_active_tools()? {
+        if let Some(selected) = self.log.selected_active_tools()? {
             let effective = self.activity.tool_selection.without_unavailable(selected);
             if effective != self.runtime.active_tools() {
                 self.runtime.set_active_tools(effective)?;
@@ -456,12 +468,13 @@ impl Generation {
         };
         self.activity
             .enqueue_text(self.runtime.agent(), expected, kind, prepared)
+            .await
     }
 
     /// Enqueues an extension-created user or custom message without running
     /// text preprocessing. The durable queue record is committed before the
     /// live agent can observe steer/follow-up delivery.
-    pub fn enqueue_message(
+    pub async fn enqueue_message(
         &self,
         message: Message,
         kind: QueueKind,
@@ -469,12 +482,13 @@ impl Generation {
         self.ensure_open()?;
         self.activity
             .enqueue_message(self.runtime.agent(), message, kind)
+            .await
     }
 
     /// Clears durable and live queues together and returns their editor-ready text.
-    pub fn clear_queue(&self) -> Result<QueueSnapshot, SessionError> {
+    pub async fn clear_queue(&self) -> Result<QueueSnapshot, SessionError> {
         self.ensure_open()?;
-        self.activity.clear_queue(self.runtime.agent())
+        self.activity.clear_queue(self.runtime.agent()).await
     }
 
     /// Store preprocessed input for the next explicitly requested run, without
@@ -497,6 +511,7 @@ impl Generation {
         self.ensure_open()?;
         self.activity
             .enqueue_text(self.runtime.agent(), None, QueueKind::NextRun, prepared)
+            .await
     }
 
     /// Explicitly run one durable next-run item. Opening/resuming never calls this.
@@ -550,7 +565,7 @@ impl Generation {
         )
     }
 
-    fn omit_trailing_stopped_assistants(&self) -> Result<(), SessionError> {
+    async fn omit_trailing_stopped_assistants(&self) -> Result<(), SessionError> {
         let max_steps = self.runtime.agent().state().messages.len();
         for _ in 0..max_steps {
             let trailing = self
@@ -575,23 +590,31 @@ impl Generation {
             let Some(assistant) = trailing else {
                 break;
             };
-            self.context_updates.omit_failed_assistant(&assistant)?;
+            self.context_updates
+                .omit_failed_assistant(&assistant)
+                .await?;
         }
         Ok(())
     }
 
-    pub fn cancel_queued(&self, entry_id: &str) -> Result<(), SessionError> {
+    pub async fn cancel_queued(&self, entry_id: &str) -> Result<(), SessionError> {
         self.ensure_open()?;
         self.activity
             .edit_queue(self.runtime.agent(), entry_id, None)
+            .await
     }
 
     /// Move inside one delivery queue; `None` means its end. Old IDs are rejected
     /// when an agent has consumed input or another editor has already moved it.
-    pub fn move_queued(&self, entry_id: &str, before: Option<&str>) -> Result<(), SessionError> {
+    pub async fn move_queued(
+        &self,
+        entry_id: &str,
+        before: Option<&str>,
+    ) -> Result<(), SessionError> {
         self.ensure_open()?;
         self.activity
             .edit_queue(self.runtime.agent(), entry_id, Some(before))
+            .await
     }
 
     /// Requests cancellation without waiting for the operation gate. Any
@@ -638,6 +661,7 @@ impl Generation {
             .await?;
         self.activity
             .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)
+            .await
     }
 
     /// Runs a protocol-neutral, already-structured message batch.
@@ -729,7 +753,9 @@ impl Generation {
                         .to_string(),
                 );
                 if let Some(assistant) = last_assistant(&outcome) {
-                    self.context_updates.omit_failed_assistant(assistant)?;
+                    self.context_updates
+                        .omit_failed_assistant(assistant)
+                        .await?;
                 }
                 if !self.wait_for_retry_delay(delay_ms).await {
                     self.events.publish_auto_retry_end(
@@ -795,7 +821,7 @@ impl Generation {
                 let run_id = pi_core::RunId::new(
                     self.activity
                         .run_id()
-                        .unwrap_or_else(|| self.store.id().to_owned()),
+                        .unwrap_or_else(|| self.log.id().to_owned()),
                 );
                 let continuation = {
                     let _phase = self.activity.phase(ActivityPhase::BeforeSettle);

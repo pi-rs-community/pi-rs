@@ -7,7 +7,7 @@ use crate::{
 };
 use pi_agent::QueueMode;
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
-use pi_runtime::{PiRuntime, PreparedRuntimeConfiguration, RuntimeConfigurationPatch};
+use pi_runtime::{PiRuntime, RuntimeConfigurationPatch};
 
 impl Generation {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {
@@ -95,42 +95,60 @@ impl Generation {
     /// back to the generation's effective runtime defaults. Reading is passive.
     pub fn desired_active_tools(&self) -> Result<Vec<String>, SessionError> {
         Ok(self
-            .store
+            .log
             .selected_active_tools()?
             .unwrap_or_else(|| self.runtime.active_tools()))
     }
 
     /// Pi plugin setters ignore unrelated unknown names, unlike the strict Rust
     /// setter. Exact policy-allowed absent names still carry explicit intent.
-    pub(crate) fn set_active_tools_from_plugin(
+    pub(crate) async fn set_active_tools_from_plugin(
         &self,
         tools: Vec<String>,
     ) -> Result<(), SessionError> {
         self.set_active_tools(self.activity.tool_selection.plugin_request(tools))
+            .await
     }
 
-    pub fn set_active_tools(
+    pub async fn set_active_tools(
         &self,
         tools: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<(), SessionError> {
         let _operation = self.try_begin_operation()?;
         let desired: Vec<String> = tools.into_iter().map(Into::into).collect();
-        let prepared = self
-            .runtime
-            .prepare_configuration(RuntimeConfigurationPatch {
-                active_tools: Some(self.activity.tool_selection.explicit_effective(&desired)?),
-                ..RuntimeConfigurationPatch::default()
-            })?;
+        let effective = self.activity.tool_selection.explicit_effective(&desired)?;
         // Validate executable names and render before committing either view.
+        // Drop the prepared runtime guard immediately so no lock crosses `.await`.
+        {
+            let _validated = self
+                .runtime
+                .prepare_configuration(RuntimeConfigurationPatch {
+                    active_tools: Some(effective.clone()),
+                    ..RuntimeConfigurationPatch::default()
+                })?;
+        }
         // Unlike passive capture, an explicit selection replaces all intent.
         let entry = SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: self.activity.tool_selection.reconcile(desired),
         });
-        self.commit_configuration(prepared, vec![entry], None)
+        let records = self.log.append_batch_records(vec![entry]).await?;
+        self.runtime
+            .prepare_configuration(RuntimeConfigurationPatch {
+                active_tools: Some(effective),
+                ..RuntimeConfigurationPatch::default()
+            })?
+            .commit();
+        self.events
+            .publish_configuration(records, self.runtime.agent().state(), None);
+        Ok(())
     }
 
-    pub fn set_model(&self, provider: ProviderId, model_id: ModelId) -> Result<(), SessionError> {
-        self.set_model_with_thinking(provider, model_id, None)
+    pub async fn set_model(
+        &self,
+        provider: ProviderId,
+        model_id: ModelId,
+    ) -> Result<(), SessionError> {
+        self.set_model_with_thinking(provider, model_id, None).await
     }
 
     pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
@@ -138,7 +156,7 @@ impl Generation {
     }
 
     /// Cycles the product's scoped catalog, or all available models when no scope is configured.
-    pub fn cycle_model(&self) -> Result<Option<crate::ModelCycleResult>, SessionError> {
+    pub async fn cycle_model(&self) -> Result<Option<crate::ModelCycleResult>, SessionError> {
         let available = self.runtime.available_models();
         let is_scoped = !self.config.scoped_models.is_empty();
         let choices: Vec<_> = if is_scoped {
@@ -173,7 +191,8 @@ impl Generation {
             next.model.provider.clone(),
             next.model.id.clone(),
             next.thinking_level,
-        )?;
+        )
+        .await?;
         Ok(Some(crate::ModelCycleResult {
             model: next.model.clone(),
             thinking_level: self.runtime.agent().thinking_level(),
@@ -181,12 +200,14 @@ impl Generation {
         }))
     }
 
-    fn set_model_with_thinking(
+    async fn set_model_with_thinking(
         &self,
         provider: ProviderId,
         model_id: ModelId,
         explicit: Option<ThinkingLevel>,
     ) -> Result<(), SessionError> {
+        self.ensure_open()?;
+        let _model_gate = self.config.model_config_gate.lock().await;
         self.ensure_open()?;
         let _operation = if self.activity.accepts_live_messages() {
             None
@@ -206,13 +227,15 @@ impl Generation {
             .unwrap_or(previous_thinking);
         let thinking_level =
             clamp_thinking_for_model(&self.runtime, &provider, &model_id, requested_thinking);
-        let prepared = self.runtime.prepare_model_configuration(
-            Some(pi_core::ModelSelection {
-                provider: provider.clone(),
-                model_id: model_id.clone(),
-            }),
-            Some(thinking_level),
-        )?;
+        let selection = pi_core::ModelSelection {
+            provider: provider.clone(),
+            model_id: model_id.clone(),
+        };
+        {
+            let _validated = self
+                .runtime
+                .prepare_model_configuration(Some(selection.clone()), Some(thinking_level))?;
+        }
         let thinking_changed = (thinking_level != previous_thinking).then_some(thinking_level);
         let mut entries = vec![SessionEntry::ModelChange(ModelChangeEntry {
             provider,
@@ -223,14 +246,24 @@ impl Generation {
                 thinking_level: thinking_level.as_str().to_string(),
             }));
         }
-        self.commit_configuration(prepared, entries, thinking_changed)?;
+        let records = self.log.append_batch_records(entries).await?;
+        self.runtime
+            .prepare_model_configuration(Some(selection), Some(thinking_level))?
+            .commit();
+        self.events
+            .publish_configuration(records, self.runtime.agent().state(), thinking_changed);
         if thinking_changed.is_some() {
             self.emit_thinking_level_select(thinking_level, previous_thinking);
         }
         Ok(())
     }
 
-    pub fn set_thinking_level(&self, thinking_level: ThinkingLevel) -> Result<(), SessionError> {
+    pub async fn set_thinking_level(
+        &self,
+        thinking_level: ThinkingLevel,
+    ) -> Result<(), SessionError> {
+        self.ensure_open()?;
+        let _model_gate = self.config.model_config_gate.lock().await;
         self.ensure_open()?;
         let _operation = if self.activity.accepts_live_messages() {
             None
@@ -247,27 +280,24 @@ impl Generation {
         if thinking_level == state.thinking_level {
             return Ok(());
         }
-        let prepared = self
-            .runtime
-            .prepare_model_configuration(None, Some(thinking_level))?;
+        {
+            let _validated = self
+                .runtime
+                .prepare_model_configuration(None, Some(thinking_level))?;
+        }
         let entry = SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
             thinking_level: thinking_level.as_str().to_string(),
         });
-        self.commit_configuration(prepared, vec![entry], Some(thinking_level))?;
+        let records = self.log.append_batch_records(vec![entry]).await?;
+        self.runtime
+            .prepare_model_configuration(None, Some(thinking_level))?
+            .commit();
+        self.events.publish_configuration(
+            records,
+            self.runtime.agent().state(),
+            Some(thinking_level),
+        );
         self.emit_thinking_level_select(thinking_level, state.thinking_level);
-        Ok(())
-    }
-
-    pub(super) fn commit_configuration(
-        &self,
-        prepared: PreparedRuntimeConfiguration<'_>,
-        entries: Vec<SessionEntry>,
-        thinking_level: Option<ThinkingLevel>,
-    ) -> Result<(), SessionError> {
-        let records = self.store.append_batch_records(entries)?;
-        prepared.commit();
-        self.events
-            .publish_configuration(records, self.runtime.agent().state(), thinking_level);
         Ok(())
     }
 
@@ -279,7 +309,7 @@ impl Generation {
             Some(self.activity.begin(ActivityPhase::Updating).await)
         };
         self.ensure_open()?;
-        let normalized = self.set_name_locked(name)?;
+        let normalized = self.set_name_locked(name).await?;
         self.plugin_driver()
             .session_info_changed(
                 self.session_dispatch_context(),
@@ -293,14 +323,14 @@ impl Generation {
     }
 
     /// Updates the product name immediately and dispatches its observer without delaying the caller.
-    pub fn set_session_name(&self, name: Option<String>) -> Result<(), SessionError> {
+    pub async fn set_session_name(&self, name: Option<String>) -> Result<(), SessionError> {
         self.ensure_open()?;
         let _operation = if self.activity.accepts_live_messages() {
             None
         } else {
             Some(self.try_begin_operation()?)
         };
-        let normalized = self.set_name_locked(name)?;
+        let normalized = self.set_name_locked(name).await?;
         self.events.publish_session_info(normalized.clone());
         let driver = std::sync::Arc::clone(&self.plugin_driver);
         let context = self.session_dispatch_context().clone();
@@ -312,7 +342,7 @@ impl Generation {
         Ok(())
     }
 
-    pub(super) fn set_name_locked(
+    pub(super) async fn set_name_locked(
         &self,
         name: Option<String>,
     ) -> Result<Option<String>, SessionError> {
@@ -333,7 +363,7 @@ impl Generation {
             let name = sanitized.trim().to_string();
             (!name.is_empty()).then_some(name)
         });
-        let entry = self.store.set_name_with_entry(normalized.clone())?;
+        let entry = self.log.set_name_with_entry(normalized.clone()).await?;
         self.events
             .publish_entry(entry, crate::EntryAppendOrigin::Configuration);
         Ok(normalized)

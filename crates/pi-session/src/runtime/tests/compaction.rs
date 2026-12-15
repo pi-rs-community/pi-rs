@@ -10,8 +10,9 @@ async fn compaction_uses_persisted_retained_tail() {
         .await
         .unwrap();
     session
-        .store()
+        .log()
         .append_message(Message::User(UserMessage::text("old", 1)))
+        .await
         .unwrap();
     session
         .append_compaction(CompactionEntry {
@@ -72,7 +73,7 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
     assert_eq!(requests[1].max_output_tokens, None);
     assert!(
         session
-            .store()
+            .log()
             .load()
             .unwrap()
             .entries
@@ -175,20 +176,12 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
 
     assert_eq!(outcome.stop, AgentLoopStop::Completed);
     assert_eq!(provider.requests().len(), 2);
-    assert!(
-        session
-            .store()
-            .load()
-            .unwrap()
-            .entries
-            .iter()
-            .any(|record| {
-                matches!(
-                    record.entry.as_ref(),
-                    SessionEntry::Compaction(entry) if entry.summary.contains("threshold summary")
-                )
-            })
-    );
+    assert!(session.log().load().unwrap().entries.iter().any(|record| {
+        matches!(
+            record.entry.as_ref(),
+            SessionEntry::Compaction(entry) if entry.summary.contains("threshold summary")
+        )
+    }));
 }
 
 #[tokio::test]
@@ -242,7 +235,7 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
         matches!(outcome.final_context.messages.last(), Some(Message::Assistant(message))
         if matches!(&message.content[0], ContentBlock::Text(text) if text.text == "recovered answer"))
     );
-    let document = session.store().load().unwrap();
+    let document = session.log().load().unwrap();
     let compaction = document
         .entries
         .iter()
@@ -302,7 +295,7 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
     ));
     assert!(
         !session
-            .store()
+            .log()
             .load()
             .unwrap()
             .entries
@@ -315,9 +308,11 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
 async fn context_budget_uses_session_limits_and_clears_after_compaction_and_restore() {
     let repo = InMemorySessionRepository::new();
     let runtime = scripted_runtime([ScriptedTurn::Text("answer".into())]);
-    let session = Generation::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("context-budget").unwrap(),
+        repo.create(&SessionHeader::new("context-budget"))
+            .await
+            .unwrap(),
         SessionOptions {
             context_window: Some(100_000),
             compaction: CompactionSettings {
@@ -331,10 +326,10 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
     .unwrap();
     assert!(session.context_budget().is_none());
     assert!(!session.history().is_materialized());
-    assert!(repo.open("context-budget").is_err());
+    assert!(repo.open("context-budget").await.is_err());
     session.prompt("hello").await.unwrap();
     assert!(session.history().is_materialized());
-    assert!(repo.open("context-budget").is_ok());
+    assert!(repo.open("context-budget").await.is_ok());
     let budget = session.context_budget().unwrap();
     assert_eq!(budget.context_window, Some(100_000));
     assert_eq!(budget.reserve_tokens, 7_000);
@@ -372,9 +367,9 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
         .unwrap();
     assert!(session.context_budget().is_none());
     session.shutdown().await;
-    let reopened = Generation::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("context-budget").unwrap(),
+        open_repo_log(&repo, "context-budget").await,
         Default::default(),
     )
     .await

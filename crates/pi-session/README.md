@@ -9,11 +9,11 @@ extensions. These features require a session; a standalone `Agent` has no durabl
 
 | Module / Crate | Location | Responsibility |
 | --- | --- | --- |
-| Session Store | [`../pi-session-store/`](../pi-session-store/README.md) | zero-disk v4 values, pure JSONL codec, tree/lanes, projection, pure recovery reduction, `SessionJournalBackend`, `SessionRepository`, `InMemorySessionRepository` |
-| Session Runtime | `src/runtime/` | `AgentSession`, activity, delivery, configuration, context, compaction and events |
-| Session Management | `src/management/` | `MultiSessionManager` / `PiSession`, `RepositorySessionFactory`, replacement, child lifetime and observation |
+| Session Store | [`../pi-session-store/`](../pi-session-store/README.md) | zero-disk v4 values, pure JSONL codec, `SessionState` tree/lanes, projection, pure recovery reduction, async `SessionJournal` / `SessionRepository`, `InMemorySessionRepository` |
+| Session Runtime | `src/log.rs`, `src/runtime/` | async cancel-safe `SessionLog`, `Generation`, activity, delivery, configuration, context, compaction and events |
+| Session Management | `src/management/` | `SessionManager` / `Session`, `RepositorySessionFactory`, replacement, child lifetime and observation |
 | Plugin Adapter | `src/plugin/` | `PiPluginContext`, generation binding and model/session/UI capabilities |
-| Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | Optional local `.jsonl` `JsonlJournalBackend`, `JsonlSessionRepo`, and atomic `stage_session_import` |
+| Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | Optional local `.jsonl` `JsonlJournal` / `JsonlSessionRepo` |
 
 `pi-session` is strictly zero-disk and re-exports `pi-session-store` via `pi_session::history`. Runtime depends on `pi-session-store` and executable
 `pi-plugin` contracts. Management composes Runtime;
@@ -21,7 +21,8 @@ the Plugin Adapter translates capabilities to Runtime/Management operations. Run
 import either Management or the concrete adapter. The actual dependency diagram and invariants
 are in [the architecture guide](../../docs/architecture.md#session-modules).
 
-`pi_session::SessionStore` owns a session's recorded history. `SessionHistory` provides its read-only
+`pi_session::SessionLog` owns a session's recorded history behind a write-ahead, cancel-safe async
+journal writer with lock-free-of-I/O reads. `SessionHistory` provides its read-only
 view, while `SessionDocument` holds a complete history snapshot. Direct storage operations return
 `HistoryError`; product operations retain `SessionError`. Typed callers can use
 `SessionError::from` to cross that seam. `ForkPosition` now lives in `pi-core` and remains available
@@ -29,17 +30,17 @@ through its plugin/session re-exports. Neither change alters serialized v4 or pl
 
 ## Session entry points
 
-Product hosts create sessions with `MultiSessionManager::create_session(CreateSessionOptions)`
+Product hosts create sessions with `SessionManager::create_session(CreateSessionOptions)`
 and open them with `open_session(source, OpenSessionOptions)`. Creation options choose the
-persistence target (`ephemeral`, `backend`, `backend_spec`), optional ID, durable header `metadata`,
+persistence target (`ephemeral`, `journal`, `repository`), optional ID, durable header `metadata`,
 top-level header `wire_fields` (e.g., Pi v4 `"cwd"` supplied by Coding via `pi-workspace`), and
-transient generation overlay. Live session transitions via `PiSession::new_session(NewSessionOptions)`
+transient generation overlay. Live session transitions via `Session::new_session(NewSessionOptions)`
 delegate storage and header allocation through `SessionGenerationFactory::allocate_new_session`
-(defaulting to `SessionJournalBackend::allocate_sibling_backend_spec`), while explicit-target replacement
-uses `PiSession::replace_session(CreateSessionOptions)`. Opening accepts any locator (`String`, `&str`,
-`PathBuf`, etc., resolved by `SessionGenerationFactory::open_session_store` / `RepositorySessionFactory`)
-or `SessionSource::Store` for an already-replayed journal. An already-active storage key
-returns its existing handle; opening options apply only when constructing a new one.
+(defaulting to `SessionPersistenceConfig::Repository` when a repository is configured), while
+explicit-target replacement uses `Session::replace_session(CreateSessionOptions)`. Opening accepts
+any locator (`String`, `&str`, `PathBuf`, etc., resolved by `SessionGenerationFactory::open_session_log`
+/ `RepositorySessionFactory`), `SessionSource::Opened(OpenedJournal)`, or `SessionSource::Log(SessionLog)`.
+An already-active storage key returns its existing handle; opening options apply only when constructing a new one.
 The Manager owns generation preparation, capability binding, activation, and replacement.
 
 Use `session.prompt(text)` or `session.prompt(SessionInput::new(text).with_images(images))` for
@@ -49,9 +50,9 @@ or `Queued`. While a durable run accepts messages, unhandled input is queued as 
 waits for the full `AgentLoopOutcome`, including settled callbacks. `steer` and `follow_up`
 retain their explicit delivery timing.
 
-Independent runtime embeddings can use `AgentSession::create_ephemeral(runtime, options)`,
-`AgentSession::create_with_spec(runtime, spec, options)`, `AgentSession::create_with_backend(runtime, backend, options)`,
-`AgentSession::open_store(runtime, store, options)`, or `AgentSession::open_backend(runtime, backend, options)`;
+Independent runtime embeddings can use `Session::ephemeral(runtime, options)`,
+`Session::create_standalone(runtime, persistence, options)`,
+`Session::open_standalone(runtime, opened, options)`, or `Session::open_log(runtime, log, options)`;
 all return activated sessions. Deferred
 preparation and activation are private. Generation factories use
 `PreparedSessionGeneration::bind_session` when capabilities must be ready before `session_start`.
@@ -80,7 +81,7 @@ definitions from `session.catalog().tool_specs()`.
 These concrete views cannot configure, execute, reload, or mutate the journal. Route changes
 through Session methods and reload through `PiSession`; plugin adapters use
 `session.plugin_context(scope)` for generation-bound capabilities. Standalone `Agent`, `PiRuntime`,
-and `SessionStore` remain available when no product session is needed.
+and `SessionLog` remain available when no product session is needed.
 
 `session.wait_for_idle().await` covers input preparation, Agent execution, retries, compaction,
 `agent_before_settle`, and the final settled callbacks/event. It uses the same state as

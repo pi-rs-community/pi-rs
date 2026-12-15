@@ -11,47 +11,55 @@ use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 
 use crate::{
-    CompactionSettings, SessionBackendSpec, SessionCompactionPolicy, SessionContextBuildOptions,
-    SessionError, SessionModel, SessionShellExecutor,
+    CompactionSettings, SessionCompactionPolicy, SessionContextBuildOptions, SessionError,
+    SessionJournal, SessionLocation, SessionModel, SessionShellExecutor,
 };
 
 /// Persistence target for a newly created session.
 ///
 /// By default ([`Self::Ephemeral`]), sessions run purely in memory without external
-/// storage or filesystem I/O. Hosts attach any [`crate::SessionJournalBackend`] (for example
-/// local JSONL via `pi-session-jsonl`, SQLite, Postgres, S3, or [`crate::InMemorySessionRepository`])
-/// through [`Self::Backend`].
-#[derive(Clone, Default)]
+/// storage or filesystem I/O. Hosts attach a pre-allocated [`SessionJournal`] via
+/// [`Self::Journal`] or delegate journal creation to the owning manager's
+/// [`crate::SessionRepository`] via [`Self::Repository`].
+#[derive(Default)]
 pub enum SessionPersistenceConfig {
     /// Pure programmable session: history lives in memory with zero external I/O.
     #[default]
     Ephemeral,
-    /// Caller-supplied persistence backend specification.
-    Backend(SessionBackendSpec),
+    /// Caller-supplied persistence journal.
+    Journal(Box<dyn SessionJournal>),
+    /// Allocate a new deferred journal through the owning manager's repository.
+    Repository,
 }
 
 impl std::fmt::Debug for SessionPersistenceConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ephemeral => formatter.write_str("Ephemeral"),
-            Self::Backend(spec) => formatter.debug_tuple("Backend").field(spec).finish(),
+            Self::Journal(journal) => formatter
+                .debug_struct("Journal")
+                .field("location", journal.location())
+                .field("materialized", &journal.is_materialized())
+                .finish(),
+            Self::Repository => formatter.write_str("Repository"),
         }
     }
 }
 
 impl SessionPersistenceConfig {
-    pub fn storage_key(&self) -> Option<&str> {
+    pub fn location(&self) -> Option<&SessionLocation> {
         match self {
-            Self::Ephemeral => None,
-            Self::Backend(spec) => spec.storage_key(),
+            Self::Journal(journal) => Some(journal.location()),
+            Self::Ephemeral | Self::Repository => None,
         }
     }
 
+    pub fn storage_key(&self) -> Option<&str> {
+        self.location().and_then(SessionLocation::storage_key)
+    }
+
     pub fn session_file(&self) -> Option<&Path> {
-        match self {
-            Self::Ephemeral => None,
-            Self::Backend(spec) => spec.session_file(),
-        }
+        self.location().and_then(SessionLocation::file_path)
     }
 }
 

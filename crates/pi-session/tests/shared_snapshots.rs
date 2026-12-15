@@ -13,18 +13,19 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, CompactionSettings, ContextEditEntry,
     ContextEditReplacement, InMemorySessionRepository, Session, SessionEntry, SessionHeader,
-    SessionOptions, SessionRepository, SessionStore,
+    SessionLog, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 #[tokio::test]
 async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_views() {
     let repo = InMemorySessionRepository::new();
-    let log = repo
-        .create_store(SessionHeader::new("snapshot-test"))
-        .unwrap();
+    let header = SessionHeader::new("snapshot-test");
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let original_id = log
         .append_message(Message::User(UserMessage::text("seed", 0)))
+        .await
         .unwrap();
     let session_runtime = runtime([streamed_turn(32)]);
     let agent = session_runtime.agent().clone();
@@ -34,7 +35,7 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
     });
     let session = Session::open_standalone(
         session_runtime,
-        repo.open("snapshot-test").unwrap(),
+        repo.open("snapshot-test").await.unwrap(),
         options.clone(),
     )
     .await
@@ -92,13 +93,17 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
         revision = event.revision;
     }
     assert_eq!(revision, edited.revision);
-    let reopened =
-        Session::open_standalone(runtime([]), repo.open("snapshot-test").unwrap(), options)
-            .await
-            .unwrap();
+    let reopened = Session::open_standalone(
+        runtime([]),
+        repo.open("snapshot-test").await.unwrap(),
+        options,
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.snapshot().agent.messages, edited.agent.messages);
     assert_eq!(
         repo.read_document("snapshot-test")
+            .await
             .unwrap()
             .entries
             .iter()
@@ -219,13 +224,18 @@ async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
 
 #[tokio::test]
 async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() {
-    let log = SessionStore::ephemeral(SessionHeader::new("navigation")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("navigation"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let root = log
         .append_message(Message::User(UserMessage::text("root", 0)))
+        .await
         .unwrap();
     let tail = Message::User(UserMessage::text("tail", 1));
-    let leaf = log.append_message(tail.clone()).unwrap();
-    let session = Session::open_standalone(runtime([]), log, Default::default())
+    let leaf = log.append_message(tail.clone()).await.unwrap();
+    let session = Session::open_log(runtime([]), log, Default::default())
         .await
         .unwrap();
     let original = session.snapshot();
@@ -375,9 +385,13 @@ impl Plugin for FinalContextEdit {
 #[tokio::test]
 async fn boundary_edits_without_continuation_are_visible_before_settled_callbacks_finish() {
     for before_settle in [false, true] {
-        let log = SessionStore::ephemeral(SessionHeader::new("boundary-snapshot")).unwrap();
+        let log = SessionLog::ephemeral(
+            SessionHeader::new("boundary-snapshot"),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         let original = Message::User(UserMessage::text("original input", 0));
-        let target_id = log.append_message(original.clone()).unwrap();
+        let target_id = log.append_message(original.clone()).await.unwrap();
         let settled = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let provider_plugin =
@@ -396,7 +410,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
             })
             .build()
             .unwrap();
-        let session = Session::open_standalone(runtime, log, Default::default())
+        let session = Session::open_log(runtime, log, Default::default())
             .await
             .unwrap();
         let old = session.snapshot();

@@ -12,8 +12,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    InMemorySessionRepository, PreparedSessionGeneration, Session, SessionGenerationRequest,
-    SessionManager, SessionOptions, SessionRepository,
+    InMemorySessionRepository, PreparedSessionGeneration, RepositorySessionFactory, Session,
+    SessionGenerationRequest, SessionManager, SessionOptions,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -119,43 +119,46 @@ fn manager_with_prepare_gate(
     probe: LifecycleProbe,
     prepare_gate: Option<PrepareGate>,
 ) -> SessionManager {
-    SessionManager::new(move |request: SessionGenerationRequest| {
-        let probe = probe.clone();
-        let prepare_gate = prepare_gate.clone();
-        async move {
-            if request
-                .storage_key
-                .as_deref()
-                .is_some_and(|key| key.contains("/isolated/"))
-                && let Some(gate) = prepare_gate
-            {
-                if gate.started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                    gate.both_started.notify_one();
+    SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        move |request: SessionGenerationRequest| {
+            let probe = probe.clone();
+            let prepare_gate = prepare_gate.clone();
+            async move {
+                if request
+                    .storage_key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("/isolated/"))
+                    && let Some(gate) = prepare_gate
+                {
+                    if gate.started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        gate.both_started.notify_one();
+                    }
+                    gate.release.notified().await;
                 }
-                gate.release.notified().await;
+                let mut builder = request.generation_overlay.apply_to(PiRuntime::builder());
+                if probe.panic_on_start {
+                    builder = builder.provider(PanickingProviderPlugin);
+                } else {
+                    builder = builder.provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::WaitForAbort,
+                    ]));
+                }
+                let runtime = builder
+                    .plugin(probe)
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
             }
-            let mut builder = request.generation_overlay.apply_to(PiRuntime::builder());
-            if probe.panic_on_start {
-                builder = builder.provider(PanickingProviderPlugin);
-            } else {
-                builder = builder.provider(ScriptedProviderPlugin::scripted([
-                    ScriptedTurn::WaitForAbort,
-                ]));
-            }
-            let runtime = builder
-                .plugin(probe)
-                .agent_options(AgentOptions {
-                    provider_id: ProviderId::new("scripted"),
-                    model_id: ModelId::new("test"),
-                    ..AgentOptions::default()
-                })
-                .build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                SessionOptions::default(),
-            ))
-        }
-    })
+        },
+    ))
 }
 
 fn request() -> IsolatedSessionRequest {
@@ -169,11 +172,10 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 }
 
 async fn owner(manager: &SessionManager) -> Session {
-    let repo = InMemorySessionRepository::new();
     manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("owner").unwrap(),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::repository().session_id(Some("owner".to_string())),
+        )
         .await
         .unwrap()
 }
@@ -250,19 +252,36 @@ async fn cancelled_isolated_launch_drains_the_started_prompt_before_finishing() 
     let owner = owner(&manager).await;
     let children = owner.children();
     let mut launch = Box::pin(children.launch(request()));
-    // On this current-thread runtime the spawned prompt cannot run until this
-    // first poll returns. Keep launch pending even after its child starts.
-    poll_fn(|context| {
-        assert!(launch.as_mut().poll(context).is_pending());
-        Poll::Ready(())
+    // Advance launch through async child-journal creation until `begin_launch`
+    // has spawned the child prompt and suspended at `wait_until_live`, while
+    // keeping `launch` pending (still holding its `LaunchGuard`) even after
+    // the child prompt starts.
+    let child = bounded(async {
+        loop {
+            poll_fn(|context| {
+                assert!(launch.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if let Some(child) = manager
+                .sessions()
+                .into_iter()
+                .find(|session| session.id() != owner.id())
+                && child.history().load().unwrap().entries.iter().any(|entry| {
+                    matches!(
+                        entry.entry.as_ref(),
+                        pi_session::SessionEntry::Custom(custom)
+                            if custom.custom_type == pi_session::ISOLATED_ORIGIN_TYPE
+                    )
+                })
+            {
+                break child;
+            }
+            tokio::task::yield_now().await;
+        }
     })
     .await;
     bounded(probe.started.notified()).await;
-    let child = manager
-        .sessions()
-        .into_iter()
-        .find(|session| session.id() != owner.id())
-        .unwrap();
     drop(launch);
     bounded(probe.settled.notified()).await;
     assert!(!probe.finished.load(Ordering::SeqCst));
@@ -430,44 +449,47 @@ async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_fir
         let revision = Arc::clone(&revision);
         let child_builds = Arc::clone(&child_builds);
         let probe = probe.clone();
-        SessionManager::new(move |request: SessionGenerationRequest| {
-            let revision = Arc::clone(&revision);
-            let child_builds = Arc::clone(&child_builds);
-            let probe = probe.clone();
-            async move {
-                let is_isolated = request
-                    .storage_key
-                    .as_deref()
-                    .is_some_and(|key| key.contains("/isolated/"));
-                let baseline = revision.load(Ordering::SeqCst);
-                if is_isolated && child_builds.fetch_add(1, Ordering::SeqCst) == 0 {
-                    // Simulate background MCP readiness advancing between child
-                    // generation preparation and its first prompt admission.
-                    revision.store(baseline + 1, Ordering::SeqCst);
+        SessionManager::new(RepositorySessionFactory::new(
+            InMemorySessionRepository::new(),
+            move |request: SessionGenerationRequest| {
+                let revision = Arc::clone(&revision);
+                let child_builds = Arc::clone(&child_builds);
+                let probe = probe.clone();
+                async move {
+                    let is_isolated = request
+                        .storage_key
+                        .as_deref()
+                        .is_some_and(|key| key.contains("/isolated/"));
+                    let baseline = revision.load(Ordering::SeqCst);
+                    if is_isolated && child_builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Simulate background MCP readiness advancing between child
+                        // generation preparation and its first prompt admission.
+                        revision.store(baseline + 1, Ordering::SeqCst);
+                    }
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .provider(ScriptedProviderPlugin::scripted([
+                            ScriptedTurn::WaitForAbort,
+                        ]))
+                        .plugin(probe)
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    let mut options = SessionOptions::default();
+                    if is_isolated {
+                        let revision = Arc::clone(&revision);
+                        options = options.generation_freshness(Arc::new(move || {
+                            Ok(revision.load(Ordering::SeqCst) != baseline)
+                        }));
+                    }
+                    Ok(PreparedSessionGeneration::new(runtime, options))
                 }
-                let runtime = request
-                    .generation_overlay
-                    .apply_to(PiRuntime::builder())
-                    .provider(ScriptedProviderPlugin::scripted([
-                        ScriptedTurn::WaitForAbort,
-                    ]))
-                    .plugin(probe)
-                    .agent_options(AgentOptions {
-                        provider_id: ProviderId::new("scripted"),
-                        model_id: ModelId::new("test"),
-                        ..AgentOptions::default()
-                    })
-                    .build()?;
-                let mut options = SessionOptions::default();
-                if is_isolated {
-                    let revision = Arc::clone(&revision);
-                    options = options.generation_freshness(Arc::new(move || {
-                        Ok(revision.load(Ordering::SeqCst) != baseline)
-                    }));
-                }
-                Ok(PreparedSessionGeneration::new(runtime, options))
-            }
-        })
+            },
+        ))
     };
 
     let owner = owner(&manager).await;
@@ -490,47 +512,50 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
         let revision = Arc::clone(&revision);
         let child_builds = Arc::clone(&child_builds);
         let probe = probe.clone();
-        SessionManager::new(move |request: SessionGenerationRequest| {
-            let revision = Arc::clone(&revision);
-            let child_builds = Arc::clone(&child_builds);
-            let probe = probe.clone();
-            async move {
-                let is_isolated = request
-                    .storage_key
-                    .as_deref()
-                    .is_some_and(|key| key.contains("/isolated/"));
-                let baseline = revision.load(Ordering::SeqCst);
-                let build_index = if is_isolated {
-                    child_builds.fetch_add(1, Ordering::SeqCst)
-                } else {
-                    0
-                };
-                let turn = if build_index == 0 {
-                    ScriptedTurn::Text("first turn complete".into())
-                } else {
-                    ScriptedTurn::WaitForAbort
-                };
-                let runtime = request
-                    .generation_overlay
-                    .apply_to(PiRuntime::builder())
-                    .provider(ScriptedProviderPlugin::scripted([turn]))
-                    .plugin(probe)
-                    .agent_options(AgentOptions {
-                        provider_id: ProviderId::new("scripted"),
-                        model_id: ModelId::new("test"),
-                        ..AgentOptions::default()
-                    })
-                    .build()?;
-                let mut options = SessionOptions::default();
-                if is_isolated {
-                    let revision = Arc::clone(&revision);
-                    options = options.generation_freshness(Arc::new(move || {
-                        Ok(revision.load(Ordering::SeqCst) != baseline)
-                    }));
+        SessionManager::new(RepositorySessionFactory::new(
+            InMemorySessionRepository::new(),
+            move |request: SessionGenerationRequest| {
+                let revision = Arc::clone(&revision);
+                let child_builds = Arc::clone(&child_builds);
+                let probe = probe.clone();
+                async move {
+                    let is_isolated = request
+                        .storage_key
+                        .as_deref()
+                        .is_some_and(|key| key.contains("/isolated/"));
+                    let baseline = revision.load(Ordering::SeqCst);
+                    let build_index = if is_isolated {
+                        child_builds.fetch_add(1, Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    let turn = if build_index == 0 {
+                        ScriptedTurn::Text("first turn complete".into())
+                    } else {
+                        ScriptedTurn::WaitForAbort
+                    };
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .provider(ScriptedProviderPlugin::scripted([turn]))
+                        .plugin(probe)
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    let mut options = SessionOptions::default();
+                    if is_isolated {
+                        let revision = Arc::clone(&revision);
+                        options = options.generation_freshness(Arc::new(move || {
+                            Ok(revision.load(Ordering::SeqCst) != baseline)
+                        }));
+                    }
+                    Ok(PreparedSessionGeneration::new(runtime, options))
                 }
-                Ok(PreparedSessionGeneration::new(runtime, options))
-            }
-        })
+            },
+        ))
     };
 
     let owner = owner(&manager).await;
@@ -566,33 +591,37 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
     use pi_session::{AgentSessionEvent, PiPluginContext, PluginContextBinding};
 
     let binding = PluginContextBinding::new();
-    let manager = SessionManager::new({
-        let binding = binding.clone();
-        move |request: SessionGenerationRequest| {
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        {
             let binding = binding.clone();
-            async move {
-                let plugin_context = Arc::new(PiPluginContext::new(PresentationMode::Tui, binding));
-                let context_access: Arc<dyn PluginContext> = plugin_context.clone();
-                let runtime = request
-                    .generation_overlay
-                    .apply_to(PiRuntime::builder())
-                    .plugin_context(context_access)
-                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
-                        "ok".into(),
-                    )]))
-                    .agent_options(AgentOptions {
-                        provider_id: ProviderId::new("scripted"),
-                        model_id: ModelId::new("test"),
-                        ..AgentOptions::default()
-                    })
-                    .build()?;
-                Ok(
-                    PreparedSessionGeneration::new(runtime, SessionOptions::default())
-                        .bind_plugin_context(plugin_context),
-                )
+            move |request: SessionGenerationRequest| {
+                let binding = binding.clone();
+                async move {
+                    let plugin_context =
+                        Arc::new(PiPluginContext::new(PresentationMode::Tui, binding));
+                    let context_access: Arc<dyn PluginContext> = plugin_context.clone();
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .plugin_context(context_access)
+                        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                            "ok".into(),
+                        )]))
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    Ok(
+                        PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                            .bind_plugin_context(plugin_context),
+                    )
+                }
             }
-        }
-    });
+        },
+    ));
     let owner = owner(&manager).await;
     binding.bind(owner.clone());
     let mut subscription = owner.subscribe_run();

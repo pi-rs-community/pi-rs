@@ -53,7 +53,7 @@ impl Generation {
         if message.provider != provider || message.model != model {
             return Ok(None);
         }
-        let branch = self.store.branch_entries()?;
+        let branch = self.log.branch_entries()?;
         if predates_compaction(message, &branch) {
             return Ok(None);
         }
@@ -154,7 +154,7 @@ impl Generation {
                     .await;
                 return Ok(Some(false));
             }
-            self.context_updates.omit_failed_assistant(message)?;
+            self.context_updates.omit_failed_assistant(message).await?;
         }
         let succeeded = self
             .run_compaction_locked(
@@ -195,7 +195,7 @@ impl Generation {
         let Some(window) = self.active_context_window() else {
             return Ok(());
         };
-        let entries = self.store.branch_entries()?;
+        let entries = self.log.branch_entries()?;
         if predates_compaction(message, &entries) {
             return Ok(());
         }

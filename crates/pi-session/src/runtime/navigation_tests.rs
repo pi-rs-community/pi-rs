@@ -54,7 +54,7 @@ async fn tree_fixture(block: bool) -> (Arc<Generation>, Arc<tokio::sync::Notify>
         .await
         .unwrap();
     session.prompt("first").await.unwrap();
-    let target = session.store().leaf_id().unwrap();
+    let target = session.log().leaf_id().unwrap();
     session.prompt("second").await.unwrap();
     (session, entered, target)
 }
@@ -98,8 +98,8 @@ async fn tree_hook_replaces_summary_before_provider_and_publishes_immutable_hist
 #[tokio::test]
 async fn aborting_tree_preparation_preserves_history_and_excludes_other_mutations() {
     let (session, entered, target) = tree_fixture(true).await;
-    let before = session.store().encode_jsonl().unwrap();
-    let leaf = session.store().leaf_id();
+    let before = session.log().encode_jsonl().unwrap();
+    let leaf = session.log().leaf_id();
     let task = {
         let session = session.clone();
         tokio::spawn(async move {
@@ -113,7 +113,7 @@ async fn aborting_tree_preparation_preserves_history_and_excludes_other_mutation
         .unwrap();
     assert!(!session.is_idle());
     assert!(matches!(
-        session.set_thinking_level(ThinkingLevel::Off),
+        session.set_thinking_level(ThinkingLevel::Off).await,
         Err(SessionError::Busy)
     ));
     session.abort();
@@ -121,7 +121,7 @@ async fn aborting_tree_preparation_preserves_history_and_excludes_other_mutation
         task.await.unwrap(),
         Err(SessionError::Cancelled(_))
     ));
-    assert_eq!(session.store().leaf_id(), leaf);
-    assert_eq!(session.store().encode_jsonl().unwrap(), before);
+    assert_eq!(session.log().leaf_id(), leaf);
+    assert_eq!(session.log().encode_jsonl().unwrap(), before);
     assert!(session.is_idle());
 }

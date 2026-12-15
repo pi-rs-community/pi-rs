@@ -45,11 +45,11 @@ impl GenerationHandle {
     }
 
     pub fn id(&self) -> &str {
-        self.0.store().id()
+        self.0.log().id()
     }
 
     pub fn location(&self) -> SessionLocation {
-        self.0.store().location()
+        self.0.log().location()
     }
 
     pub fn history(&self) -> SessionHistory {

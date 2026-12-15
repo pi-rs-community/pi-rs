@@ -40,7 +40,11 @@ pub(super) fn attach(session: &Arc<Generation>) {
                     let captures_selection = discovered || matches!(message, Message::System(_) | Message::Assistant(_));
                     Some(
                         activity
-                            .message_ended(message, captures_selection.then_some(state.active_tools.as_slice()))
+                            .message_ended(
+                                message,
+                                captures_selection.then_some(state.active_tools.as_slice()),
+                            )
+                            .await
                             .map_err(|error| EventError(error.to_string()))?,
                     )
                 } else {

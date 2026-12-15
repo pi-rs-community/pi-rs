@@ -8,7 +8,8 @@ use pi_plugin::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
-    SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
+    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
+    SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -112,8 +113,8 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("draft").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("draft")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -137,10 +138,16 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
             .all(|provider| provider.requests().is_empty())
     );
     assert!(!session.history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     session.prompt("retry after cancel").await.unwrap();
     assert_eq!(control.builds.load(Ordering::SeqCst), 2);
-    let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
+    let journal = SessionLog::from_opened(
+        repo.open("draft").await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+    .encode_jsonl()
+    .unwrap();
     assert!(!journal.contains("cancel this input"));
     assert!(journal.contains("retry after cancel"));
     manager.shutdown().await.unwrap();

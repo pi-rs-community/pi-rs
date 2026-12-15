@@ -113,7 +113,7 @@ impl Generation {
         let Some(context_window) = self.active_context_window() else {
             return Ok(None);
         };
-        let entries = self.store.branch_entries()?;
+        let entries = self.log.branch_entries()?;
         let (context, projection) = crate::history::build_session_context_and_entries(
             &entries,
             self.context_updates.options(),
@@ -147,7 +147,7 @@ impl Generation {
         self.ensure_open()?;
         self.abandon_interrupted_locked().await?;
         let reason = crate::CompactionReason::Manual;
-        let branch_entries = self.store.branch_entries()?;
+        let branch_entries = self.log.branch_entries()?;
         let (provider, model) = self.runtime.agent().model_selection();
         let compaction_settings = self.resolved_compaction_settings_for(&provider, &model)?;
         let preparation = prepare_compaction(
@@ -210,14 +210,17 @@ impl Generation {
             crate::history::current_system_snapshot(&self.context_updates.current()?.messages)?;
         crate::history::annotate_compaction(
             &mut compaction,
-            &self.store.branch_entries()?,
+            &self.log.branch_entries()?,
             self.context_updates.options(),
         )?;
-        let result = self.context_updates.append_from(
-            SessionEntry::Compaction(compaction),
-            ContextActivation::Restore,
-            crate::EntryAppendOrigin::Compaction,
-        );
+        let result = self
+            .context_updates
+            .append_from(
+                SessionEntry::Compaction(compaction),
+                ContextActivation::Restore,
+                crate::EntryAppendOrigin::Compaction,
+            )
+            .await;
 
         match result {
             Ok(committed) => {
@@ -352,7 +355,7 @@ impl Generation {
         if reason == crate::CompactionReason::Manual {
             self.events.publish_compaction_start(reason);
         }
-        let branch_entries = self.store.branch_entries()?;
+        let branch_entries = self.log.branch_entries()?;
         let preparation_entries = branch_entries.clone();
         let Some(preparation) = prepare_compaction(
             &preparation_entries,
@@ -429,63 +432,53 @@ impl Generation {
         let mut provisioned_result_id: Option<String> = resumed_result_entry_id;
         if replacement.is_none() && provisioned_result_id.is_none() {
             if let Some(active_run_id) = self.activity.run_id() {
-                provisioned_result_id = Some(self.activity.record_step_attempt_for_run(
-                    &active_run_id,
-                    crate::StepKind::Compaction,
-                    Some(reason),
-                )?);
+                provisioned_result_id = Some(
+                    self.activity
+                        .record_step_attempt_for_run(
+                            &active_run_id,
+                            crate::StepKind::Compaction,
+                            Some(reason),
+                        )
+                        .await?,
+                );
             } else if reason == crate::CompactionReason::Manual
                 && self
-                    .store
+                    .log
                     .find_open_operations(crate::MAIN_LANE, Some(1))?
                     .is_empty()
             {
                 let op_id = crate::next_unique_id("compaction");
                 let entry_id = crate::next_unique_id("entry");
-                self.store.append_records_batch([
-                    crate::NewLaneRecord {
-                        id: op_id.clone(),
-                        lane: crate::MAIN_LANE.to_string(),
-                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
-                            source_leaf_id: self.store.leaf_id(),
-                            intent: crate::OperationIntent::Compaction {
-                                custom_instructions: custom_instructions.clone(),
+                self.log
+                    .append_records_batch([
+                        crate::NewLaneRecord {
+                            id: op_id.clone(),
+                            lane: crate::MAIN_LANE.to_string(),
+                            record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
+                                source_leaf_id: self.log.leaf_id(),
+                                intent: crate::OperationIntent::Compaction {
+                                    custom_instructions: custom_instructions.clone(),
+                                    result_entry_id: entry_id.clone(),
+                                },
+                            }),
+                        },
+                        crate::NewLaneRecord {
+                            id: crate::next_unique_id("step"),
+                            lane: crate::MAIN_LANE.to_string(),
+                            record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
+                                run_id: op_id.clone(),
+                                step: crate::StepKind::Compaction,
+                                attempt: 1,
                                 result_entry_id: entry_id.clone(),
-                            },
-                        }),
-                    },
-                    crate::NewLaneRecord {
-                        id: crate::next_unique_id("step"),
-                        lane: crate::MAIN_LANE.to_string(),
-                        record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
-                            run_id: op_id.clone(),
-                            step: crate::StepKind::Compaction,
-                            attempt: 1,
-                            result_entry_id: entry_id.clone(),
-                            compaction_reason: Some(reason),
-                        }),
-                    },
-                ])?;
+                                compaction_reason: Some(reason),
+                            }),
+                        },
+                    ])
+                    .await?;
                 standalone_operation_id = Some(op_id);
                 provisioned_result_id = Some(entry_id);
             }
         }
-        let finish_standalone = |outcome: crate::OperationOutcome,
-                                 error: Option<crate::OperationError>|
-         -> Result<(), SessionError> {
-            if let Some(op_id) = &standalone_operation_id {
-                self.store.append_record(crate::NewLaneRecord {
-                    id: crate::next_unique_id("compaction-finish"),
-                    lane: crate::MAIN_LANE.to_string(),
-                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                        run_id: op_id.clone(),
-                        outcome,
-                        error,
-                    }),
-                })?;
-            }
-            Ok(())
-        };
         let generated = match replacement {
             Some(compaction) => Ok(compaction),
             None => generate_compaction(
@@ -510,7 +503,13 @@ impl Generation {
         };
         if signal.is_aborted() {
             let error = SessionError::Cancelled("session compaction");
-            let _ = finish_standalone(crate::OperationOutcome::Aborted, None);
+            let _ = self
+                .finish_standalone_compaction(
+                    standalone_operation_id.as_deref(),
+                    crate::OperationOutcome::Aborted,
+                    None,
+                )
+                .await;
             self.publish_compaction_failure(reason, &error, from_extension)
                 .await;
             return Err(error);
@@ -529,7 +528,13 @@ impl Generation {
                         }),
                     )
                 };
-                let _ = finish_standalone(outcome.0, outcome.1);
+                let _ = self
+                    .finish_standalone_compaction(
+                        standalone_operation_id.as_deref(),
+                        outcome.0,
+                        outcome.1,
+                    )
+                    .await;
                 self.publish_compaction_failure(reason, &error, from_extension)
                     .await;
                 return Err(error);
@@ -551,17 +556,25 @@ impl Generation {
             }
             CompactionActivation::Immediate => ContextActivation::Restore,
         };
-        let persisted = self.context_updates.append_provisioned_from(
-            crate::ProvisionedEntry {
-                id: provisioned_result_id.unwrap_or_else(|| crate::next_unique_id("entry")),
-                entry: std::sync::Arc::new(SessionEntry::Compaction(compaction)),
-            },
-            activation,
-            crate::EntryAppendOrigin::Compaction,
-        );
+        let persisted = self
+            .context_updates
+            .append_provisioned_from(
+                crate::ProvisionedEntry {
+                    id: provisioned_result_id.unwrap_or_else(|| crate::next_unique_id("entry")),
+                    entry: std::sync::Arc::new(SessionEntry::Compaction(compaction)),
+                },
+                activation,
+                crate::EntryAppendOrigin::Compaction,
+            )
+            .await;
         match persisted {
             Ok(committed) => {
-                finish_standalone(crate::OperationOutcome::Completed, None)?;
+                self.finish_standalone_compaction(
+                    standalone_operation_id.as_deref(),
+                    crate::OperationOutcome::Completed,
+                    None,
+                )
+                .await?;
                 let record = committed.record;
                 let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
                     unreachable!()
@@ -600,6 +613,28 @@ impl Generation {
                 Err(error)
             }
         }
+    }
+
+    async fn finish_standalone_compaction(
+        &self,
+        standalone_operation_id: Option<&str>,
+        outcome: crate::OperationOutcome,
+        error: Option<crate::OperationError>,
+    ) -> Result<(), SessionError> {
+        if let Some(op_id) = standalone_operation_id {
+            self.log
+                .append_record(crate::NewLaneRecord {
+                    id: crate::next_unique_id("compaction-finish"),
+                    lane: crate::MAIN_LANE.to_string(),
+                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
+                        run_id: op_id.to_string(),
+                        outcome,
+                        error,
+                    }),
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn publish_compaction_failure(

@@ -25,8 +25,9 @@ use super::{
 use crate::runtime::Generation;
 use crate::{
     BranchSummaryEntry, CompactionEntry, ContextEditReplacement, ModelCycleResult, PromptOutcome,
-    QueueKind, QueueSnapshot, SessionCompactionResult, SessionContext, SessionError,
-    SessionInitialModelSource, SessionInitialState, SessionSetting, SharedSessionRecord,
+    QueueKind, QueueSnapshot, SessionCompactionResult, SessionContext, SessionError, SessionHeader,
+    SessionInitialModelSource, SessionInitialState, SessionLog, SessionSetting,
+    SharedSessionRecord,
 };
 
 /// Borrowed handle for reading and mutating session configuration on the current generation.
@@ -70,7 +71,7 @@ impl<'a> SessionConfig<'a> {
         provider: ProviderId,
         model_id: ModelId,
     ) -> Result<(), SessionError> {
-        self.session.current().set_model(provider, model_id)
+        self.session.current().set_model(provider, model_id).await
     }
 
     pub async fn set_model_with_hooks(
@@ -86,7 +87,7 @@ impl<'a> SessionConfig<'a> {
 
     /// Cycles the product's scoped catalog, or all available models when no scope is configured.
     pub async fn cycle_model(&self) -> Result<Option<ModelCycleResult>, SessionError> {
-        self.session.current().cycle_model()
+        self.session.current().cycle_model().await
     }
 
     pub async fn cycle_model_with_hooks(&self) -> Result<Option<ModelCycleResult>, SessionError> {
@@ -97,14 +98,17 @@ impl<'a> SessionConfig<'a> {
         &self,
         thinking_level: ThinkingLevel,
     ) -> Result<(), SessionError> {
-        self.session.current().set_thinking_level(thinking_level)
+        self.session
+            .current()
+            .set_thinking_level(thinking_level)
+            .await
     }
 
     pub async fn set_active_tools(
         &self,
         tools: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<(), SessionError> {
-        self.session.current().set_active_tools(tools)
+        self.session.current().set_active_tools(tools).await
     }
 
     pub async fn set_auto_compaction_enabled(&self, enabled: bool) {
@@ -131,7 +135,7 @@ impl<'a> SessionConfig<'a> {
     /// without waiting for an active run or for `session_info_changed` plugin
     /// observers, matching Pi's RPC and extension non-blocking rename semantics.
     pub async fn set_name_detached(&self, name: Option<String>) -> Result<(), SessionError> {
-        self.session.current().set_session_name(name)
+        self.session.current().set_session_name(name).await
     }
 
     pub async fn update_setting(&self, setting: SessionSetting) -> Result<(), SessionError> {
@@ -152,7 +156,7 @@ impl<'a> SessionQueue<'a> {
 
     /// Clears durable and live queues together and returns their editor-ready text.
     pub async fn clear(&self) -> Result<QueueSnapshot, SessionError> {
-        self.session.current().clear_queue()
+        self.session.current().clear_queue().await
     }
 
     /// Moves a queued item inside one delivery queue; `None` moves it to the end.
@@ -161,12 +165,12 @@ impl<'a> SessionQueue<'a> {
         entry_id: &str,
         before: Option<&str>,
     ) -> Result<(), SessionError> {
-        self.session.current().move_queued(entry_id, before)
+        self.session.current().move_queued(entry_id, before).await
     }
 
     /// Cancels a pending queued item by entry ID.
     pub async fn cancel(&self, entry_id: &str) -> Result<(), SessionError> {
-        self.session.current().cancel_queued(entry_id)
+        self.session.current().cancel_queued(entry_id).await
     }
 
     /// Enqueues an extension-created user or custom message without running text preprocessing.
@@ -175,7 +179,7 @@ impl<'a> SessionQueue<'a> {
         message: Message,
         kind: QueueKind,
     ) -> Result<PromptOutcome, SessionError> {
-        self.session.current().enqueue_message(message, kind)
+        self.session.current().enqueue_message(message, kind).await
     }
 }
 
@@ -230,7 +234,10 @@ impl<'a> SessionNavigation<'a> {
         target_id: impl Into<String>,
         replacement: Option<ContextEditReplacement>,
     ) -> Result<String, SessionError> {
-        self.session.current().edit_context(target_id, replacement)
+        self.session
+            .current()
+            .edit_context(target_id, replacement)
+            .await
     }
 
     pub async fn set_label(
@@ -238,7 +245,7 @@ impl<'a> SessionNavigation<'a> {
         entry_id: &str,
         label: Option<String>,
     ) -> Result<(), SessionError> {
-        self.session.current().set_label(entry_id, label)
+        self.session.current().set_label(entry_id, label).await
     }
 
     /// Persists extension state excluded from model context and returns its entry ID.
@@ -250,6 +257,7 @@ impl<'a> SessionNavigation<'a> {
         self.session
             .current()
             .append_custom_entry(custom_type, data)
+            .await
     }
 
     /// Persists extension state and returns its authoritative v4 record.
@@ -261,6 +269,7 @@ impl<'a> SessionNavigation<'a> {
         self.session
             .current()
             .append_custom_record(custom_type, data)
+            .await
     }
 
     /// Persists a custom agent message without triggering a provider turn.
@@ -268,7 +277,7 @@ impl<'a> SessionNavigation<'a> {
         &self,
         message: CustomMessage,
     ) -> Result<String, SessionError> {
-        self.session.current().append_custom_message(message)
+        self.session.current().append_custom_message(message).await
     }
 
     /// Records usage from an auxiliary provider call without modifying the message tree.
@@ -277,7 +286,7 @@ impl<'a> SessionNavigation<'a> {
         usage: Usage,
         details: Option<Arc<RawValue>>,
     ) -> Result<String, SessionError> {
-        self.session.current().record_usage(usage, details)
+        self.session.current().record_usage(usage, details).await
     }
 }
 
@@ -368,7 +377,7 @@ impl<'a> IsolatedSessions<'a> {
                         "fork turn limit must be positive".into(),
                     ));
                 }
-                if !parent.store().is_materialized() {
+                if !parent.log().is_materialized() {
                     return Err(SessionManagerError::InvalidIsolatedRequest(
                         "cannot fork an unsaved session; wait for the first assistant response or use fresh context".to_string(),
                     ));
@@ -387,16 +396,24 @@ impl<'a> IsolatedSessions<'a> {
         let fresh_context = initial_context.is_none();
         let initial_state = resolve_isolated_initial_state(&parent, request.options)?;
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
-        let parent_header = parent.store().header();
-        let parent_session_id = parent.store().id().to_owned();
+        let parent_header = parent.log().header();
+        let parent_session_id = parent.log().id().to_owned();
+        let parent_location = parent.log().location();
         let child_session_id = uuid::Uuid::now_v7().to_string();
-        let persistence = match parent
-            .store()
-            .spawn_isolated_backend_spec(&child_session_id)
-            .map_err(SessionError::from)?
+        let (persistence, created_at) = if parent_location.is_persistent()
+            && let Some(repo) = manager.factory.session_repository()
         {
-            Some(spec) => SessionPersistenceConfig::Backend(spec),
-            None => SessionPersistenceConfig::Ephemeral,
+            let mut child_header = SessionHeader::new(child_session_id.clone());
+            child_header.metadata = parent_header.metadata.clone();
+            child_header.extra = parent_header.extra.clone();
+            let created_at = child_header.created_at;
+            let journal = repo
+                .create_child(&parent_location, &child_header)
+                .await
+                .map_err(SessionError::from)?;
+            (SessionPersistenceConfig::Journal(journal), Some(created_at))
+        } else {
+            (SessionPersistenceConfig::Ephemeral, None)
         };
         let target = SessionTarget::Create {
             persistence,
@@ -404,6 +421,7 @@ impl<'a> IsolatedSessions<'a> {
             wire_fields: parent_header.extra,
             parent_session_id: None,
             session_id: Some(child_session_id),
+            created_at,
         };
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
@@ -431,7 +449,7 @@ impl<'a> IsolatedSessions<'a> {
                     .map_err(SessionManagerError::InvalidIsolatedRequest)?,
                 ),
             });
-            if let Err(error) = child.current().store().append_session_record(origin) {
+            if let Err(error) = child.current().log().append_session_record(origin).await {
                 manager.close_session_tree_locked(&child).await?;
                 return Err(SessionManagerError::InvalidIsolatedRequest(
                     error.to_string(),
@@ -474,11 +492,17 @@ impl<'a> IsolatedSessions<'a> {
         manager.ensure_open()?;
         manager.ensure_managed(self.session)?;
         let parent_generation = self.session.current();
-        let storage_key = parent_generation
-            .store()
-            .validate_isolated_child_locator(&locator)
+        let parent_location = parent_generation.log().location();
+        let Some(repo) = manager.factory.session_repository() else {
+            return Err(SessionManagerError::InvalidIsolatedRequest(
+                "isolated child restore requires a configured session repository".to_string(),
+            ));
+        };
+        let storage_key = repo
+            .validate_child_locator(&parent_location, &locator)
+            .await
             .map_err(|error| SessionManagerError::InvalidIsolatedRequest(error.to_string()))?;
-        let parent_session_id = parent_generation.store().id().to_owned();
+        let parent_session_id = parent_generation.log().id().to_owned();
 
         if let Some(active) = manager.session_by_storage_key(&storage_key) {
             if let Some(expected) = expected_session_id
@@ -497,20 +521,22 @@ impl<'a> IsolatedSessions<'a> {
                 .ok_or(SessionManagerError::SessionAlreadyActive(storage_key));
         }
 
-        let store = parent_generation
-            .store()
-            .open_isolated_child(&locator)
+        let opened = repo
+            .open_child(&parent_location, &locator)
+            .await
+            .map_err(SessionError::from)?;
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
             .map_err(SessionError::from)?;
         if let Some(expected) = expected_session_id
-            && store.id() != expected
+            && log.id() != expected
         {
             return Err(SessionManagerError::InvalidIsolatedRequest(format!(
                 "restored child id {:?} does not match checkpoint {:?}",
-                store.id(),
+                log.id(),
                 expected
             )));
         }
-        let document = store.shared_document().map_err(SessionError::from)?;
+        let document = log.shared_document().map_err(SessionError::from)?;
         let actual_parent = document
             .isolated_parent_session_id()
             .map_err(SessionError::from)?;
@@ -546,7 +572,7 @@ impl<'a> IsolatedSessions<'a> {
             .acquire_with_guard(
                 operation,
                 SessionAcquisition {
-                    target: SessionTarget::Reuse { store },
+                    target: SessionTarget::Reuse { log },
                     existing: ExistingSessionPolicy::Reject,
                     generation_overlay: SessionGenerationOverlay::default()
                         .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
@@ -613,7 +639,7 @@ impl<'a> IsolatedSessions<'a> {
         Ok(async move { waiting.await.map_err(PluginContextError::Failed) })
     }
 
-    pub fn send(
+    pub async fn send(
         &self,
         id: &IsolatedSessionId,
         content: CustomMessageContent,
@@ -623,6 +649,7 @@ impl<'a> IsolatedSessions<'a> {
             .map_err(|error| PluginContextError::Failed(error.to_string()))?
             .isolated_sessions
             .send_message(self.session.registration_id(), id, content)
+            .await
             .map_err(PluginContextError::Failed)
     }
 
@@ -630,7 +657,7 @@ impl<'a> IsolatedSessions<'a> {
     /// starting a new turn. This is used by first-party session features that
     /// need durable projection metadata in addition to visible content.
     #[doc(hidden)]
-    pub fn send_custom(
+    pub async fn send_custom(
         &self,
         id: &IsolatedSessionId,
         message: CustomMessageInput,
@@ -640,6 +667,7 @@ impl<'a> IsolatedSessions<'a> {
             .map_err(|error| PluginContextError::Failed(error.to_string()))?
             .isolated_sessions
             .send_custom_message(self.session.registration_id(), id, message)
+            .await
             .map_err(PluginContextError::Failed)
     }
 
@@ -802,7 +830,7 @@ fn validate_isolated_parent(
 ) -> Result<(), SessionManagerError> {
     let actual = child
         .current()
-        .store()
+        .log()
         .shared_document()
         .map_err(SessionError::from)?
         .isolated_parent_session_id()

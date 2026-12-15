@@ -14,11 +14,13 @@ pub use async_trait::async_trait as __plugin_async_trait;
 
 mod error;
 mod history;
+mod log;
 mod management;
 mod raw_json;
 mod runtime;
 pub use error::SessionError;
 pub use history::*;
+pub use log::{CommitReceipt, SessionLog};
 pub mod plugin;
 
 pub use runtime::{
@@ -54,9 +56,8 @@ pub use runtime::events::{
 
 pub use management::{
     CreateSessionOptions, IntoSessionLocator, IsolatedSessions, OpenSessionOptions, Session,
-    SessionBackendFactory, SessionBackendSpec, SessionCompaction, SessionConfig, SessionManager,
-    SessionManagerError, SessionNavigation, SessionPersistenceConfig, SessionQueue, SessionSource,
-    WeakSession,
+    SessionCompaction, SessionConfig, SessionManager, SessionManagerError, SessionNavigation,
+    SessionPersistenceConfig, SessionQueue, SessionSource, WeakSession,
 };
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{

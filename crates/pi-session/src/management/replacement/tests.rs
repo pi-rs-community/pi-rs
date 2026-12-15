@@ -148,26 +148,46 @@ struct BlockingResumeFactory {
     started: Arc<tokio::sync::Notify>,
 }
 
-struct VirtualFileBackend {
-    path: PathBuf,
+struct VirtualFileJournal {
+    location: crate::SessionLocation,
+    materialized: bool,
 }
 
-impl crate::SessionJournalBackend for VirtualFileBackend {
-    fn append_mutations(
+#[async_trait]
+impl crate::SessionJournal for VirtualFileJournal {
+    fn location(&self) -> &crate::SessionLocation {
+        &self.location
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    async fn materialize(
+        &mut self,
+        _header: &crate::SessionHeader,
+        _mutations: &[crate::SessionMutation],
+    ) -> Result<bool, crate::HistoryError> {
+        let was_unmaterialized = !self.materialized;
+        self.materialized = true;
+        Ok(was_unmaterialized)
+    }
+
+    async fn append(
         &mut self,
         _mutations: &[crate::SessionMutation],
     ) -> Result<(), crate::HistoryError> {
         Ok(())
     }
 
-    fn session_file(&self) -> Option<&Path> {
-        Some(&self.path)
+    async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        Ok(None)
     }
 }
 
 struct PreparedSwitchProbe {
     path: PathBuf,
-    store: SessionStore,
+    log: crate::SessionLog,
     committed: Arc<AtomicBool>,
     rolled_back: Arc<AtomicBool>,
     publication_error: Option<&'static str>,
@@ -194,14 +214,22 @@ impl PreparedSwitchProbe {
         rolled_back: Arc<AtomicBool>,
         publication_error: Option<&'static str>,
     ) -> Self {
-        let store = SessionStore::with_backend(
+        let location = crate::SessionLocation::File {
+            key: path.to_string_lossy().into_owned(),
+            path: path.clone(),
+        };
+        let log = crate::SessionLog::deferred(
             SessionHeader::new("prepared"),
-            Box::new(VirtualFileBackend { path: path.clone() }),
+            Box::new(VirtualFileJournal {
+                location,
+                materialized: true,
+            }),
+            tokio::runtime::Handle::current(),
         )
         .unwrap();
         Self {
             path,
-            store,
+            log,
             committed,
             rolled_back,
             publication_error,
@@ -216,7 +244,7 @@ impl pi_plugin::PreparedSessionSwitch for PreparedSwitchProbe {
     }
 
     fn prepared_session_resource(&self) -> &(dyn std::any::Any + Send + Sync) {
-        &self.store
+        &self.log
     }
 
     fn validate_publication(&self) -> Result<(), PluginContextError> {
@@ -412,8 +440,8 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
     let factory = TestFactory::new();
     let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -464,20 +492,20 @@ async fn prepared_session_defers_external_state_until_activation() {
     let prepared = SessionSlot::prepare_session(
         &factory,
         SessionTarget::Create {
-            persistence: SessionPersistenceConfig::Backend(
-                repo.create_backend_spec("session").unwrap(),
+            persistence: SessionPersistenceConfig::Journal(
+                repo.create(&SessionHeader::new("session")).await.unwrap(),
             ),
             metadata: None,
             wire_fields: BTreeMap::new(),
             parent_session_id: None,
             session_id: None,
+            created_at: None,
         },
         start_event.reason,
         SessionGenerationOverlay::default(),
         None,
         None,
         LiveRuntimeScopeId::new(),
-        None,
         None,
     )
     .await
@@ -517,20 +545,20 @@ async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
     let prepared = SessionSlot::prepare_session(
         &factory,
         SessionTarget::Create {
-            persistence: SessionPersistenceConfig::Backend(
-                repo.create_backend_spec("session").unwrap(),
+            persistence: SessionPersistenceConfig::Journal(
+                repo.create(&SessionHeader::new("session")).await.unwrap(),
             ),
             metadata: None,
             wire_fields: BTreeMap::new(),
             parent_session_id: None,
             session_id: None,
+            created_at: None,
         },
         SessionStartReason::Startup,
         SessionGenerationOverlay::default(),
         None,
         None,
         LiveRuntimeScopeId::new(),
-        None,
         None,
     )
     .await
@@ -556,8 +584,8 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     let session = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("first").unwrap(),
+            ..pi_session::CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("first")).await.unwrap(),
             )
         })
         .await
@@ -583,8 +611,8 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     assert_eq!(loads.load(Ordering::Acquire), 2);
 
     session
-        .replace_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .replace_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("second")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -607,18 +635,18 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
     let factory = TestFactory::new();
     let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
     let mut changes = session.subscribe();
     let first = session.current();
-    first.store().materialize().unwrap();
+    first.log().materialize().await.unwrap();
 
     let outcome = session
-        .replace_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .replace_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("second")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -632,7 +660,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         first.set_name(Some("stale".to_string())).await,
         Err(SessionError::Closed)
     ));
-    assert_eq!(second.store().storage_key(), Some(second_key.as_str()));
+    assert_eq!(second.log().storage_key(), Some(second_key.as_str()));
     assert_eq!(
         factory.events(),
         vec![
@@ -664,19 +692,25 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
 #[tokio::test]
 async fn current_resume_uses_the_selected_source_directly() {
     let repo = InMemorySessionRepository::new();
-    let source_store = repo
-        .create_store(SessionHeader::new("native-resume"))
-        .unwrap();
-    let source_key = source_store.storage_key().unwrap().to_owned();
-    source_store
+    let source_header = SessionHeader::new("native-resume");
+    let source_journal = repo.create(&source_header).await.unwrap();
+    let source_log = crate::SessionLog::deferred(
+        source_header,
+        source_journal,
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let source_key = source_log.storage_key().unwrap().to_owned();
+    source_log
         .append_message(Message::User(UserMessage::text("native", 1)))
+        .await
         .unwrap();
-    drop(source_store);
+    drop(source_log);
     let factory = TestFactory::new();
     let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("current").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("current")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -702,8 +736,8 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
         TestFactory::new(),
     ));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("parent").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("parent")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -711,8 +745,8 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
 
     session
         .replace_session(
-            pi_session::CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("child").unwrap(),
+            pi_session::CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("child")).await.unwrap(),
             )
             .parent_locator(&parent_key),
         )
@@ -721,14 +755,15 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
     session.reload().await.unwrap();
 
     assert_eq!(
-        session.current().store().header().parent_session_id,
+        session.current().log().header().parent_session_id,
         Some(parent_id.clone())
     );
-    assert!(repo.read_document(&parent_key).is_err());
-    assert!(repo.read_document(&child_key).is_err());
-    session.current().store().materialize().unwrap();
+    assert!(repo.read_document(&parent_key).await.is_err());
+    assert!(repo.read_document(&child_key).await.is_err());
+    session.current().log().materialize().await.unwrap();
     assert_eq!(
         repo.read_document(&child_key)
+            .await
             .unwrap()
             .header
             .parent_session_id,
@@ -740,27 +775,33 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
 #[tokio::test]
 async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     let repo = InMemorySessionRepository::new();
-    let parent_store = repo
-        .create_store(SessionHeader::new("saved-parent-id"))
-        .unwrap();
-    let parent_key = parent_store.storage_key().unwrap().to_owned();
-    let original = parent_store.encode_jsonl().unwrap();
-    drop(parent_store);
+    let parent_header = SessionHeader::new("saved-parent-id");
+    let parent_journal = repo.create(&parent_header).await.unwrap();
+    let parent_log = crate::SessionLog::deferred(
+        parent_header,
+        parent_journal,
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    parent_log.materialize().await.unwrap();
+    let parent_key = parent_log.storage_key().unwrap().to_owned();
+    let original = parent_log.encode_jsonl().unwrap();
+    drop(parent_log);
     let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         TestFactory::new(),
     ));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("initial").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("initial")).await.unwrap(),
         ))
         .await
         .unwrap();
 
     session
         .replace_session(
-            pi_session::CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("child").unwrap(),
+            pi_session::CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("child")).await.unwrap(),
             )
             .parent_locator(&parent_key),
         )
@@ -770,14 +811,20 @@ async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     assert_eq!(
         session
             .current()
-            .store()
+            .log()
             .header()
             .parent_session_id
             .as_deref(),
         Some("saved-parent-id")
     );
     assert_eq!(
-        repo.open(&parent_key).unwrap().encode_jsonl().unwrap(),
+        crate::SessionLog::from_opened(
+            repo.open(&parent_key).await.unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+        .encode_jsonl()
+        .unwrap(),
         original
     );
     manager.shutdown().await.unwrap();
@@ -790,8 +837,8 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
     let factory = TestFactory::new();
     let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("initial").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("initial")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -800,8 +847,8 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
     assert!(
         session
             .replace_session(
-                pi_session::CreateSessionOptions::backend_spec(
-                    repo.create_backend_spec("child").unwrap(),
+                pi_session::CreateSessionOptions::journal(
+                    repo.create(&SessionHeader::new("child")).await.unwrap(),
                 )
                 .parent_locator(InMemorySessionRepository::storage_key_for("missing")),
             )
@@ -811,7 +858,7 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
 
     assert!(Arc::ptr_eq(&current, &session.current()));
     assert!(!current.is_closed());
-    assert!(repo.read_document(&child_key).is_err());
+    assert!(repo.read_document(&child_key).await.is_err());
     assert_eq!(factory.prepare_count.load(Ordering::Acquire), 1);
     manager.shutdown().await.unwrap();
 }
@@ -821,19 +868,20 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     let repo = InMemorySessionRepository::new();
     let first_key = InMemorySessionRepository::storage_key_for("first");
     let factory = TestFactory::new();
-    let manager = SessionManager::new(factory.clone());
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
     let first = session.current();
     let user = first
-        .store()
+        .log()
         .append_message(Message::User(UserMessage::text("fork here", 1)))
+        .await
         .unwrap();
-    first.store().materialize().unwrap();
+    first.log().materialize().await.unwrap();
 
     let outcome = session
         .fork_session(&user, ForkPosition::Before)
@@ -843,13 +891,13 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     assert_eq!(outcome, SessionReplacement::Replaced);
     assert!(first.is_closed());
     let fork = session.current();
-    assert!(fork.store().storage_key().is_some());
-    assert_ne!(fork.store().storage_key(), Some(first_key.as_str()));
+    assert!(fork.log().storage_key().is_some());
+    assert_ne!(fork.log().storage_key(), Some(first_key.as_str()));
     assert_eq!(
-        fork.store().header().parent_session_id.as_deref(),
-        Some(first.store().header().id.as_str())
+        fork.log().header().parent_session_id.as_deref(),
+        Some(first.log().header().id.as_str())
     );
-    assert!(fork.store().get_entry(&user).is_none());
+    assert!(fork.log().get_entry(&user).is_none());
     assert_eq!(
         &factory.events()[2..],
         ["prepare:Fork", "shutdown:Fork", "start:Fork"]
@@ -863,8 +911,8 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
     let factory = TestFactory::new();
     let manager = SessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -872,8 +920,8 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
     factory.cancel_switch.store(true, Ordering::Release);
 
     let outcome = session
-        .replace_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .replace_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("second")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -894,8 +942,8 @@ async fn preparation_failure_keeps_current_session_active() {
     let factory = TestFactory::new();
     let manager = SessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -903,8 +951,8 @@ async fn preparation_failure_keeps_current_session_active() {
     factory.fail_prepare.store(true, Ordering::Release);
 
     let error = session
-        .replace_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .replace_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("second")).await.unwrap(),
         ))
         .await
         .unwrap_err();
@@ -936,8 +984,8 @@ async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
     let factory = TestFactory::new();
     let manager = SessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -977,8 +1025,8 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
         rolled_back: Arc::clone(&generation_rolled_back),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -1030,8 +1078,8 @@ async fn close_cancels_prepared_resume_and_rolls_back_publication() {
         started: Arc::clone(&started),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -1079,8 +1127,8 @@ async fn session_plugin_load_failure_keeps_whole_generation_active() {
     let factory = TestFactory::new();
     let manager = SessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -1117,8 +1165,8 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     };
     let manager = SessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -1154,8 +1202,8 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     assert!(manager.sessions().is_empty());
 
     let second = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("second").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("second")).await.unwrap(),
         ))
         .await
         .expect("per-session close must leave the manager open");
@@ -1174,20 +1222,22 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     };
     let manager = SessionManager::new(factory);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("owner").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("owner")).await.unwrap(),
         ))
         .await
         .unwrap();
     let child = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("child").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("child")).await.unwrap(),
         ))
         .await
         .unwrap();
     let grandchild = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("grandchild").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("grandchild"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -1225,8 +1275,8 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     assert!(manager.sessions().is_empty());
 
     let sibling = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("sibling").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("sibling")).await.unwrap(),
         ))
         .await
         .expect("tree close must leave the manager open");
@@ -1245,8 +1295,8 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
     };
     let manager = SessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -1277,20 +1327,20 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     let factory = TestFactory::new();
     let manager = SessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
         ))
         .await
         .unwrap();
     let first = session.current();
-    assert!(repo.read_document(&key).is_err());
+    assert!(repo.read_document(&key).await.is_err());
 
     session.reload().await.unwrap();
 
     assert!(!Arc::ptr_eq(&first, &session.current()));
     assert_eq!(session.location().storage_key(), Some(key.as_str()));
-    assert!(repo.read_document(&key).is_err());
-    assert!(!session.current().store().is_materialized());
+    assert!(repo.read_document(&key).await.is_err());
+    assert!(!session.current().log().is_materialized());
     assert_eq!(
         factory.events(),
         vec![
@@ -1679,14 +1729,17 @@ async fn plugin_call_during_replacement_targets_published_generation() {
     assert!(matches!(
         gen1_plugin_handle
             .session
-            .append_entry("stale-handle", None),
+            .append_entry("stale-handle", None)
+            .await,
         Err(PluginContextError::Retired)
     ));
     assert!(matches!(
-        gen1_ctx.append_entry_with_receipt(CustomEntryInput {
-            custom_type: "stale-direct".into(),
-            data: None,
-        }),
+        gen1_ctx
+            .append_entry_with_receipt(CustomEntryInput {
+                custom_type: "stale-direct".into(),
+                data: None,
+            })
+            .await,
         Err(PluginContextError::Retired)
     ));
 
@@ -1697,6 +1750,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
             custom_type: "during-reload".into(),
             data: None,
         })
+        .await
         .expect("new generation context accepts writes during activation");
     let launch_during_reload = tokio::spawn({
         let gen2_ctx = Arc::clone(&gen2_ctx);
@@ -1737,6 +1791,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
             custom_type: "after-publish".into(),
             data: None,
         })
+        .await
         .expect("post-publish fallback targets published generation");
     assert!(gen2_handle.history().get_entry(&post_publish.id).is_some());
 
@@ -1853,8 +1908,10 @@ async fn generation_handle_exposes_read_only_identity_location_and_observers() {
         TestFactory::new(),
     ));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("handle-test").unwrap(),
+        .create_session(pi_session::CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("handle-test"))
+                .await
+                .unwrap(),
         ))
         .await
         .unwrap();
@@ -2407,6 +2464,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                 deliver_as: None,
             },
         )
+        .await
         .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -2440,6 +2498,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                 expand_prompt_templates: false,
             },
         )
+        .await
         .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -2797,18 +2856,22 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
     manager.close_session(&session2).await.unwrap();
 
     assert!(matches!(
-        session2_ctx.append_entry_with_receipt(CustomEntryInput {
-            custom_type: "closed-write".into(),
-            data: None,
-        }),
+        session2_ctx
+            .append_entry_with_receipt(CustomEntryInput {
+                custom_type: "closed-write".into(),
+                data: None,
+            })
+            .await,
         Err(PluginContextError::Retired)
     ));
     drop(session2);
     assert!(matches!(
-        session2_ctx.append_entry_with_receipt(CustomEntryInput {
-            custom_type: "dropped-write".into(),
-            data: None,
-        }),
+        session2_ctx
+            .append_entry_with_receipt(CustomEntryInput {
+                custom_type: "dropped-write".into(),
+                data: None,
+            })
+            .await,
         Err(PluginContextError::Retired)
     ));
     assert!(matches!(

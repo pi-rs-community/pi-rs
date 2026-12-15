@@ -62,7 +62,7 @@ impl IsolatedSessionObservation {
     /// Reads durable provenance and transcript data without granting child control.
     /// Unsaved children are read from their in-memory log.
     pub fn document(&self) -> Result<crate::SessionDocument, SessionError> {
-        self.session.current().store().load().map_err(Into::into)
+        self.session.current().log().load().map_err(Into::into)
     }
 
     pub fn subscribe(&self) -> AgentSessionSubscription {
@@ -73,9 +73,9 @@ impl IsolatedSessionObservation {
     /// the managed child session.
     pub fn usage_snapshot(&self) -> Option<IsolatedSessionUsageSnapshot> {
         let session = self.session.current();
-        let document = session.store().shared_document().ok()?;
-        let context_tokens = session.store().context().ok().and_then(|context| {
-            let branch = session.store().branch_entries().ok()?;
+        let document = session.log().shared_document().ok()?;
+        let context_tokens = session.log().context().ok().and_then(|context| {
+            let branch = session.log().branch_entries().ok()?;
             current_session_context_tokens(&branch, &context.messages)
                 .ok()
                 .flatten()
@@ -356,24 +356,24 @@ impl IsolatedSessionRegistry {
         }
     }
 
-    pub(crate) fn send_message(
+    pub(crate) async fn send_message(
         &self,
         owner_registration_id: &str,
         id: &IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
-        deliver_message(&run, user_message(content))
+        deliver_message(&run, user_message(content)).await
     }
 
-    pub(crate) fn send_custom_message(
+    pub(crate) async fn send_custom_message(
         &self,
         owner_registration_id: &str,
         id: &IsolatedSessionId,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
-        deliver_message(&run, Message::custom(message.into_message(now_ms())))
+        deliver_message(&run, Message::custom(message.into_message(now_ms()))).await
     }
 
     pub(crate) async fn follow_up(
@@ -396,6 +396,7 @@ impl IsolatedSessionRegistry {
                     .session
                     .current()
                     .enqueue_message(clone_message(&message)?, QueueKind::FollowUp)
+                    .await
                 {
                     Ok(_) => {
                         return Ok(IsolatedFollowUpReceipt {
@@ -552,35 +553,47 @@ fn clone_message(message: &Message) -> Result<Message, String> {
     }
 }
 
-fn deliver_message(
+async fn deliver_message(
     run: &Arc<IsolatedSessionRun>,
     message: Message,
 ) -> Result<IsolatedMessageReceipt, String> {
-    let mut state = run
-        .turns
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(turn_id) = state.active.clone() {
-        match run
-            .session
-            .current()
-            .enqueue_message(clone_message(&message)?, QueueKind::Steer)
-        {
-            Ok(_) => {
-                return Ok(IsolatedMessageReceipt {
-                    accepted_as: IsolatedMessageDelivery::Steer,
-                    turn_id: Some(turn_id),
-                });
+    loop {
+        let active = run
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone();
+        if let Some(ref turn_id) = active {
+            match run
+                .session
+                .current()
+                .enqueue_message(clone_message(&message)?, QueueKind::Steer)
+                .await
+            {
+                Ok(_) => {
+                    return Ok(IsolatedMessageReceipt {
+                        accepted_as: IsolatedMessageDelivery::Steer,
+                        turn_id: Some(turn_id.clone()),
+                    });
+                }
+                Err(SessionError::Busy) => {}
+                Err(error) => return Err(error.to_string()),
             }
-            Err(SessionError::Busy) => {}
-            Err(error) => return Err(error.to_string()),
         }
+        let mut state = run
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active.is_some() && state.active != active {
+            continue;
+        }
+        state.mailbox.push(message);
+        return Ok(IsolatedMessageReceipt {
+            accepted_as: IsolatedMessageDelivery::Mailbox,
+            turn_id: None,
+        });
     }
-    state.mailbox.push(message);
-    Ok(IsolatedMessageReceipt {
-        accepted_as: IsolatedMessageDelivery::Mailbox,
-        turn_id: None,
-    })
 }
 
 fn start_turn_locked(
@@ -693,7 +706,7 @@ async fn run_prompt(
     }
     let before = session
         .current()
-        .store()
+        .log()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
@@ -726,7 +739,7 @@ async fn run_prompt(
     let outcome = result.map_err(|error| error.to_string())?;
     let after = session
         .current()
-        .store()
+        .log()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;

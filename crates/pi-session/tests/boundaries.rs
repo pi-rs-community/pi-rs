@@ -7,8 +7,8 @@ use pi_plugin::{
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
     CompactionEntry, CompactionSettings, ContextEditEntry, ContextEditReplacement,
-    CustomMessageEntry, InMemorySessionRepository, Session, SessionEntry, SessionOptions,
-    SessionPersistenceConfig, SessionRepository, SessionStore, WeakSession,
+    CustomMessageEntry, InMemorySessionRepository, Session, SessionEntry, SessionHeader,
+    SessionLog, SessionOptions, SessionPersistenceConfig, SessionRepository, WeakSession,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -244,7 +244,8 @@ impl Plugin for SideEffectBoundary {
         if self.index == 0 {
             context
                 .session
-                .append_entry("side-effect", Some(raw_json(json!({"value": 1}))))?;
+                .append_entry("side-effect", Some(raw_json(json!({"value": 1}))))
+                .await?;
             return Err(PluginError::Hook {
                 source_path: None,
                 plugin_id: self.id(),
@@ -342,35 +343,46 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
 
 #[tokio::test]
 async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews() {
+    struct PersistedTurnPlugin(InMemorySessionRepository);
+    #[pi_plugin::plugin]
+    impl Plugin for PersistedTurnPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("first")
+        }
+        async fn turn_end(
+            &self,
+            _: AgentPluginContext,
+            event: TurnEndEvent,
+        ) -> Result<BoundaryResult, PluginError> {
+            let document = self.0.read_document("session").await.unwrap();
+            assert!(
+                document
+                    .entries
+                    .iter()
+                    .any(|entry| Some(&entry.id) == event.message_entry_id.as_ref())
+            );
+            if event.turn_index != 0 {
+                return Ok(BoundaryResult::default());
+            }
+            Ok(result(
+                vec![
+                    SessionBoundaryDraft::context_edit(ContextEditEntry {
+                        target_id: event.message_entry_id.unwrap(),
+                        replacement: replacement("edited answer"),
+                    }),
+                    input("continue work"),
+                ],
+                true,
+            ))
+        }
+    }
+
     let repo = InMemorySessionRepository::new();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("first".into()),
         ScriptedTurn::Text("second".into()),
     ]);
     let provider = provider_plugin.provider();
-    let persisted = repo.clone();
-    let first = BoundaryPlugin::turn("first", move |event| {
-        let document = persisted.read_document("session").unwrap();
-        assert!(
-            document
-                .entries
-                .iter()
-                .any(|entry| Some(&entry.id) == event.message_entry_id.as_ref())
-        );
-        if event.turn_index != 0 {
-            return BoundaryResult::default();
-        }
-        result(
-            vec![
-                SessionBoundaryDraft::context_edit(ContextEditEntry {
-                    target_id: event.message_entry_id.unwrap(),
-                    replacement: replacement("edited answer"),
-                }),
-                input("continue work"),
-            ],
-            true,
-        )
-    });
     let second = BoundaryPlugin::turn("second", |event| {
         if event.turn_index == 0 {
             let state = event.boundary.unwrap();
@@ -387,9 +399,24 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
         }
         BoundaryResult::default()
     });
+    let built = PiRuntime::builder()
+        .provider(provider_plugin)
+        .plugin(PersistedTurnPlugin(repo.clone()))
+        .plugin(second)
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            turn_control: Arc::new(FnTurnControl::new()),
+            ..AgentOptions::default()
+        })
+        .system_prompt(SystemPrompt::Final("test".into()))
+        .build()
+        .unwrap();
     let session = Session::create_standalone(
-        runtime(provider_plugin, vec![first, second], false),
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+        built,
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
+        ),
         options(),
     )
     .await
@@ -398,7 +425,7 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
     assert_eq!(provider.requests().len(), 2);
     assert!(text(&provider.requests()[1].messages).contains("edited answer"));
     assert!(text(&provider.requests()[1].messages).contains("continue work"));
-    let document = repo.read_document("session").unwrap();
+    let document = repo.read_document("session").await.unwrap();
     assert!(document.entries.iter().any(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(value) if serde_json::to_string(value).unwrap().contains("first"))));
 }
 
@@ -589,7 +616,7 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
     let session = Session::create_standalone(
         runtime(p, vec![], false),
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("s").unwrap()),
+        SessionPersistenceConfig::Journal(repo.create(&SessionHeader::new("s")).await.unwrap()),
         options(),
     )
     .await
@@ -641,7 +668,11 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
         session.snapshot().agent.messages,
         session.history().context().unwrap()
     );
-    let log = repo.open("s").unwrap();
+    let log = SessionLog::from_opened(
+        repo.open("s").await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     assert!(
         serde_json::to_string(&log.context().unwrap().messages)
             .unwrap()
@@ -669,7 +700,7 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
     let session = Session::create_standalone(
         runtime(p, vec![], false),
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("s").unwrap()),
+        SessionPersistenceConfig::Journal(repo.create(&SessionHeader::new("s")).await.unwrap()),
         options(),
     )
     .await
@@ -724,6 +755,7 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
     }
     let document = repo
         .read_document(session.history().storage_key().unwrap())
+        .await
         .unwrap();
     let context = pi_session::build_session_context(
         &document
@@ -872,15 +904,17 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
     assert!(text(&requests[2].messages).contains("follow-up input"));
 }
 
-#[test]
-fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
-    let log = SessionStore::ephemeral(pi_session::SessionHeader::new("s")).unwrap();
+#[tokio::test]
+async fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
+    let log =
+        SessionLog::ephemeral(SessionHeader::new("s"), tokio::runtime::Handle::current()).unwrap();
     let original = pi_session::AgentMessage::custom(raw_json(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}}))).unwrap();
     let target = log
         .append_session_record(SessionEntry::Message(pi_session::MessageEntry {
             message: original.clone(),
             terminate: false,
         }))
+        .await
         .unwrap();
     let edit = ContextEditEntry {
         target_id: target.id.clone(),
@@ -889,7 +923,7 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
     let projected = serde_json::to_value(edit.apply(&original).unwrap().unwrap()).unwrap();
     assert_eq!(projected["signature"], "signed");
     assert_eq!(projected["extra"], json!({"version":9}));
-    log.move_lane(pi_session::MAIN_LANE, None).unwrap();
+    log.move_lane(pi_session::MAIN_LANE, None).await.unwrap();
     let before = log.load().unwrap().entries.len();
     assert!(
         log.append_batch([
@@ -899,6 +933,7 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
             }),
             SessionEntry::ContextEdit(edit)
         ])
+        .await
         .is_err()
     );
     assert_eq!(log.load().unwrap().entries.len(), before);
@@ -907,27 +942,43 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
 
 #[tokio::test]
 async fn tool_results_are_durable_and_editable_before_the_next_provider_request() {
-    let repo = InMemorySessionRepository::new();
-    let durable_repo = repo.clone();
-    let plugin = BoundaryPlugin::turn("edit-tool", move |event| {
-        if event.turn_index != 0 {
-            return BoundaryResult::default();
+    struct EditToolPlugin(InMemorySessionRepository);
+    #[pi_plugin::plugin]
+    impl Plugin for EditToolPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("edit-tool")
         }
-        assert_eq!(event.tool_result_entry_ids.len(), 1);
-        let log = durable_repo.open("tools").unwrap();
-        assert!(
-            log.get_entry(event.message_entry_id.as_ref().unwrap())
-                .is_some()
-        );
-        assert!(log.get_entry(&event.tool_result_entry_ids[0]).is_some());
-        result(
-            vec![SessionBoundaryDraft::context_edit(ContextEditEntry {
-                target_id: event.tool_result_entry_ids[0].clone(),
-                replacement: replacement("sanitized result"),
-            })],
-            false,
-        )
-    });
+        async fn turn_end(
+            &self,
+            _: AgentPluginContext,
+            event: TurnEndEvent,
+        ) -> Result<BoundaryResult, PluginError> {
+            if event.turn_index != 0 {
+                return Ok(BoundaryResult::default());
+            }
+            assert_eq!(event.tool_result_entry_ids.len(), 1);
+            let log = SessionLog::from_opened(
+                self.0.open("tools").await.unwrap(),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            assert!(
+                log.get_entry(event.message_entry_id.as_ref().unwrap())
+                    .is_some()
+            );
+            assert!(log.get_entry(&event.tool_result_entry_ids[0]).is_some());
+            Ok(result(
+                vec![SessionBoundaryDraft::context_edit(ContextEditEntry {
+                    target_id: event.tool_result_entry_ids[0].clone(),
+                    replacement: replacement("sanitized result"),
+                })],
+                false,
+            ))
+        }
+    }
+
+    let repo = InMemorySessionRepository::new();
+    let plugin = EditToolPlugin(repo.clone());
     let p = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
             "call",
@@ -952,7 +1003,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
         .unwrap();
     let session = Session::create_standalone(
         runtime,
-        SessionPersistenceConfig::Backend(repo.create_backend_spec("tools").unwrap()),
+        SessionPersistenceConfig::Journal(repo.create(&SessionHeader::new("tools")).await.unwrap()),
         options(),
     )
     .await

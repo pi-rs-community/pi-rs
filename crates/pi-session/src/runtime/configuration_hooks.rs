@@ -33,7 +33,7 @@ impl Generation {
         model_id: ModelId,
     ) -> Result<(), SessionError> {
         let previous = self.selected_model();
-        self.set_model(provider, model_id)?;
+        self.set_model(provider, model_id).await?;
         self.emit_model_select(previous, ModelSelectSource::Set)
             .await;
         Ok(())
@@ -43,7 +43,7 @@ impl Generation {
         &self,
     ) -> Result<Option<ModelCycleResult>, SessionError> {
         let previous = self.selected_model();
-        let result = self.cycle_model()?;
+        let result = self.cycle_model().await?;
         if result.is_some() {
             self.emit_model_select(previous, ModelSelectSource::Cycle)
                 .await;

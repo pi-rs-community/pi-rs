@@ -51,7 +51,7 @@ use pi_runtime::{
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;
-use crate::{QueueKind, SessionContext, SessionStore};
+use crate::{QueueKind, SessionContext, SessionLog};
 
 #[derive(Debug, Clone)]
 pub struct ShellExecutionOptions {
@@ -156,7 +156,7 @@ impl From<&str> for SessionInput {
 
 pub(crate) struct Generation {
     runtime: PiRuntime,
-    store: SessionStore,
+    log: SessionLog,
     runtime_inventory: SessionRuntimeInventory,
     config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
@@ -235,7 +235,7 @@ impl Generation {
     /// Read-only queries over this session's journal.
     pub(crate) fn history(&self) -> crate::SessionHistory {
         crate::SessionHistory {
-            store: self.store.clone(),
+            log: self.log.clone(),
         }
     }
 
@@ -287,8 +287,8 @@ impl Generation {
         })
     }
 
-    pub(crate) fn store(&self) -> &SessionStore {
-        &self.store
+    pub(crate) fn log(&self) -> &SessionLog {
+        &self.log
     }
 
     /// Returns the authoritative frontend state at its current revision.

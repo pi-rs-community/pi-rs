@@ -3,13 +3,14 @@ use std::sync::Arc;
 use pi_agent::AgentOptions;
 use pi_core::Usage;
 use pi_runtime::PiRuntime;
+use pi_session::SessionLog;
 use pi_session::{
     AgentMessage, AgentSessionEvent, BranchQuery, CompactionEntry, CustomEntry, EntryOrder,
     EntryQuery, ForkOptions, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, NewLaneRecord,
     OperationIntent, ProvisionedEntry, QueueKind, RecordLogCorruptionReason, RecordLogSlice,
     RecordQuery, Session, SessionContextBuildOptions, SessionEntry, SessionHeader, SessionMutation,
-    SessionOptions, SessionRecord, SessionStore, SharedSessionEntry, SystemMessageSnapshot,
-    ToolReplay, decode_jsonl_bytes, project_session_entries, validate_record_log,
+    SessionOptions, SessionRecord, SharedSessionEntry, SystemMessageSnapshot, ToolReplay,
+    decode_jsonl_bytes, project_session_entries, validate_record_log,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Map, Value, json};
@@ -38,17 +39,17 @@ fn deep_raw_object(depth: usize) -> Arc<serde_json::value::RawValue> {
     pi_core::json::parse_raw_value(encoded.as_bytes()).unwrap()
 }
 
-#[test]
-fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
+#[tokio::test]
+async fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
     let deep = deep_raw_object(10_000);
     let mut header = SessionHeader::new("deep-open-json");
     header.metadata = Some(Arc::clone(&deep));
-    let store = SessionStore::ephemeral(header).unwrap();
-    store
-        .append_custom_entry("deep", Some(Arc::clone(&deep)))
+    let log = SessionLog::ephemeral(header, tokio::runtime::Handle::current()).unwrap();
+    log.append_custom_entry("deep", Some(Arc::clone(&deep)))
+        .await
         .unwrap();
 
-    let encoded = store.encode_jsonl().unwrap();
+    let encoded = log.encode_jsonl().unwrap();
     let replayed = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
         .unwrap()
         .into_document();
@@ -172,9 +173,13 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
     assert!(Arc::ptr_eq(&committed.entry, &from_mutation.entry));
 }
 
-#[test]
-fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
-    let store = SessionStore::ephemeral(SessionHeader::new("lane")).unwrap();
+#[tokio::test]
+async fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("lane"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let assistant = AgentMessage::custom(raw_json(json!({
         "role": "assistant",
         "content": [{"type": "toolCall", "id": "call-1", "name": "deep", "arguments": {}}],
@@ -186,24 +191,24 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         "timestamp": 1
     })))
     .unwrap();
-    let assistant_id = store.append_message(assistant).unwrap();
+    let assistant_id = log.append_message(assistant).await.unwrap();
     let deep_open_data = deep_raw_object(100_000);
-    store
-        .append_record(NewLaneRecord {
-            id: "run-1".into(),
-            lane: MAIN_LANE.into(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: Vec::new(),
-                    initial_messages: Vec::new(),
-                    system_prompt_override: None,
-                    resume_data: Some(Arc::clone(&deep_open_data)),
-                },
-            }),
-        })
-        .unwrap();
-    let committed = store
+    log.append_record(NewLaneRecord {
+        id: "run-1".into(),
+        lane: MAIN_LANE.into(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: Vec::new(),
+                initial_messages: Vec::new(),
+                system_prompt_override: None,
+                resume_data: Some(Arc::clone(&deep_open_data)),
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    let committed = log
         .append_record(NewLaneRecord {
             id: "tool-1".into(),
             lane: MAIN_LANE.into(),
@@ -218,9 +223,10 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
                 replay: ToolReplay::Never,
             }),
         })
+        .await
         .unwrap();
 
-    let document = store.shared_document().unwrap();
+    let document = log.shared_document().unwrap();
     let from_document = document
         .records
         .iter()
@@ -236,7 +242,7 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         })
         .unwrap();
     assert!(Arc::ptr_eq(&committed, from_log));
-    let from_query = store
+    let from_query = log
         .find_records(&RecordQuery {
             run_id: Some("run-1".into()),
             order: EntryOrder::OldestFirst,
@@ -248,7 +254,7 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         .unwrap();
     assert!(Arc::ptr_eq(&committed, &from_query));
 
-    let encoded = store.encode_jsonl().unwrap();
+    let encoded = log.encode_jsonl().unwrap();
     let replayed = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
         .unwrap()
         .into_document();
@@ -284,9 +290,10 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
     assert_eq!(replayed_args.get(), deep_open_data.get());
 }
 
-#[test]
-fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
-    let source = SessionStore::ephemeral(SessionHeader::new("source")).unwrap();
+#[tokio::test]
+async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
+    let handle = tokio::runtime::Handle::current();
+    let source = SessionLog::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
     source
         .append_entry(
             ProvisionedEntry {
@@ -295,6 +302,7 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
             },
             MAIN_LANE,
         )
+        .await
         .unwrap();
     source
         .append_entry(
@@ -304,18 +312,21 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
             },
             MAIN_LANE,
         )
+        .await
         .unwrap();
     source
         .append_message(pi_core::Message::User(pi_core::UserMessage::text(
             "fresh message",
             3,
         )))
+        .await
         .unwrap();
     let source_entries = source.branch_entries().unwrap();
 
-    let fork = source
-        .fork(SessionHeader::new("fork"), &ForkOptions::Tree)
+    let (fork_header, _, fork_state) = source
+        .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
+    let fork = SessionLog::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_entries = fork.branch_entries().unwrap();
     assert_eq!(fork_entries.len(), source_entries.len());
     for (index, (source, fork)) in source_entries.iter().zip(&fork_entries).enumerate() {
@@ -325,19 +336,25 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     }
 }
 
-#[test]
-fn fork_detaches_replay_backing_without_mutating_the_source() {
-    let store = SessionStore::ephemeral(SessionHeader::new("source")).unwrap();
-    store
-        .append_message(pi_core::Message::User(pi_core::UserMessage::text(
-            "hello", 1,
-        )))
-        .unwrap();
-    let encoded = store.encode_jsonl().unwrap();
-    drop(store);
+#[tokio::test]
+async fn fork_detaches_replay_backing_without_mutating_the_source() {
+    let handle = tokio::runtime::Handle::current();
+    let log = SessionLog::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
+    log.append_message(pi_core::Message::User(pi_core::UserMessage::text(
+        "hello", 1,
+    )))
+    .await
+    .unwrap();
+    let encoded = log.encode_jsonl().unwrap();
+    drop(log);
 
     let decoded = decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
-    let source = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
+    let source = SessionLog::from_ephemeral_state(
+        decoded.header,
+        decoded.state.into_state(),
+        handle.clone(),
+    )
+    .unwrap();
     let source_record = source.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(source_entry) = source_record.entry.as_ref() else {
         panic!("expected message")
@@ -349,9 +366,10 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
             .shares_replay_source_with(&source_message_before)
     );
 
-    let fork = source
-        .fork(SessionHeader::new("fork"), &ForkOptions::Tree)
+    let (fork_header, _, fork_state) = source
+        .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
+    let fork = SessionLog::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_record = fork.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(fork_entry) = fork_record.entry.as_ref() else {
         panic!("expected message")
@@ -374,9 +392,13 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
     );
 }
 
-#[test]
-fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
-    let store = SessionStore::ephemeral(SessionHeader::new("compaction")).unwrap();
+#[tokio::test]
+async fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("compaction"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let snapshot = SystemMessageSnapshot::new(
         AgentMessage::custom(raw_json(
             json!({"role":"system", "content":"system", "timestamp":7}),
@@ -398,7 +420,7 @@ fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
     let unchanged = pi_session::normalize_entry_for_commit(&draft, 7).unwrap();
     assert!(Arc::ptr_eq(&draft, &unchanged));
 
-    let committed = store
+    let committed = log
         .append_entry(
             ProvisionedEntry {
                 id: "compaction".into(),
@@ -406,6 +428,7 @@ fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
             },
             MAIN_LANE,
         )
+        .await
         .unwrap();
 
     let SessionEntry::Compaction(draft_compaction) = draft.as_ref() else {

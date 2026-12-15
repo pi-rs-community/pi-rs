@@ -145,9 +145,10 @@ impl ModelsContextAccess for PiPluginContext {
         Ok(Some(self.session()?.runtime().agent().thinking_level()))
     }
 
-    fn set_thinking_level(&self, level: ThinkingLevel) -> Result<(), PluginContextError> {
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<(), PluginContextError> {
         self.session()?
             .set_thinking_level(level)
+            .await
             .map_err(context_failed)
     }
 

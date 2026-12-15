@@ -823,6 +823,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
             },
             Some(raw_json(serde_json::json!({"task": "background_review"}))),
         )
+        .await
         .unwrap();
     let document = session.history().load().unwrap();
     let usage = document

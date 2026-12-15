@@ -108,7 +108,11 @@ impl Harness {
             .unwrap();
         let session = Session::create_standalone(
             runtime,
-            SessionPersistenceConfig::Backend(repo.create_backend_spec("session").unwrap()),
+            SessionPersistenceConfig::Journal(
+                repo.create(&pi_session::SessionHeader::new("session"))
+                    .await
+                    .unwrap(),
+            ),
             SessionOptions::default()
                 .context_window(100_000)
                 .compaction(CompactionSettings {
@@ -684,27 +688,28 @@ async fn prompt_too_long_recovers_without_requiring_the_word_context() {
 #[tokio::test]
 async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_new_prompt() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(pi_session::SessionHeader::new("resumed-recovery"))
+    let header = pi_session::SessionHeader::new("resumed-recovery");
+    let journal = repo.create(&header).await.unwrap();
+    let log = pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
         .unwrap();
-    store
-        .append_message(Message::User(pi_core::UserMessage::text(
-            "unfinished work",
-            1,
-        )))
-        .unwrap();
+    log.append_message(Message::User(pi_core::UserMessage::text(
+        "unfinished work",
+        1,
+    )))
+    .await
+    .unwrap();
     let failed: Message = serde_json::from_value(serde_json::json!({
         "role": "assistant", "api": "scripted", "provider": "scripted", "model": "test",
         "content": [{"type":"toolCall", "id":"failed-call", "name":"echo", "arguments":{}}],
         "usage": Usage::default(), "stopReason":"error", "errorMessage":"prompt is too long", "timestamp":2,
     })).unwrap();
-    let failed_id = store.append_message(failed).unwrap();
+    let failed_id = log.append_message(failed).await.unwrap();
     let result: Message = serde_json::from_value(serde_json::json!({
         "role":"toolResult", "toolCallId":"failed-call", "toolName":"echo",
         "content":[{"type":"text", "text":"partial tool result"}], "isError":false, "timestamp":3,
     }))
     .unwrap();
-    let result_id = store.append_message(result).unwrap();
+    let result_id = log.append_message(result).await.unwrap();
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("new answer".into())]);
     let provider = plugin.provider();
     let session = Session::open_standalone(
@@ -720,7 +725,7 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
             })
             .build()
             .unwrap(),
-        repo.open("resumed-recovery").unwrap(),
+        repo.open("resumed-recovery").await.unwrap(),
         SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
@@ -855,7 +860,7 @@ async fn cancelled_recovery_omission_is_durable_even_without_a_summary() {
             .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
-        harness.repo.open("session").unwrap(),
+        harness.repo.open("session").await.unwrap(),
         SessionOptions::default(),
     )
     .await
