@@ -815,6 +815,7 @@ fn write_mcp_config(
 
 async fn run(server_url: &str, scenario: &str) -> Result<(), String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let context = read_context()?;

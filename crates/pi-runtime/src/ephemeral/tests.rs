@@ -30,7 +30,7 @@ fn request(tools: &[&str]) -> EphemeralSessionRequest {
         origin: "test maintenance".to_string(),
         inherit_history: false,
         history_tail: None,
-        messages: vec![Message::User(UserMessage::text("maintain", 0))],
+        messages: vec![Message::user(UserMessage::text("maintain", 0))],
         tools: tools.iter().map(|name| name.to_string()).collect(),
         plugins: Vec::new(),
         model: None,
@@ -131,7 +131,7 @@ async fn tool_loop_is_scoped_and_does_not_emit_parent_events_or_hooks() {
         })
         .agent_options(AgentOptions {
             active_tools: vec!["allowed".to_string(), "forbidden".to_string()],
-            messages: vec![Message::User(UserMessage::text("parent history", 0))],
+            messages: vec![Message::user(UserMessage::text("parent history", 0))],
             ..AgentOptions::default()
         })
         .build()
@@ -182,7 +182,7 @@ async fn tool_loop_is_scoped_and_does_not_emit_parent_events_or_hooks() {
     );
     assert_eq!(
         requests[0].messages[1],
-        Message::User(UserMessage::text("maintain", 0))
+        Message::user(UserMessage::text("maintain", 0))
     );
     assert_eq!(requests[0].session_id, runtime.agent().session_id());
     assert_eq!(requests[0].session_id, requests[1].session_id);
@@ -413,11 +413,11 @@ struct AuthProvider {
 
 fn long_history() -> Vec<Message> {
     let mut messages = vec![
-        Message::User(UserMessage::text("Original task.", 0)),
-        Message::User(UserMessage::text("Keep the user's constraints.", 0)),
+        Message::user(UserMessage::text("Original task.", 0)),
+        Message::user(UserMessage::text("Keep the user's constraints.", 0)),
     ];
     messages.extend((0..12).map(|index| {
-        Message::User(UserMessage::text(
+        Message::user(UserMessage::text(
             format!(
                 "Historical evidence {index}: {}",
                 "verified result ".repeat(550)
@@ -536,14 +536,12 @@ async fn detached_compaction_preserves_first_replay_and_only_rewrites_private_co
 #[tokio::test]
 async fn incomplete_or_failed_compaction_never_commits_a_partial_summary() {
     let truncated = ScriptedTurn::Events(vec![
-        pi_core::StreamEvent::Start {
-            metadata: pi_core::ResponseMetadata::new(
-                "scripted".into(),
-                "test".into(),
-                "scripted",
-                0,
-            ),
-        },
+        pi_core::StreamEvent::start(pi_core::ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         pi_core::StreamEvent::TextStart { content_index: 0 },
         pi_core::StreamEvent::TextDelta {
             content_index: 0,
@@ -553,10 +551,7 @@ async fn incomplete_or_failed_compaction_never_commits_a_partial_summary() {
             content_index: 0,
             text_signature: None,
         },
-        pi_core::StreamEvent::Done {
-            reason: pi_core::StopReason::Length,
-            usage: pi_core::Usage::default(),
-        },
+        pi_core::StreamEvent::done(pi_core::StopReason::Length, pi_core::Usage::default()),
     ]);
     for summary in [
         ScriptedTurn::Text(String::new()),
@@ -622,9 +617,12 @@ async fn final_response_and_exhausted_iteration_budget_do_not_pay_for_compaction
 async fn compaction_summary_usage_shares_the_aggregate_input_budget() {
     use pi_core::{ResponseMetadata, StopReason, StreamEvent, Usage};
     let summary = ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -634,13 +632,13 @@ async fn compaction_summary_usage_shares_the_aggregate_input_budget() {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 cache_read: 25_000,
                 ..Usage::default()
             },
-        },
+        ),
     ]);
     let scripted = ScriptedProviderPlugin::scripted([
         review_tool_call(),
@@ -742,14 +740,12 @@ async fn aggregate_input_budget_counts_cached_tokens_and_stops_after_balanced_to
     use pi_core::{ResponseMetadata, StopReason, StreamEvent, Usage};
     let turn = || {
         ScriptedTurn::Events(vec![
-            StreamEvent::Start {
-                metadata: ResponseMetadata::new(
-                    ProviderId::new("scripted"),
-                    ModelId::new("test"),
-                    "scripted",
-                    0,
-                ),
-            },
+            StreamEvent::start(ResponseMetadata::new(
+                ProviderId::new("scripted"),
+                ModelId::new("test"),
+                "scripted",
+                0,
+            )),
             StreamEvent::ToolCallStart {
                 content_index: 0,
                 id: ToolCallId::new("probe"),
@@ -763,15 +759,15 @@ async fn aggregate_input_budget_counts_cached_tokens_and_stops_after_balanced_to
                 content_index: 0,
                 thought_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::ToolUse,
-                usage: Usage {
+            StreamEvent::done(
+                StopReason::ToolUse,
+                Usage {
                     input: 10,
                     cache_read: 30,
                     cache_write: 20,
                     ..Usage::default()
                 },
-            },
+            ),
         ])
     };
     let scripted = ScriptedProviderPlugin::scripted([turn(), turn(), turn()]);
@@ -843,8 +839,8 @@ async fn inherited_history_uses_the_parents_message_converter() {
     assert_eq!(
         provider.requests()[0].messages,
         [
-            Message::User(UserMessage::text("retained context", 1)),
-            Message::User(UserMessage::text("maintain", 0)),
+            Message::user(UserMessage::text("retained context", 1)),
+            Message::user(UserMessage::text("maintain", 0)),
         ]
     );
     assert_eq!(runtime.agent().state().messages.as_slice(), &[custom]);
@@ -861,7 +857,7 @@ async fn cold_history_digest_preserves_the_tool_group_at_the_cut() {
     let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     runtime
         .agent()
-        .prompt(vec![Message::User(UserMessage::text("original task", 0))])
+        .prompt(vec![Message::user(UserMessage::text("original task", 0))])
         .await
         .unwrap();
     let original = runtime.agent().state().messages;

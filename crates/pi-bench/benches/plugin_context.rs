@@ -135,7 +135,7 @@ fn main() -> BenchResult<()> {
         let messages: Vec<_> = (0..size)
             .map(|index| {
                 if index % 2 == 0 {
-                    Message::User(UserMessage::text("u".repeat(512), index as i64))
+                    Message::user(UserMessage::text("u".repeat(512), index as i64))
                 } else {
                     Message::assistant(assistant(512))
                 }

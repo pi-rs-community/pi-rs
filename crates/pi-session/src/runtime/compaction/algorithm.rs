@@ -300,6 +300,34 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimat
     }
 }
 
+pub fn estimate_message_context_tokens(messages: &[Message]) -> ContextUsageEstimate {
+    let usage_info = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| standard_assistant_usage(message).map(|usage| (index, usage)));
+    let Some((index, usage)) = usage_info else {
+        let estimated = messages.iter().map(estimate_standard_message_tokens).sum();
+        return ContextUsageEstimate {
+            tokens: estimated,
+            usage_tokens: 0,
+            trailing_tokens: estimated,
+            last_usage_index: None,
+        };
+    };
+    let usage_tokens = calculate_context_tokens(usage);
+    let trailing_tokens = messages[index + 1..]
+        .iter()
+        .map(estimate_standard_message_tokens)
+        .sum();
+    ContextUsageEstimate {
+        tokens: usage_tokens.saturating_add(trailing_tokens),
+        usage_tokens,
+        trailing_tokens,
+        last_usage_index: Some(index),
+    }
+}
+
 pub fn should_compact(
     context_tokens: u64,
     context_window: u64,
@@ -308,6 +336,47 @@ pub fn should_compact(
     settings.enabled
         && (settings.reserve_tokens > context_window
             || context_tokens > context_window - settings.reserve_tokens)
+}
+
+pub fn estimate_standard_message_tokens(message: &Message) -> u64 {
+    let chars = standard_message_chars(message);
+    u64::try_from(chars.saturating_add(3) / 4).unwrap_or(u64::MAX)
+}
+
+fn standard_message_chars(message: &Message) -> usize {
+    match message {
+        Message::System(system) => {
+            let mut chars = content_chars(&system.content)
+                + system
+                    .sections
+                    .iter()
+                    .filter_map(|(_, value)| value.as_deref())
+                    .map(utf16_len)
+                    .sum::<usize>();
+            if let Some(tools) = &system.tools_added {
+                chars += utf16_len(&serde_json::to_string(tools).expect("toolsAdded serializes"));
+            }
+            chars
+        }
+        Message::User(message) => content_chars(&message.content),
+        Message::Assistant(message) => message
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => utf16_len(&text.text),
+                ContentBlock::Thinking(thinking) => utf16_len(&thinking.thinking),
+                ContentBlock::Image(_) => 0,
+                ContentBlock::ToolCall(call) => {
+                    utf16_len(&call.name) + utf16_len(&raw_json_text(&call.arguments))
+                }
+            })
+            .sum(),
+        Message::ToolResult(message) => content_chars(&message.content),
+        Message::Custom(message) => match &message.content {
+            pi_core::CustomMessageContent::Text(text) => utf16_len(text),
+            pi_core::CustomMessageContent::Blocks(content) => content_chars(content),
+        },
+    }
 }
 
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
@@ -329,24 +398,7 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
             }
             chars
         }
-        Some(Message::User(message)) => content_chars(&message.content),
-        Some(Message::Assistant(message)) => message
-            .content
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text(text) => utf16_len(&text.text),
-                ContentBlock::Thinking(thinking) => utf16_len(&thinking.thinking),
-                ContentBlock::Image(_) => 0,
-                ContentBlock::ToolCall(call) => {
-                    utf16_len(&call.name) + utf16_len(&raw_json_text(&call.arguments))
-                }
-            })
-            .sum(),
-        Some(Message::ToolResult(message)) => content_chars(&message.content),
-        Some(Message::Custom(message)) => match &message.content {
-            pi_core::CustomMessageContent::Text(text) => utf16_len(text),
-            pi_core::CustomMessageContent::Blocks(content) => content_chars(content),
-        },
+        Some(standard) => standard_message_chars(standard),
         None => custom_message_chars(message),
     };
     u64::try_from(chars.saturating_add(3) / 4).unwrap_or(u64::MAX)
@@ -696,8 +748,8 @@ fn messages_in(entries: &[CompactableEntry]) -> Vec<AgentMessage> {
         .collect()
 }
 
-fn assistant_usage(message: &AgentMessage) -> Option<&Usage> {
-    let Some(Message::Assistant(message)) = message.as_standard() else {
+fn standard_assistant_usage(message: &Message) -> Option<&Usage> {
+    let Message::Assistant(message) = message else {
         return None;
     };
     (!matches!(message.stop_reason, StopReason::Aborted | StopReason::Error)
@@ -705,8 +757,16 @@ fn assistant_usage(message: &AgentMessage) -> Option<&Usage> {
         .then_some(&message.usage)
 }
 
+fn assistant_usage(message: &AgentMessage) -> Option<&Usage> {
+    message.as_standard().and_then(standard_assistant_usage)
+}
+
 fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 fn json_text(value: &serde_json::Value) -> String {

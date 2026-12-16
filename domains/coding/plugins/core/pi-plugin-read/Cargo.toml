@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 pi-plugin.workspace = true
 async-trait.workspace = true
+memchr.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
 pi-tool-support.workspace = true
@@ -16,6 +17,6 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 image = { version = "0.25.8", default-features = false, features = ["png"] }
 tempfile = "3.21.0"

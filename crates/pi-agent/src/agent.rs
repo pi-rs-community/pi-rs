@@ -360,7 +360,7 @@ impl AgentRuntime {
     }
 }
 
-pub(crate) type RegisteredListeners = Vec<(SubscriptionId, Arc<dyn AgentEventListener>)>;
+pub(crate) type RegisteredListeners = Arc<[(SubscriptionId, Arc<dyn AgentEventListener>)]>;
 
 struct AgentInner {
     state: Arc<Mutex<AgentState>>,
@@ -490,7 +490,7 @@ impl Agent {
                 steering: Arc::new(PendingMessageQueue::new(options.steering_mode)),
                 follow_up: Arc::new(PendingMessageQueue::new(options.follow_up_mode)),
                 queue_edit_gate: Arc::new(tokio::sync::Mutex::new(())),
-                listeners: Arc::new(RwLock::new(Vec::new())),
+                listeners: Arc::new(RwLock::new(Arc::from([]))),
                 next_subscription: AtomicU64::new(1),
                 runtime: RwLock::new(runtime),
                 session_id: RwLock::new(None),
@@ -562,7 +562,7 @@ impl Agent {
     ) -> Result<AgentLoopOutcome, AgentError> {
         let prompts = match input.into() {
             PromptInput::Text(text) => {
-                vec![Message::User(UserMessage::text(text, now_ms()))]
+                vec![Message::user(UserMessage::text(text, now_ms()))]
             }
             PromptInput::Messages(messages) => messages,
         };
@@ -1084,23 +1084,34 @@ impl Agent {
 
     pub fn subscribe(&self, listener: Arc<dyn AgentEventListener>) -> SubscriptionId {
         let id = SubscriptionId(self.inner.next_subscription.fetch_add(1, Ordering::Relaxed));
-        self.inner
-            .listeners
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((id, listener));
-        id
-    }
-
-    pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
-        let mut listeners = self
+        let mut guard = self
             .inner
             .listeners
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = listeners.len();
-        listeners.retain(|(candidate, _)| *candidate != id);
-        before != listeners.len()
+        let mut next = Vec::with_capacity(guard.len() + 1);
+        next.extend(guard.iter().cloned());
+        next.push((id, listener));
+        *guard = Arc::from(next);
+        id
+    }
+
+    pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
+        let mut guard = self
+            .inner
+            .listeners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.iter().any(|(candidate, _)| *candidate == id) {
+            return false;
+        }
+        let next: Vec<_> = guard
+            .iter()
+            .filter(|(candidate, _)| *candidate != id)
+            .cloned()
+            .collect();
+        *guard = Arc::from(next);
+        true
     }
 
     pub fn reset(&self) -> Result<(), AgentError> {
@@ -1559,7 +1570,7 @@ mod queue_edit_tests {
     }
 
     fn user(text: &str, ts: i64) -> Message {
-        Message::User(UserMessage::text(text, ts))
+        Message::user(UserMessage::text(text, ts))
     }
 
     #[tokio::test]

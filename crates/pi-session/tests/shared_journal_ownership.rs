@@ -315,7 +315,7 @@ async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
         .await
         .unwrap();
     source
-        .append_message(pi_core::Message::User(pi_core::UserMessage::text(
+        .append_message(pi_core::Message::user(pi_core::UserMessage::text(
             "fresh message",
             3,
         )))
@@ -325,7 +325,8 @@ async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
 
     let (fork_header, _, fork_state) = source
         .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
-        .unwrap();
+        .unwrap()
+        .into_parts();
     let fork = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_entries = fork.branch_entries().unwrap();
     assert_eq!(fork_entries.len(), source_entries.len());
@@ -340,7 +341,7 @@ async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
 async fn fork_detaches_replay_backing_without_mutating_the_source() {
     let handle = tokio::runtime::Handle::current();
     let log = SessionStore::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
-    log.append_message(pi_core::Message::User(pi_core::UserMessage::text(
+    log.append_message(pi_core::Message::user(pi_core::UserMessage::text(
         "hello", 1,
     )))
     .await
@@ -368,7 +369,8 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
 
     let (fork_header, _, fork_state) = source
         .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
-        .unwrap();
+        .unwrap()
+        .into_parts();
     let fork = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_record = fork.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(fork_entry) = fork_record.entry.as_ref() else {
@@ -406,7 +408,7 @@ async fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
         .unwrap(),
     )
     .unwrap();
-    let draft = Arc::new(SessionEntry::Compaction(CompactionEntry {
+    let draft = Arc::new(SessionEntry::compaction(CompactionEntry {
         first_kept_entry_id: None,
         from_hook: None,
         system_message: Some(snapshot),

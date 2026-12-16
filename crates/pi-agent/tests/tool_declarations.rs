@@ -79,7 +79,7 @@ async fn tool_loadout_changes_are_declared_once_in_transcript_and_native_events(
     let Message::System(system) = &mut replay[0] else {
         panic!("system")
     };
-    let parameters = &mut system.tools_added.as_mut().unwrap()[0].parameters;
+    let parameters = &mut Arc::make_mut(system).tools_added.as_mut().unwrap()[0].parameters;
     let original = parameters.clone();
     *parameters = raw_json(r#"{"additionalProperties":true,"type":"object"}"#);
     assert_eq!(
@@ -189,7 +189,7 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
         parameters: raw_json("{}"),
         constrained_sampling: Some(pi_core::ConstrainedSampling::Disabled),
     }]);
-    let previous = Message::System(previous);
+    let previous = Message::system(previous);
     let mut intent = pi_core::SystemMessage::text("keep instruction", 2);
     intent.sections = vec![("section".into(), Some("keep section".into()))];
     intent.tools_added = Some(vec![pi_core::ToolDeclaration {
@@ -201,7 +201,7 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
     intent.tools_removed = Some(vec![pi_core::ToolReference {
         name: "unknown".into(),
     }]);
-    let intent = Message::System(intent);
+    let intent = Message::system(intent);
     let agent = Agent::with_runtime(
         AgentOptions {
             messages: vec![previous.clone()],
@@ -219,7 +219,7 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
     let outcome = agent
         .prompt(vec![
             intent,
-            Message::User(pi_core::UserMessage::text("first", 3)),
+            Message::user(pi_core::UserMessage::text("first", 3)),
         ])
         .await
         .unwrap();

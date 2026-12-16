@@ -135,7 +135,7 @@ mod tests {
     use pi_core::UserMessage;
 
     fn user(text: &str, timestamp_ms: i64) -> Message {
-        Message::User(UserMessage::text(text, timestamp_ms))
+        Message::user(UserMessage::text(text, timestamp_ms))
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use pi_plugin::{ToolExposure, ToolInfo};
 
@@ -94,9 +95,11 @@ pub(crate) fn description(tools: &[ToolInfo], options: &CodemodeOptions) -> Stri
     if groups.is_empty() {
         return sections.join("\n\n");
     }
-    let collator =
+    static COLLATOR: LazyLock<icu_collator::CollatorBorrowed<'static>> = LazyLock::new(|| {
         icu_collator::Collator::try_new(icu_locale::locale!("en-US").into(), Default::default())
-            .expect("compiled English collation data");
+            .expect("compiled English collation data")
+    });
+    let collator = &*COLLATOR;
     let mut groups = groups.into_iter().collect::<Vec<_>>();
     groups.sort_by(|(left, _), (right, _)| match (left, right) {
         (None, None) => std::cmp::Ordering::Equal,

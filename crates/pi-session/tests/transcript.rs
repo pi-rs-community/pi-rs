@@ -60,7 +60,7 @@ async fn initial_tools_preserve_absence_empty_and_selection_across_projection_an
         let journal = repo.create(&header).await.unwrap();
         let log = SessionStore::deferred(header, journal, handle.clone()).unwrap();
         let root = log
-            .append_message(Message::User(UserMessage::text("hello", 1)))
+            .append_message(Message::user(UserMessage::text("hello", 1)))
             .await
             .unwrap();
         let original = log.encode_jsonl().unwrap();
@@ -122,11 +122,12 @@ async fn initial_tools_preserve_absence_empty_and_selection_across_projection_an
             ),
             ("tree", ForkOptions::Tree, Some(vec![])),
         ] {
-            let (fork_header, mutations, _) = log
+            let prepared = log
                 .prepare_fork(SessionHeader::new(format!("{name}-{kind}")), &options)
                 .unwrap();
-            let staged = repo.fork(&fork_header, &mutations).await.unwrap();
+            let staged = repo.fork(prepared).await.unwrap();
             let (opened, guard) = staged.into_parts();
+            assert!(opened.is_prevalidated());
             guard.commit();
             let fork = SessionStore::from_opened(opened, handle.clone()).unwrap();
             assert_eq!(fork.context().unwrap().active_tool_names, expected);
@@ -183,12 +184,12 @@ async fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire
     log.append_message(AgentMessage::custom(raw_json(wire.clone())).unwrap())
         .await
         .unwrap();
-    log.append(SessionEntry::CustomMessage(CustomMessageEntry {
+    log.append(SessionEntry::CustomMessage(Box::new(CustomMessageEntry {
         custom_type: "extension.notice".into(),
         content: CustomMessageContent::Text("visible notice".into()),
         display: true,
         details: Some(raw_json(json!({"kept": "details"}))),
-    }))
+    })))
     .await
     .unwrap();
     log.set_name(Some("saved name".into())).await.unwrap();
@@ -228,11 +229,11 @@ async fn transcript_preserves_branch_compaction_and_native_inherited_context() {
         )
         .await
         .unwrap();
-    log.append_message(Message::User(UserMessage::text("abandoned branch", 2)))
+    log.append_message(Message::user(UserMessage::text("abandoned branch", 2)))
         .await
         .unwrap();
     log.branch(Some(&seed)).await.unwrap();
-    log.append_message(Message::User(UserMessage::text("selected branch", 3)))
+    log.append_message(Message::user(UserMessage::text("selected branch", 3)))
         .await
         .unwrap();
     assert_projection_matches(&log);
@@ -244,13 +245,13 @@ async fn transcript_preserves_branch_compaction_and_native_inherited_context() {
             .len(),
         2
     );
-    log.append(SessionEntry::Compaction(CompactionEntry {
+    log.append(SessionEntry::compaction(CompactionEntry {
         first_kept_entry_id: None,
         from_hook: None,
         system_message: None,
         summary: "summary".into(),
         retained_tail: vec![
-            AgentMessage::from_message(Message::User(UserMessage::text("retained", 3))).unwrap(),
+            AgentMessage::from_message(Message::user(UserMessage::text("retained", 3))).unwrap(),
         ],
         retained_entry_ids: vec![],
         tokens_before: 100,
@@ -342,7 +343,7 @@ async fn transcript_preserves_context_edits_and_configuration_across_parallel_re
     let journal = repo.create(&header).await.unwrap();
     let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let target = log
-        .append_message(Message::User(UserMessage::text("original", 1)))
+        .append_message(Message::user(UserMessage::text("original", 1)))
         .await
         .unwrap();
     for _ in 0..2_100 {
@@ -353,7 +354,7 @@ async fn transcript_preserves_context_edits_and_configuration_across_parallel_re
         .await
         .unwrap();
     }
-    log.append(SessionEntry::ContextEdit(pi_session::ContextEditEntry {
+    log.append(SessionEntry::context_edit(pi_session::ContextEditEntry {
         target_id: target,
         replacement: Some(pi_session::ContextEditReplacement {
             content: CustomMessageContent::Text("edited".into()),

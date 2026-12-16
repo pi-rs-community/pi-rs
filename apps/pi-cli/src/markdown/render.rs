@@ -297,7 +297,7 @@ impl StreamingRenderConfig {
             .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware);
         let tui_md_revision = options
             .tui_registry
-            .map_or(0, pi_plugin::ratatui::TuiRegistry::transcript_revision);
+            .map_or(0, pi_plugin::ratatui::TuiRegistry::markdown_revision);
         Self {
             width: options.width,
             padding_x: options.padding_x,

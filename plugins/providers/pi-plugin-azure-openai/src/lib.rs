@@ -178,12 +178,7 @@ impl ProviderPlugin for AzureOpenAiPlugin {
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_provider(self.canonical_provider.clone())?;
-        for model in azure_openai_models() {
-            let mut canonical = model.clone();
-            canonical.provider = "azure".into();
-            context.register_model(canonical)?;
-            context.register_model(model)?;
-        }
+        context.register_shared_models(catalog::azure_canonical_and_compat_shared_models())?;
         Ok(())
     }
 }
@@ -713,10 +708,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(
-                    b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
-                        .to_vec(),
-                )])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                ))])),
             })
         }
     }

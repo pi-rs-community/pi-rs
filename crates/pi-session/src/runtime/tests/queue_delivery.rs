@@ -186,7 +186,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
         for index in 0..4 {
             session
                 .enqueue_message(
-                    Message::User(UserMessage::text(format!("queued-{index}"), index)),
+                    Message::user(UserMessage::text(format!("queued-{index}"), index)),
                     QueueKind::NextRun,
                 )
                 .await

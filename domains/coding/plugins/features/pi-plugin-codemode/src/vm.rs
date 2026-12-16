@@ -56,7 +56,13 @@ pub(crate) fn sandbox_fingerprint(models_enabled: bool) -> String {
     } else {
         b"\0models=0"
     });
-    format!("{:x}", hasher.finalize())
+    use std::fmt::Write as _;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 #[allow(dead_code)]
@@ -64,6 +70,11 @@ pub(crate) fn seed_from_key(seed_material: &str) -> u32 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(seed_material.as_bytes());
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+pub(crate) enum VmMessage {
+    Reply(Reply),
+    Wake,
 }
 
 pub(crate) struct Reply {
@@ -93,7 +104,7 @@ pub(crate) struct VmInput {
     pub parent_signal: AbortSignal,
     pub output: Arc<Mutex<Output>>,
     pub requests: UnboundedSender<Request>,
-    pub replies: mpsc::Receiver<Reply>,
+    pub replies: mpsc::Receiver<VmMessage>,
     pub deadline: Option<Instant>,
     pub memory_limit: usize,
     pub models: bool,
@@ -389,22 +400,14 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
         if expired(input.deadline) {
             return Err(timeout_error(input.source.timeout));
         }
-        for _ in 0..50 {
-            match runtime.execute_pending_job() {
-                Ok(false) => break,
-                Ok(true) => {}
-                Err(error) => {
-                    if let Some(outcome) = state.borrow_mut().outcome.take() {
-                        return Ok(outcome);
-                    }
-                    return Err(error
-                        .0
-                        .with(|ctx| describe_error(&ctx, rquickjs::Error::Exception)));
-                }
+        if let Err(error) = context.with(|ctx| ctx.drain_jobs()) {
+            if let Some(outcome) = state.borrow_mut().outcome.take() {
+                return Ok(outcome);
             }
-            if state.borrow().outcome.is_some() {
-                break;
-            }
+            return Err(context.with(|ctx| match error.into_value(&ctx) {
+                Ok(value) => describe_exception_value(value),
+                Err(err) => describe_error(&ctx, err),
+            }));
         }
         if state.borrow().outcome.is_some() || runtime.is_job_pending() {
             continue;
@@ -419,8 +422,21 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                 .map_err(|error| context.with(|ctx| describe_error(&ctx, error)))?;
             continue;
         }
-        match input.replies.recv_timeout(Duration::from_millis(10)) {
-            Ok(reply) => {
+        let recv_result = match input.deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(timeout_error(input.source.timeout));
+                }
+                input.replies.recv_timeout(deadline - now)
+            }
+            None => input
+                .replies
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match recv_result {
+            Ok(VmMessage::Reply(reply)) => {
                 state.borrow_mut().pending.remove(&reply.id);
                 context
                     .with(|ctx| {
@@ -440,7 +456,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                     })
                     .map_err(|error| context.with(|ctx| describe_error(&ctx, error)))?;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(VmMessage::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("Script sandbox failed: Script host disconnected".into());
             }
@@ -466,28 +482,31 @@ fn compile_script<'js>(ctx: &Ctx<'js>, code: &str) -> rquickjs::Result<Function<
     eval.call((source,))
 }
 
+fn describe_exception_value(value: rquickjs::Value<'_>) -> String {
+    if let Some(exception) = value.as_exception() {
+        let name: String = exception.get("name").unwrap_or_else(|_| "Error".into());
+        let message = exception.message().unwrap_or_default();
+        let stack = exception.stack().unwrap_or_default();
+        let frames = stack
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.contains("codemode-prelude.js"))
+            .collect::<Vec<_>>();
+        let head = if message.is_empty() {
+            name
+        } else {
+            format!("{name}: {message}")
+        };
+        return std::iter::once(head.as_str())
+            .chain(frames)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    "Error: QuickJS execution failed".into()
+}
+
 fn describe_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     if error.is_exception() {
-        let value = ctx.catch();
-        if let Some(exception) = value.as_exception() {
-            let name: String = exception.get("name").unwrap_or_else(|_| "Error".into());
-            let message = exception.message().unwrap_or_default();
-            let stack = exception.stack().unwrap_or_default();
-            let frames = stack
-                .lines()
-                .filter(|line| !line.trim().is_empty() && !line.contains("codemode-prelude.js"))
-                .collect::<Vec<_>>();
-            let head = if message.is_empty() {
-                name
-            } else {
-                format!("{name}: {message}")
-            };
-            return std::iter::once(head.as_str())
-                .chain(frames)
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        return "Error: QuickJS execution failed".into();
+        return describe_exception_value(ctx.catch());
     }
     format!("Script sandbox failed: {error}")
 }

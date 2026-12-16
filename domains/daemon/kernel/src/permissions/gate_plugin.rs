@@ -138,6 +138,7 @@ pub struct ApprovalGatePlugin {
     default_workspace: Option<String>,
     session_id_override: Option<String>,
     observed_session_id: RwLock<Option<String>>,
+    cached_readonly_mcp_tools: RwLock<Option<Vec<String>>>,
     clock: ClockFn,
     has_custom_clock: bool,
     async_risk_classifier: Option<Arc<dyn AsyncRiskClassifier>>,
@@ -160,6 +161,7 @@ impl Clone for ApprovalGatePlugin {
             default_workspace: self.default_workspace.clone(),
             session_id_override: self.session_id_override.clone(),
             observed_session_id: RwLock::new(None),
+            cached_readonly_mcp_tools: RwLock::new(None),
             clock: Arc::clone(&self.clock),
             has_custom_clock: self.has_custom_clock,
             async_risk_classifier: self.async_risk_classifier.clone(),
@@ -197,6 +199,7 @@ impl ApprovalGatePlugin {
             default_workspace: None,
             session_id_override: None,
             observed_session_id: RwLock::new(None),
+            cached_readonly_mcp_tools: RwLock::new(None),
             clock: Arc::new(pi_utils::time::unix_timestamp_ms),
             has_custom_clock: false,
             async_risk_classifier: None,
@@ -427,14 +430,32 @@ impl ApprovalGatePlugin {
         {
             policy = policy.with_cwd(active_cwd);
         }
-        let Ok(infos) = context.session.tool_infos() else {
-            return policy;
+        let cached_readonly = self
+            .cached_readonly_mcp_tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let discovered_readonly_mcp = match cached_readonly {
+            Some(cached) => cached,
+            None => {
+                let Ok(infos) = context.session.tool_infos() else {
+                    return policy;
+                };
+                let discovered: Vec<String> = infos
+                    .into_iter()
+                    .filter_map(|info| {
+                        (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
+                            && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
+                            .then_some(info.spec.name)
+                    })
+                    .collect();
+                *self
+                    .cached_readonly_mcp_tools
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(discovered.clone());
+                discovered
+            }
         };
-        let discovered_readonly_mcp = infos.into_iter().filter_map(|info| {
-            (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
-                && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
-                .then_some(info.spec.name)
-        });
         policy.with_readonly_tools(discovered_readonly_mcp)
     }
 
@@ -589,6 +610,10 @@ impl Plugin for ApprovalGatePlugin {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_owned());
         }
+        *self
+            .cached_readonly_mcp_tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 

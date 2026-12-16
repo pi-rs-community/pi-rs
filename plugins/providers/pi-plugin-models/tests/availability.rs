@@ -54,10 +54,10 @@ impl HttpTransport for Transport {
             headers.clone(),
             serde_json::from_slice(body.get().as_bytes()).unwrap(),
         ));
-        let response =
+        let response = pi_provider::Bytes::from(
             json!({"success":true,"result":{"answers":{"q":{"type":"noul","noul":0.75}}}})
-                .to_string()
-                .into_bytes();
+                .to_string(),
+        );
         Ok(HttpResponse {
             status: 200,
             content_type: Some("application/json".into()),

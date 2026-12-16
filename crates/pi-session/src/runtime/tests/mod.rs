@@ -77,14 +77,12 @@ pub(super) fn message_entry(message: Message) -> SessionEntry {
 
 pub(super) fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                "scripted".into(),
-                "test".into(),
-                "scripted",
-                now_ms().saturating_add(60_000),
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            now_ms().saturating_add(60_000),
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -94,14 +92,14 @@ pub(super) fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTur
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: total_tokens,
                 total_tokens,
                 ..Usage::default()
             },
-        },
+        ),
     ])
 }
 
@@ -194,7 +192,8 @@ impl Plugin for PersistMessageEndReplacement {
     ) -> Result<MessageEndPatch, PluginError> {
         let message = match event.message {
             Message::User(mut user) => {
-                user.content = vec![ContentBlock::Text(TextContent::new("persisted user"))];
+                Arc::make_mut(&mut user).content =
+                    vec![ContentBlock::Text(TextContent::new("persisted user"))];
                 Message::User(user)
             }
             Message::Assistant(assistant) => {
@@ -239,13 +238,21 @@ impl SessionJournal for ToggleableFailJournal {
         self.inner.materialize(header, mutations).await
     }
 
-    async fn append(&mut self, mutations: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+    async fn append(
+        &mut self,
+        mutations: &[SessionMutation],
+        durability: crate::CommitDurability,
+    ) -> Result<(), crate::HistoryError> {
         if self.fail_writes.load(Ordering::Acquire) {
             return Err(crate::HistoryError::Storage(
                 "injected write failure".to_string(),
             ));
         }
-        self.inner.append(mutations).await
+        self.inner.append(mutations, durability).await
+    }
+
+    async fn sync(&mut self) -> Result<(), crate::HistoryError> {
+        self.inner.sync().await
     }
 
     async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {

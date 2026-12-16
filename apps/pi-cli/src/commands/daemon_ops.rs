@@ -342,10 +342,7 @@ fn drain_followed_handle(state: &mut FollowedFile, out: &mut dyn Write) -> Resul
         }
     }
 
-    if wrote_any && !flush_out(out)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!(wrote_any && !flush_out(out)?))
 }
 
 fn flush_pending_partial_line(

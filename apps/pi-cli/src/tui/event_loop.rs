@@ -76,11 +76,13 @@ pub(crate) async fn run(
     }
 }
 
+const MAX_DRAINED_SESSION_UPDATES: usize = 256;
+
 fn render_tui_frame(
     terminal: &mut TuiTerminal,
     app: &App,
     palette: UiPalette,
-    surface: &mut ScreenTextSurface,
+    surface: Option<&mut ScreenTextSurface>,
     fullscreen: bool,
     force_clear: bool,
 ) -> Result<(u16, ratatui::layout::Size), String> {
@@ -94,6 +96,7 @@ fn render_tui_frame(
         crossterm::terminal::BeginSynchronizedUpdate
     );
     if force_clear {
+        app.host.extension_surface.reset_graphics();
         if fullscreen {
             let _ = terminal::write_disable_autowrap(terminal.backend_mut());
         }
@@ -112,7 +115,7 @@ fn render_tui_frame(
                 app,
                 palette,
                 show_hardware_cursor,
-                Some(surface),
+                surface,
             );
         })
         .map_err(|error| error.to_string());
@@ -122,9 +125,13 @@ fn render_tui_frame(
             let result = (areas.transcript.height, rendered_size);
             let paint = app.host.extension_surface.prepare_frame(completed.buffer);
             paint
-                .emit(terminal)
+                .emit_queued(terminal)
                 .and_then(|()| {
-                    terminal::sync_ime_cursor(terminal, areas.ime_cursor, show_hardware_cursor)
+                    terminal::sync_ime_cursor_queued(
+                        terminal,
+                        areas.ime_cursor,
+                        show_hardware_cursor,
+                    )
                 })
                 .map(|()| result)
                 .map_err(|error| error.to_string())
@@ -294,12 +301,13 @@ async fn run_loop(
     let mut generation_status_override = None;
     let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
     let mut surface = ScreenTextSurface::default();
+    let mut surface_dirty = true;
     let initial_fullscreen = terminal.fullscreen;
     let (mut transcript_viewport_height, initial_size) = render_tui_frame(
         terminal.terminal_mut(),
         &app,
         palette,
-        &mut surface,
+        None,
         initial_fullscreen,
         false,
     )?;
@@ -308,6 +316,8 @@ async fn run_loop(
     let mut last_frame_at = Instant::now();
     let mut redraw_pending = false;
     let mut force_clear_screen = false;
+    let mut pending_snapshot_sync = false;
+    let mut pending_transcript_dirty = false;
     while !app.quit {
         let next_frame_at = last_frame_at
             .checked_add(MIN_FRAME_INTERVAL)
@@ -318,40 +328,12 @@ async fn run_loop(
         let mut transcript_dirty = true;
         let mut mark_redraw = true;
         tokio::select! {
+            biased;
             _ = tokio::time::sleep_until(next_frame_at.into()), if redraw_pending => {
                 if app.host.extension_surface.can_accept_input() {
-                    let outcome = process_terminal_input_batch(
-                        &mut InputLoopCtx {
-                            app: &mut app,
-                            terminal,
-                            events: &mut events,
-                            session: &session,
-                            project_trust: &project_trust,
-                            effect_sender: &effect_sender,
-                            paste_sender: &paste_sender,
-                            paste_pending: &mut paste_pending,
-                            clipboard: &mut clipboard,
-                            surface: &surface,
-                            transcript_viewport_height,
-                            surface_snapshot: &surface_requests.snapshot,
-                            palette: &mut palette,
-                            detected_palette: &mut detected_palette,
-                            live_palette_slots: &mut live_palette_slots,
-                            cached_terminal_size: &mut cached_terminal_size,
-                        },
-                        None,
-                    )
-                    .await?;
-                    if app.quit {
-                        break;
-                    }
-                    force_clear_screen |= outcome.force_clear;
-                    let needs_post_sync = outcome.sync_snapshot
-                        || app.viewport.fullscreen != terminal.fullscreen
-                        || app.host.pending_host_op.is_some()
-                        || app.modal.pending_auth.is_some()
-                        || !app.transcript.pending_edit_preview_jobs.is_empty();
-                    if needs_post_sync {
+                    if pending_snapshot_sync && app.host.extension_surface.has_active_input_targets() {
+                        let sync_tx_dirty = std::mem::take(&mut pending_transcript_dirty);
+                        pending_snapshot_sync = false;
                         sync_post_event_state(
                             &mut PostEventContext {
                                 app: &mut app,
@@ -367,26 +349,85 @@ async fn run_loop(
                                 preview_sender: &preview_sender,
                                 cached_terminal_size: &mut cached_terminal_size,
                             },
-                            outcome.sync_snapshot,
-                            outcome.transcript_dirty,
+                            true,
+                            sync_tx_dirty,
                         )
                         .await?;
-                    } else if app.host.extension_surface.take_mouse_selection_reset() {
-                        app.viewport.screen_selection = None;
                     }
+                    let outcome = process_terminal_input_batch(
+                        &mut InputLoopCtx {
+                            app: &mut app,
+                            terminal,
+                            events: &mut events,
+                            session: &session,
+                            project_trust: &project_trust,
+                            effect_sender: &effect_sender,
+                            paste_sender: &paste_sender,
+                            paste_pending: &mut paste_pending,
+                            clipboard: &mut clipboard,
+                            surface: &mut surface,
+                            surface_dirty: &mut surface_dirty,
+                            transcript_viewport_height: &mut transcript_viewport_height,
+                            surface_snapshot: &surface_requests.snapshot,
+                            palette: &mut palette,
+                            detected_palette: &mut detected_palette,
+                            live_palette_slots: &mut live_palette_slots,
+                            cached_terminal_size: &mut cached_terminal_size,
+                        },
+                        None,
+                    )
+                    .await?;
+                    if app.quit {
+                        break;
+                    }
+                    force_clear_screen |= outcome.force_clear;
+                    pending_snapshot_sync |= outcome.sync_snapshot;
+                    pending_transcript_dirty |= outcome.transcript_dirty;
+                }
+                let do_snapshot_sync = std::mem::take(&mut pending_snapshot_sync);
+                let do_transcript_dirty = std::mem::take(&mut pending_transcript_dirty);
+                let needs_post_sync = do_snapshot_sync
+                    || app.viewport.fullscreen != terminal.fullscreen
+                    || app.host.pending_host_op.is_some()
+                    || app.modal.pending_auth.is_some()
+                    || !app.transcript.pending_edit_preview_jobs.is_empty();
+                if needs_post_sync {
+                    sync_post_event_state(
+                        &mut PostEventContext {
+                            app: &mut app,
+                            terminal,
+                            events: &mut events,
+                            session: &session,
+                            clipboard: &mut clipboard,
+                            external_editor: surface_requests.external_editor.as_deref(),
+                            surface_snapshot: &surface_requests.snapshot,
+                            agent_dir: &agent_dir,
+                            login_sender: &login_sender,
+                            generation_status_override: &mut generation_status_override,
+                            preview_sender: &preview_sender,
+                            cached_terminal_size: &mut cached_terminal_size,
+                        },
+                        do_snapshot_sync,
+                        do_transcript_dirty,
+                    )
+                    .await?;
+                } else if app.host.extension_surface.take_mouse_selection_reset() {
+                    app.viewport.screen_selection = None;
                 }
                 let rendered_size;
                 let clear_before_draw =
                     std::mem::take(&mut force_clear_screen) || cached_terminal_size.is_none();
                 let fullscreen = terminal.fullscreen;
+                let capture_surface = fullscreen && app.viewport.screen_selection.is_some();
                 (transcript_viewport_height, rendered_size) = render_tui_frame(
                     terminal.terminal_mut(),
                     &app,
                     palette,
-                    &mut surface,
+                    capture_surface.then_some(&mut surface),
                     fullscreen,
                     clear_before_draw,
                 )?;
+                surface_dirty = !capture_surface;
                 cached_terminal_size = Some(rendered_size);
                 surface_requests.publish_regions(&mut app.host.extension_surface);
                 last_frame_at = Instant::now();
@@ -400,6 +441,29 @@ async fn run_loop(
                     (events.next().await, false)
                 }
             }, if app.host.extension_surface.can_accept_input() => {
+                if pending_snapshot_sync && app.host.extension_surface.has_active_input_targets() {
+                    let sync_tx_dirty = std::mem::take(&mut pending_transcript_dirty);
+                    pending_snapshot_sync = false;
+                    sync_post_event_state(
+                        &mut PostEventContext {
+                            app: &mut app,
+                            terminal,
+                            events: &mut events,
+                            session: &session,
+                            clipboard: &mut clipboard,
+                            external_editor: surface_requests.external_editor.as_deref(),
+                            surface_snapshot: &surface_requests.snapshot,
+                            agent_dir: &agent_dir,
+                            login_sender: &login_sender,
+                            generation_status_override: &mut generation_status_override,
+                            preview_sender: &preview_sender,
+                            cached_terminal_size: &mut cached_terminal_size,
+                        },
+                        true,
+                        sync_tx_dirty,
+                    )
+                    .await?;
+                }
                 let outcome = process_terminal_input_batch(
                     &mut InputLoopCtx {
                         app: &mut app,
@@ -411,8 +475,9 @@ async fn run_loop(
                         paste_sender: &paste_sender,
                         paste_pending: &mut paste_pending,
                         clipboard: &mut clipboard,
-                        surface: &surface,
-                        transcript_viewport_height,
+                        surface: &mut surface,
+                        surface_dirty: &mut surface_dirty,
+                        transcript_viewport_height: &mut transcript_viewport_height,
                         surface_snapshot: &surface_requests.snapshot,
                         palette: &mut palette,
                         detected_palette: &mut detected_palette,
@@ -441,12 +506,65 @@ async fn run_loop(
                     continue;
                 }
             }
-            session_update = observation.recv() => match session_update {
-                Some(SessionUpdate::Event { event, .. }) => {
-                    app.update(AppMessage::SessionEvent {
-                        event: Box::new(event),
-                        snapshot: Box::new(session.snapshot()),
-                    });
+            session_update = observation.recv() => {
+                // Drain queued streaming updates in one batch so high-rate token bursts only sync
+                // snapshots once per burst and defer extension area/transcript snapshots to the
+                // 60 Hz frame boundary.
+                let mut next_update = session_update;
+                let mut applied_events = false;
+                let mut saw_reset_or_quit = false;
+                for _ in 0..MAX_DRAINED_SESSION_UPDATES {
+                    match next_update {
+                        Some(SessionUpdate::Event { event, .. }) => {
+                            app.viewport.screen_selection = None;
+                            app.apply_session_event(event);
+                            applied_events = true;
+                        }
+                        Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {
+                            let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
+                            app.rebind_session(
+                                &session,
+                                &snapshot,
+                                &agent_dir,
+                                project_trusted,
+                                detected_palette.terminal_appearance,
+                                SessionRebindScope::Replacement {
+                                    epoch: version.epoch,
+                                    status_override: generation_status_override.take(),
+                                },
+                            );
+                            applied_events = false;
+                            saw_reset_or_quit = true;
+                            break;
+                        }
+                        Some(SessionUpdate::Reset { reason: SessionResetReason::Lagged { .. }, snapshot, .. }) => {
+                            let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
+                            app.rebind_session(
+                                &session,
+                                &snapshot,
+                                &agent_dir,
+                                project_trusted,
+                                detected_palette.terminal_appearance,
+                                SessionRebindScope::LagRecovery,
+                            );
+                            applied_events = false;
+                            saw_reset_or_quit = true;
+                            break;
+                        }
+                        None => {
+                            app.update(AppMessage::Quit);
+                            applied_events = false;
+                            saw_reset_or_quit = true;
+                            break;
+                        }
+                    }
+                    next_update = observation.try_recv();
+                    if next_update.is_none() {
+                        break;
+                    }
+                }
+                if applied_events {
+                    app.sync_snapshot(&session.snapshot());
                     let _ = drain_tui_effects_and_commands(
                         &mut app,
                         &session,
@@ -456,33 +574,13 @@ async fn run_loop(
                     )
                     .await;
                 }
-                Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {
-                    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
-                    app.rebind_session(
-                        &session,
-                        &snapshot,
-                        &agent_dir,
-                        project_trusted,
-                        detected_palette.terminal_appearance,
-                        SessionRebindScope::Replacement {
-                            epoch: version.epoch,
-                            status_override: generation_status_override.take(),
-                        },
-                    );
+                if !saw_reset_or_quit {
+                    pending_snapshot_sync = true;
+                    pending_transcript_dirty = true;
+                    sync_snapshot = false;
+                    transcript_dirty = false;
                 }
-                Some(SessionUpdate::Reset { reason: SessionResetReason::Lagged { .. }, snapshot, .. }) => {
-                    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
-                    app.rebind_session(
-                        &session,
-                        &snapshot,
-                        &agent_dir,
-                        project_trusted,
-                        detected_palette.terminal_appearance,
-                        SessionRebindScope::LagRecovery,
-                    );
-                }
-                None => app.update(AppMessage::Quit),
-            },
+            }
             _ = async {
                 if let Some(sig) = app.host.plugin_overlay_signal.as_ref() {
                     sig.wait().await;
@@ -662,6 +760,23 @@ async fn run_loop(
                                             );
                                         }
                                         A::Copy => {
+                                            if app.viewport.screen_selection.is_some()
+                                                && surface_dirty
+                                            {
+                                                let fullscreen = terminal.fullscreen;
+                                                if let Ok((vh, sz)) = render_tui_frame(
+                                                    terminal.terminal_mut(),
+                                                    &app,
+                                                    palette,
+                                                    Some(&mut surface),
+                                                    fullscreen,
+                                                    false,
+                                                ) {
+                                                    transcript_viewport_height = vh;
+                                                    cached_terminal_size = Some(sz);
+                                                    surface_dirty = false;
+                                                }
+                                            }
                                             if let Some(text) = app
                                                 .viewport.screen_selection
                                                 .and_then(|selection| surface.selected_text(selection))
@@ -862,6 +977,21 @@ async fn run_loop(
                 }
             }
             _ = auto_scroll_tick.tick(), if app.viewport.selection_auto_scroll.is_some() => {
+                if surface_dirty {
+                    let fullscreen = terminal.fullscreen;
+                    if let Ok((vh, sz)) = render_tui_frame(
+                        terminal.terminal_mut(),
+                        &app,
+                        palette,
+                        Some(&mut surface),
+                        fullscreen,
+                        false,
+                    ) {
+                        transcript_viewport_height = vh;
+                        cached_terminal_size = Some(sz);
+                        surface_dirty = false;
+                    }
+                }
                 if !step_selection_auto_scroll(&mut app, &surface) {
                     continue;
                 }
@@ -962,8 +1092,9 @@ struct InputLoopCtx<'a> {
     paste_sender: &'a tokio::sync::mpsc::UnboundedSender<PasteResultPayload>,
     paste_pending: &'a mut bool,
     clipboard: &'a mut SystemClipboard,
-    surface: &'a ScreenTextSurface,
-    transcript_viewport_height: u16,
+    surface: &'a mut ScreenTextSurface,
+    surface_dirty: &'a mut bool,
+    transcript_viewport_height: &'a mut u16,
     surface_snapshot: &'a std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     palette: &'a mut UiPalette,
     detected_palette: &'a mut UiPalette,
@@ -1002,12 +1133,42 @@ async fn drain_tui_effects_and_commands(
     ran
 }
 
+fn ensure_surface_ready(ctx: &mut InputLoopCtx<'_>) {
+    if !*ctx.surface_dirty {
+        return;
+    }
+    let fullscreen = ctx.terminal.fullscreen;
+    if let Ok((vh, sz)) = render_tui_frame(
+        ctx.terminal.terminal_mut(),
+        ctx.app,
+        *ctx.palette,
+        Some(ctx.surface),
+        fullscreen,
+        false,
+    ) {
+        *ctx.transcript_viewport_height = vh;
+        *ctx.cached_terminal_size = Some(sz);
+        *ctx.surface_dirty = false;
+    }
+}
+
 async fn dispatch_native_mouse(
     mouse: crossterm::event::MouseEvent,
     ctx: &mut InputLoopCtx<'_>,
     outcome: &mut InputBatchOutcome,
 ) {
-    use crossterm::event::MouseEventKind;
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    if *ctx.surface_dirty
+        && matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Drag(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left)
+        )
+    {
+        ensure_surface_ready(ctx);
+    }
 
     let dirty = handle_mouse_event(mouse, ctx.app, ctx.surface, ctx.clipboard);
     let had_effects = drain_tui_effects_and_commands(
@@ -1302,6 +1463,12 @@ async fn process_terminal_input_batch(
                     continue;
                 }
                 flush_pending_chars(&mut pending_chars, ctx, &mut outcome);
+                if ctx.terminal.fullscreen
+                    && ctx.app.viewport.screen_selection.is_some()
+                    && *ctx.surface_dirty
+                {
+                    ensure_surface_ready(ctx);
+                }
                 let copied_selection = ctx.terminal.fullscreen
                     && handle_copy_shortcut(key, ctx.app, ctx.surface, ctx.clipboard);
                 let paste_shortcut = ctx
@@ -1336,7 +1503,7 @@ async fn process_terminal_input_batch(
                     ctx.app.viewport.screen_selection = None;
                     let mut ui = KeyUi {
                         clipboard: ctx.clipboard,
-                        transcript_viewport_height: ctx.transcript_viewport_height,
+                        transcript_viewport_height: *ctx.transcript_viewport_height,
                     };
                     handle_key(
                         key,

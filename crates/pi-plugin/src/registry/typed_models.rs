@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{AnyModelSpec, CoreError, ModelType, PluginId, ProviderId, Result};
 
 use super::RegistriesBuilder;
@@ -10,6 +12,17 @@ impl RegistriesBuilder {
     ) -> Result<()> {
         if let AnyModelSpec::Chat(model) = model {
             return self.register_model(owner, model);
+        }
+        self.register_shared_model_of_type(owner, Arc::new(model))
+    }
+
+    pub(crate) fn register_shared_model_of_type(
+        &mut self,
+        owner: PluginId,
+        model: Arc<AnyModelSpec>,
+    ) -> Result<()> {
+        if let AnyModelSpec::Chat(chat) = model.as_ref() {
+            return self.register_model(owner, chat.clone());
         }
         if !self.providers.contains_key(model.provider()) {
             return Err(CoreError::ModelProviderNotFound {
@@ -50,7 +63,11 @@ impl RegistriesBuilder {
         self.typed_model_order
             .iter()
             .filter(|(kind, candidate, _)| *kind == model_type && candidate == provider)
-            .filter_map(|key| self.typed_models.get(key).map(|(_, model)| model.clone()))
+            .filter_map(|key| {
+                self.typed_models
+                    .get(key)
+                    .map(|(_, model)| (**model).clone())
+            })
             .collect()
     }
 
@@ -104,10 +121,69 @@ impl RegistriesBuilder {
             .retain(|(kind, candidate, _), _| *kind != model_type || candidate != &provider);
         self.typed_model_order
             .retain(|(kind, candidate, _)| *kind != model_type || candidate != &provider);
+        self.typed_models.reserve(models.len());
+        self.typed_model_order.reserve(models.len());
         for model in models {
             let key = (model_type, provider.clone(), model.id().clone());
             self.typed_model_order.push(key.clone());
-            self.typed_models.insert(key, (owner.clone(), model));
+            self.typed_models
+                .insert(key, (owner.clone(), Arc::new(model)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_shared_provider_models_of_type(
+        &mut self,
+        owner: PluginId,
+        provider: ProviderId,
+        model_type: ModelType,
+        models: &[Arc<AnyModelSpec>],
+    ) -> Result<()> {
+        if model_type == ModelType::Chat {
+            return self.replace_provider_models_of_type(
+                owner,
+                provider,
+                model_type,
+                models.iter().map(|model| (**model).clone()).collect(),
+            );
+        }
+        if !self.providers.contains_key(&provider) {
+            return Err(CoreError::ProviderNotFound(provider.to_string()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for model in models {
+            if model.model_type() != model_type || model.provider() != &provider {
+                return Err(CoreError::ModelProviderNotFound {
+                    provider: model.provider().to_string(),
+                    model: model.id().to_string(),
+                });
+            }
+            if !seen.insert(model.id().clone()) {
+                return Err(CoreError::DuplicateModel(format!(
+                    "{model_type:?}/{provider}/{}",
+                    model.id()
+                )));
+            }
+        }
+        if !self
+            .typed_catalog_replacements
+            .insert((model_type, provider.clone()))
+        {
+            return Err(CoreError::DuplicateModelCatalogReplacement(format!(
+                "{model_type:?}/{provider}"
+            )));
+        }
+        self.typed_models
+            .retain(|(kind, candidate, _), _| *kind != model_type || candidate != &provider);
+        self.typed_model_order
+            .retain(|(kind, candidate, _)| *kind != model_type || candidate != &provider);
+        self.typed_models.reserve(models.len());
+        self.typed_model_order.reserve(models.len());
+        for model in models {
+            let key = (model_type, provider.clone(), model.id().clone());
+            self.typed_model_order.push(key.clone());
+            self.typed_models
+                .insert(key, (owner.clone(), Arc::clone(model)));
         }
         Ok(())
     }

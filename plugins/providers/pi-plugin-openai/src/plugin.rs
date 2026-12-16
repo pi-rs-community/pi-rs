@@ -79,9 +79,7 @@ impl ProviderPlugin for OpenAiCodexPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in openai_codex_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
     }
 }
@@ -96,16 +94,26 @@ impl ProviderPlugin for OpenAiCodexCatalogPlugin {
     }
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
-        for model in openai_codex_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
     }
 }
 
+fn openai_codex_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/openai-codex.json"))
+            .expect("checked-in Codex catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
+
 /// Returns the current Pi-compatible OpenAI Codex model catalog.
 pub fn openai_codex_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/openai-codex.json")).expect("checked-in Codex catalog")
+    openai_codex_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 pub struct OpenAiCompatiblePlugin {
@@ -219,15 +227,25 @@ impl ProviderPlugin for OpenAiPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in openai_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(openai_shared_models())?;
         Ok(())
     }
 }
 
+fn openai_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/openai.json"))
+            .expect("checked-in OpenAI catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
+
 pub fn openai_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/openai.json")).expect("checked-in OpenAI catalog")
+    openai_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 #[cfg(test)]

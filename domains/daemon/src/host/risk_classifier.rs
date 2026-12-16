@@ -343,7 +343,7 @@ impl AsyncRiskClassifier for DaemonLlmRiskClassifier {
 
         let completion_req = DirectCompletionRequest {
             system_prompt: CLASSIFIER_SYSTEM_PROMPT.to_owned(),
-            messages: vec![Message::User(UserMessage::text(
+            messages: vec![Message::user(UserMessage::text(
                 user_message,
                 self.state.effective_now_ms(),
             ))],

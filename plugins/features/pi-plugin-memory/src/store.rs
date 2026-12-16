@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,10 +90,65 @@ impl WikiPathKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileMetaStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                mtime_nanos,
+            }
+        }
+    }
+}
+
+type InboxStampScan = (Option<FileMetaStamp>, Vec<(String, FileMetaStamp)>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeupPromptStamp {
+    pointer_stamp: Option<FileMetaStamp>,
+    rev_dir_name: Option<String>,
+    index_stamp: Option<FileMetaStamp>,
+    inbox_dir_stamp: Option<FileMetaStamp>,
+    inbox_entries: Vec<(String, FileMetaStamp)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedWakeupPrompt {
+    stamp: WakeupPromptStamp,
+    rendered: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct WikiMemoryStore {
     config: WikiMemoryConfig,
     canonical_store_dir: PathBuf,
+    wakeup_cache: Arc<Mutex<Option<CachedWakeupPrompt>>>,
 }
 
 impl WikiMemoryStore {
@@ -107,6 +164,7 @@ impl WikiMemoryStore {
         Ok(Self {
             config,
             canonical_store_dir,
+            wakeup_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -151,10 +209,10 @@ impl WikiMemoryStore {
         Ok(Some(ptr))
     }
 
-    pub fn current_revision_dir(&self) -> Result<Option<PathBuf>, WikiMemoryError> {
-        let Some(ptr) = self.current_revision()? else {
-            return Ok(None);
-        };
+    fn resolve_revision_dir(
+        &self,
+        ptr: &CurrentRevisionPointer,
+    ) -> Result<Option<PathBuf>, WikiMemoryError> {
         let dir = self.revisions_root().join(&ptr.dir);
         match fs::symlink_metadata(&dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(Some(dir)),
@@ -165,6 +223,71 @@ impl WikiMemoryStore {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(WikiMemoryError::Io(err)),
         }
+    }
+
+    pub fn current_revision_dir(&self) -> Result<Option<PathBuf>, WikiMemoryError> {
+        let Some(ptr) = self.current_revision()? else {
+            return Ok(None);
+        };
+        self.resolve_revision_dir(&ptr)
+    }
+
+    fn stat_nofollow_file(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> Result<Option<FileMetaStamp>, WikiMemoryError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WikiMemoryError::InsecurePath(format!(
+                        "{label} {} must not be a symbolic link",
+                        path.display()
+                    )));
+                }
+                Ok(meta.is_file().then(|| FileMetaStamp::from_metadata(&meta)))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(WikiMemoryError::Io(err)),
+        }
+    }
+
+    fn scan_inbox_stamps(&self) -> Result<InboxStampScan, WikiMemoryError> {
+        let inbox_dir = self.inbox_notes_dir();
+        let inbox_dir_stamp = match fs::symlink_metadata(&inbox_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(WikiMemoryError::InsecurePath(format!(
+                        "inbox-notes path {} must be a non-symlink directory",
+                        inbox_dir.display()
+                    )));
+                }
+                Some(FileMetaStamp::from_metadata(&meta))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((None, Vec::new())),
+            Err(err) => return Err(WikiMemoryError::Io(err)),
+        };
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&inbox_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(WikiMemoryError::InsecurePath(format!(
+                    "inbox note {} must not be a symbolic link",
+                    path.display()
+                )));
+            }
+            if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                entries.push((name.to_owned(), FileMetaStamp::from_metadata(&meta)));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((inbox_dir_stamp, entries))
     }
 
     /// Counts `.md` topic pages inside the currently active published revision (`pages/**`).
@@ -183,6 +306,48 @@ impl WikiMemoryStore {
 
     /// Renders bounded read-only Wiki `index.md` + `pages/` guidance + pending `inbox-notes/` for wakeup.
     pub fn render_wakeup_prompt_sections(&self) -> Result<String, WikiMemoryError> {
+        let pointer_path = self.config.store_dir.join(CURRENT_REVISION_FILENAME);
+        let pointer_stamp = self.stat_nofollow_file(&pointer_path, "current-revision.json")?;
+        let (inbox_dir_stamp, inbox_entries) = self.scan_inbox_stamps()?;
+
+        if let Some(cached) = self
+            .wakeup_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|c| {
+                c.stamp.pointer_stamp == pointer_stamp
+                    && c.stamp.inbox_dir_stamp == inbox_dir_stamp
+                    && c.stamp.inbox_entries == inbox_entries
+            })
+            .cloned()
+        {
+            let index_still_matches = match &cached.stamp.rev_dir_name {
+                Some(rev_dir_name) => {
+                    let rev_dir = self.revisions_root().join(rev_dir_name);
+                    match fs::symlink_metadata(&rev_dir) {
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                            let idx = rev_dir.join(INDEX_FILENAME);
+                            self.stat_nofollow_file(&idx, "wiki index.md")?
+                                == cached.stamp.index_stamp
+                        }
+                        Ok(_) => {
+                            return Err(WikiMemoryError::InsecurePath(format!(
+                                "revision directory {} must be a non-symlink directory",
+                                rev_dir.display()
+                            )));
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => false,
+                        Err(err) => return Err(WikiMemoryError::Io(err)),
+                    }
+                }
+                None => cached.stamp.index_stamp.is_none(),
+            };
+            if index_still_matches {
+                return Ok(cached.rendered);
+            }
+        }
+
         let mut sections = Vec::new();
         let save_hint = if self.config.allow_online_inbox_notes {
             "Published Wiki files are strictly read-only; call `wiki_note_save` to record new durable notes for the next Dreaming pass."
@@ -190,11 +355,16 @@ impl WikiMemoryStore {
             "Published Wiki files are strictly read-only in this session."
         };
 
+        let mut resolved_rev_dir_name = None;
+        let mut resolved_index_stamp = None;
+
         if let Some(ptr) = self.current_revision()?
-            && let Some(rev_dir) = self.current_revision_dir()?
+            && let Some(rev_dir) = self.resolve_revision_dir(&ptr)?
         {
             let index_path = rev_dir.join(INDEX_FILENAME);
             let pages_dir = rev_dir.join(PAGES_DIRNAME);
+            resolved_rev_dir_name = Some(ptr.dir.clone());
+            resolved_index_stamp = self.stat_nofollow_file(&index_path, "wiki index.md")?;
             let raw_bytes =
                 read_private_file_nofollow(&index_path, MAX_PAGE_FILE_BYTES, "wiki index.md")?
                     .unwrap_or_default();
@@ -251,7 +421,21 @@ impl WikiMemoryStore {
             sections.push(inbox_section);
         }
 
-        Ok(sections.join("\n\n"))
+        let rendered = sections.join("\n\n");
+        *self
+            .wakeup_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedWakeupPrompt {
+            stamp: WakeupPromptStamp {
+                pointer_stamp,
+                rev_dir_name: resolved_rev_dir_name,
+                index_stamp: resolved_index_stamp,
+                inbox_dir_stamp,
+                inbox_entries,
+            },
+            rendered: rendered.clone(),
+        });
+        Ok(rendered)
     }
 
     /// Classifies a tool path argument (normalizing `@`, `file://`, `~`, `$HOME`, lexical `..`,

@@ -194,7 +194,7 @@ impl Fixture {
             if let AgentSessionEvent::Agent(event) = event.event
                 && let AgentEvent::ToolExecutionEnd { result, .. } = *event
             {
-                execution_result = Some(result);
+                execution_result = Some(*result);
             }
         }
         (

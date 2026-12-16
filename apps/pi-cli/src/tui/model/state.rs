@@ -1694,8 +1694,26 @@ impl App {
             _ => return false,
         };
         self.transcript.item_expanded_overrides.insert(index, next);
-        self.transcript.overrides_revision = self.transcript.overrides_revision.wrapping_add(1);
+        self.transcript.meta.bump_version_at(index);
         true
+    }
+
+    fn bump_tool_meta_version(&mut self, id: &ToolCallId) {
+        if let Some(index) =
+            self.transcript
+                .items
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, item)| match item {
+                    TranscriptItem::Tool { id: item_id, .. } if item_id == id => Some(index),
+                    _ => None,
+                })
+        {
+            self.transcript.meta.bump_version_at(index);
+        } else {
+            self.transcript.overrides_revision = self.transcript.overrides_revision.wrapping_add(1);
+        }
     }
 
     fn record_usage_delta(&mut self, usage: &pi_core::Usage) {
@@ -1765,8 +1783,7 @@ impl App {
                 .and_then(|previous| previous.preview)
                 .is_some();
             if cleared_previous {
-                self.transcript.overrides_revision =
-                    self.transcript.overrides_revision.wrapping_add(1);
+                self.bump_tool_meta_version(id);
             }
             self.transcript
                 .pending_edit_preview_jobs
@@ -1789,7 +1806,7 @@ impl App {
                     preview: Some(preview),
                 },
             );
-            self.transcript.overrides_revision = self.transcript.overrides_revision.wrapping_add(1);
+            self.bump_tool_meta_version(id);
         }
     }
 
@@ -1800,11 +1817,6 @@ impl App {
     /// field-by-field.
     pub(in crate::tui) fn update(&mut self, message: AppMessage) {
         match message {
-            AppMessage::SessionEvent { event, snapshot } => {
-                self.viewport.screen_selection = None;
-                self.apply_session_event(*event);
-                self.sync_snapshot(&snapshot);
-            }
             AppMessage::EffectCompleted(done) if done.epoch == self.session.epoch => {
                 self.transcript.awaiting_assistant = false;
                 match done.status {
@@ -1827,8 +1839,7 @@ impl App {
                             && entry.args_key == done.args_key
                         {
                             entry.preview = Some(preview);
-                            self.transcript.overrides_revision =
-                                self.transcript.overrides_revision.wrapping_add(1);
+                            self.bump_tool_meta_version(&done.tool_call_id);
                         }
                     }
                     None => {
@@ -2200,14 +2211,16 @@ impl App {
                 }
                 self.session.is_running = false;
                 if self.host.tui_registry.has_tui_event_listeners() {
-                    let entries = crate::tui::ratatui_host::build_transcript_entries(self);
-                    let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
-                            aborted: false,
-                            entries: &entries,
-                        },
-                        now_ms,
-                    );
+                    let effects =
+                        crate::tui::layout_cache::with_synced_mw_entries(self, |entries| {
+                            self.host.tui_registry.dispatch_tui_event(
+                                pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
+                                    aborted: false,
+                                    entries,
+                                },
+                                now_ms,
+                            )
+                        });
                     self.host.pending_tui_effects.extend(effects);
                 }
                 self.status = "Ready".to_string();
@@ -2311,15 +2324,17 @@ impl App {
                     && let Some(view) =
                         crate::tui::ratatui_host::session_record_to_entry_view(&entry)
                 {
-                    let entries = crate::tui::ratatui_host::build_transcript_entries(self);
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::EntryAppended {
-                            entry: &view,
-                            entries: &entries,
-                        },
-                        now_ms,
-                    );
+                    let effects =
+                        crate::tui::layout_cache::with_synced_mw_entries(self, |entries| {
+                            self.host.tui_registry.dispatch_tui_event(
+                                pi_plugin::ratatui::TuiLifecycleEvent::EntryAppended {
+                                    entry: &view,
+                                    entries,
+                                },
+                                now_ms,
+                            )
+                        });
                     self.host.pending_tui_effects.extend(effects);
                 }
             }

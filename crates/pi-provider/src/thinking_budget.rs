@@ -105,7 +105,7 @@ fn blocks_bytes(blocks: &[ContentBlock]) -> usize {
             ContentBlock::ToolCall(call) => {
                 bytes = bytes
                     .saturating_add(call.name.len())
-                    .saturating_add(call.arguments.to_string().len());
+                    .saturating_add(call.arguments.get().len());
             }
             ContentBlock::Image(_) => {
                 // Match Pi's ~1200-token image heuristic (~4800 bytes).

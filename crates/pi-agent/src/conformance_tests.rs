@@ -676,7 +676,7 @@ fn state_defaults_configuration_restore_and_subscriptions_are_explicit() {
     assert!(agent.unsubscribe(subscription));
     assert!(!agent.unsubscribe(subscription));
 
-    let restored = Message::User(UserMessage::text("restored", 1));
+    let restored = Message::user(UserMessage::text("restored", 1));
     agent
         .restore(AgentRestoreState {
             system_prompt: Some("restored prompt".to_string()),
@@ -734,7 +734,7 @@ async fn continue_validates_tails_and_returns_only_new_messages() {
             model_id: ModelId::new("test"),
             thinking_level: ThinkingLevel::Off,
             active_tools: Vec::new(),
-            messages: vec![Message::User(UserMessage::text("user tail", 1))],
+            messages: vec![Message::user(UserMessage::text("user tail", 1))],
         })
         .unwrap();
     let from_user = agent.continue_run().await.unwrap();
@@ -749,9 +749,9 @@ async fn continue_validates_tails_and_returns_only_new_messages() {
             thinking_level: ThinkingLevel::Off,
             active_tools: Vec::new(),
             messages: vec![
-                Message::User(UserMessage::text("tool request", 1)),
+                Message::user(UserMessage::text("tool request", 1)),
                 Message::assistant(assistant_message(
-                    vec![ContentBlock::ToolCall(ToolCall::new(
+                    vec![ContentBlock::tool_call(ToolCall::new(
                         "call-1",
                         "fixture",
                         raw_json("{}"),
@@ -791,8 +791,8 @@ async fn continue_from_assistant_tail_consumes_queued_messages_like_pi() {
             ))],
         })
         .unwrap();
-    agent.steer(Message::User(UserMessage::text("steer one", 2)));
-    agent.steer(Message::User(UserMessage::text("steer two", 3)));
+    agent.steer(Message::user(UserMessage::text("steer one", 2)));
+    agent.steer(Message::user(UserMessage::text("steer two", 3)));
 
     let outcome = agent.continue_run().await.unwrap();
 
@@ -838,7 +838,7 @@ async fn continue_from_assistant_tail_consumes_queued_messages_like_pi() {
             ))],
         })
         .unwrap();
-    follow_up_agent.follow_up(Message::User(UserMessage::text("follow-up", 4)));
+    follow_up_agent.follow_up(Message::user(UserMessage::text("follow-up", 4)));
 
     let follow_up_outcome = follow_up_agent.continue_run().await.unwrap();
 
@@ -1047,7 +1047,7 @@ async fn abort_before_the_first_provider_call_commits_pending_messages_and_termi
         Vec::new(),
         AgentOptions::default(),
     );
-    agent.steer(Message::User(UserMessage::text(
+    agent.steer(Message::user(UserMessage::text(
         "already drained steering",
         2,
     )));
@@ -1147,21 +1147,17 @@ async fn mutable_session_id_is_forwarded_to_every_provider_request() {
 #[tokio::test]
 async fn incomplete_stream_eof_preserves_partial_assistant_and_response_metadata() {
     let events = vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                1,
-            ),
-        },
-        StreamEvent::Metadata {
-            patch: ResponseMetadataPatch {
-                response_id: Some("partial-response".to_string()),
-                raw_stop_reason: Some("upstream-eof".to_string()),
-                ..ResponseMetadataPatch::default()
-            },
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            1,
+        )),
+        StreamEvent::metadata(ResponseMetadataPatch {
+            response_id: Some("partial-response".to_string()),
+            raw_stop_reason: Some("upstream-eof".to_string()),
+            ..ResponseMetadataPatch::default()
+        }),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -1206,14 +1202,12 @@ async fn length_truncated_tool_calls_fail_without_execution_and_can_be_reissued(
         executions: Arc::clone(&executions),
     });
     let truncated_events = vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                1,
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            1,
+        )),
         StreamEvent::ToolCallStart {
             content_index: 0,
             id: ToolCallId::new("truncated-1"),
@@ -1227,10 +1221,7 @@ async fn length_truncated_tool_calls_fail_without_execution_and_can_be_reissued(
             content_index: 0,
             thought_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Length,
-            usage: Usage::default(),
-        },
+        StreamEvent::done(StopReason::Length, Usage::default()),
     ];
     let (agent, provider) = build_agent(
         [
@@ -1853,7 +1844,7 @@ async fn turn_control_closures_share_snapshots_and_isolate_copy_on_write_changes
         },
     );
 
-    agent.follow_up(Message::User(UserMessage::text("continue", 2)));
+    agent.follow_up(Message::user(UserMessage::text("continue", 2)));
     let outcome = agent.prompt("start").await.unwrap();
 
     assert_eq!(outcome.final_context.system_prompt, "base prompt");
@@ -1888,7 +1879,7 @@ async fn should_stop_after_turn_runs_after_tools_and_before_queue_polling() {
             ..AgentOptions::default()
         },
     );
-    agent.follow_up(Message::User(UserMessage::text("stay queued", 2)));
+    agent.follow_up(Message::user(UserMessage::text("stay queued", 2)));
 
     let outcome = agent.prompt("start").await.unwrap();
 
@@ -1930,7 +1921,7 @@ async fn turn_control_failure_returns_an_error_after_emitting_pi_terminal_lifecy
         }
     }));
 
-    agent.follow_up(Message::User(UserMessage::text("continue", 2)));
+    agent.follow_up(Message::user(UserMessage::text("continue", 2)));
     let error = agent.prompt("start").await.unwrap_err();
 
     assert!(error.to_string().contains("prepare callback exploded"));
@@ -2091,7 +2082,7 @@ async fn context_accounting_measures_final_request_without_duplicate_or_omitted_
             system_prompt: "base".into(),
             active_tools: vec!["echo".into()],
             convert_to_llm: crate::ConvertToLlm::new(|_| async {
-                vec![Message::User(UserMessage::text("sent", 1))]
+                vec![Message::user(UserMessage::text("sent", 1))]
             }),
             ..AgentOptions::default()
         },

@@ -311,25 +311,43 @@ async fn handle_line(
         }
     };
     let request_id = frame.id().cloned();
-    let parsed = match serde_json::from_slice::<Value>(frame.frame().as_bytes()) {
-        Ok(value) => value,
-        Err(error) => {
-            let response = output.prepare_response(
-                error_response(None, "parse", &format!("Failed to parse command: {error}")),
-                request_id.as_ref(),
-            )?;
-            return output.emit_prepared(response).await;
-        }
+    if frame.command_type() == "extension_ui_response" {
+        return Ok(());
+    }
+    let fallback_id = match request_id.as_ref() {
+        Some(RpcRequestId::String(raw)) => serde_json::from_str::<String>(raw.get()).ok(),
+        _ => None,
     };
-    if let Some(response) = dispatch_with_receipt(
-        &session,
-        parsed,
-        export_html,
-        Some(output.clone()),
-        request_id.clone(),
-    )
-    .await
-    {
+    let fallback_command = frame.command_type();
+    // Single-pass typed deserialization straight from the frame bytes, avoiding
+    // intermediate `serde_json::Value` DOM construction and double-parsing.
+    let response = match serde_json::from_slice::<RpcCommand>(frame.frame().as_bytes()) {
+        Ok(RpcCommand::Unknown) => Some(error_response(
+            fallback_id.as_deref(),
+            fallback_command,
+            &format!("Unknown command: {fallback_command}"),
+        )),
+        Ok(mut command) => {
+            if let RpcCommand::Bash { id, .. } = &mut command {
+                *id = fallback_id.clone();
+            }
+            dispatch_command(
+                &session,
+                command,
+                fallback_id,
+                export_html,
+                Some(output.clone()),
+                request_id.clone(),
+            )
+            .await
+        }
+        Err(error) => Some(error_response(
+            fallback_id.as_deref(),
+            fallback_command,
+            &format!("Invalid command: {error}"),
+        )),
+    };
+    if let Some(response) = response {
         let response = output.prepare_response(response, request_id.as_ref())?;
         // Publications caused by this command must enter the shared writer first.
         // This waits for synchronous projection, not I/O, so piped queries can
@@ -351,16 +369,6 @@ pub async fn dispatch(
     session: &Session,
     parsed: Value,
     export_html: HtmlExporter,
-) -> Option<Value> {
-    dispatch_with_receipt(session, parsed, export_html, None, None).await
-}
-
-async fn dispatch_with_receipt(
-    session: &Session,
-    parsed: Value,
-    export_html: HtmlExporter,
-    prompt_output: Option<RpcOutput>,
-    raw_id: Option<RpcRequestId>,
 ) -> Option<Value> {
     if parsed.get("type").and_then(Value::as_str) == Some("extension_ui_response") {
         // The connection routes UI responses before command dispatch. Embedders using this
@@ -397,7 +405,17 @@ async fn dispatch_with_receipt(
     if let RpcCommand::Bash { id, .. } = &mut command {
         *id = fallback_id.clone();
     }
-    let id = fallback_id;
+    dispatch_command(session, command, fallback_id, export_html, None, None).await
+}
+
+async fn dispatch_command(
+    session: &Session,
+    command: RpcCommand,
+    id: Option<String>,
+    export_html: HtmlExporter,
+    prompt_output: Option<RpcOutput>,
+    raw_id: Option<RpcRequestId>,
+) -> Option<Value> {
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
     let receipt: Option<PromptReceipt> = if matches!(&command, RpcCommand::Prompt { .. }) {

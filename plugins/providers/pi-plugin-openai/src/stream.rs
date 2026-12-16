@@ -8,7 +8,8 @@ use pi_provider::{
     apply_openrouter_reported_cost, combine_openrouter_raw_stop_reason,
     openrouter_empty_stop_error, read_openrouter_native_finish_reason,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 
 use crate::completions_reasoning::{
     CompletionsThinkingSignature, OPENAI_COMPLETIONS_REASONING_FIELDS,
@@ -109,22 +110,171 @@ impl ChunkState {
     }
 }
 
-pub(crate) fn consume_json(
+#[derive(Deserialize)]
+struct FastChatChunk<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    choices: Vec<FastChatChoice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct FastChatChoice<'a> {
+    #[serde(borrow)]
+    delta: Option<FastChatDelta<'a>>,
+    finish_reason: Option<&'a str>,
+    native_finish_reason: Option<&'a str>,
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct FastChatDelta<'a> {
+    #[serde(borrow)]
+    content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning_content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning_text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning_opaque: Option<std::borrow::Cow<'a, str>>,
+    reasoning_details: Option<&'a RawValue>,
+    tool_calls: Option<&'a RawValue>,
+}
+
+fn is_absent_raw(raw: Option<&RawValue>) -> bool {
+    raw.is_none_or(|value| value.get() == "null")
+}
+
+pub(crate) fn consume_json_into(
     state: &mut ChunkState,
     data: &str,
-) -> Result<Vec<StreamEvent>, ProviderError> {
+    events: &mut Vec<StreamEvent>,
+) -> Result<(), ProviderError> {
+    if state.try_consume_fast_delta(data, events) {
+        return Ok(());
+    }
     let value = serde_json::from_str(data).map_err(|error| {
         ProviderError::Protocol(format!(
             "invalid SSE JSON: {error}; data={}",
             truncate(data, 500)
         ))
     })?;
-    state.consume(&value)
+    state.consume_into(&value, events)
 }
 
 impl ChunkState {
+    fn try_consume_fast_delta(&mut self, data: &str, events: &mut Vec<StreamEvent>) -> bool {
+        let Ok(chunk) = serde_json::from_str::<FastChatChunk<'_>>(data) else {
+            return false;
+        };
+        if !is_absent_raw(chunk.usage) || !is_absent_raw(chunk.error) {
+            return false;
+        }
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return false;
+        };
+        if choice.finish_reason.is_some()
+            || choice.native_finish_reason.is_some()
+            || !is_absent_raw(choice.usage)
+        {
+            return false;
+        }
+        let Some(delta) = choice.delta else {
+            return false;
+        };
+        if !is_absent_raw(delta.reasoning_details) || !is_absent_raw(delta.tool_calls) {
+            return false;
+        }
+
+        let response_id = chunk
+            .id
+            .as_deref()
+            .filter(|value| self.response_id.as_deref() != Some(*value));
+        let response_model = chunk
+            .model
+            .as_deref()
+            .filter(|value| self.response_model.as_deref() != Some(*value));
+        if response_id.is_some() || response_model.is_some() {
+            let response_id = response_id.map(str::to_string);
+            let concrete_model = response_model.map(str::to_string);
+            if let Some(value) = &response_id {
+                self.response_id = Some(value.clone());
+            }
+            if let Some(value) = &concrete_model {
+                self.response_model = Some(value.clone());
+            }
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                response_id,
+                response_model: concrete_model
+                    .filter(|value| self.requested_model.as_deref() != Some(value.as_str())),
+                ..ResponseMetadataPatch::default()
+            }));
+        }
+
+        let reasoning = [
+            ("reasoning_content", delta.reasoning_content),
+            ("reasoning", delta.reasoning),
+            ("reasoning_text", delta.reasoning_text),
+        ]
+        .into_iter()
+        .find_map(|(field, value)| value.filter(|v| !v.is_empty()).map(|v| (field, v)));
+        if let Some((field, value)) = reasoning {
+            let wire_field =
+                if self.provider_id.as_deref() == Some("opencode-go") && field == "reasoning" {
+                    "reasoning_content"
+                } else {
+                    field
+                };
+            self.streamed_reasoning_field = Some(wire_field.to_string());
+            let index = self.ensure_thinking_index(events);
+            events.push(StreamEvent::ThinkingDelta {
+                content_index: index,
+                delta: value.into_owned(),
+            });
+        }
+        if let Some(opaque) = delta.reasoning_opaque.filter(|value| !value.is_empty()) {
+            self.ensure_thinking_index(events);
+            self.streamed_reasoning_opaque = Some(opaque.into_owned());
+        }
+        if let Some(value) = delta.content.filter(|value| !value.is_empty()) {
+            self.has_visible_output = true;
+            let index = *self.text_index.get_or_insert_with(|| {
+                let index = self.next_index;
+                self.next_index += 1;
+                events.push(StreamEvent::TextStart {
+                    content_index: index,
+                });
+                index
+            });
+            events.push(StreamEvent::TextDelta {
+                content_index: index,
+                delta: value.into_owned(),
+            });
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn consume(&mut self, chunk: &Value) -> Result<Vec<StreamEvent>, ProviderError> {
         let mut events = Vec::new();
+        self.consume_into(chunk, &mut events)?;
+        Ok(events)
+    }
+
+    fn consume_into(
+        &mut self,
+        chunk: &Value,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
         let response_id = chunk
             .get("id")
             .and_then(Value::as_str)
@@ -142,31 +292,29 @@ impl ChunkState {
             if let Some(value) = &concrete_model {
                 self.response_model = Some(value.clone());
             }
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    response_id,
-                    response_model: concrete_model
-                        .filter(|value| self.requested_model.as_deref() != Some(value.as_str())),
-                    ..ResponseMetadataPatch::default()
-                },
-            });
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                response_id,
+                response_model: concrete_model
+                    .filter(|value| self.requested_model.as_deref() != Some(value.as_str())),
+                ..ResponseMetadataPatch::default()
+            }));
         }
         let mut saw_chunk_usage = false;
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
             saw_chunk_usage = true;
-            self.apply_usage(usage, &mut events);
+            self.apply_usage(usage, events);
         }
         if let Some(message) = chunk.pointer("/error/message").and_then(Value::as_str) {
             return Err(ProviderError::Failure(message.to_string()));
         }
         let Some(choice) = chunk.pointer("/choices/0") else {
-            return Ok(events);
+            return Ok(());
         };
         // Fallback: some providers (e.g., Moonshot/Kimi) emit usage inside choice.usage.
         if !saw_chunk_usage
             && let Some(usage) = choice.get("usage").filter(|value| !value.is_null())
         {
-            self.apply_usage(usage, &mut events);
+            self.apply_usage(usage, events);
         }
         if self.is_openrouter
             && let Some(native) = read_openrouter_native_finish_reason(choice)
@@ -191,7 +339,7 @@ impl ChunkState {
                     field
                 };
             self.streamed_reasoning_field = Some(wire_field.to_string());
-            let index = self.ensure_thinking_index(&mut events);
+            let index = self.ensure_thinking_index(events);
             events.push(StreamEvent::ThinkingDelta {
                 content_index: index,
                 delta: value.to_string(),
@@ -202,13 +350,13 @@ impl ChunkState {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            self.ensure_thinking_index(&mut events);
+            self.ensure_thinking_index(events);
             self.streamed_reasoning_opaque = Some(opaque.to_string());
         }
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
             for raw_detail in details {
                 if let Some(detail) = parse_openai_reasoning_detail(raw_detail) {
-                    self.ensure_thinking_index(&mut events);
+                    self.ensure_thinking_index(events);
                     let list = self.streamed_reasoning_details.get_or_insert_with(Vec::new);
                     append_openai_reasoning_detail(list, detail);
                 }
@@ -358,15 +506,13 @@ impl ChunkState {
             } else {
                 reason.to_string()
             };
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    raw_stop_reason: Some(raw_stop),
-                    ..ResponseMetadataPatch::default()
-                },
-            });
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                raw_stop_reason: Some(raw_stop),
+                ..ResponseMetadataPatch::default()
+            }));
             events.extend(self.close()?);
         }
-        Ok(events)
+        Ok(())
     }
 
     fn apply_usage(&mut self, raw_usage: &Value, events: &mut Vec<StreamEvent>) {
@@ -378,12 +524,10 @@ impl ChunkState {
             apply_openrouter_reported_cost(&mut usage, raw_usage);
         }
         self.usage = usage.clone();
-        events.push(StreamEvent::Metadata {
-            patch: ResponseMetadataPatch {
-                usage: Some(usage),
-                ..Default::default()
-            },
-        });
+        events.push(StreamEvent::metadata(ResponseMetadataPatch {
+            usage: Some(usage),
+            ..Default::default()
+        }));
     }
 
     fn ensure_thinking_index(&mut self, events: &mut Vec<StreamEvent>) -> usize {
@@ -481,10 +625,10 @@ impl ChunkState {
             ));
         }
         let mut out = events;
-        out.push(StreamEvent::Done {
-            reason: self.reason.unwrap_or(StopReason::Stop),
-            usage: self.usage.clone(),
-        });
+        out.push(StreamEvent::done(
+            self.reason.unwrap_or(StopReason::Stop),
+            self.usage.clone(),
+        ));
         Ok(out)
     }
 }

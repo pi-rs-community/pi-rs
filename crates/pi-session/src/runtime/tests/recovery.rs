@@ -4,7 +4,7 @@ use super::*;
 async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_effects() {
     let repo = InMemorySessionRepository::new();
     let log = create_repo_store(&repo, SessionHeader::new("interrupted-session")).await;
-    let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
+    let user = agent_message(Message::user(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
         entry: Arc::new(SessionEntry::message(user.clone())),
@@ -120,7 +120,7 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
     let repo = InMemorySessionRepository::new();
     let log = create_repo_store(&repo, SessionHeader::new("aborted-reopen")).await;
     log.append_session_record(SessionEntry::message(
-        AgentMessage::from_message(Message::User(UserMessage::text("first question", 1))).unwrap(),
+        AgentMessage::from_message(Message::user(UserMessage::text("first question", 1))).unwrap(),
     ))
     .await
     .unwrap();
@@ -328,7 +328,7 @@ mod safe_replay_recovery_tests {
         AssistantMessage {
             duration_ms: None,
             thinking_level: None,
-            content: calls.into_iter().map(ContentBlock::ToolCall).collect(),
+            content: calls.into_iter().map(ContentBlock::tool_call).collect(),
             api: "scripted".to_string(),
             provider: ProviderId::new("scripted"),
             model: ModelId::new("test"),
@@ -353,7 +353,7 @@ mod safe_replay_recovery_tests {
     ) -> (String, String) {
         let log = create_repo_store(repo, SessionHeader::new(key)).await;
         let user_msg =
-            AgentMessage::from_message(Message::User(UserMessage::text("inspect repo", 1)))
+            AgentMessage::from_message(Message::user(UserMessage::text("inspect repo", 1)))
                 .unwrap();
         let user_prov = ProvisionedEntry {
             id: "entry-user-1".to_string(),
@@ -565,7 +565,7 @@ mod safe_replay_recovery_tests {
             .await
             .unwrap();
             let follow_up_msg =
-                AgentMessage::from_message(Message::User(UserMessage::text("queued follow-up", 4)))
+                AgentMessage::from_message(Message::user(UserMessage::text("queued follow-up", 4)))
                     .unwrap();
             log.append_record(NewLaneRecord {
                 id: "queued-follow-up".to_string(),
@@ -1203,7 +1203,7 @@ mod deferred_redemption_tests {
         )
         .unwrap();
         let user_msg =
-            AgentMessage::from_message(Message::User(UserMessage::text("long background job", 1)))
+            AgentMessage::from_message(Message::user(UserMessage::text("long background job", 1)))
                 .unwrap();
         let user_prov = ProvisionedEntry {
             id: "u-def-1".to_string(),
@@ -1252,7 +1252,7 @@ mod deferred_redemption_tests {
             usage: Usage::default(),
             stop_reason: StopReason::Deferred,
             error_message: None,
-            deferred: Some(DeferredHandle {
+            deferred: Some(Box::new(DeferredHandle {
                 provider: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 api: "scripted".to_string(),
@@ -1260,7 +1260,7 @@ mod deferred_redemption_tests {
                 expires_at: None,
                 poll_after_ms: Some(500),
                 data: None,
-            }),
+            })),
             raw_stop_reason: None,
             end_turn: None,
             timestamp_ms: 2,

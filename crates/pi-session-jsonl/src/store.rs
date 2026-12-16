@@ -1,21 +1,21 @@
 //! Local Pi v4 `.jsonl` session file helpers built on [`pi_session_core`].
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_session_core::{
-    HistoryError, JsonlTailRepair, LoadedSessionJournal, OpenedJournal, SESSION_SCHEMA_VERSION,
-    SessionDocument, SessionHeader, SessionMutation, SessionTranscript, StagedJournal,
-    decode_header_line, decode_jsonl_bytes, decode_jsonl_transcript_bytes, encode_header_line,
-    encode_mutations_jsonl, validate_header,
+    DecodedJsonl, HistoryError, JsonlTailRepair, LoadedSessionJournal, OpenedJournal, PreparedFork,
+    SESSION_SCHEMA_VERSION, SessionDocument, SessionHeader, SessionMutation, SessionTranscript,
+    StagedJournal, decode_header_line, decode_jsonl_slice, decode_jsonl_transcript_slice,
+    validate_header, write_json_line, write_mutations_jsonl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::import::remove_file_if_owned;
-use crate::journal::{JsonlJournal, stage_fork_to_path_sync};
+use crate::journal::{JsonlJournal, SyncPolicy, stage_fork_to_path_sync};
 use crate::writer::{JournalWriter, PendingTailRepair};
 
 /// File-oriented metadata for a local `.jsonl` session log.
@@ -70,65 +70,86 @@ fn optional_raw_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) 
 }
 
 /// Creates and immediately materializes a Pi v4 `.jsonl` session file on disk
-/// with `header` and optional initial `backlog` mutations.
+/// with `header` and optional initial `backlog` mutations (defaulting to [`SyncPolicy::Strict`]).
 pub async fn create_jsonl_journal(
     path: impl Into<PathBuf>,
     header: SessionHeader,
     backlog: &[SessionMutation],
 ) -> Result<OpenedJournal, HistoryError> {
+    create_jsonl_journal_with_sync_policy(path, header, backlog, SyncPolicy::Strict).await
+}
+
+/// Creates and immediately materializes a Pi v4 `.jsonl` session file on disk
+/// configured with an explicit [`SyncPolicy`].
+pub async fn create_jsonl_journal_with_sync_policy(
+    path: impl Into<PathBuf>,
+    header: SessionHeader,
+    backlog: &[SessionMutation],
+    sync_policy: SyncPolicy,
+) -> Result<OpenedJournal, HistoryError> {
     let path = path.into();
     let backlog = backlog.to_vec();
     tokio::task::spawn_blocking(move || {
-        let (loaded, journal) = create_jsonl_journal_parts(path, header, &backlog)?;
-        Ok(OpenedJournal {
-            loaded,
-            journal: Box::new(journal),
-        })
+        let (loaded, journal) =
+            create_jsonl_journal_parts_with_policy(path, header, &backlog, sync_policy)?;
+        Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)))
     })
     .await
     .map_err(|error| HistoryError::Storage(format!("JSONL create task failed: {error}")))?
 }
 
 /// Opens and repairs (if needed) a persisted `.jsonl` session log, returning an
-/// [`OpenedJournal`] whose writer acquires write access lazily on first append.
+/// [`OpenedJournal`] whose writer acquires write access lazily on first append
+/// (defaulting to [`SyncPolicy::Strict`]).
 pub async fn open_jsonl_journal(path: impl Into<PathBuf>) -> Result<OpenedJournal, HistoryError> {
+    open_jsonl_journal_with_sync_policy(path, SyncPolicy::Strict).await
+}
+
+/// Opens and repairs (if needed) a persisted `.jsonl` session log configured with
+/// an explicit [`SyncPolicy`].
+pub async fn open_jsonl_journal_with_sync_policy(
+    path: impl Into<PathBuf>,
+    sync_policy: SyncPolicy,
+) -> Result<OpenedJournal, HistoryError> {
     let path = path.into();
     tokio::task::spawn_blocking(move || {
-        let (loaded, journal) = open_jsonl_journal_parts(path, false)?;
-        Ok(OpenedJournal {
-            loaded,
-            journal: Box::new(journal),
-        })
+        let (decoded, modified_at, journal) =
+            open_jsonl_journal_parts_with_policy(path, false, sync_policy)?;
+        Ok(OpenedJournal::from_decoded(
+            decoded,
+            Some(modified_at),
+            Box::new(journal),
+        ))
     })
     .await
     .map_err(|error| HistoryError::Storage(format!("JSONL open task failed: {error}")))?
 }
 
-/// Atomically writes a fork snapshot to an explicit destination `.jsonl` path
+/// Atomically writes a [`PreparedFork`] to an explicit destination `.jsonl` path
 /// and returns a [`StagedJournal`] with publication validation and rollback.
 pub async fn stage_jsonl_fork(
     target_path: impl Into<PathBuf>,
-    header: SessionHeader,
-    snapshot: &[SessionMutation],
+    fork: PreparedFork,
 ) -> Result<StagedJournal, HistoryError> {
     let target_path = target_path.into();
-    let snapshot = snapshot.to_vec();
-    tokio::task::spawn_blocking(move || stage_fork_to_path_sync(target_path, header, snapshot))
-        .await
-        .map_err(|error| HistoryError::Storage(format!("JSONL fork task failed: {error}")))?
+    tokio::task::spawn_blocking(move || {
+        stage_fork_to_path_sync(target_path, fork, SyncPolicy::Strict)
+    })
+    .await
+    .map_err(|error| HistoryError::Storage(format!("JSONL fork task failed: {error}")))?
 }
 
 /// Reads a coherent v4 document without modifying or repairing the source `.jsonl` file.
 pub fn read_jsonl(path: impl AsRef<Path>) -> Result<SessionDocument, HistoryError> {
-    let bytes = Arc::from(std::fs::read(path.as_ref())?);
-    let decoded = decode_jsonl_bytes(bytes)?;
+    let bytes = std::fs::read(path.as_ref())?;
+    let decoded = decode_jsonl_slice(&bytes)?;
     Ok(decoded.into_document())
 }
 
 /// Reads history for display without preparing a runtime or modifying the `.jsonl` file.
 pub fn read_jsonl_transcript(path: impl AsRef<Path>) -> Result<SessionTranscript, HistoryError> {
-    let bytes = Arc::from(std::fs::read(path.as_ref())?);
-    decode_jsonl_transcript_bytes(bytes)
+    let bytes = std::fs::read(path.as_ref())?;
+    decode_jsonl_transcript_slice(&bytes)
 }
 
 /// Reads header-level [`JsonlSessionMetadata`] from a `.jsonl` file without
@@ -149,14 +170,22 @@ pub fn jsonl_metadata(path: impl AsRef<Path>) -> Result<JsonlSessionMetadata, Hi
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn create_jsonl_journal_parts(
     path: PathBuf,
     header: SessionHeader,
     backlog: &[SessionMutation],
 ) -> Result<(LoadedSessionJournal, JsonlJournal), HistoryError> {
+    create_jsonl_journal_parts_with_policy(path, header, backlog, SyncPolicy::Strict)
+}
+
+pub(crate) fn create_jsonl_journal_parts_with_policy(
+    path: PathBuf,
+    header: SessionHeader,
+    backlog: &[SessionMutation],
+    sync_policy: SyncPolicy,
+) -> Result<(LoadedSessionJournal, JsonlJournal), HistoryError> {
     validate_header(&header)?;
-    let mut encoded = encode_header_line(&header)?;
-    encoded.extend_from_slice(&encode_mutations_jsonl(backlog)?);
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -167,7 +196,7 @@ pub(crate) fn create_jsonl_journal_parts(
     let mut created = false;
     let mut created_identity: Option<same_file::Handle> = None;
     let result = (|| {
-        let mut file = match OpenOptions::new().create_new(true).append(true).open(&path) {
+        let file = match OpenOptions::new().create_new(true).append(true).open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(HistoryError::AlreadyExists(path.display().to_string()));
@@ -176,7 +205,13 @@ pub(crate) fn create_jsonl_journal_parts(
         };
         created = true;
         created_identity = file.try_clone().and_then(same_file::Handle::from_file).ok();
-        file.write_all(&encoded)?;
+        let mut buffered = BufWriter::with_capacity(64 * 1024, file);
+        write_json_line(&mut buffered, &header, 1)?;
+        write_mutations_jsonl(&mut buffered, backlog)?;
+        buffered.flush()?;
+        let file = buffered
+            .into_inner()
+            .map_err(|error| HistoryError::Io(error.into_error()))?;
         file.sync_all()?;
         let modified_at = metadata_modified_at(&file.metadata()?);
         let writer = JournalWriter::created(file)?;
@@ -200,7 +235,7 @@ pub(crate) fn create_jsonl_journal_parts(
         mutations: backlog.to_vec(),
         modified_at_ms: Some(modified_at),
     };
-    let journal = JsonlJournal::materialized(path, writer);
+    let journal = JsonlJournal::materialized_with_sync_policy(path, writer, sync_policy);
     Ok((loaded, journal))
 }
 
@@ -210,7 +245,8 @@ pub(crate) fn open_created_handle_preserving_bytes(
     path: impl Into<PathBuf>,
     file: File,
     expected_identity: &same_file::Handle,
-) -> Result<(LoadedSessionJournal, JsonlJournal), HistoryError> {
+    sync_policy: SyncPolicy,
+) -> Result<(DecodedJsonl, f64, JsonlJournal), HistoryError> {
     let path = path.into();
     let file_identity = same_file::Handle::from_file(file.try_clone()?)?;
     if file_identity != *expected_identity
@@ -231,36 +267,58 @@ pub(crate) fn open_created_handle_preserving_bytes(
     let writer =
         JournalWriter::created_with_identity_and_tail_repair(file, expected_identity, pending)?;
     writer.validate_staged_identity(&path, expected_identity)?;
-    let loaded = decoded.into_loaded(Some(modified_at));
-    let journal = JsonlJournal::materialized(path, writer);
-    Ok((loaded, journal))
+    let journal = JsonlJournal::materialized_with_sync_policy(path, writer, sync_policy);
+    Ok((decoded, modified_at, journal))
 }
 
+#[cfg(test)]
 pub(crate) fn open_jsonl_journal_parts(
     path: PathBuf,
     defer_tail_repair: bool,
-) -> Result<(LoadedSessionJournal, JsonlJournal), HistoryError> {
-    let bytes: Arc<[u8]> = Arc::from(std::fs::read(&path)?);
-    let decoded = decode_jsonl_bytes(Arc::clone(&bytes))?;
-    let writer = if defer_tail_repair {
+) -> Result<(DecodedJsonl, f64, JsonlJournal), HistoryError> {
+    open_jsonl_journal_parts_with_policy(path, defer_tail_repair, SyncPolicy::Strict)
+}
+
+pub(crate) fn open_jsonl_journal_parts_with_policy(
+    path: PathBuf,
+    defer_tail_repair: bool,
+    sync_policy: SyncPolicy,
+) -> Result<(DecodedJsonl, f64, JsonlJournal), HistoryError> {
+    let mut file = File::open(&path)?;
+    let metadata = file.metadata()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    let decoded = decode_jsonl_slice(&bytes)?;
+    let (writer, repaired) = if defer_tail_repair {
         let pending = pending_tail_repair(decoded.tail_repair)?;
-        JournalWriter::unopened_with_tail_repair(&path, pending)?
+        (
+            JournalWriter::unopened_with_tail_repair(&path, pending)?,
+            false,
+        )
     } else {
-        match decoded.tail_repair {
-            JsonlTailRepair::None => {}
+        let repaired = match decoded.tail_repair {
+            JsonlTailRepair::None => false,
             JsonlTailRepair::AppendNewline => {
                 let mut file = OpenOptions::new().append(true).open(&path)?;
                 file.write_all(b"\n")?;
                 file.sync_all()?;
+                true
             }
-            JsonlTailRepair::TruncateTo(valid_len) => repair_torn_tail(&path, &bytes, valid_len)?,
-        }
-        JournalWriter::unopened(&path)?
+            JsonlTailRepair::TruncateTo(valid_len) => {
+                repair_torn_tail(&path, &bytes, valid_len)?;
+                true
+            }
+        };
+        (JournalWriter::unopened(&path)?, repaired)
     };
-    let modified_at = file_modified_at(&path)?;
-    let loaded = decoded.into_loaded(Some(modified_at));
-    let journal = JsonlJournal::materialized(path, writer);
-    Ok((loaded, journal))
+    let modified_at = if repaired {
+        file_modified_at(&path)?
+    } else {
+        metadata_modified_at(&metadata)
+    };
+    let journal = JsonlJournal::materialized_with_sync_policy(path, writer, sync_policy);
+    Ok((decoded, modified_at, journal))
 }
 
 fn decode_file_from_handle(file: &File) -> Result<pi_session_core::DecodedJsonl, HistoryError> {
@@ -268,7 +326,7 @@ fn decode_file_from_handle(file: &File) -> Result<pi_session_core::DecodedJsonl,
     reader.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
-    decode_jsonl_bytes(Arc::from(bytes))
+    decode_jsonl_slice(&bytes)
 }
 
 fn pending_tail_repair(repair: JsonlTailRepair) -> Result<PendingTailRepair, HistoryError> {
@@ -387,7 +445,12 @@ mod tests {
         message: impl IntoJournalMessage,
     ) -> Result<String, HistoryError> {
         let (id, batch) = state.prepare_append_message(message)?;
-        journal.append(batch.mutations()).await?;
+        journal
+            .append(
+                batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
+            .await?;
         state.apply(batch);
         Ok(id)
     }
@@ -402,7 +465,7 @@ mod tests {
         append_message_write_ahead(
             &mut created,
             &mut created_state,
-            Message::User(UserMessage::text("one", 1)),
+            Message::user(UserMessage::text("one", 1)),
         )
         .await
         .unwrap();
@@ -410,29 +473,30 @@ mod tests {
         assert_eq!(created.test_writer_state(), (true, 0));
         drop(created);
 
-        let (opened_loaded, mut opened) = open_jsonl_journal_parts(path.clone(), false).unwrap();
+        let (opened_decoded, _, mut opened) =
+            open_jsonl_journal_parts(path.clone(), false).unwrap();
         let shared = opened.shared_state();
-        let mut opened_state = SessionState::from_loaded(&opened_loaded).unwrap();
+        let (opened_header, mut opened_state, _) = opened_decoded.into_parts();
         assert_eq!(shared_writer_state(&shared), (false, 0));
 
         append_message_write_ahead(
             &mut opened,
             &mut opened_state,
-            Message::User(UserMessage::text("two", 2)),
+            Message::user(UserMessage::text("two", 2)),
         )
         .await
         .unwrap();
         append_message_write_ahead(
             &mut opened,
             &mut opened_state,
-            Message::User(UserMessage::text("three", 3)),
+            Message::user(UserMessage::text("three", 3)),
         )
         .await
         .unwrap();
         #[cfg(unix)]
         assert_eq!(shared_writer_state(&shared), (true, 1));
         assert_eq!(
-            opened_state.document(&opened_loaded.header).entries,
+            opened_state.document(&opened_header).entries,
             read_jsonl(&path).unwrap().entries
         );
         assert_eq!(opened_state.stats().message_count, 3);
@@ -451,15 +515,16 @@ mod tests {
         append_message_write_ahead(
             &mut journal,
             &mut state,
-            Message::User(UserMessage::text("one", 1)),
+            Message::user(UserMessage::text("one", 1)),
         )
         .await
         .unwrap();
         let before = std::fs::read(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
-        let (read_only_loaded, read_only) = open_jsonl_journal_parts(path.clone(), false).unwrap();
-        let read_only_state = SessionState::from_loaded(&read_only_loaded).unwrap();
+        let (read_only_decoded, _, read_only) =
+            open_jsonl_journal_parts(path.clone(), false).unwrap();
+        let read_only_state = read_only_decoded.into_state();
         assert_eq!(read_only.test_writer_state(), (false, 0));
         assert_eq!(read_only_state.stats().message_count, 1);
 
@@ -467,7 +532,7 @@ mod tests {
             append_message_write_ahead(
                 &mut journal,
                 &mut state,
-                Message::User(UserMessage::text("two", 2)),
+                Message::user(UserMessage::text("two", 2)),
             )
             .await
             .is_err()
@@ -488,7 +553,7 @@ mod tests {
             append_message_write_ahead(
                 &mut journal,
                 &mut state,
-                Message::User(UserMessage::text("one", 1)),
+                Message::user(UserMessage::text("one", 1)),
             )
             .await
             .unwrap();
@@ -510,7 +575,7 @@ mod tests {
                 append_message_write_ahead(
                     &mut journal,
                     &mut state,
-                    Message::User(UserMessage::text("two", 2)),
+                    Message::user(UserMessage::text("two", 2)),
                 )
                 .await
                 .is_err()
@@ -535,7 +600,7 @@ mod tests {
         append_message_write_ahead(
             &mut journal,
             &mut state,
-            Message::User(UserMessage::text("one", 1)),
+            Message::user(UserMessage::text("one", 1)),
         )
         .await
         .unwrap();
@@ -545,7 +610,7 @@ mod tests {
             append_message_write_ahead(
                 &mut journal,
                 &mut state,
-                Message::User(UserMessage::text("two", 2)),
+                Message::user(UserMessage::text("two", 2)),
             )
             .await
             .is_err()
@@ -556,19 +621,21 @@ mod tests {
             append_message_write_ahead(
                 &mut journal,
                 &mut state,
-                Message::User(UserMessage::text("retry", 3)),
+                Message::user(UserMessage::text("retry", 3)),
             )
             .await
             .is_err()
         );
 
-        let mut recovered = open_jsonl_journal(&path).await.unwrap();
-        let mut recovered_state = SessionState::from_loaded(&recovered.loaded).unwrap();
+        let recovered = open_jsonl_journal(&path).await.unwrap();
+        assert!(recovered.is_prevalidated());
+        let (_, mut recovered_state, _, mut recovered_journal) =
+            recovered.into_state_and_journal().unwrap();
         assert_eq!(recovered_state.stats().message_count, 2);
         append_message_write_ahead(
-            recovered.journal.as_mut(),
+            recovered_journal.as_mut(),
             &mut recovered_state,
-            Message::User(UserMessage::text("after recovery", 3)),
+            Message::user(UserMessage::text("after recovery", 3)),
         )
         .await
         .unwrap();
@@ -579,10 +646,11 @@ mod tests {
     async fn fork_reuses_validated_state_without_retaining_the_source_replay_buffer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.jsonl");
-        let mut created = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut created_state = SessionState::from_loaded(&created.loaded).unwrap();
+        let created = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut created_state, _, mut created_journal) =
+            created.into_state_and_journal().unwrap();
         let first = append_message_write_ahead(
-            created.journal.as_mut(),
+            created_journal.as_mut(),
             &mut created_state,
             AgentMessage::custom(raw_json(serde_json::json!({
                 "role": "user", "content": [{"type":"text","text":"first"}],
@@ -593,40 +661,46 @@ mod tests {
         .await
         .unwrap();
         append_message_write_ahead(
-            created.journal.as_mut(),
+            created_journal.as_mut(),
             &mut created_state,
-            Message::User(UserMessage::text("last", 2)),
+            Message::user(UserMessage::text("last", 2)),
         )
         .await
         .unwrap();
         let name_batch = created_state
             .prepare_set_name(Some("forked name".into()))
             .unwrap();
-        created
-            .journal
-            .append(name_batch.mutations())
+        created_journal
+            .append(
+                name_batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
             .await
             .unwrap();
         created_state.apply(name_batch);
         let label_batch = created_state
             .prepare_set_label(&first, Some("first label".into()))
             .unwrap();
-        created
-            .journal
-            .append(label_batch.mutations())
+        created_journal
+            .append(
+                label_batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
             .await
             .unwrap();
         created_state.apply(label_batch);
         let lane_batch = created_state
             .prepare_create_lane("worker", Some(&first))
             .unwrap();
-        created
-            .journal
-            .append(lane_batch.mutations())
+        created_journal
+            .append(
+                lane_batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
             .await
             .unwrap();
         created_state.apply(lane_batch);
-        drop(created);
+        drop(created_journal);
 
         let mut lines = std::fs::read_to_string(&path)
             .unwrap()
@@ -639,7 +713,8 @@ mod tests {
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
 
         let source = open_jsonl_journal(&path).await.unwrap();
-        let source_state = SessionState::from_loaded(&source.loaded).unwrap();
+        assert!(source.is_prevalidated());
+        let (source_header, source_state) = source.into_state().unwrap();
         for (index, options) in [
             ForkOptions::Tree,
             ForkOptions::Branch {
@@ -651,14 +726,17 @@ mod tests {
         .enumerate()
         {
             let destination = directory.path().join(format!("fork-{index}.jsonl"));
-            let (fork_header, fork_mutations, mut fork_state) = source_state
-                .prepare_fork(&source.loaded.header, header(), &options)
+            let prepared = source_state
+                .prepare_fork(&source_header, header(), &options)
                 .unwrap();
-            let mut fork = stage_jsonl_fork(&destination, fork_header, &fork_mutations)
+            let fork = stage_jsonl_fork(&destination, prepared)
                 .await
                 .unwrap()
                 .commit();
-            let actual = fork_state.document(&fork.loaded.header);
+            assert!(fork.is_prevalidated());
+            let (fork_header, mut fork_state, _, mut fork_journal) =
+                fork.into_state_and_journal().unwrap();
+            let actual = fork_state.document(&fork_header);
             let persisted = read_jsonl(&destination).unwrap();
             let persisted_first: Value = std::fs::read_to_string(&destination)
                 .unwrap()
@@ -690,9 +768,9 @@ mod tests {
                 serde_json::to_value(&original.message).unwrap()
             );
             append_message_write_ahead(
-                fork.journal.as_mut(),
+                fork_journal.as_mut(),
                 &mut fork_state,
-                Message::User(UserMessage::text("continued", 3)),
+                Message::user(UserMessage::text("continued", 3)),
             )
             .await
             .unwrap();
@@ -707,12 +785,13 @@ mod tests {
     async fn staged_fork_rolls_back_file_when_dropped_without_commit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.jsonl");
-        let mut source = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut source_state = SessionState::from_loaded(&source.loaded).unwrap();
+        let source = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (source_header, mut source_state, _, mut source_journal) =
+            source.into_state_and_journal().unwrap();
         let first = append_message_write_ahead(
-            source.journal.as_mut(),
+            source_journal.as_mut(),
             &mut source_state,
-            Message::User(UserMessage::text("first", 1)),
+            Message::user(UserMessage::text("first", 1)),
         )
         .await
         .unwrap();
@@ -720,9 +799,9 @@ mod tests {
             id: "staged-fork".to_string(),
             ..header()
         };
-        let (fork_header, fork_mutations, _) = source_state
+        let prepared = source_state
             .prepare_fork(
-                &source.loaded.header,
+                &source_header,
                 fork_header,
                 &ForkOptions::Branch {
                     entry_id: Some(first),
@@ -731,22 +810,21 @@ mod tests {
             )
             .unwrap();
         let fork_path = directory.path().join("staged-fork.jsonl");
-        let staged = stage_jsonl_fork(&fork_path, fork_header, &fork_mutations)
-            .await
-            .unwrap();
+        let staged = stage_jsonl_fork(&fork_path, prepared).await.unwrap();
+        assert!(staged.is_prevalidated());
         assert_eq!(staged.location().file_path(), Some(fork_path.as_path()));
-        let (mut opened, guard) = staged.into_parts();
+        let (opened, guard) = staged.into_parts();
         assert!(fork_path.exists());
         assert!(guard.validate_publication().is_ok());
 
         drop(guard);
         assert!(!fork_path.exists());
         // Dropping the guard also retires the staged writer so retained handles cannot append.
-        let mut fork_state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let (_, mut fork_state, _, mut fork_journal) = opened.into_state_and_journal().unwrap();
         let err = append_message_write_ahead(
-            opened.journal.as_mut(),
+            fork_journal.as_mut(),
             &mut fork_state,
-            Message::User(UserMessage::text("after rollback", 2)),
+            Message::user(UserMessage::text("after rollback", 2)),
         )
         .await
         .unwrap_err();
@@ -768,14 +846,11 @@ mod tests {
             std::fs::write(&path, format!("{saved}\n")).unwrap();
 
             let opened = open_jsonl_journal(&path).await.unwrap();
-            let document = SessionState::from_loaded(&opened.loaded)
-                .unwrap()
-                .document(&opened.loaded.header);
-
             assert_eq!(
-                opened.loaded.header.parent_session_id,
+                opened.header().parent_session_id,
                 expected.parent_session_id
             );
+            let document = opened.document().unwrap();
             assert_eq!(
                 document.header.parent_session_id,
                 expected.parent_session_id
@@ -799,7 +874,7 @@ mod tests {
         let mut journal = JsonlJournal::deferred(&path).unwrap();
         let mut state = SessionState::new();
         let (id, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
             .unwrap();
         state.apply(b1);
         let b2 = state
@@ -819,15 +894,13 @@ mod tests {
         append_message_write_ahead(
             &mut journal,
             &mut state,
-            Message::User(UserMessage::text("after", 2)),
+            Message::user(UserMessage::text("after", 2)),
         )
         .await
         .unwrap();
 
         let reopened = open_jsonl_journal(&path).await.unwrap();
-        let reopened_doc = SessionState::from_loaded(&reopened.loaded)
-            .unwrap()
-            .document(&reopened.loaded.header);
+        let reopened_doc = reopened.document().unwrap();
         assert_eq!(reopened_doc.messages().len(), 2);
         assert_eq!(
             reopened_doc.labels.get(&id).map(String::as_str),
@@ -843,7 +916,7 @@ mod tests {
         let mut journal = JsonlJournal::deferred(&path).unwrap();
         let mut state = SessionState::new();
         let (_id, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("staged", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("staged", 1)))
             .unwrap();
         state.apply(b1);
         std::fs::write(&path, "sentinel\n").unwrap();
@@ -865,13 +938,15 @@ mod tests {
         let mut journal = JsonlJournal::deferred(&path).unwrap();
         let state = SessionState::new();
         let (_id, batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("early", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("early", 1)))
             .unwrap();
 
         assert!(!journal.is_materialized());
         assert_eq!(journal.modified_at_ms().await.unwrap(), None);
         assert!(matches!(
-            journal.append(batch.mutations()).await,
+            journal
+                .append(batch.mutations(), pi_session_core::CommitDurability::Durable)
+                .await,
             Err(HistoryError::Storage(message)) if message.contains("unmaterialized")
         ));
         assert!(!path.exists());
@@ -881,21 +956,23 @@ mod tests {
     async fn writes_exact_v4_shape_and_replays_shared_sequence() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         let id = append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("hello", 1)),
+            Message::user(UserMessage::text("hello", 1)),
         )
         .await
         .unwrap();
         let label_batch = state
             .prepare_set_label(&id, Some("first".to_string()))
             .unwrap();
-        opened
-            .journal
-            .append(label_batch.mutations())
+        journal
+            .append(
+                label_batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
             .await
             .unwrap();
         state.apply(label_batch);
@@ -915,9 +992,7 @@ mod tests {
         assert_eq!(values[2]["seq"], 2);
 
         let reopened = open_jsonl_journal(&path).await.unwrap();
-        let document = SessionState::from_loaded(&reopened.loaded)
-            .unwrap()
-            .document(&reopened.loaded.header);
+        let document = reopened.document().unwrap();
         assert_eq!(document.stats.message_count, 1);
         assert_eq!(document.labels.get(&id).map(String::as_str), Some("first"));
     }
@@ -926,12 +1001,12 @@ mod tests {
     async fn repairs_only_a_syntactically_torn_final_append() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("before", 1)),
+            Message::user(UserMessage::text("before", 1)),
         )
         .await
         .unwrap();
@@ -942,27 +1017,22 @@ mod tests {
             .write_all(b"{\"kind\":\"entry\"")
             .unwrap();
 
-        let mut reopened = open_jsonl_journal(&path).await.unwrap();
-        let mut reopened_state = SessionState::from_loaded(&reopened.loaded).unwrap();
+        let reopened = open_jsonl_journal(&path).await.unwrap();
+        let (reopened_header, mut reopened_state, _, mut reopened_journal) =
+            reopened.into_state_and_journal().unwrap();
         assert_eq!(
-            reopened_state
-                .document(&reopened.loaded.header)
-                .messages()
-                .len(),
+            reopened_state.document(&reopened_header).messages().len(),
             1
         );
         append_message_write_ahead(
-            reopened.journal.as_mut(),
+            reopened_journal.as_mut(),
             &mut reopened_state,
-            Message::User(UserMessage::text("after", 2)),
+            Message::user(UserMessage::text("after", 2)),
         )
         .await
         .unwrap();
         assert_eq!(
-            reopened_state
-                .document(&reopened.loaded.header)
-                .messages()
-                .len(),
+            reopened_state.document(&reopened_header).messages().len(),
             2
         );
     }
@@ -971,12 +1041,12 @@ mod tests {
     async fn read_ignores_a_torn_tail_without_repairing_the_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("before", 1)),
+            Message::user(UserMessage::text("before", 1)),
         )
         .await
         .unwrap();
@@ -998,8 +1068,8 @@ mod tests {
     async fn preserves_agent_message_wire_extensions_across_jsonl_replay() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         let wire = serde_json::json!({
             "role": "user",
             "content": [{
@@ -1011,7 +1081,7 @@ mod tests {
             "futureField": {"keep": true}
         });
         append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
             AgentMessage::custom(raw_json(wire.clone())).unwrap(),
         )
@@ -1019,9 +1089,7 @@ mod tests {
         .unwrap();
 
         let reopened = open_jsonl_journal(&path).await.unwrap();
-        let document = SessionState::from_loaded(&reopened.loaded)
-            .unwrap()
-            .document(&reopened.loaded.header);
+        let document = reopened.document().unwrap();
         assert_eq!(serde_json::to_value(&document.messages()[0]).unwrap(), wire);
     }
 
@@ -1029,13 +1097,13 @@ mod tests {
     async fn parallel_replay_preserves_order_and_torn_tail_repair() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("large-session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         let payload = "x".repeat(512);
         let (_ids, batch) = state
             .prepare_append_batch((0..2_048).map(|index| {
                 SessionEntry::message(
-                    AgentMessage::from_message(Message::User(UserMessage::text(
+                    AgentMessage::from_message(Message::user(UserMessage::text(
                         format!("{index}:{payload}"),
                         index,
                     )))
@@ -1043,9 +1111,15 @@ mod tests {
                 )
             }))
             .unwrap();
-        opened.journal.append(batch.mutations()).await.unwrap();
+        journal
+            .append(
+                batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
+            .await
+            .unwrap();
         state.apply(batch);
-        drop(opened);
+        drop(journal);
 
         OpenOptions::new()
             .append(true)
@@ -1055,7 +1129,7 @@ mod tests {
             .unwrap();
 
         let reopened = open_jsonl_journal(&path).await.unwrap();
-        let reopened_state = SessionState::from_loaded(&reopened.loaded).unwrap();
+        let (_, reopened_state) = reopened.into_state().unwrap();
         let entries = reopened_state.branch_entries().unwrap();
         assert_eq!(entries.len(), 2_048);
         assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
@@ -1065,29 +1139,35 @@ mod tests {
     async fn queries_and_persisted_lane_moves_follow_v4_rules() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
-        let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+        let opened = create_jsonl_journal(&path, header(), &[]).await.unwrap();
+        let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
         let first = append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("first", 1)),
+            Message::user(UserMessage::text("first", 1)),
         )
         .await
         .unwrap();
         append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("abandoned", 2)),
+            Message::user(UserMessage::text("abandoned", 2)),
         )
         .await
         .unwrap();
         let move_batch = state.prepare_move_lane(MAIN_LANE, Some(&first)).unwrap();
-        opened.journal.append(move_batch.mutations()).await.unwrap();
+        journal
+            .append(
+                move_batch.mutations(),
+                pi_session_core::CommitDurability::Durable,
+            )
+            .await
+            .unwrap();
         state.apply(move_batch);
         append_message_write_ahead(
-            opened.journal.as_mut(),
+            journal.as_mut(),
             &mut state,
-            Message::User(UserMessage::text("replacement", 3)),
+            Message::user(UserMessage::text("replacement", 3)),
         )
         .await
         .unwrap();
@@ -1104,9 +1184,7 @@ mod tests {
             .unwrap();
         assert_eq!(branch.len(), 2);
         let reopened = open_jsonl_journal(&path).await.unwrap();
-        let reopened_doc = SessionState::from_loaded(&reopened.loaded)
-            .unwrap()
-            .document(&reopened.loaded.header);
+        let reopened_doc = reopened.document().unwrap();
         assert_eq!(reopened_doc.context().unwrap().messages.len(), 2);
     }
 

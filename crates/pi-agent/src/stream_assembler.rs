@@ -87,6 +87,24 @@ impl AssistantStreamView for StreamAssemblerView {
             .build_message(false)
             .ok()
     }
+
+    fn usage(&self) -> Option<Usage> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.metadata.as_ref()?;
+        Some(state.usage.clone())
+    }
+
+    fn content_block(&self, content_index: usize) -> Option<ContentBlock> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.metadata.as_ref()?;
+        state.build_content_block(content_index, false).ok()
+    }
 }
 
 impl Default for StreamAssembler {
@@ -224,7 +242,7 @@ impl StreamAssemblerState {
                 if self.metadata.is_some() {
                     return Err(AssemblerError::DuplicateStart);
                 }
-                self.metadata = Some(metadata);
+                self.metadata = Some(*metadata);
                 Ok(StreamUpdate {
                     started: true,
                     update: None,
@@ -441,7 +459,7 @@ impl StreamAssemblerState {
                         return Err(AssemblerError::OpenBlock(index));
                     }
                 }
-                self.usage = usage;
+                self.usage = *usage;
                 self.stop_reason = Some(reason);
                 self.finished = true;
                 Ok(StreamUpdate {
@@ -516,80 +534,88 @@ impl StreamAssemblerState {
             .ok_or(AssemblerError::UnknownBlock(index))
     }
 
+    fn build_content_block(
+        &self,
+        index: usize,
+        require_finished: bool,
+    ) -> Result<ContentBlock, AssemblerError> {
+        let Some(block) = self.blocks.get(index).and_then(Option::as_ref) else {
+            return Err(AssemblerError::MissingBlock(index));
+        };
+        match block {
+            PartialBlock::Text {
+                text,
+                signature,
+                ended,
+            } => {
+                if require_finished && !ended {
+                    return Err(AssemblerError::OpenBlock(index));
+                }
+                Ok(ContentBlock::Text(TextContent {
+                    text: text.clone(),
+                    text_signature: signature.clone(),
+                }))
+            }
+            PartialBlock::Thinking {
+                text,
+                signature,
+                redacted,
+                ended,
+            } => {
+                if require_finished && !ended {
+                    return Err(AssemblerError::OpenBlock(index));
+                }
+                Ok(ContentBlock::Thinking(ThinkingContent {
+                    thinking: text.clone(),
+                    thinking_signature: signature.clone(),
+                    redacted: *redacted,
+                }))
+            }
+            PartialBlock::ToolCall {
+                id,
+                name,
+                raw_arguments,
+                signature,
+                namespace,
+                ended,
+            } => {
+                if require_finished && !ended {
+                    return Err(AssemblerError::OpenBlock(index));
+                }
+                let arguments = if !ended && !require_finished {
+                    // Tool arguments are commonly split in the middle of a
+                    // JSON token. Partial snapshots remain observable without
+                    // pretending incomplete bytes are valid arguments.
+                    pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
+                } else if raw_arguments.is_empty() {
+                    pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
+                } else {
+                    parse_tool_arguments(raw_arguments).map_err(|error| {
+                        AssemblerError::InvalidToolArguments {
+                            tool: name.clone(),
+                            message: error.to_string(),
+                        }
+                    })?
+                };
+                Ok(ContentBlock::tool_call(ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments,
+                    thought_signature: signature.clone(),
+                    namespace: namespace.clone(),
+                }))
+            }
+        }
+    }
+
     fn build_message(&self, require_finished: bool) -> Result<AssistantMessage, AssemblerError> {
         if require_finished && !self.finished {
             return Err(AssemblerError::MissingDone);
         }
         let metadata = self.metadata.clone().ok_or(AssemblerError::MissingStart)?;
         let mut content = Vec::with_capacity(self.blocks.len());
-        for (index, block) in self.blocks.iter().enumerate() {
-            let Some(block) = block else {
-                return Err(AssemblerError::MissingBlock(index));
-            };
-            match block {
-                PartialBlock::Text {
-                    text,
-                    signature,
-                    ended,
-                } => {
-                    if require_finished && !ended {
-                        return Err(AssemblerError::OpenBlock(index));
-                    }
-                    content.push(ContentBlock::Text(TextContent {
-                        text: text.clone(),
-                        text_signature: signature.clone(),
-                    }));
-                }
-                PartialBlock::Thinking {
-                    text,
-                    signature,
-                    redacted,
-                    ended,
-                } => {
-                    if require_finished && !ended {
-                        return Err(AssemblerError::OpenBlock(index));
-                    }
-                    content.push(ContentBlock::Thinking(ThinkingContent {
-                        thinking: text.clone(),
-                        thinking_signature: signature.clone(),
-                        redacted: *redacted,
-                    }));
-                }
-                PartialBlock::ToolCall {
-                    id,
-                    name,
-                    raw_arguments,
-                    signature,
-                    namespace,
-                    ended,
-                } => {
-                    if require_finished && !ended {
-                        return Err(AssemblerError::OpenBlock(index));
-                    }
-                    let arguments = if !ended && !require_finished {
-                        // Tool arguments are commonly split in the middle of a
-                        // JSON token. Partial snapshots remain observable without
-                        // pretending incomplete bytes are valid arguments.
-                        pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
-                    } else if raw_arguments.is_empty() {
-                        pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
-                    } else {
-                        parse_tool_arguments(raw_arguments).map_err(|error| {
-                            AssemblerError::InvalidToolArguments {
-                                tool: name.clone(),
-                                message: error.to_string(),
-                            }
-                        })?
-                    };
-                    content.push(ContentBlock::ToolCall(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments,
-                        thought_signature: signature.clone(),
-                        namespace: namespace.clone(),
-                    }));
-                }
-            }
+        for index in 0..self.blocks.len() {
+            content.push(self.build_content_block(index, require_finished)?);
         }
 
         Ok(AssistantMessage {
@@ -644,11 +670,7 @@ mod tests {
     #[test]
     fn observed_usage_survives_before_done_and_on_failure() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         let usage = Usage {
             input: 7,
             output: 2,
@@ -656,14 +678,13 @@ mod tests {
             ..Default::default()
         };
         assembler
-            .push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    usage: Some(usage.clone()),
-                    ..Default::default()
-                },
-            })
+            .push(StreamEvent::metadata(ResponseMetadataPatch {
+                usage: Some(usage.clone()),
+                ..Default::default()
+            }))
             .unwrap();
         assert_eq!(assembler.snapshot().unwrap().usage, usage);
+        assert_eq!(assembler.stream().usage(), Some(usage.clone()));
         assert_eq!(
             assembler
                 .failure_message(StopReason::Aborted, "cancelled")
@@ -673,13 +694,36 @@ mod tests {
     }
 
     #[test]
-    fn assembles_text_and_tool_call() {
+    fn stream_view_exposes_usage_and_single_block_without_full_snapshot() {
         let mut assembler = StreamAssembler::new();
+        let stream = assembler.stream();
+        assert!(stream.usage().is_none());
+        assert!(stream.content_block(0).is_none());
+
+        assembler.push(StreamEvent::start(metadata())).unwrap();
+        assert_eq!(stream.usage(), Some(Usage::default()));
+        assert!(stream.content_block(0).is_none());
+
         assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
+            .push(StreamEvent::TextStart { content_index: 0 })
+            .unwrap();
+        assembler
+            .push(StreamEvent::TextDelta {
+                content_index: 0,
+                delta: "hello".to_string(),
             })
             .unwrap();
+        assert_eq!(
+            stream.content_block(0),
+            Some(ContentBlock::Text(TextContent::new("hello")))
+        );
+        assert!(stream.content_block(1).is_none());
+    }
+
+    #[test]
+    fn assembles_text_and_tool_call() {
+        let mut assembler = StreamAssembler::new();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assembler
             .push(StreamEvent::TextStart { content_index: 0 })
             .unwrap();
@@ -715,10 +759,7 @@ mod tests {
             })
             .unwrap();
         assembler
-            .push(StreamEvent::Done {
-                reason: StopReason::ToolUse,
-                usage: Usage::default(),
-            })
+            .push(StreamEvent::done(StopReason::ToolUse, Usage::default()))
             .unwrap();
 
         let message = assembler.finish().unwrap();
@@ -734,9 +775,7 @@ mod tests {
     fn preserves_thinking_content_and_signature_before_text() {
         let mut assembler = StreamAssembler::new();
         for event in [
-            StreamEvent::Start {
-                metadata: metadata(),
-            },
+            StreamEvent::start(metadata()),
             StreamEvent::ThinkingStart { content_index: 0 },
             StreamEvent::ThinkingDelta {
                 content_index: 0,
@@ -755,10 +794,7 @@ mod tests {
                 content_index: 1,
                 text_signature: Some("text-signature".to_string()),
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage::default(),
-            },
+            StreamEvent::done(StopReason::Stop, Usage::default()),
         ] {
             assembler.push(event).unwrap();
         }
@@ -781,31 +817,25 @@ mod tests {
     #[test]
     fn preserves_response_and_content_metadata() {
         let mut assembler = StreamAssembler::new();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
-        assembler
-            .push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    usage: None,
-                    response_model: Some("resolved-model".to_string()),
-                    response_id: Some("response-1".to_string()),
-                    diagnostics: Some(vec![raw_json(r#"{"code":"retry"}"#)]),
-                    deferred: Some(DeferredHandle {
-                        provider: ProviderId::new("scripted"),
-                        model_id: ModelId::new("test"),
-                        api: "scripted".to_string(),
-                        id: "deferred-1".to_string(),
-                        expires_at: Some(10),
-                        poll_after_ms: Some(20),
-                        data: Some(raw_json(r#"{"cursor":"next"}"#)),
-                    }),
-                    raw_stop_reason: Some("completed".to_string()),
-                    end_turn: Some(true),
-                },
-            })
+            .push(StreamEvent::metadata(ResponseMetadataPatch {
+                usage: None,
+                response_model: Some("resolved-model".to_string()),
+                response_id: Some("response-1".to_string()),
+                diagnostics: Some(vec![raw_json(r#"{"code":"retry"}"#)]),
+                deferred: Some(Box::new(DeferredHandle {
+                    provider: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    api: "scripted".to_string(),
+                    id: "deferred-1".to_string(),
+                    expires_at: Some(10),
+                    poll_after_ms: Some(20),
+                    data: Some(raw_json(r#"{"cursor":"next"}"#)),
+                })),
+                raw_stop_reason: Some("completed".to_string()),
+                end_turn: Some(true),
+            }))
             .unwrap();
         assembler
             .push(StreamEvent::ThinkingStart { content_index: 0 })
@@ -858,10 +888,7 @@ mod tests {
             })
             .unwrap();
         assembler
-            .push(StreamEvent::Done {
-                reason: StopReason::Deferred,
-                usage: Usage::default(),
-            })
+            .push(StreamEvent::done(StopReason::Deferred, Usage::default()))
             .unwrap();
 
         let message = assembler.finish().unwrap();
@@ -886,19 +913,13 @@ mod tests {
     #[test]
     fn failure_message_preserves_accumulated_partial_content_and_metadata() {
         let mut assembler = StreamAssembler::new();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
-        assembler
-            .push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    response_id: Some("response-before-failure".to_string()),
-                    raw_stop_reason: Some("failed".to_string()),
-                    ..ResponseMetadataPatch::default()
-                },
-            })
+            .push(StreamEvent::metadata(ResponseMetadataPatch {
+                response_id: Some("response-before-failure".to_string()),
+                raw_stop_reason: Some("failed".to_string()),
+                ..ResponseMetadataPatch::default()
+            }))
             .unwrap();
         assembler
             .push(StreamEvent::TextStart { content_index: 0 })
@@ -938,24 +959,13 @@ mod tests {
     #[test]
     fn rejects_duplicate_start_and_events_after_done() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assert!(matches!(
-            assembler
-                .push(StreamEvent::Start {
-                    metadata: metadata(),
-                })
-                .unwrap_err(),
+            assembler.push(StreamEvent::start(metadata())).unwrap_err(),
             AssemblerError::DuplicateStart
         ));
         assembler
-            .push(StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage::default(),
-            })
+            .push(StreamEvent::done(StopReason::Stop, Usage::default()))
             .unwrap();
         assert!(matches!(
             assembler
@@ -968,11 +978,7 @@ mod tests {
     #[test]
     fn partial_tool_argument_snapshot_does_not_parse_incomplete_json() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assembler
             .push(StreamEvent::ToolCallStart {
                 content_index: 0,
@@ -999,11 +1005,7 @@ mod tests {
     #[test]
     fn rejects_invalid_tool_arguments_at_finish() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assembler
             .push(StreamEvent::ToolCallStart {
                 content_index: 0,
@@ -1024,10 +1026,7 @@ mod tests {
             })
             .unwrap();
         assembler
-            .push(StreamEvent::Done {
-                reason: StopReason::ToolUse,
-                usage: Usage::default(),
-            })
+            .push(StreamEvent::done(StopReason::ToolUse, Usage::default()))
             .unwrap();
         assert!(matches!(
             assembler.finish().unwrap_err(),
@@ -1038,11 +1037,7 @@ mod tests {
     #[test]
     fn done_finalizes_usage_without_emitting_a_stream_update() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         let usage = Usage {
             input: 10,
             output: 5,
@@ -1050,10 +1045,7 @@ mod tests {
             ..Usage::default()
         };
         let update = assembler
-            .push(StreamEvent::Done {
-                reason: StopReason::Length,
-                usage: usage.clone(),
-            })
+            .push(StreamEvent::done(StopReason::Length, usage.clone()))
             .unwrap();
         assert!(!update.started);
         assert!(update.update.is_none());
@@ -1065,11 +1057,7 @@ mod tests {
     #[test]
     fn finish_requires_done() {
         let mut assembler = StreamAssembler::new();
-        assembler
-            .push(StreamEvent::Start {
-                metadata: metadata(),
-            })
-            .unwrap();
+        assembler.push(StreamEvent::start(metadata())).unwrap();
         assert!(matches!(
             assembler.finish().unwrap_err(),
             AssemblerError::MissingDone
@@ -1083,9 +1071,7 @@ mod tests {
 
         fn arb_event() -> impl Strategy<Value = StreamEvent> {
             prop_oneof![
-                Just(StreamEvent::Start {
-                    metadata: metadata(),
-                }),
+                Just(StreamEvent::start(metadata())),
                 (0usize..4).prop_map(|content_index| StreamEvent::TextStart { content_index }),
                 (0usize..4, ".{0,24}").prop_map(|(content_index, delta)| StreamEvent::TextDelta {
                     content_index,
@@ -1127,10 +1113,7 @@ mod tests {
                     content_index,
                     thought_signature: None,
                 }),
-                Just(StreamEvent::Done {
-                    reason: StopReason::Stop,
-                    usage: Usage::default(),
-                }),
+                Just(StreamEvent::done(StopReason::Stop, Usage::default())),
             ]
         }
 

@@ -165,70 +165,80 @@ fn session_entry_to_context_messages_inner(
 pub(crate) fn build_default_session_context_from_refs(
     path_entries: &[&SharedSessionRecord],
 ) -> Result<SessionContext, HistoryError> {
-    if path_entries
-        .iter()
-        .any(|record| matches!(record.entry.as_ref(), SessionEntry::ContextEdit(_)))
-    {
-        return build_session_context(
-            &path_entries
-                .iter()
-                .map(|entry| Arc::clone(entry))
-                .collect::<Vec<_>>(),
-            &SessionContextBuildOptions::default(),
-        );
-    }
-    let mut thinking_level = "off".to_string();
-    let mut model = None;
-    let mut active_tool_names = None;
-    for record in path_entries {
+    let mut thinking_level_ref: Option<&str> = None;
+    let mut model_ref: Option<(&ProviderId, &ModelId)> = None;
+    let mut active_tool_names_ref: Option<&[String]> = None;
+    let mut context_start = 0usize;
+    for (index, record) in path_entries.iter().enumerate() {
         match record.entry.as_ref() {
+            SessionEntry::ContextEdit(_) => {
+                return build_session_context(
+                    &path_entries
+                        .iter()
+                        .map(|entry| Arc::clone(entry))
+                        .collect::<Vec<_>>(),
+                    &SessionContextBuildOptions::default(),
+                );
+            }
+            SessionEntry::Compaction(_) => {
+                context_start = index;
+            }
             SessionEntry::ThinkingLevelChange(change) => {
-                thinking_level.clone_from(&change.thinking_level);
+                thinking_level_ref = Some(change.thinking_level.as_str());
             }
             SessionEntry::ModelChange(change) => {
-                model = Some(SessionModel {
-                    provider: change.provider.clone(),
-                    model_id: change.model_id.clone(),
-                });
+                model_ref = Some((&change.provider, &change.model_id));
             }
             SessionEntry::Message(message) => {
                 if let Some(Message::Assistant(assistant)) = message.message.as_standard()
                     && assistant.provider.as_str() != "unknown"
                     && assistant.model.as_str() != "unknown"
                 {
-                    model = Some(SessionModel {
-                        provider: assistant.provider.clone(),
-                        model_id: assistant.model.clone(),
-                    });
+                    model_ref = Some((&assistant.provider, &assistant.model));
                 }
             }
             SessionEntry::ActiveToolsChange(change) => {
-                active_tool_names = Some(change.active_tool_names.clone());
+                active_tool_names_ref = Some(change.active_tool_names.as_slice());
             }
-            SessionEntry::Compaction(_)
-            | SessionEntry::BranchSummary(_)
+            SessionEntry::BranchSummary(_)
             | SessionEntry::CustomMessage(_)
-            | SessionEntry::Custom(_)
-            | SessionEntry::ContextEdit(_) => {}
+            | SessionEntry::Custom(_) => {}
         }
     }
 
-    let context_start = path_entries
-        .iter()
-        .rposition(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
-        .unwrap_or(0);
     let options = SessionContextBuildOptions::default();
-    let mut messages = Vec::new();
-    for (index, record) in path_entries[context_start..].iter().enumerate() {
-        messages.extend(session_entry_to_context_messages_inner(
-            record, index, None, &options,
-        )?);
+    let tail = &path_entries[context_start..];
+    let mut messages = Vec::with_capacity(tail.len());
+    for (index, record) in tail.iter().enumerate() {
+        match record.entry.as_ref() {
+            SessionEntry::Message(message) => {
+                if !matches!(
+                    message.message.as_standard(),
+                    Some(Message::Assistant(assistant))
+                        if assistant.stop_reason == StopReason::Deferred
+                ) {
+                    messages.push(message.message.clone());
+                }
+            }
+            SessionEntry::ModelChange(_)
+            | SessionEntry::ThinkingLevelChange(_)
+            | SessionEntry::ActiveToolsChange(_)
+            | SessionEntry::ContextEdit(_) => {}
+            _ => {
+                messages.extend(session_entry_to_context_messages_inner(
+                    record, index, None, &options,
+                )?);
+            }
+        }
     }
     Ok(SessionContext {
         messages,
-        thinking_level,
-        model,
-        active_tool_names,
+        thinking_level: thinking_level_ref.unwrap_or("off").to_string(),
+        model: model_ref.map(|(provider, model_id)| SessionModel {
+            provider: provider.clone(),
+            model_id: model_id.clone(),
+        }),
+        active_tool_names: active_tool_names_ref.map(<[String]>::to_vec),
     })
 }
 
@@ -334,11 +344,15 @@ pub fn project_session_entries(
                 source_entry: record.clone(),
                 messages,
             });
-            let mut retained = Vec::new();
+            let mut path_by_id = HashMap::with_capacity(path.len());
+            for entry in path {
+                path_by_id.entry(entry.id.as_str()).or_insert(entry);
+            }
+            let mut retained = Vec::with_capacity(tail.len());
             for (message, id) in tail.into_iter().zip(ids) {
                 let source = id
                     .as_deref()
-                    .and_then(|id| path.iter().find(|entry| entry.id == id))
+                    .and_then(|id| path_by_id.get(id).copied())
                     .unwrap_or(record);
                 let messages = match id.as_deref().and_then(|id| edits.get(id)) {
                     Some(edit) => edit
@@ -580,24 +594,24 @@ impl SessionContext {
     /// after an assistant tool call; synthesize failed results for those calls
     /// so providers receive a structurally valid message sequence.
     pub fn provider_messages(&self) -> Vec<Message> {
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(agent_message_to_provider_message)
-            .filter(|message| !is_interrupted_assistant(message))
-            .collect();
-        repair_dangling_tool_calls(messages)
+        repair_dangling_tool_calls_from_iter(
+            self.messages
+                .iter()
+                .filter_map(agent_message_to_provider_message)
+                .filter(|message| !is_interrupted_assistant(message)),
+            self.messages.len(),
+        )
     }
 
     /// Rebuilds agent state without collapsing Pi custom messages into their
     /// provider-facing user-message projection.
     pub fn runtime_messages(&self) -> Vec<Message> {
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(agent_message_to_runtime_message)
-            .collect();
-        repair_dangling_tool_calls(messages)
+        repair_dangling_tool_calls_from_iter(
+            self.messages
+                .iter()
+                .filter_map(agent_message_to_runtime_message),
+            self.messages.len(),
+        )
     }
 }
 
@@ -609,9 +623,12 @@ pub fn is_interrupted_assistant(message: &Message) -> bool {
     )
 }
 
-fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
-    let mut repaired = Vec::with_capacity(messages.len());
-    let mut pending = Vec::<(ToolCallId, String, i64)>::new();
+fn repair_dangling_tool_calls_from_iter(
+    messages: impl IntoIterator<Item = Message>,
+    capacity: usize,
+) -> Vec<Message> {
+    let mut repaired = Vec::with_capacity(capacity);
+    let mut pending = Vec::<(usize, usize)>::new();
 
     let mut held_system = Vec::new();
     for message in messages {
@@ -619,8 +636,12 @@ fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
             held_system.push(message);
             continue;
         }
-        if !matches!(message, Message::ToolResult(_)) {
-            append_missing_tool_results(&mut repaired, &mut pending);
+        if !matches!(message, Message::ToolResult(_))
+            && (!pending.is_empty() || !held_system.is_empty())
+        {
+            if !pending.is_empty() {
+                append_missing_tool_results(&mut repaired, &mut pending);
+            }
             repaired.append(&mut held_system);
         }
         match &message {
@@ -629,35 +650,58 @@ fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
                     assistant.stop_reason,
                     StopReason::Error | StopReason::Aborted
                 ) {
-                    pending.extend(
-                        assistant.tool_calls().into_iter().map(|call| {
-                            (call.id.clone(), call.name.clone(), assistant.timestamp_ms)
-                        }),
-                    );
+                    let message_index = repaired.len();
+                    for (block_index, block) in assistant.content.iter().enumerate() {
+                        if matches!(block, ContentBlock::ToolCall(_)) {
+                            pending.push((message_index, block_index));
+                        }
+                    }
                 }
             }
-            Message::ToolResult(result) => {
-                if let Some(index) = pending
-                    .iter()
-                    .position(|(id, _, _)| id == &result.tool_call_id)
-                {
+            Message::ToolResult(result) if !pending.is_empty() => {
+                if let Some(index) = pending.iter().position(|&(message_index, block_index)| {
+                    matches!(
+                        &repaired[message_index],
+                        Message::Assistant(assistant)
+                            if matches!(
+                                &assistant.content[block_index],
+                                ContentBlock::ToolCall(call) if call.id == result.tool_call_id
+                            )
+                    )
+                }) {
                     pending.remove(index);
                 }
             }
-            Message::System(_) | Message::User(_) | Message::Custom(_) => {}
+            Message::ToolResult(_) | Message::System(_) | Message::User(_) | Message::Custom(_) => {
+            }
         }
         repaired.push(message);
     }
-    append_missing_tool_results(&mut repaired, &mut pending);
-    repaired.append(&mut held_system);
+    if !pending.is_empty() {
+        append_missing_tool_results(&mut repaired, &mut pending);
+    }
+    if !held_system.is_empty() {
+        repaired.append(&mut held_system);
+    }
     repaired
 }
 
-fn append_missing_tool_results(
-    messages: &mut Vec<Message>,
-    pending: &mut Vec<(ToolCallId, String, i64)>,
-) {
-    messages.extend(pending.drain(..).map(|(tool_call_id, tool_name, timestamp_ms)| {
+fn append_missing_tool_results(messages: &mut Vec<Message>, pending: &mut Vec<(usize, usize)>) {
+    let missing: Vec<(ToolCallId, String, i64)> = pending
+        .drain(..)
+        .filter_map(
+            |(message_index, block_index)| match &messages[message_index] {
+                Message::Assistant(assistant) => match &assistant.content[block_index] {
+                    ContentBlock::ToolCall(call) => {
+                        Some((call.id.clone(), call.name.clone(), assistant.timestamp_ms))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+        )
+        .collect();
+    messages.extend(missing.into_iter().map(|(tool_call_id, tool_name, timestamp_ms)| {
         Message::tool_result(ToolResultMessage {
             duration_ms: None,
             content: vec![ContentBlock::Text(pi_core::TextContent::new(format!(
@@ -741,14 +785,14 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
     }
     let projection = custom_message_projection(message.as_custom()?)?;
     match projection.role.as_str() {
-        "branchSummary" => Some(Message::User(UserMessage::text(
+        "branchSummary" => Some(Message::user(UserMessage::text(
             format!(
                 "{BRANCH_SUMMARY_PREFIX}{}{BRANCH_SUMMARY_SUFFIX}",
                 projection.summary?
             ),
             projection.timestamp_ms?,
         ))),
-        "compactionSummary" => Some(Message::User(UserMessage::text(
+        "compactionSummary" => Some(Message::user(UserMessage::text(
             format!(
                 "{COMPACTION_SUMMARY_PREFIX}{}{COMPACTION_SUMMARY_SUFFIX}",
                 projection.summary?
@@ -765,13 +809,13 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
                 pi_core::json::JsonKind::Array => deserialize_projection_field(&content)?,
                 _ => return None,
             };
-            Some(Message::User(UserMessage {
+            Some(Message::user(UserMessage {
                 content,
                 timestamp_ms: projection.timestamp_ms?,
             }))
         }
         "bashExecution" if projection.exclude_from_context == Some(true) => None,
-        "bashExecution" => Some(Message::User(UserMessage::text(
+        "bashExecution" => Some(Message::user(UserMessage::text(
             bash_execution_to_text(&projection)?,
             projection.timestamp_ms?,
         ))),
@@ -855,19 +899,69 @@ impl SessionDocument {
         &self,
         leaf_id: Option<&str>,
     ) -> Result<Vec<&SharedSessionRecord>, HistoryError> {
-        let by_id = self
-            .entries
-            .iter()
-            .map(|record| (record.id.as_str(), record))
-            .collect::<HashMap<_, _>>();
-        let mut current = match leaf_id {
-            Some(id) => Some(
-                *by_id
-                    .get(id)
-                    .ok_or_else(|| HistoryError::NotFound(id.to_string()))?,
-            ),
-            None => None,
+        let Some(leaf_id) = leaf_id else {
+            return Ok(Vec::new());
         };
+        // Fast path for contiguous append-only branches (no HashMap/HashSet needed
+        // while walking strictly decreasing indices, which cannot form a cycle).
+        if let Some(mut idx) = self
+            .entries
+            .last()
+            .and_then(|last| (last.id == leaf_id).then_some(self.entries.len() - 1))
+        {
+            let mut branch = Vec::with_capacity(self.entries.len());
+            loop {
+                let record = &self.entries[idx];
+                branch.push(record);
+                let Some(parent_id) = record.parent_id.as_deref() else {
+                    branch.reverse();
+                    return Ok(branch);
+                };
+                if idx > 0 && self.entries[idx - 1].id == parent_id {
+                    idx -= 1;
+                    continue;
+                }
+                // Non-contiguous parent jump: switch lazily to indexed lookup.
+                let mut by_id = HashMap::with_capacity(self.entries.len());
+                for entry in &self.entries {
+                    by_id.insert(entry.id.as_str(), entry);
+                }
+                let mut visited = HashSet::with_capacity(self.entries.len());
+                for entry in &branch {
+                    visited.insert(entry.id.as_str());
+                }
+                let mut current = Some(*by_id.get(parent_id).ok_or_else(|| {
+                    HistoryError::InvalidEntry(format!("entry not found: {parent_id}"))
+                })?);
+                while let Some(record) = current {
+                    if !visited.insert(record.id.as_str()) {
+                        return Err(HistoryError::InvalidEntry(format!(
+                            "session branch contains a cycle at {}",
+                            record.id
+                        )));
+                    }
+                    branch.push(record);
+                    current = match record.parent_id.as_deref() {
+                        Some(parent_id) => Some(*by_id.get(parent_id).ok_or_else(|| {
+                            HistoryError::InvalidEntry(format!("entry not found: {parent_id}"))
+                        })?),
+                        None => None,
+                    };
+                }
+                branch.reverse();
+                return Ok(branch);
+            }
+        }
+
+        let mut by_id = HashMap::with_capacity(self.entries.len());
+        for record in &self.entries {
+            by_id.insert(record.id.as_str(), record);
+        }
+        let mut current = Some(
+            *by_id
+                .get(leaf_id)
+                .ok_or_else(|| HistoryError::NotFound(leaf_id.to_string()))?,
+        );
         let mut visited = HashSet::new();
         let mut branch = Vec::new();
         while let Some(record) = current {
@@ -958,7 +1052,7 @@ mod tests {
     }
 
     fn user(text: &str) -> AgentMessage {
-        agent_message(Message::User(UserMessage::text(text, 1)))
+        agent_message(Message::user(UserMessage::text(text, 1)))
     }
 
     fn assistant(text: &str, stop_reason: StopReason) -> AgentMessage {
@@ -987,7 +1081,7 @@ mod tests {
         agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
-            content: vec![ContentBlock::ToolCall(ToolCall::new(
+            content: vec![ContentBlock::tool_call(ToolCall::new(
                 id,
                 name,
                 crate::test_raw_json(json!({})),
@@ -1052,7 +1146,7 @@ mod tests {
             build_session_context(second, &Default::default())
                 .unwrap()
                 .provider_messages(),
-            vec![Message::User(UserMessage::text("current request", 1))]
+            vec![Message::user(UserMessage::text("current request", 1))]
         );
         assert_eq!(crate::provenance::fork_entries(&entries, None), entries);
         // A message_end hook may run before the current assistant reaches the log.
@@ -1144,7 +1238,7 @@ mod tests {
                 "compact",
                 2,
                 Some("old"),
-                SessionEntry::Compaction(CompactionEntry {
+                SessionEntry::compaction(CompactionEntry {
                     first_kept_entry_id: None,
                     from_hook: None,
                     system_message: None,
@@ -1321,12 +1415,12 @@ mod tests {
 
     #[test]
     fn custom_message_entries_preserve_runtime_identity_and_project_to_provider_user_messages() {
-        let entry = SessionEntry::CustomMessage(CustomMessageEntry {
+        let entry = SessionEntry::CustomMessage(Box::new(CustomMessageEntry {
             custom_type: "fixture-context".to_string(),
             content: CustomMessageContent::Text("injected context".to_string()),
             display: false,
             details: Some(crate::test_raw_json(json!({"source": "fixture"}))),
-        });
+        }));
         let wire = serde_json::to_value(&entry).unwrap();
         assert_eq!(wire["type"], "custom_message");
         assert_eq!(wire["customType"], "fixture-context");

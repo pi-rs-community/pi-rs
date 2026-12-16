@@ -262,7 +262,13 @@ fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 fn revision(content: &str) -> String {
-    format!("{:x}", Sha256::digest(content.as_bytes()))
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(content.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn read_content(path: &Path) -> Result<String, String> {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{AbortHandle, ContentBlock, ToolCallId, ToolResult};
-use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
+use pi_plugin::{Tool, ToolUpdateSink};
 use pi_plugin_find::FindTool;
 use pi_plugin_grep::GrepTool;
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ fn main() -> BenchResult {
 fn execute_tool(
     executor: &tokio::runtime::Runtime,
     tool: &impl Tool,
-    _root: &Path,
+    root: &Path,
     signal: &pi_core::AbortSignal,
     input: Value,
 ) -> Result<ToolResult, String> {
@@ -153,7 +153,7 @@ fn execute_tool(
     let (updates, _) = ToolUpdateSink::channel();
     executor
         .block_on(tool.execute(
-            ToolContext::standalone(signal.clone()),
+            pi_workspace::standalone_tool_context(root, signal.clone()),
             ToolCallId::new("bench-call"),
             raw,
             updates,

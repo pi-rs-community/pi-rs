@@ -1,8 +1,9 @@
 //! Incremental measurement and multi-key layout cache for scrollable Ratatui transcripts.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ratatui::style::Color;
 use ratatui::text::Line;
@@ -62,12 +63,10 @@ struct TranscriptLayoutKey {
     gutter: u16,
     appearance: TerminalAppearance,
     markdown_appearance: crate::markdown::Appearance,
-    working_elapsed_width: usize,
     tools_expanded: bool,
     hide_thinking: bool,
     output_pad: u8,
     theme_revision: u64,
-    overrides_revision: u64,
     hide_working: bool,
     extension_revision: u64,
     display_settings_hash: u64,
@@ -209,9 +208,65 @@ fn item_dynamic_stamp(
 }
 
 #[derive(Debug)]
+struct CachedLineMeasurement {
+    lines: Weak<Vec<Line<'static>>>,
+    height: usize,
+    background_spans: Arc<Vec<BackgroundSpan>>,
+    wrapped_row_starts: Option<Arc<Vec<usize>>>,
+}
+
+type WrapMeasurementCache = HashMap<(usize, u16), CachedLineMeasurement>;
+type WrapMeasureResult = (usize, Arc<Vec<BackgroundSpan>>, Option<Arc<Vec<usize>>>);
+
+const MAX_WRAP_MEASUREMENTS: usize = 4_096;
+
+fn measure_wrapped_lines_cached(
+    cache: &mut WrapMeasurementCache,
+    lines: &Arc<Vec<Line<'static>>>,
+    width: u16,
+) -> WrapMeasureResult {
+    let width = width.max(1);
+    let key = (Arc::as_ptr(lines) as usize, width);
+    if let Some(hit) = cache.get(&key)
+        && hit
+            .lines
+            .upgrade()
+            .is_some_and(|alive| Arc::ptr_eq(&alive, lines))
+    {
+        return (
+            hit.height,
+            Arc::clone(&hit.background_spans),
+            hit.wrapped_row_starts.clone(),
+        );
+    }
+    let (height, measured_bgs, row_starts) = measure_wrapped_lines_detailed(lines, width);
+    let background_spans = Arc::new(measured_bgs);
+    let wrapped_row_starts = row_starts.map(Arc::new);
+    if cache.len() >= MAX_WRAP_MEASUREMENTS {
+        cache.retain(|_, entry| entry.lines.strong_count() > 0);
+        if cache.len() >= MAX_WRAP_MEASUREMENTS {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        key,
+        CachedLineMeasurement {
+            lines: Arc::downgrade(lines),
+            height,
+            background_spans: Arc::clone(&background_spans),
+            wrapped_row_starts: wrapped_row_starts.clone(),
+        },
+    );
+    (height, background_spans, wrapped_row_starts)
+}
+
+#[derive(Debug)]
 pub(in crate::tui) struct TranscriptLayoutEntry {
     key: TranscriptLayoutKey,
-    tui_revision: u64,
+    tui_layout_revision: u64,
+    tui_item_revision: u64,
+    overrides_revision: u64,
+    working_elapsed_width: usize,
     transcript_generation: u64,
     transcript_meta_generation: u64,
     show_startup_header: bool,
@@ -219,7 +274,6 @@ pub(in crate::tui) struct TranscriptLayoutEntry {
     working_activity_stamp: u64,
     dynamic_indices: Vec<usize>,
     items: Vec<CachedTranscriptItemRender>,
-    mw_entries: Vec<pi_plugin::ratatui::TranscriptEntry>,
     working_block: Option<CachedTranscriptBlock>,
     pub(in crate::tui) layout: Arc<CachedTranscriptLayout>,
 }
@@ -227,6 +281,67 @@ pub(in crate::tui) struct TranscriptLayoutEntry {
 #[derive(Debug, Default)]
 pub(in crate::tui) struct TranscriptLayoutCache {
     pub(in crate::tui) entries: Vec<TranscriptLayoutEntry>,
+    mw_entries: Vec<pi_plugin::ratatui::TranscriptEntry>,
+    mw_versions: Vec<(u64, u64)>,
+    mw_overrides_revision: u64,
+    mw_tools_expanded: bool,
+    mw_extension_revision: u64,
+    wrap_measurements: WrapMeasurementCache,
+}
+
+fn sync_mw_entries(cache: &mut TranscriptLayoutCache, app: &App) {
+    let target_len = app.transcript.items.len();
+    if cache.mw_entries.len() > target_len {
+        cache.mw_entries.truncate(target_len);
+        cache.mw_versions.truncate(target_len);
+    }
+    let ext_rev = app.host.extension_surface.transcript_revision();
+    let global_dirty = cache.mw_overrides_revision != app.transcript.overrides_revision
+        || cache.mw_tools_expanded != app.transcript.tools_expanded
+        || cache.mw_extension_revision != ext_rev;
+    for (index, current) in app.transcript.items.iter().enumerate() {
+        let item_version = app.transcript.items.version_at(index);
+        let meta_version = app.transcript.meta.version_at(index);
+        let needs_refresh = global_dirty
+            || index >= cache.mw_entries.len()
+            || cache.mw_versions[index] != (item_version, meta_version)
+            || matches!(
+                current,
+                TranscriptItem::Tool {
+                    state: ToolState::Pending | ToolState::Running,
+                    ..
+                }
+            );
+        if needs_refresh
+            && let Some(projected) =
+                crate::tui::ratatui_host::build_single_transcript_entry(app, index)
+        {
+            if index < cache.mw_entries.len() {
+                cache.mw_entries[index] = projected;
+                cache.mw_versions[index] = (item_version, meta_version);
+            } else {
+                cache.mw_entries.push(projected);
+                cache.mw_versions.push((item_version, meta_version));
+            }
+        }
+    }
+    cache.mw_overrides_revision = app.transcript.overrides_revision;
+    cache.mw_tools_expanded = app.transcript.tools_expanded;
+    cache.mw_extension_revision = ext_rev;
+}
+
+/// Incrementally synchronizes the shared [`pi_plugin::ratatui::TranscriptEntry`] projection
+/// and invokes `f` on it without cloning settled historical entries.
+pub(in crate::tui) fn with_synced_mw_entries<R>(
+    app: &App,
+    f: impl FnOnce(&[pi_plugin::ratatui::TranscriptEntry]) -> R,
+) -> R {
+    {
+        let mut cache = app.caches.transcript_layout.borrow_mut();
+        sync_mw_entries(&mut cache, app);
+    }
+    let cache = app.caches.transcript_layout.borrow();
+    f(&cache.mw_entries)
 }
 
 fn render_transcript_block(
@@ -380,6 +495,7 @@ fn render_transcript_block(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_transcript_layout(
     app: &App,
     width: u16,
@@ -388,6 +504,7 @@ fn assemble_transcript_layout(
     items: &[CachedTranscriptItemRender],
     working_block: Option<&CachedTranscriptBlock>,
     mw_entries: Option<&[pi_plugin::ratatui::TranscriptEntry]>,
+    wrap_cache: &mut WrapMeasurementCache,
 ) -> Arc<CachedTranscriptLayout> {
     if app.host.tui_registry.has_transcript_middleware() {
         return assemble_transcript_layout_with_middleware(
@@ -398,6 +515,7 @@ fn assemble_transcript_layout(
             items,
             working_block,
             mw_entries,
+            wrap_cache,
         );
     }
     let mut next_start = startup_height;
@@ -452,6 +570,7 @@ fn cached_to_rendered_block(block: &CachedTranscriptBlock) -> pi_plugin::ratatui
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_transcript_layout_with_middleware(
     app: &App,
     width: u16,
@@ -460,6 +579,7 @@ fn assemble_transcript_layout_with_middleware(
     items: &[CachedTranscriptItemRender],
     working_block: Option<&CachedTranscriptBlock>,
     precomputed_entries: Option<&[pi_plugin::ratatui::TranscriptEntry]>,
+    wrap_cache: &mut WrapMeasurementCache,
 ) -> Arc<CachedTranscriptLayout> {
     let theme = app.active_theme(appearance);
     let md_appearance = app.effective_markdown_appearance(appearance);
@@ -559,10 +679,10 @@ fn assemble_transcript_layout_with_middleware(
             next_start = next_start.saturating_add(gap);
         }
         let (links, images) = crate::tui::ratatui_host::extract_attachments(&rb.host_attachments);
-        let (height, measured_bgs, row_starts) =
-            measure_wrapped_lines_detailed(&rb.lines, width.max(1));
+        let (height, measured_bgs, wrapped_row_starts) =
+            measure_wrapped_lines_cached(wrap_cache, &rb.lines, width.max(1));
         let background_spans = if rb.background_spans.is_empty() {
-            Arc::new(measured_bgs)
+            measured_bgs
         } else {
             rb.background_spans
         };
@@ -581,7 +701,7 @@ fn assemble_transcript_layout_with_middleware(
             start,
             height,
             background_spans,
-            wrapped_row_starts: row_starts.map(Arc::new),
+            wrapped_row_starts,
         });
     }
     if let Some(working) = working_block {
@@ -624,7 +744,10 @@ pub(in crate::tui) fn cached_transcript_layout(
         .map_or(appearance, |theme| theme.appearance);
     let markdown_appearance = app.effective_markdown_appearance(appearance);
     let working_elapsed_seconds = app.working_elapsed_seconds();
-    let tui_revision = {
+    let working_elapsed_width = format_elapsed_compact(working_elapsed_seconds).len();
+    let overrides_revision = app.transcript.overrides_revision;
+    let tui_item_revision = app.host.tui_registry.item_render_revision();
+    let tui_layout_revision = {
         let mut h = DefaultHasher::new();
         app.host.transcript_ui_revision.hash(&mut h);
         app.host.tui_registry.transcript_revision().hash(&mut h);
@@ -637,12 +760,10 @@ pub(in crate::tui) fn cached_transcript_layout(
         gutter,
         appearance,
         markdown_appearance,
-        working_elapsed_width: format_elapsed_compact(working_elapsed_seconds).len(),
         tools_expanded: app.transcript.tools_expanded,
         hide_thinking: app.transcript.hide_thinking_block,
         output_pad: app.host.ui_settings.output_pad,
         theme_revision: app.host.theme_revision,
-        overrides_revision: app.transcript.overrides_revision,
         hide_working: hide_transcript_working,
         extension_revision: app.host.extension_surface.transcript_revision(),
         display_settings_hash: hash_display_settings(app),
@@ -667,118 +788,119 @@ pub(in crate::tui) fn cached_transcript_layout(
             hint,
         )
     });
-    {
-        let mut cache = app.caches.transcript_layout.borrow_mut();
-        if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key) {
-            let mw_entries_ready = !has_mw || entry.mw_entries.len() == app.transcript.items.len();
-            if entry.tui_revision == tui_revision
-                && entry.transcript_generation == transcript_generation
-                && entry.transcript_meta_generation == transcript_meta_generation
-                && entry.show_startup_header == show_startup_header
-                && entry.show_working_placeholder == show_working_placeholder
-                && entry.working_activity_stamp == working_activity_stamp
-                && entry.layout.startup_height == startup_height
-                && entry.items.len() == app.transcript.items.len()
-                && mw_entries_ready
-                && entry.dynamic_indices.iter().all(|&index| {
-                    let Some(current) = app.transcript.items.get(index) else {
-                        return false;
-                    };
-                    entry.items[index].dynamic_stamp
-                        == item_dynamic_stamp(
-                            app,
-                            index,
-                            current,
-                            has_mw.then_some(entry.mw_entries.as_slice()),
-                            mw_env.as_ref(),
-                        )
-                })
+    let build_working_block = |show: bool| -> Option<CachedTranscriptBlock> {
+        show.then(|| {
+            let placeholder = TranscriptItem::Assistant {
+                thinking: String::new(),
+                text: String::new(),
+                segments: Vec::new(),
+                streaming: true,
+                error: None,
+            };
+            render_transcript_block(
+                app,
+                app.transcript.items.len(),
+                &placeholder,
+                width,
+                appearance,
+                markdown_appearance,
+                working_elapsed_seconds,
+            )
+        })
+        .flatten()
+    };
+    let mut cache_guard = app.caches.transcript_layout.borrow_mut();
+    let cache = &mut *cache_guard;
+    if has_mw {
+        sync_mw_entries(cache, app);
+    }
+    let mw_slice = has_mw.then_some(cache.mw_entries.as_slice());
+
+    if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key) {
+        let content_unchanged = entry.tui_layout_revision == tui_layout_revision
+            && entry.tui_item_revision == tui_item_revision
+            && entry.overrides_revision == overrides_revision
+            && entry.transcript_generation == transcript_generation
+            && entry.transcript_meta_generation == transcript_meta_generation
+            && entry.show_startup_header == show_startup_header
+            && entry.layout.startup_height == startup_height
+            && entry.items.len() == app.transcript.items.len()
+            && entry.dynamic_indices.iter().all(|&index| {
+                let Some(current) = app.transcript.items.get(index) else {
+                    return false;
+                };
+                entry.items[index].dynamic_stamp
+                    == item_dynamic_stamp(app, index, current, mw_slice, mw_env.as_ref())
+            });
+        let working_unchanged = entry.show_working_placeholder == show_working_placeholder
+            && entry.working_activity_stamp == working_activity_stamp
+            && (!show_working_placeholder || entry.working_elapsed_width == working_elapsed_width);
+        if content_unchanged && working_unchanged {
+            return Arc::clone(&entry.layout);
+        }
+        if content_unchanged {
+            // Only the trailing working placeholder changed (e.g. 9s -> 10s width transition
+            // or activity pulse). Update the tail block directly without touching history.
+            let prev_had_working = entry.working_block.is_some();
+            entry.working_block = build_working_block(show_working_placeholder);
+            entry.show_working_placeholder = show_working_placeholder;
+            entry.working_activity_stamp = working_activity_stamp;
+            entry.working_elapsed_width = working_elapsed_width;
+            let mut blocks = entry.layout.blocks.clone();
+            if prev_had_working && blocks.last().is_some_and(|b| b.working) {
+                blocks.pop();
+            }
+            let mut next_start = blocks
+                .last()
+                .map_or(startup_height, |b| b.start.saturating_add(b.height));
+            if let Some(working) = entry.working_block.as_ref() {
+                if next_start > 0 {
+                    next_start = next_start.saturating_add(1);
+                }
+                let mut positioned = working.clone();
+                positioned.start = next_start;
+                next_start = next_start.saturating_add(positioned.height);
+                blocks.push(positioned);
+            }
+            let line_count = next_start.saturating_add(usize::from(next_start > 0));
+            entry.layout = Arc::new(CachedTranscriptLayout {
+                blocks,
+                startup_height,
+                line_count,
+            });
+            return Arc::clone(&entry.layout);
+        }
+        let item_rev_changed = entry.tui_item_revision != tui_item_revision
+            || entry.overrides_revision != overrides_revision;
+        if entry.items.len() > app.transcript.items.len() {
+            entry.items.truncate(app.transcript.items.len());
+        }
+        entry.dynamic_indices.clear();
+        for (index, current) in app.transcript.items.iter().enumerate() {
+            let item_version = app.transcript.items.version_at(index);
+            let meta_version = app.transcript.meta.version_at(index);
+            let stamp = item_dynamic_stamp(app, index, current, mw_slice, mw_env.as_ref());
+            if stamp != 0
+                || matches!(
+                    current,
+                    TranscriptItem::Tool {
+                        state: ToolState::Pending | ToolState::Running,
+                        ..
+                    }
+                )
             {
-                return Arc::clone(&entry.layout);
+                entry.dynamic_indices.push(index);
             }
-            let tui_rev_changed = entry.tui_revision != tui_revision;
-            if entry.items.len() > app.transcript.items.len() {
-                entry.items.truncate(app.transcript.items.len());
-            }
-            if has_mw {
-                if entry.mw_entries.len() > app.transcript.items.len() {
-                    entry.mw_entries.truncate(app.transcript.items.len());
-                }
-                for (index, current) in app.transcript.items.iter().enumerate() {
-                    let item_version = app.transcript.items.version_at(index);
-                    let meta_version = app.transcript.meta.version_at(index);
-                    let needs_refresh = index >= entry.mw_entries.len()
-                        || index >= entry.items.len()
-                        || entry.items[index].item_version != item_version
-                        || entry.items[index].meta_version != meta_version
-                        || matches!(
-                            current,
-                            TranscriptItem::Tool {
-                                state: ToolState::Pending | ToolState::Running,
-                                ..
-                            }
-                        );
-                    if needs_refresh
-                        && let Some(projected) =
-                            crate::tui::ratatui_host::build_single_transcript_entry(app, index)
-                    {
-                        if index < entry.mw_entries.len() {
-                            entry.mw_entries[index] = projected;
-                        } else {
-                            entry.mw_entries.push(projected);
-                        }
-                    }
-                }
-            } else {
-                entry.mw_entries.clear();
-            }
-            let mw_slice = has_mw.then_some(entry.mw_entries.as_slice());
-            entry.dynamic_indices.clear();
-            for (index, current) in app.transcript.items.iter().enumerate() {
-                let item_version = app.transcript.items.version_at(index);
-                let meta_version = app.transcript.meta.version_at(index);
-                let stamp = item_dynamic_stamp(app, index, current, mw_slice, mw_env.as_ref());
-                if stamp != 0
-                    || matches!(
-                        current,
-                        TranscriptItem::Tool {
-                            state: ToolState::Pending | ToolState::Running,
-                            ..
-                        }
-                    )
-                {
-                    entry.dynamic_indices.push(index);
-                }
-                if index < entry.items.len() {
-                    let item_dirty = entry.items[index].item_version != item_version
-                        || entry.items[index].meta_version != meta_version
-                        || entry.items[index].dynamic_stamp != stamp
-                        || tui_rev_changed;
-                    if item_dirty {
-                        if has_mw {
-                            *entry.items[index].block.borrow_mut() = None;
-                        } else {
-                            let block = render_transcript_block(
-                                app,
-                                index,
-                                current,
-                                width,
-                                appearance,
-                                markdown_appearance,
-                                working_elapsed_seconds,
-                            );
-                            *entry.items[index].block.borrow_mut() = Some(block);
-                        }
-                        entry.items[index].item_version = item_version;
-                        entry.items[index].meta_version = meta_version;
-                        entry.items[index].dynamic_stamp = stamp;
-                        *entry.items[index].narrow_block.borrow_mut() = None;
-                    }
-                } else {
-                    let block = if has_mw {
-                        None
+            if index < entry.items.len() {
+                let item_dirty = entry.items[index].item_version != item_version
+                    || entry.items[index].meta_version != meta_version
+                    || entry.items[index].dynamic_stamp != stamp
+                    || item_rev_changed;
+                if item_dirty {
+                    if has_mw {
+                        *entry.items[index].block.borrow_mut() = None;
                     } else {
-                        Some(render_transcript_block(
+                        let block = render_transcript_block(
                             app,
                             index,
                             current,
@@ -786,62 +908,60 @@ pub(in crate::tui) fn cached_transcript_layout(
                             appearance,
                             markdown_appearance,
                             working_elapsed_seconds,
-                        ))
-                    };
-                    entry.items.push(CachedTranscriptItemRender {
-                        item_version,
-                        meta_version,
-                        dynamic_stamp: stamp,
-                        block: std::cell::RefCell::new(block),
-                        narrow_block: std::cell::RefCell::new(None),
-                    });
+                        );
+                        *entry.items[index].block.borrow_mut() = Some(block);
+                    }
+                    entry.items[index].item_version = item_version;
+                    entry.items[index].meta_version = meta_version;
+                    entry.items[index].dynamic_stamp = stamp;
+                    *entry.items[index].narrow_block.borrow_mut() = None;
                 }
-            }
-            entry.working_block = show_working_placeholder
-                .then(|| {
-                    let placeholder = TranscriptItem::Assistant {
-                        thinking: String::new(),
-                        text: String::new(),
-                        segments: Vec::new(),
-                        streaming: true,
-                        error: None,
-                    };
-                    render_transcript_block(
+            } else {
+                let block = if has_mw {
+                    None
+                } else {
+                    Some(render_transcript_block(
                         app,
-                        app.transcript.items.len(),
-                        &placeholder,
+                        index,
+                        current,
                         width,
                         appearance,
                         markdown_appearance,
                         working_elapsed_seconds,
-                    )
-                })
-                .flatten();
-            entry.tui_revision = tui_revision;
-            entry.transcript_generation = transcript_generation;
-            entry.transcript_meta_generation = transcript_meta_generation;
-            entry.show_startup_header = show_startup_header;
-            entry.show_working_placeholder = show_working_placeholder;
-            entry.working_activity_stamp = working_activity_stamp;
-            entry.layout = assemble_transcript_layout(
-                app,
-                width,
-                appearance,
-                startup_height,
-                &entry.items,
-                entry.working_block.as_ref(),
-                has_mw.then_some(entry.mw_entries.as_slice()),
-            );
-            return Arc::clone(&entry.layout);
+                    ))
+                };
+                entry.items.push(CachedTranscriptItemRender {
+                    item_version,
+                    meta_version,
+                    dynamic_stamp: stamp,
+                    block: std::cell::RefCell::new(block),
+                    narrow_block: std::cell::RefCell::new(None),
+                });
+            }
         }
+        entry.working_block = build_working_block(show_working_placeholder);
+        entry.tui_layout_revision = tui_layout_revision;
+        entry.tui_item_revision = tui_item_revision;
+        entry.overrides_revision = overrides_revision;
+        entry.working_elapsed_width = working_elapsed_width;
+        entry.transcript_generation = transcript_generation;
+        entry.transcript_meta_generation = transcript_meta_generation;
+        entry.show_startup_header = show_startup_header;
+        entry.show_working_placeholder = show_working_placeholder;
+        entry.working_activity_stamp = working_activity_stamp;
+        entry.layout = assemble_transcript_layout(
+            app,
+            width,
+            appearance,
+            startup_height,
+            &entry.items,
+            entry.working_block.as_ref(),
+            mw_slice,
+            &mut cache.wrap_measurements,
+        );
+        return Arc::clone(&entry.layout);
     }
 
-    let mw_entries = if has_mw {
-        crate::tui::ratatui_host::build_transcript_entries(app)
-    } else {
-        Vec::new()
-    };
-    let mw_slice = has_mw.then_some(mw_entries.as_slice());
     let mut items = Vec::with_capacity(app.transcript.items.len());
     let mut dynamic_indices = Vec::new();
     for (index, current) in app.transcript.items.iter().enumerate() {
@@ -880,26 +1000,7 @@ pub(in crate::tui) fn cached_transcript_layout(
             narrow_block: std::cell::RefCell::new(None),
         });
     }
-    let working_block = show_working_placeholder
-        .then(|| {
-            let placeholder = TranscriptItem::Assistant {
-                thinking: String::new(),
-                text: String::new(),
-                segments: Vec::new(),
-                streaming: true,
-                error: None,
-            };
-            render_transcript_block(
-                app,
-                app.transcript.items.len(),
-                &placeholder,
-                width,
-                appearance,
-                markdown_appearance,
-                working_elapsed_seconds,
-            )
-        })
-        .flatten();
+    let working_block = build_working_block(show_working_placeholder);
     let layout = assemble_transcript_layout(
         app,
         width,
@@ -908,14 +1009,17 @@ pub(in crate::tui) fn cached_transcript_layout(
         &items,
         working_block.as_ref(),
         mw_slice,
+        &mut cache.wrap_measurements,
     );
-    let mut cache = app.caches.transcript_layout.borrow_mut();
     if cache.entries.len() >= 8 {
         cache.entries.remove(0);
     }
     cache.entries.push(TranscriptLayoutEntry {
         key,
-        tui_revision,
+        tui_layout_revision,
+        tui_item_revision,
+        overrides_revision,
+        working_elapsed_width,
         transcript_generation,
         transcript_meta_generation,
         show_startup_header,
@@ -923,7 +1027,6 @@ pub(in crate::tui) fn cached_transcript_layout(
         working_activity_stamp,
         dynamic_indices,
         items,
-        mw_entries,
         working_block,
         layout: Arc::clone(&layout),
     });

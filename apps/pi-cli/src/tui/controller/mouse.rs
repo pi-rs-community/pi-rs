@@ -750,7 +750,6 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
             .min_by_key(|spot| spot.col_end.saturating_sub(spot.col_start))
             .cloned()
         {
-            let entries = crate::tui::ratatui_host::build_transcript_entries(app);
             let expand_hint = app.expand_key_hint();
             let env = crate::tui::ratatui_host::build_layout_env(
                 app,
@@ -758,12 +757,14 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
                 usize::from(app.host.ui_settings.output_pad),
                 &expand_hint,
             );
-            let effect = app.host.tui_registry.dispatch_spot_event(
-                &spot,
-                pi_plugin::ratatui::TuiSpotEvent::Click,
-                &entries,
-                &env,
-            );
+            let effect = crate::tui::layout_cache::with_synced_mw_entries(app, |entries| {
+                app.host.tui_registry.dispatch_spot_event(
+                    &spot,
+                    pi_plugin::ratatui::TuiSpotEvent::Click,
+                    entries,
+                    &env,
+                )
+            });
             if !effect.is_none() {
                 if !matches!(
                     effect,

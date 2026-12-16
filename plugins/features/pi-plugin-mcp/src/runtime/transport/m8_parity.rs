@@ -66,7 +66,7 @@ async fn initialize(service: &McpService) {
 
 #[tokio::test]
 async fn shared_setup_ping_transcript_characterizes_sdk_and_private_ownership() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let private = support::differential::SetupPingFixture::spawn().await;
     let service = service(HttpTransport::new(private.server.url.clone().into()));
     initialize(&service).await;
@@ -77,7 +77,7 @@ async fn shared_setup_ping_transcript_characterizes_sdk_and_private_ownership() 
 
 #[tokio::test]
 async fn shared_success_headers_precede_invalid_ack_body_on_both_transports() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let private = support::differential::HeaderFailureFixture::spawn().await;
     let service = service(HttpTransport::new(private.server.url.clone().into()));
     initialize(&service).await;
@@ -99,7 +99,7 @@ async fn shared_success_headers_precede_invalid_ack_body_on_both_transports() {
 
 #[tokio::test]
 async fn shared_modern_header_transcript_matches_current_and_private_transports() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let private = support::differential::ModernHeadersFixture::spawn().await;
     let service = service(HttpTransport::new(private.server.url.clone().into()));
     service
@@ -141,7 +141,7 @@ async fn shared_modern_header_transcript_matches_current_and_private_transports(
 
 #[tokio::test]
 async fn shared_static_auth_rejection_matrix_never_replays() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let cases = [
         (StatusCode::UNAUTHORIZED, Some("Bearer")),
         (StatusCode::FORBIDDEN, None),

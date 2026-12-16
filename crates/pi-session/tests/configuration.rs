@@ -105,14 +105,12 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
     for (name, selected) in [("empty", vec![]), ("selected", vec!["delay".to_string()])] {
         let runtime = runtime_builder(ScriptedProviderPlugin::scripted([ScriptedTurn::Events(
             vec![
-                StreamEvent::Start {
-                    metadata: ResponseMetadata::new(
-                        ProviderId::new("scripted"),
-                        ModelId::new("reasoning"),
-                        "scripted",
-                        1,
-                    ),
-                },
+                StreamEvent::start(ResponseMetadata::new(
+                    ProviderId::new("scripted"),
+                    ModelId::new("reasoning"),
+                    "scripted",
+                    1,
+                )),
                 StreamEvent::TextStart { content_index: 0 },
                 StreamEvent::TextDelta {
                     content_index: 0,
@@ -122,10 +120,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
                     content_index: 0,
                     text_signature: None,
                 },
-                StreamEvent::Done {
-                    reason: StopReason::Stop,
-                    usage: Usage::default(),
-                },
+                StreamEvent::done(StopReason::Stop, Usage::default()),
             ],
         )]))
         .build()
@@ -361,7 +356,11 @@ impl SessionJournal for FaultyInMemoryJournal {
         Ok(true)
     }
 
-    async fn append(&mut self, mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+    async fn append(
+        &mut self,
+        mutations: &[SessionMutation],
+        _durability: pi_session::CommitDurability,
+    ) -> Result<(), HistoryError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(HistoryError::Io(std::io::Error::other(
                 "simulated journal write failure",
@@ -421,10 +420,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
         Arc::clone(&mutations),
         Arc::clone(&fail_writes),
     );
-    let opened = OpenedJournal {
-        loaded: journal.loaded(),
-        journal: Box::new(journal),
-    };
+    let opened = OpenedJournal::from_loaded(journal.loaded(), Box::new(journal));
     let session = Session::open_standalone(runtime, opened, options())
         .await
         .unwrap();
@@ -476,10 +472,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
     );
     let reopen_journal = FaultyInMemoryJournal::new(header, true, mutations, fail_writes);
     let reopened = SessionStore::from_opened(
-        OpenedJournal {
-            loaded: reopen_journal.loaded(),
-            journal: Box::new(reopen_journal),
-        },
+        OpenedJournal::from_loaded(reopen_journal.loaded(), Box::new(reopen_journal)),
         tokio::runtime::Handle::current(),
     )
     .unwrap();

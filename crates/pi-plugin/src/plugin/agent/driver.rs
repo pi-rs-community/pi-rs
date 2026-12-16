@@ -212,6 +212,10 @@ impl PluginDriver {
             .map(|&index| &self.plugins[index])
     }
 
+    pub fn has_hooks(&self, hook: AgentHook) -> bool {
+        !self.routes.get(hook).is_empty()
+    }
+
     pub(crate) fn interested_plugins(
         &self,
         hook: AgentHook,

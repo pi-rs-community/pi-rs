@@ -35,14 +35,12 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
     let scripted = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("first answer".into()),
         ScriptedTurn::Events(vec![
-            StreamEvent::Start {
-                metadata: ResponseMetadata::new(
-                    "scripted".into(),
-                    "next".into(),
-                    "scripted",
-                    now_ms(),
-                ),
-            },
+            StreamEvent::start(ResponseMetadata::new(
+                "scripted".into(),
+                "next".into(),
+                "scripted",
+                now_ms(),
+            )),
             StreamEvent::TextStart { content_index: 0 },
             StreamEvent::TextDelta {
                 content_index: 0,
@@ -52,10 +50,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
                 content_index: 0,
                 text_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage::default(),
-            },
+            StreamEvent::done(StopReason::Stop, Usage::default()),
         ]),
     ]);
     let provider = scripted.provider();

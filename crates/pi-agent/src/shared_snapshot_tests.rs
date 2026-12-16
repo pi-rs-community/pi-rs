@@ -20,7 +20,7 @@ fn agent(turn: ScriptedTurn, plugin: Option<Arc<dyn Plugin>>) -> Agent {
         .unwrap();
     Agent::with_runtime(
         AgentOptions {
-            messages: vec![Message::User(UserMessage::text("existing history", 0))],
+            messages: vec![Message::user(UserMessage::text("existing history", 0))],
             ..AgentOptions::default()
         },
         Arc::new(AgentRuntime::new(
@@ -36,14 +36,12 @@ fn agent(turn: ScriptedTurn, plugin: Option<Arc<dyn Plugin>>) -> Agent {
 #[tokio::test]
 async fn streamed_snapshots_share_history_until_a_message_commits() {
     let mut events = vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                1,
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            1,
+        )),
         StreamEvent::TextStart { content_index: 0 },
     ];
     events.extend((0..32).map(|_| StreamEvent::TextDelta {
@@ -55,10 +53,7 @@ async fn streamed_snapshots_share_history_until_a_message_commits() {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage::default(),
-        },
+        StreamEvent::done(StopReason::Stop, Usage::default()),
     ]);
     let agent = agent(ScriptedTurn::Events(events), None);
     let original = agent.state();
@@ -142,7 +137,7 @@ async fn hook_replacement_context_restore_and_reset_preserve_retained_history() 
         matches!(completed.messages.last(), Some(Message::Assistant(message)) if message.content == vec![ContentBlock::Text(TextContent::new("replacement"))])
     );
     agent
-        .replace_context_messages(vec![Message::User(UserMessage::text(
+        .replace_context_messages(vec![Message::user(UserMessage::text(
             "compacted context",
             2,
         ))])
@@ -155,7 +150,7 @@ async fn hook_replacement_context_restore_and_reset_preserve_retained_history() 
             model_id: ModelId::new("test"),
             thinking_level: pi_core::ThinkingLevel::Off,
             active_tools: vec![],
-            messages: vec![Message::User(UserMessage::text("restored context", 3))],
+            messages: vec![Message::user(UserMessage::text("restored context", 3))],
         })
         .unwrap();
     let restored = agent.state();
@@ -163,11 +158,11 @@ async fn hook_replacement_context_restore_and_reset_preserve_retained_history() 
     assert_eq!(completed.messages.len(), 3);
     assert_eq!(
         compacted.messages.as_ref(),
-        &vec![Message::User(UserMessage::text("compacted context", 2))]
+        &vec![Message::user(UserMessage::text("compacted context", 2))]
     );
     assert_eq!(
         restored.messages.as_ref(),
-        &vec![Message::User(UserMessage::text("restored context", 3))]
+        &vec![Message::user(UserMessage::text("restored context", 3))]
     );
     assert!(agent.state().messages.is_empty());
 }

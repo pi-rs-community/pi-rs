@@ -20,7 +20,7 @@ pub use algorithm::{
     CompactionCompleter, CompactionCompletion, CompactionCompletionRequest, CompactionError,
     CompactionModelCapabilities, ContextUsageEstimate, GenericCompactionPolicy,
     SUMMARIZATION_SYSTEM_PROMPT, SessionCompactionPolicy, calculate_context_tokens,
-    estimate_context_tokens, estimate_tokens, should_compact,
+    estimate_context_tokens, estimate_message_context_tokens, estimate_tokens, should_compact,
 };
 pub(crate) use session_adapter::estimate_projected_context_tokens;
 pub use session_adapter::{
@@ -216,7 +216,7 @@ impl Generation {
         let result = self
             .context_updates
             .append_from(
-                SessionEntry::Compaction(compaction),
+                SessionEntry::compaction(compaction),
                 ContextActivation::Restore,
                 crate::EntryAppendOrigin::Compaction,
             )
@@ -561,7 +561,7 @@ impl Generation {
             .append_provisioned_from(
                 crate::ProvisionedEntry {
                     id: provisioned_result_id.unwrap_or_else(|| crate::next_unique_id("entry")),
-                    entry: std::sync::Arc::new(SessionEntry::Compaction(compaction)),
+                    entry: std::sync::Arc::new(SessionEntry::compaction(compaction)),
                 },
                 activation,
                 crate::EntryAppendOrigin::Compaction,

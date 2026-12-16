@@ -31,7 +31,7 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
         ));
     }
     let mut sdk = toml::Table::new();
-    let revision = match &options.sdk {
+    let (revision, local_lockfile) = match &options.sdk {
         SdkSource::Path(path) => {
             let path = if path.join("crates/pi-plugin/Cargo.toml").is_file() {
                 path.join("crates/pi-plugin")
@@ -51,8 +51,13 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
             {
                 return Err(invalid("--sdk must point to pi-rs or its pi-plugin crate"));
             }
+            let lockfile = path
+                .ancestors()
+                .take(4)
+                .map(|dir| dir.join("Cargo.lock"))
+                .find(|candidate| candidate.is_file());
             sdk.insert("path".into(), path.to_string_lossy().into_owned().into());
-            None
+            (None, lockfile)
         }
         SdkSource::GitRevision(revision) => {
             if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -62,7 +67,7 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
             }
             sdk.insert("git".into(), SOURCE_REPOSITORY.into());
             sdk.insert("rev".into(), revision.clone().into());
-            Some(revision.as_str())
+            (Some(revision.as_str()), None)
         }
     };
     let features = match options.kind {
@@ -126,12 +131,17 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
         &staging.path().join(".gitignore"),
         "/target/\n/dist/\n/release/\n/.pi/\n/pi-host/\n",
     )?;
-    // Preserve the host's registry dependency choices on the first build. Cargo
-    // adds this crate and adjusts path/Git source identities on that first build.
-    write(
-        &staging.path().join("Cargo.lock"),
-        include_str!("../../../../Cargo.lock"),
-    )?;
+    // When scaffolding against a local SDK checkout, seed Cargo.lock from that
+    // workspace on disk rather than embedding the full workspace lockfile into
+    // the pi binary. Remote Git SDK scaffolds let Cargo generate Cargo.lock on
+    // the first build.
+    let seeded_lockfile = if let Some(lockfile) = &local_lockfile {
+        let bytes = super::read(lockfile)?;
+        write(&staging.path().join("Cargo.lock"), bytes)?;
+        true
+    } else {
+        false
+    };
     let workflow_dir = staging.path().join(".github/workflows");
     io(&workflow_dir, std::fs::create_dir_all(&workflow_dir))?;
     let workflow = include_str!("../../templates/release.yml")
@@ -150,9 +160,14 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
     write(
         &staging.path().join("README.md"),
         format!(
-            "# {}\n\nA native pi-rs {} plugin.\n\n~~~sh\npi plugin package\npi plugin verify dist\npi plugin install ./dist\n~~~\n\nThe first package build completes the seeded Cargo.lock. Commit Cargo.lock afterwards and use\npi plugin package --locked --output dist-next for reproducible builds. Outputs must not already exist.\n\nPackaging builds for the running host and validates the binary with its native loader.\nUse a pi-rs binary built from the same SDK checkout, Rust toolchain and Rust flags.\nAn SDK version alone does not establish Rust ABI compatibility. Never bypass a fingerprint mismatch.\n\nThe release workflow builds each target on its native runner, then merges its bundles.\n{}\n\nAfter inspecting the release assets, publish with:\n\n~~~sh\npi plugin publish github --bundle dist --repo OWNER/REPO --tag v0.1.0\n~~~\n\nThis requires an authenticated GitHub CLI and an existing tag. Publication creates a draft first;\na failed upload leaves a draft that can be inspected, and existing assets are never overwritten.\nOnly listed artifacts and release metadata are uploaded.\n",
+            "# {}\n\nA native pi-rs {} plugin.\n\n~~~sh\npi plugin package\npi plugin verify dist\npi plugin install ./dist\n~~~\n\n{} Commit Cargo.lock afterwards and use\npi plugin package --locked --output dist-next for reproducible builds. Outputs must not already exist.\n\nPackaging builds for the running host and validates the binary with its native loader.\nUse a pi-rs binary built from the same SDK checkout, Rust toolchain and Rust flags.\nAn SDK version alone does not establish Rust ABI compatibility. Never bypass a fingerprint mismatch.\n\nThe release workflow builds each target on its native runner, then merges its bundles.\n{}\n\nAfter inspecting the release assets, publish with:\n\n~~~sh\npi plugin publish github --bundle dist --repo OWNER/REPO --tag v0.1.0\n~~~\n\nThis requires an authenticated GitHub CLI and an existing tag. Publication creates a draft first;\na failed upload leaves a draft that can be inspected, and existing assets are never overwritten.\nOnly listed artifacts and release metadata are uploaded.\n",
             options.name,
             options.kind.as_str(),
+            if seeded_lockfile {
+                "The first package build completes the seeded Cargo.lock."
+            } else {
+                "The first package build generates Cargo.lock."
+            },
             if revision.is_some() {
                 "The workflow pins the same SDK revision as Cargo.toml. Commit changes before running it."
             } else {

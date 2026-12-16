@@ -10,7 +10,7 @@ use pi_plugin::{SessionEntryKind, SessionSnapshot};
 use rusqlite::{OptionalExtension, params};
 use walkdir::WalkDir;
 
-use super::sqlite::{SqliteEngine, check_cancelled, iso};
+use super::sqlite::{SnapshotIndexWatermark, SqliteEngine, check_cancelled, iso};
 use crate::config::{char_len, char_prefix, char_suffix};
 use crate::model::StoreError;
 use crate::parse_json;
@@ -66,6 +66,7 @@ struct SessionIndexInput<'a> {
     started_at: &'a str,
     ended_at: Option<&'a str>,
     messages: &'a [IndexedMessage],
+    file_meta: Option<(&'a Path, u64, i64)>,
 }
 
 #[derive(Debug)]
@@ -126,10 +127,96 @@ pub(crate) fn index_snapshot_cancellable(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let project = project_from_cwd(&cwd);
-    let mut rows = snapshot
+    let started_at = header
+        .as_ref()
+        .and_then(|header| header.get("timestamp").or_else(|| header.get("createdAt")))
+        .and_then(timestamp_value)
+        .unwrap_or_else(|| iso(0));
+    let metadata = fs::metadata(file)?;
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0);
+    let file_size = metadata.len();
+
+    let message_entries = snapshot
         .entries()
         .iter()
         .filter(|entry| matches!(entry.kind(), SessionEntryKind::Message))
+        .collect::<Vec<_>>();
+
+    if let Some(wm) = engine.snapshot_watermark(snapshot.id())
+        && wm.message_entry_count <= message_entries.len()
+        && (wm.message_entry_count == 0
+            || message_entries[wm.message_entry_count - 1].id() == wm.last_entry_id)
+    {
+        if wm.message_entry_count == message_entries.len() {
+            upsert_session_file(
+                engine,
+                file,
+                snapshot.id(),
+                file_size,
+                modified_ms,
+                cancellation,
+            )?;
+            return Ok(0);
+        }
+
+        let mut tail_rows = message_entries[wm.message_entry_count..]
+            .iter()
+            .filter_map(|entry| {
+                let raw = parse_json::<serde_json::Value>(entry.raw()).ok()?;
+                let message =
+                    serde_json::from_value::<Message>(raw.get("message")?.clone()).ok()?;
+                indexed_message(
+                    entry.id().to_string(),
+                    raw.get("timestamp")
+                        .and_then(timestamp_value)
+                        .unwrap_or_else(|| iso(0)),
+                    &message,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut next_seq = wm.last_seq.saturating_add(1);
+        for row in &mut tail_rows {
+            row.seq = next_seq;
+            next_seq = next_seq.saturating_add(1);
+        }
+        let fallback_title = derive_session_title(None, &tail_rows);
+        if let Some(indexed) = append_session_tail_if_present(
+            engine,
+            snapshot.id(),
+            &project,
+            &cwd,
+            source,
+            parent_session_id.as_deref(),
+            explicit_title.as_deref(),
+            fallback_title.as_deref(),
+            &tail_rows,
+            (file, file_size, modified_ms),
+            cancellation,
+        )? {
+            let last_entry_id = message_entries
+                .last()
+                .map(|entry| entry.id().to_string())
+                .unwrap_or_default();
+            engine.set_snapshot_watermark(
+                snapshot.id().to_string(),
+                SnapshotIndexWatermark {
+                    message_entry_count: message_entries.len(),
+                    last_entry_id,
+                    last_seq: next_seq.saturating_sub(1),
+                },
+            );
+            return Ok(indexed);
+        }
+        engine.clear_snapshot_watermark(snapshot.id());
+    }
+
+    let mut rows = message_entries
+        .iter()
         .filter_map(|entry| {
             let raw = parse_json::<serde_json::Value>(entry.raw()).ok()?;
             let message = serde_json::from_value::<Message>(raw.get("message")?.clone()).ok()?;
@@ -144,11 +231,6 @@ pub(crate) fn index_snapshot_cancellable(
         .collect::<Vec<_>>();
     assign_sequence_numbers(&mut rows);
     let title = derive_session_title(explicit_title, &rows);
-    let started_at = header
-        .as_ref()
-        .and_then(|header| header.get("timestamp").or_else(|| header.get("createdAt")))
-        .and_then(timestamp_value)
-        .unwrap_or_else(|| iso(0));
     let result = replace_session(
         engine,
         SessionIndexInput {
@@ -161,25 +243,23 @@ pub(crate) fn index_snapshot_cancellable(
             started_at: &started_at,
             ended_at: None,
             messages: &rows,
+            file_meta: Some((file, file_size, modified_ms)),
         },
         cancellation,
     )?;
-    check_cancelled(cancellation)?;
-    let metadata = fs::metadata(file)?;
-    let modified_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-        .unwrap_or(0);
-    upsert_session_file(
-        engine,
-        file,
-        snapshot.id(),
-        metadata.len(),
-        modified_ms,
-        cancellation,
-    )?;
+    let last_entry_id = message_entries
+        .last()
+        .map(|entry| entry.id().to_string())
+        .unwrap_or_default();
+    let last_seq = rows.last().map(|row| row.seq).unwrap_or(-1);
+    engine.set_snapshot_watermark(
+        snapshot.id().to_string(),
+        SnapshotIndexWatermark {
+            message_entry_count: message_entries.len(),
+            last_entry_id,
+            last_seq,
+        },
+    );
     Ok(result.0)
 }
 
@@ -190,51 +270,53 @@ pub(crate) fn backfill_sessions_cancellable(
 ) -> Result<BulkIndexResult, StoreError> {
     check_cancelled(cancellation)?;
     let mut result = BulkIndexResult::default();
-    let connection = engine.open()?;
     let mut changed = Vec::new();
-    for root in &engine.session_roots {
-        check_cancelled(cancellation)?;
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(root)
-            .max_depth(2)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .filter(|entry| {
-                entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
-            })
-        {
+    engine.with_read_connection(|connection| {
+        for root in &engine.session_roots {
             check_cancelled(cancellation)?;
-            let path = entry.path();
-            let metadata = match fs::metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    result.errors.push(format!("{}: {error}", path.display()));
-                    continue;
-                }
-            };
-            let modified_ms = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_millis() as i64);
-            let existing = connection
-                .query_row(
-                    "SELECT size,mtime_ms FROM session_files WHERE path=?1",
-                    params![path.to_string_lossy()],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            if existing == Some((metadata.len() as i64, modified_ms)) {
-                result.sessions_skipped += 1;
+            if !root.exists() {
                 continue;
             }
-            changed.push((path.to_path_buf(), metadata.len(), modified_ms));
+            for entry in WalkDir::new(root)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_file())
+                .filter(|entry| {
+                    entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
+                })
+            {
+                check_cancelled(cancellation)?;
+                let path = entry.path();
+                let metadata = match fs::metadata(path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        result.errors.push(format!("{}: {error}", path.display()));
+                        continue;
+                    }
+                };
+                let modified_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_millis() as i64);
+                let existing = connection
+                    .query_row(
+                        "SELECT size,mtime_ms FROM session_files WHERE path=?1",
+                        params![path.to_string_lossy()],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                if existing == Some((metadata.len() as i64, modified_ms)) {
+                    result.sessions_skipped += 1;
+                    continue;
+                }
+                changed.push((path.to_path_buf(), metadata.len(), modified_ms));
+            }
         }
-    }
+        Ok(())
+    })?;
     changed.sort_by_key(|item| std::cmp::Reverse(item.2));
     for (path, size, modified_ms) in changed {
         check_cancelled(cancellation)?;
@@ -274,78 +356,79 @@ pub(crate) fn needs_backfill_cancellable(
     cancellation: &[AbortSignal],
 ) -> Result<bool, StoreError> {
     check_cancelled(cancellation)?;
-    let connection = engine.open()?;
-    let indexed: usize = connection
-        .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .try_into()
-        .unwrap_or(usize::MAX);
-    let mut files = Vec::new();
-    for root in &engine.session_roots {
-        check_cancelled(cancellation)?;
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(root)
-            .max_depth(2)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+    engine.with_read_connection(|connection| {
+        let indexed: usize = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .try_into()
+            .unwrap_or(usize::MAX);
+        let mut files = Vec::new();
+        for root in &engine.session_roots {
             check_cancelled(cancellation)?;
-            if entry.file_type().is_file()
-                && entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
+            if !root.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(root)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(Result::ok)
             {
-                files.push(entry.into_path());
+                check_cancelled(cancellation)?;
+                if entry.file_type().is_file()
+                    && entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
+                {
+                    files.push(entry.into_path());
+                }
             }
         }
-    }
-    if files.len() > indexed {
-        return Ok(true);
-    }
-    for path in files {
-        check_cancelled(cancellation)?;
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(_) => return Ok(true),
-        };
-        let modified_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-            .unwrap_or(0);
-        let existing = connection
-            .query_row(
-                "SELECT size,mtime_ms FROM session_files WHERE path=?1",
-                params![path.to_string_lossy()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        if existing
-            != Some((
-                i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-                modified_ms,
-            ))
-        {
+        if files.len() > indexed {
             return Ok(true);
         }
-    }
-    check_cancelled(cancellation)?;
-    let timestamp = connection
-        .query_row(
-            "SELECT value FROM extension_metadata WHERE key='last_session_backfill'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(timestamp
-        .and_then(|timestamp| DateTime::parse_from_rfc3339(&timestamp).ok())
-        .is_none_or(|timestamp| {
-            Utc::now().signed_duration_since(timestamp.with_timezone(&Utc))
-                >= chrono::Duration::days(1)
-        }))
+        for path in files {
+            check_cancelled(cancellation)?;
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => return Ok(true),
+            };
+            let modified_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+                .unwrap_or(0);
+            let existing = connection
+                .query_row(
+                    "SELECT size,mtime_ms FROM session_files WHERE path=?1",
+                    params![path.to_string_lossy()],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if existing
+                != Some((
+                    i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                    modified_ms,
+                ))
+            {
+                return Ok(true);
+            }
+        }
+        check_cancelled(cancellation)?;
+        let timestamp = connection
+            .query_row(
+                "SELECT value FROM extension_metadata WHERE key='last_session_backfill'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(timestamp
+            .and_then(|timestamp| DateTime::parse_from_rfc3339(&timestamp).ok())
+            .is_none_or(|timestamp| {
+                Utc::now().signed_duration_since(timestamp.with_timezone(&Utc))
+                    >= chrono::Duration::days(1)
+            }))
+    })
 }
 
 pub(crate) fn session_file_inventory(engine: &SqliteEngine) -> (usize, usize) {
@@ -377,39 +460,40 @@ pub(crate) fn session_file_inventory(engine: &SqliteEngine) -> (usize, usize) {
 }
 
 pub(crate) fn session_stats(engine: &SqliteEngine) -> Result<SessionStats, StoreError> {
-    let connection = engine.open()?;
-    let total_sessions = connection
-        .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .try_into()
-        .unwrap_or(usize::MAX);
-    let total_messages = connection
-        .query_row("SELECT COUNT(*) FROM messages", [], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .try_into()
-        .unwrap_or(usize::MAX);
-    let projects = {
-        let mut statement = connection.prepare(
-            "SELECT s.project, COUNT(DISTINCT s.id), COUNT(m.id)
-             FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
-             GROUP BY s.project ORDER BY s.project",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok(ProjectSessionStats {
-                    project: row.get(0)?,
-                    sessions: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
-                    messages: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
-                })
+    engine.with_read_connection(|connection| {
+        let total_sessions = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
             })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(SessionStats {
-        total_sessions,
-        total_messages,
-        projects,
+            .try_into()
+            .unwrap_or(usize::MAX);
+        let total_messages = connection
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .try_into()
+            .unwrap_or(usize::MAX);
+        let projects = {
+            let mut statement = connection.prepare(
+                "SELECT s.project, COUNT(DISTINCT s.id), COUNT(m.id)
+                 FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
+                 GROUP BY s.project ORDER BY s.project",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok(ProjectSessionStats {
+                        project: row.get(0)?,
+                        sessions: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
+                        messages: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(SessionStats {
+            total_sessions,
+            total_messages,
+            projects,
+        })
     })
 }
 
@@ -418,13 +502,14 @@ fn touch_backfill_timestamp(
     cancellation: &[AbortSignal],
 ) -> Result<(), StoreError> {
     check_cancelled(cancellation)?;
-    let _write = engine.lock_writes();
-    check_cancelled(cancellation)?;
-    engine.open_uncoordinated()?.execute(
-        "INSERT INTO extension_metadata(key,value) VALUES('last_session_backfill',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![Utc::now().to_rfc3339()],
-    )?;
-    Ok(())
+    engine.with_write_connection(|connection| {
+        check_cancelled(cancellation)?;
+        connection.execute(
+            "INSERT INTO extension_metadata(key,value) VALUES('last_session_backfill',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    })
 }
 
 fn index_document(
@@ -437,7 +522,8 @@ fn index_document(
 ) -> Result<(usize, bool), StoreError> {
     check_cancelled(cancellation)?;
     let project = project_from_cwd(&document.cwd);
-    let count = replace_session(
+    engine.clear_snapshot_watermark(&document.id);
+    replace_session(
         engine,
         SessionIndexInput {
             session_id: &document.id,
@@ -449,11 +535,10 @@ fn index_document(
             started_at: &document.started_at,
             ended_at: document.ended_at.as_deref(),
             messages: &document.messages,
+            file_meta: Some((path, size, modified_ms)),
         },
         cancellation,
-    )?;
-    upsert_session_file(engine, path, &document.id, size, modified_ms, cancellation)?;
-    Ok(count)
+    )
 }
 
 fn upsert_session_file(
@@ -465,13 +550,129 @@ fn upsert_session_file(
     cancellation: &[AbortSignal],
 ) -> Result<(), StoreError> {
     check_cancelled(cancellation)?;
-    let _write = engine.lock_writes();
+    engine.with_write_connection(|connection| {
+        check_cancelled(cancellation)?;
+        connection.execute(
+            "INSERT INTO session_files(path,session_id,size,mtime_ms,indexed_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id,size=excluded.size,mtime_ms=excluded.mtime_ms,indexed_at=excluded.indexed_at",
+            params![path.to_string_lossy(), session_id, i64::try_from(size).unwrap_or(i64::MAX), modified_ms, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_session_tail_if_present(
+    engine: &SqliteEngine,
+    session_id: &str,
+    project: &str,
+    cwd: &Path,
+    source: &str,
+    parent_session_id: Option<&str>,
+    explicit_title: Option<&str>,
+    fallback_title: Option<&str>,
+    tail_messages: &[IndexedMessage],
+    file_meta: (&Path, u64, i64),
+    cancellation: &[AbortSignal],
+) -> Result<Option<usize>, StoreError> {
     check_cancelled(cancellation)?;
-    engine.open_uncoordinated()?.execute(
-        "INSERT INTO session_files(path,session_id,size,mtime_ms,indexed_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id,size=excluded.size,mtime_ms=excluded.mtime_ms,indexed_at=excluded.indexed_at",
-        params![path.to_string_lossy(), session_id, i64::try_from(size).unwrap_or(i64::MAX), modified_ms, Utc::now().to_rfc3339()],
-    )?;
-    Ok(())
+    engine.with_write_connection(|connection| {
+        check_cancelled(cancellation)?;
+        let transaction = connection.transaction()?;
+        let exists = transaction
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id=?1",
+                params![session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+        let before: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO messages(id,session_id,seq,role,content,timestamp,tool_calls,tool_name,tool_call_id,tool_args)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   seq=excluded.seq,
+                   tool_calls=COALESCE(excluded.tool_calls,messages.tool_calls),
+                   tool_name=COALESCE(excluded.tool_name,messages.tool_name),
+                   tool_call_id=COALESCE(excluded.tool_call_id,messages.tool_call_id),
+                   tool_args=COALESCE(excluded.tool_args,messages.tool_args)
+                 WHERE messages.seq != excluded.seq
+                    OR (excluded.tool_args IS NOT NULL AND messages.tool_args IS NULL)
+                    OR (excluded.tool_name IS NOT NULL AND messages.tool_name IS NULL)",
+            )?;
+            for message in tail_messages {
+                check_cancelled(cancellation)?;
+                let max_len = if message.role == "tool" {
+                    MAX_TOOL_RESULT_CONTENT_LENGTH
+                } else {
+                    MAX_MESSAGE_CONTENT_LENGTH
+                };
+                insert.execute(params![
+                    message.id,
+                    session_id,
+                    message.seq,
+                    message.role,
+                    truncate_to_limit(&message.content, max_len),
+                    message.timestamp,
+                    message
+                        .tool_calls
+                        .as_ref()
+                        .map(|tools| serde_json::to_string(tools).unwrap_or_default()),
+                    message.tool_name,
+                    message.tool_call_id,
+                    message.tool_args,
+                ])?;
+            }
+        }
+        transaction.execute(
+            "UPDATE sessions SET
+               project=?1,
+               cwd=?2,
+               source=COALESCE(?3,source),
+               parent_session_id=COALESCE(?4,parent_session_id),
+               title=COALESCE(?5,title,?6),
+               message_count=(SELECT COUNT(*) FROM messages WHERE session_id=?7)
+             WHERE id=?7",
+            params![
+                project,
+                cwd.to_string_lossy(),
+                source,
+                parent_session_id,
+                explicit_title,
+                fallback_title,
+                session_id
+            ],
+        )?;
+        let (path, size, modified_ms) = file_meta;
+        transaction.execute(
+            "INSERT INTO session_files(path,session_id,size,mtime_ms,indexed_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id,size=excluded.size,mtime_ms=excluded.mtime_ms,indexed_at=excluded.indexed_at",
+            params![
+                path.to_string_lossy(),
+                session_id,
+                i64::try_from(size).unwrap_or(i64::MAX),
+                modified_ms,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        let after: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        check_cancelled(cancellation)?;
+        transaction.commit()?;
+        Ok(Some(
+            usize::try_from(after.saturating_sub(before)).unwrap_or_default(),
+        ))
+    })
 }
 
 fn replace_session(
@@ -489,106 +690,119 @@ fn replace_session(
         started_at,
         ended_at,
         messages,
+        file_meta,
     } = input;
     check_cancelled(cancellation)?;
-    let _write = engine.lock_writes();
-    check_cancelled(cancellation)?;
-    let mut connection = engine.open_uncoordinated()?;
-    let transaction = connection.transaction()?;
-    let existing = transaction
-        .query_row(
-            "SELECT 1 FROM sessions WHERE id=?1",
+    engine.with_write_connection(|connection| {
+        check_cancelled(cancellation)?;
+        let transaction = connection.transaction()?;
+        let existing = transaction
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id=?1",
+                params![session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let before: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
             params![session_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    let before: i64 = transaction.query_row(
-        "SELECT COUNT(*) FROM messages WHERE session_id=?1",
-        params![session_id],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "INSERT OR IGNORE INTO sessions(id,project,cwd,source,parent_session_id,title,started_at,ended_at,message_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![
-            session_id,
-            project,
-            cwd.to_string_lossy(),
-            source,
-            parent_session_id,
-            title,
-            started_at,
-            ended_at,
-            messages.len() as i64
-        ],
-    )?;
-    {
-        let mut insert = transaction.prepare(
-            "INSERT INTO messages(id,session_id,seq,role,content,timestamp,tool_calls,tool_name,tool_call_id,tool_args)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-             ON CONFLICT(id) DO UPDATE SET
-               seq=excluded.seq,
-               tool_calls=COALESCE(excluded.tool_calls,messages.tool_calls),
-               tool_name=COALESCE(excluded.tool_name,messages.tool_name),
-               tool_call_id=COALESCE(excluded.tool_call_id,messages.tool_call_id),
-               tool_args=COALESCE(excluded.tool_args,messages.tool_args)
-             WHERE messages.seq != excluded.seq
-                OR (excluded.tool_args IS NOT NULL AND messages.tool_args IS NULL)
-                OR (excluded.tool_name IS NOT NULL AND messages.tool_name IS NULL)",
+            |row| row.get(0),
         )?;
-        for message in messages {
-            check_cancelled(cancellation)?;
-            let max_len = if message.role == "tool" {
-                MAX_TOOL_RESULT_CONTENT_LENGTH
-            } else {
-                MAX_MESSAGE_CONTENT_LENGTH
-            };
-            insert.execute(params![
-                message.id,
+        transaction.execute(
+            "INSERT OR IGNORE INTO sessions(id,project,cwd,source,parent_session_id,title,started_at,ended_at,message_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
                 session_id,
-                message.seq,
-                message.role,
-                truncate_to_limit(&message.content, max_len),
-                message.timestamp,
-                message
-                    .tool_calls
-                    .as_ref()
-                    .map(|tools| serde_json::to_string(tools).unwrap_or_default()),
-                message.tool_name,
-                message.tool_call_id,
-                message.tool_args,
-            ])?;
+                project,
+                cwd.to_string_lossy(),
+                source,
+                parent_session_id,
+                title,
+                started_at,
+                ended_at,
+                messages.len() as i64
+            ],
+        )?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO messages(id,session_id,seq,role,content,timestamp,tool_calls,tool_name,tool_call_id,tool_args)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   seq=excluded.seq,
+                   tool_calls=COALESCE(excluded.tool_calls,messages.tool_calls),
+                   tool_name=COALESCE(excluded.tool_name,messages.tool_name),
+                   tool_call_id=COALESCE(excluded.tool_call_id,messages.tool_call_id),
+                   tool_args=COALESCE(excluded.tool_args,messages.tool_args)
+                 WHERE messages.seq != excluded.seq
+                    OR (excluded.tool_args IS NOT NULL AND messages.tool_args IS NULL)
+                    OR (excluded.tool_name IS NOT NULL AND messages.tool_name IS NULL)",
+            )?;
+            for message in messages {
+                check_cancelled(cancellation)?;
+                let max_len = if message.role == "tool" {
+                    MAX_TOOL_RESULT_CONTENT_LENGTH
+                } else {
+                    MAX_MESSAGE_CONTENT_LENGTH
+                };
+                insert.execute(params![
+                    message.id,
+                    session_id,
+                    message.seq,
+                    message.role,
+                    truncate_to_limit(&message.content, max_len),
+                    message.timestamp,
+                    message
+                        .tool_calls
+                        .as_ref()
+                        .map(|tools| serde_json::to_string(tools).unwrap_or_default()),
+                    message.tool_name,
+                    message.tool_call_id,
+                    message.tool_args,
+                ])?;
+            }
         }
-    }
-    transaction.execute(
-        "UPDATE sessions SET
-           project=?1,
-           cwd=?2,
-           source=COALESCE(?3,source),
-           parent_session_id=COALESCE(?4,parent_session_id),
-           title=COALESCE(?5,title),
-           ended_at=COALESCE(?6,ended_at),
-           message_count=(SELECT COUNT(*) FROM messages WHERE session_id=?7)
-         WHERE id=?7",
-        params![
-            project,
-            cwd.to_string_lossy(),
-            source,
-            parent_session_id,
-            title,
-            ended_at,
-            session_id
-        ],
-    )?;
-    let after: i64 = transaction.query_row(
-        "SELECT COUNT(*) FROM messages WHERE session_id=?1",
-        params![session_id],
-        |row| row.get(0),
-    )?;
-    check_cancelled(cancellation)?;
-    transaction.commit()?;
-    let indexed = usize::try_from(after.saturating_sub(before)).unwrap_or_default();
-    Ok((indexed, existing && indexed == 0))
+        transaction.execute(
+            "UPDATE sessions SET
+               project=?1,
+               cwd=?2,
+               source=COALESCE(?3,source),
+               parent_session_id=COALESCE(?4,parent_session_id),
+               title=COALESCE(?5,title),
+               ended_at=COALESCE(?6,ended_at),
+               message_count=(SELECT COUNT(*) FROM messages WHERE session_id=?7)
+             WHERE id=?7",
+            params![
+                project,
+                cwd.to_string_lossy(),
+                source,
+                parent_session_id,
+                title,
+                ended_at,
+                session_id
+            ],
+        )?;
+        if let Some((path, size, modified_ms)) = file_meta {
+            transaction.execute(
+                "INSERT INTO session_files(path,session_id,size,mtime_ms,indexed_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id,size=excluded.size,mtime_ms=excluded.mtime_ms,indexed_at=excluded.indexed_at",
+                params![
+                    path.to_string_lossy(),
+                    session_id,
+                    i64::try_from(size).unwrap_or(i64::MAX),
+                    modified_ms,
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
+        let after: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        check_cancelled(cancellation)?;
+        transaction.commit()?;
+        let indexed = usize::try_from(after.saturating_sub(before)).unwrap_or_default();
+        Ok((indexed, existing && indexed == 0))
+    })
 }
 
 fn parse_session_file(path: &Path) -> Result<Option<ParsedSession>, std::io::Error> {
@@ -982,6 +1196,7 @@ mod tests {
                 started_at: "2026-09-10T00:00:00Z",
                 ended_at: None,
                 messages: &[],
+                file_meta: None,
             },
             &[signal],
         )

@@ -1863,7 +1863,7 @@ mod direct_tests {
 
     #[tokio::test]
     async fn dropped_response_does_not_commit_protocol_state() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
         let (common, _common_rx) = watch::channel(None);
         let (tail_tx, _tail_rx) = mpsc::unbounded_channel();
         let (inbound, mut inbound_rx) = mpsc::channel(1);
@@ -1913,7 +1913,7 @@ mod direct_tests {
 
     #[tokio::test]
     async fn cancelled_setup_ping_stops_waiting_for_auth() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
         let auth = Arc::new(BlockingAuth {
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
@@ -1969,7 +1969,7 @@ mod direct_tests {
 
     #[tokio::test]
     async fn setup_ping_post_has_a_control_timeout() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         let router = axum::Router::new().route(
@@ -2015,7 +2015,7 @@ mod direct_tests {
 
     #[tokio::test]
     async fn setup_ping_responses_share_the_serial_control_lane() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         let router = axum::Router::new().route(

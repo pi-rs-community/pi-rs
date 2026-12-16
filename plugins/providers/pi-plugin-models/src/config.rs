@@ -880,6 +880,23 @@ enum ProviderModelComposition {
 }
 
 impl PreparedProvider {
+    pub(crate) fn is_pure_specialized_overlay(&self) -> bool {
+        self.api.is_none()
+            && !self.oauth_radius
+            && self.base_url.is_none()
+            && self.compat.is_none()
+            && self.api_key.is_none()
+            && self.runtime_api_key.is_none()
+            && self.headers.is_empty()
+            && self.auth_header.is_none()
+            && self.model_overrides.is_empty()
+            && !self.replace_models
+            && self
+                .models
+                .iter()
+                .all(|model| model.kind != ModelType::Chat)
+    }
+
     #[cfg(test)]
     fn compose_with_base(&self, base_models: &[ModelSpec]) -> Result<Self, String> {
         let base = base_models
@@ -1237,11 +1254,12 @@ impl ModelDefinition {
             || vec![ModelInput::Text],
             |input| input.into_iter().map(Into::into).collect(),
         );
-        spec.input_limits = definition.input_limits;
+        spec.input_limits = definition.input_limits.map(Box::new);
         spec.prompt_cache = definition.prompt_cache.map(Box::new);
         spec.sampling_params_by_thinking_level = definition
             .sampling_params_by_thinking_level
-            .map(raw_sampling_levels);
+            .map(raw_sampling_levels)
+            .map(Box::new);
         spec.cost = definition.cost.map(Into::into).unwrap_or_default();
         spec.context_window = context_window;
         spec.max_tokens = max_tokens;
@@ -1275,7 +1293,8 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
     if let Some(input) = &value.input {
         spec.input.clone_from(input);
     }
-    spec.input_limits = merge_input_limits(spec.input_limits, value.input_limits);
+    spec.input_limits =
+        merge_input_limits(spec.input_limits.as_deref().copied(), value.input_limits).map(Box::new);
     if let Some(cache) = value.prompt_cache {
         let base = spec.prompt_cache.get_or_insert_with(Box::default);
         base.short = cache.short.or(base.short);
@@ -1284,7 +1303,7 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
     if let Some(levels) = &value.sampling_params_by_thinking_level {
         let base = spec
             .sampling_params_by_thinking_level
-            .get_or_insert_with(BTreeMap::new);
+            .get_or_insert_with(Box::default);
         // Pi merges each known thinking level's fields, not the whole level object.
         for level in pi_core::ThinkingLevel::ALL {
             if let Some(params) = levels.get(level.as_str()) {
@@ -1676,6 +1695,7 @@ mod tests {
         assert_eq!(
             model
                 .input_limits
+                .as_deref()
                 .unwrap()
                 .images
                 .unwrap()
@@ -1689,17 +1709,20 @@ mod tests {
             &provider.model_overrides[&ModelId::new("vision")],
         );
         assert_eq!(
-            serde_json::to_value(model.input_limits).unwrap(),
+            serde_json::to_value(model.input_limits.as_deref()).unwrap(),
             serde_json::json!({
                 "maxRequestBytes":123456, "images":{"maxPerMessage":2,"maxPerRequest":10,
                     "resize":{"maxWidth":640,"maxHeight":800,"maxBytes":5000,"jpegQuality":55}}
             })
         );
-        let original = model.input_limits;
+        let original = model.input_limits.clone();
         apply_override(&mut model, &PreparedOverride::default());
         assert_eq!(model.input_limits, original);
         let empty = serde_json::from_value(serde_json::json!({"images":{"resize":{}}})).unwrap();
-        assert_eq!(merge_input_limits(original, Some(empty)), original);
+        assert_eq!(
+            merge_input_limits(original.as_deref().copied(), Some(empty)),
+            original.as_deref().copied()
+        );
     }
 
     #[test]
@@ -1878,7 +1901,7 @@ impl PreparedModel {
                 api: m.api.clone(),
                 base_url: m.base_url.clone(),
                 input: m.input.clone(),
-                input_limits: m.input_limits,
+                input_limits: m.input_limits.clone(),
                 cost: m.cost.clone(),
                 context_window: m.context_window,
                 headers: self.catalog_headers.clone(),
@@ -1891,7 +1914,7 @@ impl PreparedModel {
                 api: m.api.clone(),
                 base_url: m.base_url.clone(),
                 input: m.input.clone(),
-                input_limits: m.input_limits,
+                input_limits: m.input_limits.clone(),
                 output: self.output.clone(),
                 cost: m.cost.clone(),
                 headers: self.catalog_headers.clone(),
@@ -2019,7 +2042,7 @@ mod typed_model_tests {
         let mut classifier = provider.models[0].catalog();
         assert!(matches!(&classifier, AnyModelSpec::Classifier(model)
             if model.context_window == 64_000
-                && model.input_limits.unwrap().max_request_bytes == Some(4096)
+                && model.input_limits.as_deref().unwrap().max_request_bytes == Some(4096)
                 && model.headers.is_empty()
                 && raw_to_value(model.compat.as_ref().unwrap())["imageInput"] == "images"));
         // Public provider metadata survives reconstruction, while configured
@@ -2037,7 +2060,16 @@ mod typed_model_tests {
         let mut image = provider.models[1].catalog();
         assert!(matches!(&image, AnyModelSpec::Image(model)
             if model.output == vec![ModelInput::Image, ModelInput::Text]
-                && model.input_limits.unwrap().images.unwrap().resize.unwrap().max_width == Some(2048)
+                && model
+                    .input_limits
+                    .as_deref()
+                    .unwrap()
+                    .images
+                    .unwrap()
+                    .resize
+                    .unwrap()
+                    .max_width
+                    == Some(2048)
                 && model.headers.is_empty()));
         if let AnyModelSpec::Image(model) = &mut image {
             model.headers.insert("X-Registered".into(), "image".into());

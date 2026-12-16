@@ -16,7 +16,7 @@ use pi_tool_support::{
     truncate_lines_by_bytes,
 };
 use serde_json::{Map, Value, json, value::RawValue};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
@@ -136,58 +136,66 @@ impl Tool for LsTool {
             input.get("path").and_then(Value::as_str).unwrap_or("."),
         )?;
         let limit = optional_result_limit(&input, "limit", DEFAULT_LIMIT)?;
-        // Pi probes existence first and turns every failed probe (including an
-        // inaccessible parent) into the same path-not-found result.
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|_| execution(format!("Path not found: {}", path.display())))?;
-        context.signal().check().map_err(|_| ToolError::Aborted)?;
-        if !metadata.is_dir() {
-            return Err(execution(format!("Not a directory: {}", path.display())));
-        }
-        let mut reader = tokio::fs::read_dir(&path)
-            .await
-            .map_err(|error| execution(format!("Cannot read directory: {error}")))?;
-        let mut entries = Vec::new();
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| execution(format!("Cannot read directory: {error}")))?
-        {
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            entries.push((entry.file_name(), entry.path()));
-        }
-        // Pi lowercases names before localeCompare. Use the oracle's default
-        // English ICU collation rather than approximating accents/punctuation.
-        let collator = icu_collator::Collator::try_new(
-            icu_locale::locale!("en-US").into(),
-            Default::default(),
-        )
-        .map_err(|error| execution(format!("Could not initialize filename collation: {error}")))?;
-        entries.sort_by(|(left, _), (right, _)| {
-            collator.compare(
-                &left.to_string_lossy().to_lowercase(),
-                &right.to_string_lossy().to_lowercase(),
-            )
-        });
+        let signal = context.signal().clone();
+        let (results, entry_limit_reached) = tokio::task::spawn_blocking(move || {
+            // Pi probes existence first and turns every failed probe (including an
+            // inaccessible parent) into the same path-not-found result.
+            let metadata = std::fs::metadata(&path)
+                .map_err(|_| execution(format!("Path not found: {}", path.display())))?;
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            if !metadata.is_dir() {
+                return Err(execution(format!("Not a directory: {}", path.display())));
+            }
+            let reader = std::fs::read_dir(&path)
+                .map_err(|error| execution(format!("Cannot read directory: {error}")))?;
+            let mut entries = Vec::new();
+            for entry in reader {
+                let entry =
+                    entry.map_err(|error| execution(format!("Cannot read directory: {error}")))?;
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_lowercase();
+                let file_type = entry.file_type().ok();
+                entries.push((lower, name, entry.path(), file_type));
+            }
+            // Pi lowercases names before localeCompare. Keep ICU en-US collation (cached
+            // via LazyLock) for 100% legacy/pi collation parity.
+            static COLLATOR: LazyLock<icu_collator::CollatorBorrowed<'static>> =
+                LazyLock::new(|| {
+                    icu_collator::Collator::try_new(
+                        icu_locale::locale!("en-US").into(),
+                        Default::default(),
+                    )
+                    .expect("compiled English collation data")
+                });
+            let collator = &*COLLATOR;
+            entries.sort_by(|(left, _, _, _), (right, _, _, _)| collator.compare(left, right));
 
-        let mut results = Vec::new();
-        let mut entry_limit_reached = false;
-        for (name, entry_path) in entries {
-            if results.len() >= limit {
-                entry_limit_reached = true;
-                break;
+            let mut results = Vec::with_capacity(entries.len().min(limit));
+            let mut entry_limit_reached = false;
+            for (_, name, entry_path, file_type) in entries {
+                if results.len() >= limit {
+                    entry_limit_reached = true;
+                    break;
+                }
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                let is_dir = match file_type {
+                    Some(ft) if !ft.is_symlink() => ft.is_dir(),
+                    _ => match std::fs::metadata(&entry_path) {
+                        Ok(meta) => meta.is_dir(),
+                        Err(_) => continue,
+                    },
+                };
+                let mut rendered = name.to_string_lossy().into_owned();
+                if is_dir {
+                    rendered.push('/');
+                }
+                results.push(rendered);
             }
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            let Ok(metadata) = tokio::fs::metadata(entry_path).await else {
-                continue;
-            };
-            let mut rendered = name.to_string_lossy().into_owned();
-            if metadata.is_dir() {
-                rendered.push('/');
-            }
-            results.push(rendered);
-        }
+            Ok::<_, ToolError>((results, entry_limit_reached))
+        })
+        .await
+        .map_err(|error| execution(error.to_string()))??;
 
         if results.is_empty() {
             return Ok(ToolResult::text("(empty directory)"));

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use pi_core::json::JsonError;
@@ -117,6 +117,62 @@ impl ToolUpdateSink {
     }
 }
 
+struct LazyToolCatalogInner {
+    cell: OnceLock<Vec<ToolInfo>>,
+    build: Box<dyn Fn() -> Vec<ToolInfo> + Send + Sync>,
+}
+
+/// Lazily materialized immutable slice of [`ToolInfo`] shared across a tool batch without
+/// building JSON schemas for tools that never inspect `discoverable_tools()` or `nested_tools()`.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct LazyToolCatalog(LazyToolCatalogRepr);
+
+#[derive(Clone)]
+enum LazyToolCatalogRepr {
+    Empty,
+    Ready(Arc<Vec<ToolInfo>>),
+    Lazy(Arc<LazyToolCatalogInner>),
+}
+
+impl Default for LazyToolCatalog {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl LazyToolCatalog {
+    pub const fn empty() -> Self {
+        Self(LazyToolCatalogRepr::Empty)
+    }
+
+    pub fn ready(tools: impl Into<Arc<Vec<ToolInfo>>>) -> Self {
+        let tools = tools.into();
+        if tools.is_empty() {
+            Self::empty()
+        } else {
+            Self(LazyToolCatalogRepr::Ready(tools))
+        }
+    }
+
+    pub fn lazy(build: impl Fn() -> Vec<ToolInfo> + Send + Sync + 'static) -> Self {
+        Self(LazyToolCatalogRepr::Lazy(Arc::new(LazyToolCatalogInner {
+            cell: OnceLock::new(),
+            build: Box::new(build),
+        })))
+    }
+
+    pub fn as_slice(&self) -> &[ToolInfo] {
+        match &self.0 {
+            LazyToolCatalogRepr::Empty => &[],
+            LazyToolCatalogRepr::Ready(tools) => tools.as_slice(),
+            LazyToolCatalogRepr::Lazy(inner) => {
+                inner.cell.get_or_init(|| (inner.build)()).as_slice()
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     env: crate::Environment,
@@ -125,8 +181,8 @@ pub struct ToolContext {
     pub models: ModelsContext,
     pub ui: UiContext,
     run_id: Option<RunId>,
-    discoverable_tools: Vec<ToolInfo>,
-    nested_tools: Arc<Vec<ToolInfo>>,
+    discoverable_tools: LazyToolCatalog,
+    nested_tools: LazyToolCatalog,
     nested_executor: Option<Arc<dyn NestedToolExecutor>>,
 }
 
@@ -148,8 +204,8 @@ impl ToolContext {
             models: context.models,
             ui: context.ui,
             run_id: None,
-            discoverable_tools: Vec::new(),
-            nested_tools: Arc::default(),
+            discoverable_tools: LazyToolCatalog::empty(),
+            nested_tools: LazyToolCatalog::empty(),
             nested_executor: None,
         }
     }
@@ -178,13 +234,13 @@ impl ToolContext {
     /// Deferred tools available to this invocation and not yet declared.
     /// Standalone contexts have an empty catalog.
     pub fn discoverable_tools(&self) -> &[ToolInfo] {
-        &self.discoverable_tools
+        self.discoverable_tools.as_slice()
     }
 
     /// Active direct tools and visible deferred tools within this invocation's
     /// execution scope. Model-only tools are excluded.
     pub fn nested_tools(&self) -> &[ToolInfo] {
-        &self.nested_tools
+        self.nested_tools.as_slice()
     }
 
     /// Record supplemental provider work. Nested tool usage is recorded by the
@@ -225,13 +281,30 @@ impl ToolContext {
         tools: impl Into<Arc<Vec<ToolInfo>>>,
         executor: Arc<dyn NestedToolExecutor>,
     ) -> Self {
-        self.nested_tools = tools.into();
+        self.nested_tools = LazyToolCatalog::ready(tools);
+        self.nested_executor = Some(executor);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_lazy_nested_executor(
+        mut self,
+        tools: LazyToolCatalog,
+        executor: Arc<dyn NestedToolExecutor>,
+    ) -> Self {
+        self.nested_tools = tools;
         self.nested_executor = Some(executor);
         self
     }
 
     #[doc(hidden)]
     pub fn with_discoverable_tools(mut self, tools: Vec<ToolInfo>) -> Self {
+        self.discoverable_tools = LazyToolCatalog::ready(tools);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_lazy_discoverable_tools(mut self, tools: LazyToolCatalog) -> Self {
         self.discoverable_tools = tools;
         self
     }

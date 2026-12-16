@@ -33,10 +33,7 @@ use super::wakeup_prompt::{
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
 use super::worktrees::ManagedWorktree;
-use super::{
-    CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest,
-    PersistedThreadBinding,
-};
+use super::{CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest};
 
 const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
 
@@ -1191,10 +1188,7 @@ impl DaemonSessionRunner {
                 if !file_name.ends_with(".thread.json") {
                     continue;
                 }
-                let Ok(raw) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(binding) = serde_json::from_str::<PersistedThreadBinding>(&raw) else {
+                let Some(binding) = self.load_thread_binding_by_path(&path) else {
                     continue;
                 };
                 if binding.session_id.trim().is_empty()
@@ -1411,11 +1405,20 @@ impl DaemonSessionHost for DaemonSessionRunner {
         let messages = if let Some(ref cached) = maybe_cached {
             Arc::unwrap_or_clone(cached.session.snapshot().agent.messages)
         } else if summary.session_jsonl_path.is_file() {
-            let doc = pi_session_jsonl::read_jsonl(&summary.session_jsonl_path)
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-            doc.context()
-                .map(|ctx| ctx.runtime_messages())
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
+            let jsonl_path = summary.session_jsonl_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let doc = pi_session_jsonl::read_jsonl(&jsonl_path)
+                    .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+                doc.context()
+                    .map(|ctx| ctx.runtime_messages())
+                    .map_err(|err| DaemonError::TransientStorage(err.to_string()))
+            })
+            .await
+            .map_err(|err| {
+                DaemonError::TransientStorage(format!(
+                    "session_snapshot blocking task failed: {err}"
+                ))
+            })??
         } else {
             Vec::new()
         };

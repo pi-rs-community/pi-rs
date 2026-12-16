@@ -318,14 +318,12 @@ impl Provider for HookedProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(payload);
         Ok(Box::pin(futures::stream::iter([
-            Ok(StreamEvent::Start {
-                metadata: ResponseMetadata::new(
-                    ProviderId::new("hooked"),
-                    request.model,
-                    "fixture",
-                    0,
-                ),
-            }),
+            Ok(StreamEvent::start(ResponseMetadata::new(
+                ProviderId::new("hooked"),
+                request.model,
+                "fixture",
+                0,
+            ))),
             Ok(StreamEvent::TextStart { content_index: 0 }),
             Ok(StreamEvent::TextDelta {
                 content_index: 0,
@@ -335,10 +333,7 @@ impl Provider for HookedProvider {
                 content_index: 0,
                 text_signature: None,
             }),
-            Ok(StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage::default(),
-            }),
+            Ok(StreamEvent::done(StopReason::Stop, Usage::default())),
         ])))
     }
 }
@@ -572,7 +567,7 @@ async fn prepared_input_keeps_its_timestamp_across_delayed_run_admission() {
         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         assert!(now_ms() > expected.timestamp_ms);
         prepared.run().await.unwrap();
-        assert_eq!(provider.requests()[0].messages[0], Message::User(expected));
+        assert_eq!(provider.requests()[0].messages[0], Message::user(expected));
     }
 }
 
@@ -1000,7 +995,8 @@ impl Plugin for ReplaceMessageEnd {
     ) -> Result<MessageEndPatch, PluginError> {
         let message = match event.message {
             Message::User(mut user) => {
-                user.content = vec![ContentBlock::Text(TextContent::new("rewritten user"))];
+                Arc::make_mut(&mut user).content =
+                    vec![ContentBlock::Text(TextContent::new("rewritten user"))];
                 Message::User(user)
             }
             Message::Assistant(assistant) => {
@@ -1286,7 +1282,7 @@ impl Plugin for ContextToolHookPlugin {
         mut event: ContextEvent,
     ) -> Result<ContextPatch, PluginError> {
         Arc::make_mut(&mut event.messages)
-            .insert(0, Message::User(UserMessage::text("context-only", 1)));
+            .insert(0, Message::user(UserMessage::text("context-only", 1)));
         Ok(ContextPatch {
             messages: Some(Arc::unwrap_or_clone(event.messages)),
         })
@@ -1959,7 +1955,7 @@ async fn follow_up_after_text_turn_keeps_run_alive() {
                 if matches!(event, AgentEvent::TurnEnd { .. })
                     && !queued.swap(true, Ordering::SeqCst)
                 {
-                    agent.follow_up(Message::User(UserMessage::text("follow", 1)));
+                    agent.follow_up(Message::user(UserMessage::text("follow", 1)));
                 }
                 Ok(())
             }
@@ -1993,7 +1989,7 @@ async fn steering_after_text_turn_keeps_run_alive() {
                 if matches!(event, AgentEvent::TurnEnd { .. })
                     && !steered.swap(true, Ordering::SeqCst)
                 {
-                    agent.steer(Message::User(UserMessage::text("steer", 1)));
+                    agent.steer(Message::user(UserMessage::text("steer", 1)));
                 }
                 Ok(())
             }
@@ -2273,7 +2269,7 @@ async fn standalone_completion_pins_its_generation_without_blocking_reload() {
     let mut completion = Box::pin(runtime.complete(
         RuntimeCompletionRequest {
             system_prompt: "review".to_string(),
-            messages: vec![Message::User(UserMessage::text("history", 1))],
+            messages: vec![Message::user(UserMessage::text("history", 1))],
             model: None,
             thinking_level: ThinkingLevel::Off,
             thinking_budgets: None,
@@ -2326,7 +2322,7 @@ async fn standalone_completion_retries_transient_failures_with_runtime_policy() 
         .complete(
             RuntimeCompletionRequest {
                 system_prompt: "summarize".to_string(),
-                messages: vec![Message::User(UserMessage::text("history", 1))],
+                messages: vec![Message::user(UserMessage::text("history", 1))],
                 model: None,
                 thinking_level: ThinkingLevel::Off,
                 thinking_budgets: None,

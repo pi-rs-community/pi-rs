@@ -73,6 +73,11 @@ impl SessionGenerationOverlay {
             .is_none_or(|tools| tools.iter().any(|tool| tool == name))
     }
 
+    /// Returns the explicit tool capability ceiling, if any.
+    pub fn allowed_tools(&self) -> Option<&[String]> {
+        self.allowed_tools.as_deref()
+    }
+
     /// Adds one session-local plugin that is rebuilt for every runtime generation.
     pub fn with_plugin<F>(mut self, plugin: F) -> Self
     where

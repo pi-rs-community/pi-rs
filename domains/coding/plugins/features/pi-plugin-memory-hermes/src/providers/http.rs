@@ -32,6 +32,8 @@ pub(crate) struct HttpMemoryProvider {
 
 impl HttpMemoryProvider {
     pub(crate) fn from_config(config: &ExternalProviderConfig) -> Result<Self, ProviderError> {
+        // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .build()

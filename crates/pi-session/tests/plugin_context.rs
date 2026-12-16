@@ -398,9 +398,12 @@ impl Plugin for NativeContextProbe {
 fn metered_query_turn(tokens: u64) -> pi_test_support::ScriptedTurn {
     use pi_core::{ResponseMetadata, StopReason, StreamEvent};
     pi_test_support::ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -410,14 +413,14 @@ fn metered_query_turn(tokens: u64) -> pi_test_support::ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: tokens,
                 total_tokens: tokens,
                 ..Default::default()
             },
-        },
+        ),
     ])
 }
 
@@ -582,7 +585,7 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
         Arc::new(move |_, _, _| {
             projector_calls.fetch_add(1, Ordering::SeqCst);
             vec![
-                pi_session::AgentMessage::from_message(pi_core::Message::User(
+                pi_session::AgentMessage::from_message(pi_core::Message::user(
                     pi_core::UserMessage::text("runtime-only".repeat(1_000), 0),
                 ))
                 .unwrap(),
@@ -601,7 +604,7 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
         .unwrap();
     assert!(
         session.context_messages().unwrap().contains(
-            &pi_session::AgentMessage::from_message(pi_core::Message::User(
+            &pi_session::AgentMessage::from_message(pi_core::Message::user(
                 pi_core::UserMessage::text("runtime-only".repeat(1_000), 0),
             ))
             .unwrap()

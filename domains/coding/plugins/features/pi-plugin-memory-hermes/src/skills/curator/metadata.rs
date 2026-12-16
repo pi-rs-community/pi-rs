@@ -5,7 +5,6 @@ use std::path::{Component, Path};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub(crate) const FILE: &str = "curator.json";
 
@@ -129,7 +128,7 @@ pub(crate) fn fingerprint(directory: &Path) -> io::Result<BTreeMap<String, Strin
             }
             files.insert(
                 relative.to_string_lossy().replace('\\', "/"),
-                format!("{:x}", Sha256::digest(fs::read(entry.path())?)),
+                crate::core_memory::file_io::hash_bytes(&fs::read(entry.path())?),
             );
         }
     }

@@ -247,13 +247,15 @@ pub(crate) async fn prepare_session_launch(
 
     config.session_path = session_path;
     let resumed_journal = if session_exists {
-        let opened = pi_session_jsonl::open_jsonl_journal(&config.session_path)
-            .await
-            .map_err(|error| error.to_string())?;
+        let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+            &config.session_path,
+            config.session_sync_policy,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         use pi_coding::SessionHeaderWorkspaceExt;
         let resumed_cwd = opened
-            .loaded
-            .header
+            .header()
             .cwd()
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
@@ -268,9 +270,8 @@ pub(crate) async fn prepare_session_launch(
         .await
         .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
         if cli.workspace.is_none() {
-            let (saved_preset, _) = pi_coding::parse_workspace_preset_metadata(
-                opened.loaded.header.metadata.as_deref(),
-            );
+            let (saved_preset, _) =
+                pi_coding::parse_workspace_preset_metadata(opened.header().metadata.as_deref());
             config.workspace_preset = saved_preset;
         }
         Some(opened)

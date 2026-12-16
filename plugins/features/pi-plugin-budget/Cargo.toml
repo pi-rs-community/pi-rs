@@ -26,7 +26,7 @@ chrono = "0.4.45"
 chrono-tz = "0.10.4"
 pi-core.workspace = true
 pi-plugin.workspace = true
-rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

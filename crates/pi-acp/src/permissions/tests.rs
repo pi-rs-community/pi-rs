@@ -1,6 +1,7 @@
 use std::sync::Mutex as StdMutex;
 
-use agent_client_protocol::{ByteStreams, Responder, on_receive_notification, on_receive_request};
+use agent_client_protocol::v1::Responder;
+use agent_client_protocol::{ByteStreams, on_receive_notification, on_receive_request};
 use pi_agent::AgentOptions;
 use pi_core::{ModelId, ProviderId, ToolCall};
 use pi_runtime::PiRuntime;
@@ -106,7 +107,7 @@ async fn exercise(decision: Decision) {
         server_reader.compat(),
     )));
     let client_transport = ByteStreams::new(client_writer.compat_write(), client_reader.compat());
-    tokio::time::timeout(Duration::from_secs(10), Client.builder()
+    tokio::time::timeout(Duration::from_secs(10), Client.v1()
         .on_receive_request(async move |request: acp::RequestPermissionRequest, responder: Responder<acp::RequestPermissionResponse>, _connection| {
             requests.send((request, responder)).map_err(internal_error)
         }, on_receive_request!())
@@ -256,7 +257,7 @@ async fn permission_channels_are_isolated_and_survive_reload_and_load() {
     tokio::time::timeout(
         Duration::from_secs(10),
         Client
-            .builder()
+            .v1()
             .on_receive_request(
                 async move |request: acp::RequestPermissionRequest,
                             responder: Responder<acp::RequestPermissionResponse>,

@@ -335,9 +335,9 @@ impl Default for DaemonEngineOptions {
     fn default() -> Self {
         Self {
             max_concurrent_runs: 4,
-            idle_check_interval: Duration::from_millis(50),
+            idle_check_interval: Duration::from_secs(1),
             timer_tick_interval: Duration::from_secs(1),
-            outbox_dispatch_interval: Duration::from_millis(250),
+            outbox_dispatch_interval: Duration::from_secs(1),
             progress_throttle_interval: Duration::from_millis(300),
             channel_drain_timeout: Duration::from_secs(5),
             prepare_context: PrepareContext::default(),
@@ -412,7 +412,7 @@ pub(super) fn log_daemon_event(
     message: &str,
 ) {
     if let Some(writer) = log_writer {
-        writer.write_entry(level, component, message);
+        writer.write_entry_async(level, component, message);
     }
 }
 
@@ -1480,176 +1480,253 @@ impl BoundDaemonEngine {
         outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut loop_error: Option<DaemonError> = None;
+        let mut run_timers = state.timer_ticker.is_some();
+        let mut run_inbox = true;
+        let mut run_outbox = true;
+        let mut run_idle = true;
+        let mut pending_inbox_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             if state.stop_signal.is_aborted() {
                 break;
             }
 
-            let now_ms = pi_utils::time::unix_timestamp_ms();
-            if let Some(ref ticker) = state.timer_ticker {
-                match ticker.tick_once(now_ms) {
-                    Ok(_) => {}
-                    Err(err) if err.is_fatal_storage() => {
-                        loop_error = Some(err);
-                        break;
+            if run_timers {
+                run_timers = false;
+                if let Some(ref ticker) = state.timer_ticker {
+                    let ticker = ticker.clone();
+                    let now_ms = pi_utils::time::unix_timestamp_ms();
+                    let tick_result = tokio::task::spawn_blocking(move || ticker.tick_once(now_ms))
+                        .await
+                        .map_err(|err| {
+                            DaemonError::TransientStorage(format!(
+                                "timer tick blocking task failed: {err}"
+                            ))
+                        });
+                    match tick_result {
+                        Ok(Ok(report)) => {
+                            if report.enqueued > 0 {
+                                run_inbox = true;
+                            }
+                        }
+                        Ok(Err(err)) if err.is_fatal_storage() => {
+                            loop_error = Some(err);
+                            break;
+                        }
+                        Ok(Err(_)) | Err(_) => {}
                     }
-                    Err(_) => {}
                 }
             }
 
-            while active_runs.len() < max_concurrent && !state.stop_signal.is_aborted() {
-                let claim_now = pi_utils::time::unix_timestamp_ms();
-                match state.inbox.claim_next_ready(claim_now, max_concurrent) {
-                    Ok(Some(claim)) => {
-                        if let Some(ref signal_policy) = claim.signal_policy
-                            && signal_policy.dispatch == SignalDispatch::Forward
-                        {
-                            let finish_now = pi_utils::time::unix_timestamp_ms();
-                            let forward_res = handle_signal_forward_claim(
-                                &state,
-                                &claim,
-                                signal_policy,
-                                finish_now,
-                            );
-                            match settle_signal_forward_claim_result(
-                                &state,
-                                &claim,
-                                signal_policy,
-                                forward_res,
-                                finish_now,
-                            ) {
-                                Ok(true) => continue,
-                                Ok(false) => break,
-                                Err(err) => {
-                                    loop_error = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-
-                        let is_ordinary = !crate::is_dream_thread(&claim.thread);
-                        if is_ordinary {
-                            update_max_timestamp(&state.last_ordinary_activity_ms, claim_now);
-                        }
-                        let run_state = Arc::clone(&state);
-                        active_runs.spawn(async move {
-                            let mut settle_guard =
-                                ClaimSettlementGuard::new(claim.clone(), Arc::clone(&run_state));
-                            let res = run_state.host.execute_claim(claim).await;
-                            let finish_now = pi_utils::time::unix_timestamp_ms();
-                            if is_ordinary {
-                                update_max_timestamp(
-                                    &run_state.last_ordinary_activity_ms,
+            if run_inbox {
+                run_inbox = false;
+                while active_runs.len() < max_concurrent && !state.stop_signal.is_aborted() {
+                    let inbox = state.inbox.clone();
+                    let claim_now = pi_utils::time::unix_timestamp_ms();
+                    let claimed = tokio::task::spawn_blocking(move || {
+                        inbox.claim_next_ready(claim_now, max_concurrent)
+                    })
+                    .await
+                    .map_err(|err| {
+                        DaemonError::TransientStorage(format!(
+                            "inbox claim blocking task failed: {err}"
+                        ))
+                    });
+                    let claim_result = match claimed {
+                        Ok(res) => res,
+                        Err(err) => Err(err),
+                    };
+                    match claim_result {
+                        Ok(Some(claim)) => {
+                            if let Some(ref signal_policy) = claim.signal_policy
+                                && signal_policy.dispatch == SignalDispatch::Forward
+                            {
+                                let finish_now = pi_utils::time::unix_timestamp_ms();
+                                let forward_res = handle_signal_forward_claim(
+                                    &state,
+                                    &claim,
+                                    signal_policy,
                                     finish_now,
                                 );
-                            }
-                            let settle_res = match &res {
-                                Ok(outcome) => {
-                                    settle_guard.settle_ok(&outcome.session_id, finish_now)
+                                match settle_signal_forward_claim_result(
+                                    &state,
+                                    &claim,
+                                    signal_policy,
+                                    forward_res,
+                                    finish_now,
+                                ) {
+                                    Ok(true) => {
+                                        run_outbox = true;
+                                        continue;
+                                    }
+                                    Ok(false) => {
+                                        run_outbox = true;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        loop_error = Some(err);
+                                        break;
+                                    }
                                 }
-                                Err(err) => settle_guard.settle_err(err, finish_now),
-                            };
-                            let _ = run_state
-                                .outbox_dispatcher
-                                .dispatch_due(&run_state.channel_driver, finish_now)
-                                .await;
-                            run_state.wake_notify.notify_one();
-                            if let Err(settle_err) = settle_res
-                                && settle_err.is_fatal_storage()
-                            {
-                                return Err(settle_err);
                             }
-                            match res {
-                                Ok(_) => Ok(()),
-                                Err(err) if err.is_fatal_storage() => Err(err),
-                                Err(_) => Ok(()),
+
+                            let is_ordinary = !crate::is_dream_thread(&claim.thread);
+                            if is_ordinary {
+                                update_max_timestamp(&state.last_ordinary_activity_ms, claim_now);
                             }
-                        });
+                            let run_state = Arc::clone(&state);
+                            active_runs.spawn(async move {
+                                let mut settle_guard = ClaimSettlementGuard::new(
+                                    claim.clone(),
+                                    Arc::clone(&run_state),
+                                );
+                                let res = run_state.host.execute_claim(claim).await;
+                                let finish_now = pi_utils::time::unix_timestamp_ms();
+                                if is_ordinary {
+                                    update_max_timestamp(
+                                        &run_state.last_ordinary_activity_ms,
+                                        finish_now,
+                                    );
+                                }
+                                let settle_res = match &res {
+                                    Ok(outcome) => {
+                                        settle_guard.settle_ok(&outcome.session_id, finish_now)
+                                    }
+                                    Err(err) => settle_guard.settle_err(err, finish_now),
+                                };
+                                let _ = run_state
+                                    .outbox_dispatcher
+                                    .dispatch_due(&run_state.channel_driver, finish_now)
+                                    .await;
+                                run_state.wake_notify.notify_one();
+                                if let Err(settle_err) = settle_res
+                                    && settle_err.is_fatal_storage()
+                                {
+                                    return Err(settle_err);
+                                }
+                                match res {
+                                    Ok(_) => Ok(()),
+                                    Err(err) if err.is_fatal_storage() => Err(err),
+                                    Err(_) => Ok(()),
+                                }
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(err) if err.is_fatal_storage() => {
+                            loop_error = Some(err);
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Ok(None) => break,
-                    Err(err) if err.is_fatal_storage() => {
-                        loop_error = Some(err);
-                        break;
-                    }
-                    Err(_) => break,
+                }
+                if loop_error.is_some() {
+                    break;
+                }
+                let inbox = state.inbox.clone();
+                let next_ready =
+                    tokio::task::spawn_blocking(move || inbox.next_pending_ready_at_ms())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                pending_inbox_deadline = next_ready.map(|ready_at_ms| {
+                    let now_ms = pi_utils::time::unix_timestamp_ms();
+                    let wait_ms =
+                        u64::try_from(ready_at_ms.saturating_sub(now_ms).max(0)).unwrap_or(0);
+                    tokio::time::Instant::now() + Duration::from_millis(wait_ms)
+                });
+            }
+
+            if run_outbox {
+                run_outbox = false;
+                let dispatch_now = pi_utils::time::unix_timestamp_ms();
+                if let Err(err) = state
+                    .outbox_dispatcher
+                    .dispatch_due(&state.channel_driver, dispatch_now)
+                    .await
+                    && err.is_fatal_storage()
+                {
+                    loop_error = Some(err);
+                    break;
                 }
             }
-            if loop_error.is_some() {
-                break;
-            }
 
-            let dispatch_now = pi_utils::time::unix_timestamp_ms();
-            if let Err(err) = state
-                .outbox_dispatcher
-                .dispatch_due(&state.channel_driver, dispatch_now)
-                .await
-                && err.is_fatal_storage()
-            {
-                loop_error = Some(err);
-                break;
-            }
+            if run_idle {
+                run_idle = false;
+                if state.host.active_in_memory_session_count() > 0 {
+                    let _ = state.host.evict_idle_sessions().await;
+                }
 
-            let _ = state.host.evict_idle_sessions().await;
-
-            if active_dream
-                .as_ref()
-                .is_some_and(tokio::task::JoinHandle::is_finished)
-                && let Some(handle) = active_dream.take()
-            {
-                let _ = handle.await;
-            }
-            if active_runs.is_empty() && active_dream.is_none() && !state.stop_signal.is_aborted() {
-                let dream_now_ms = pi_utils::time::unix_timestamp_ms();
-                let last_activity_ms = state.last_ordinary_activity_ms.load(Ordering::Acquire);
-                if state
-                    .host
-                    .should_run_idle_dream(dream_now_ms, 0, last_activity_ms)
-                    .unwrap_or(false)
+                if active_dream
+                    .as_ref()
+                    .is_some_and(tokio::task::JoinHandle::is_finished)
+                    && let Some(handle) = active_dream.take()
                 {
-                    let dream_state = Arc::clone(&state);
-                    active_dream = Some(tokio::spawn(async move {
-                        let recheck_now_ms = pi_utils::time::unix_timestamp_ms();
-                        let recheck_activity_ms = dream_state
-                            .last_ordinary_activity_ms
-                            .load(Ordering::Acquire);
-                        match dream_state
-                            .host
-                            .poll_idle_dream(recheck_now_ms, 0, recheck_activity_ms)
-                            .await
-                        {
-                            Ok(Some(report)) => {
-                                log_daemon_event(
-                                    &dream_state.options.log_writer,
-                                    ChannelLogLevel::Info,
-                                    "daemon.dream",
-                                    &format!(
-                                        "idle dream finished (status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
-                                        report.status,
-                                        report.reviewed_sessions,
-                                        report.pruned_checkpoints
-                                    ),
-                                );
+                    let _ = handle.await;
+                }
+                if active_runs.is_empty()
+                    && active_dream.is_none()
+                    && !state.stop_signal.is_aborted()
+                {
+                    let dream_now_ms = pi_utils::time::unix_timestamp_ms();
+                    let last_activity_ms = state.last_ordinary_activity_ms.load(Ordering::Acquire);
+                    if state
+                        .host
+                        .should_run_idle_dream(dream_now_ms, 0, last_activity_ms)
+                        .unwrap_or(false)
+                    {
+                        let dream_state = Arc::clone(&state);
+                        active_dream = Some(tokio::spawn(async move {
+                            let recheck_now_ms = pi_utils::time::unix_timestamp_ms();
+                            let recheck_activity_ms = dream_state
+                                .last_ordinary_activity_ms
+                                .load(Ordering::Acquire);
+                            match dream_state
+                                .host
+                                .poll_idle_dream(recheck_now_ms, 0, recheck_activity_ms)
+                                .await
+                            {
+                                Ok(Some(report)) => {
+                                    log_daemon_event(
+                                        &dream_state.options.log_writer,
+                                        ChannelLogLevel::Info,
+                                        "daemon.dream",
+                                        &format!(
+                                            "idle dream finished (status={:?}, reviewed_sessions={}, pruned_checkpoints={})",
+                                            report.status,
+                                            report.reviewed_sessions,
+                                            report.pruned_checkpoints
+                                        ),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    log_daemon_event(
+                                        &dream_state.options.log_writer,
+                                        ChannelLogLevel::Warn,
+                                        "daemon.dream",
+                                        &format!("idle dream failed: {err}"),
+                                    );
+                                }
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                log_daemon_event(
-                                    &dream_state.options.log_writer,
-                                    ChannelLogLevel::Warn,
-                                    "daemon.dream",
-                                    &format!("idle dream failed: {err}"),
-                                );
-                            }
-                        }
-                        dream_state.wake_notify.notify_one();
-                    }));
+                            dream_state.wake_notify.notify_one();
+                        }));
+                    }
                 }
             }
 
             tokio::select! {
                 () = state.stop_signal.wait() => break,
-                () = state.wake_notify.notified() => {}
+                () = state.wake_notify.notified() => {
+                    run_inbox = true;
+                    run_outbox = true;
+                }
                 Some(joined) = active_runs.join_next(), if !active_runs.is_empty() => {
+                    run_inbox = true;
+                    run_outbox = true;
+                    if active_runs.is_empty() {
+                        run_idle = true;
+                    }
                     if let Ok(Err(err)) = joined
                         && err.is_fatal_storage()
                     {
@@ -1666,10 +1743,28 @@ impl BoundDaemonEngine {
                     }
                 }, if active_dream.is_some() => {
                     active_dream = None;
+                    run_inbox = true;
+                    run_outbox = true;
                 }
-                _ = idle_interval.tick() => {}
-                _ = timer_interval.tick() => {}
-                _ = outbox_interval.tick() => {}
+                () = async {
+                    match pending_inbox_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if pending_inbox_deadline.is_some() => {
+                    pending_inbox_deadline = None;
+                    run_inbox = true;
+                }
+                _ = idle_interval.tick() => {
+                    run_idle = true;
+                    run_inbox = true;
+                }
+                _ = timer_interval.tick(), if state.timer_ticker.is_some() => {
+                    run_timers = true;
+                }
+                _ = outbox_interval.tick() => {
+                    run_outbox = true;
+                }
             }
         }
 
@@ -1716,6 +1811,9 @@ impl BoundDaemonEngine {
             "daemon.lifecycle",
             "daemon engine stopped",
         );
+        if let Some(ref writer) = state.options.log_writer {
+            writer.flush();
+        }
         drop(socket_cleanup);
         drop(daemon_dir);
 

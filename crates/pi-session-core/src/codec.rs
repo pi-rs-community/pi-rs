@@ -16,7 +16,8 @@ use crate::{
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const PARALLEL_REPLAY_MIN_BYTES: usize = 1_048_576;
 const PARALLEL_REPLAY_MIN_MUTATIONS: usize = 2_048;
-const PARALLEL_REPLAY_MAX_WORKERS: usize = 8;
+const PARALLEL_REPLAY_MAX_WORKERS: usize = 12;
+const PARALLEL_REPLAY_TILE_SIZE: usize = 128;
 
 /// Repair needed on a JSONL byte stream after decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,14 +555,28 @@ fn decode_lane_record_entry(raw: &RawValue) -> Result<LaneRecordEntry, serde_jso
 
 pub fn decode_session_record(raw: Arc<RawValue>) -> Result<SessionRecord, serde_json::Error> {
     let fields: EntryMutationFields = deserialize_raw(&raw)?;
+    decode_session_record_with_fields(fields, raw)
+}
+
+fn decode_session_record_with_fields(
+    fields: EntryMutationFields,
+    raw: Arc<RawValue>,
+) -> Result<SessionRecord, serde_json::Error> {
     let entry = decode_session_entry(&raw)?;
+    let retained_raw = if pi_core::session::raw_has_unknown_entry_keys(&raw, &entry)
+        .map_err(serde::de::Error::custom)?
+    {
+        Some(raw)
+    } else {
+        None
+    };
     Ok(SessionRecord {
         id: fields.id,
         seq: fields.seq,
         parent_id: fields.parent_id,
         timestamp_ms: fields.timestamp_ms,
         entry: Arc::new(entry),
-        raw: Some(raw),
+        raw: retained_raw,
     })
 }
 
@@ -586,10 +601,10 @@ pub fn decode_mutation_raw(raw: Arc<RawValue>) -> Result<SessionMutation, serde_
     match head.kind {
         MutationKind::Entry => {
             let fields: EntryMutationFields = deserialize_raw(&raw)?;
-            let lane = fields.lane;
+            let lane = fields.lane.clone();
             Ok(SessionMutation::Entry {
                 lane,
-                record: Arc::new(decode_session_record(raw)?),
+                record: Arc::new(decode_session_record_with_fields(fields, raw)?),
             })
         }
         MutationKind::Record => {
@@ -637,10 +652,200 @@ pub fn decode_mutation_raw(raw: Arc<RawValue>) -> Result<SessionMutation, serde_
     }
 }
 
-fn decode_mutation(
-    line: &[u8],
-    _source: &Arc<[u8]>,
-) -> Result<SessionMutation, MutationDecodeError> {
+fn try_decode_fast_message_entry(line: &[u8]) -> Option<SessionMutation> {
+    use std::borrow::Cow;
+
+    struct KeyStr<'de>(Cow<'de, str>);
+
+    impl<'de> Deserialize<'de> for KeyStr<'de> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+                type Value = KeyStr<'de>;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object key")
+                }
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    value: &'de str,
+                ) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Borrowed(value)))
+                }
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(value.to_owned())))
+                }
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    value: String,
+                ) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(value)))
+                }
+            }
+            deserializer.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct TimestampDe(i64);
+
+    impl<'de> Deserialize<'de> for TimestampDe {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            crate::types::iso_timestamp_ms::deserialize(deserializer).map(Self)
+        }
+    }
+
+    struct FastMessageEntryVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for FastMessageEntryVisitor {
+        type Value = Option<SessionMutation>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Pi v4 message entry mutation object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut is_entry = false;
+            let mut is_message = false;
+            let mut lane: Option<String> = None;
+            let mut id: Option<String> = None;
+            let mut seq: Option<u64> = None;
+            let mut saw_parent_id = false;
+            let mut parent_id: Option<String> = None;
+            let mut timestamp_ms: Option<i64> = None;
+            let mut message: Option<AgentMessage> = None;
+            let mut terminate = false;
+            let mut saw_terminate = false;
+
+            while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                match key.0.as_ref() {
+                    "kind" => {
+                        let kind = map.next_value::<KeyStr<'de>>()?;
+                        if is_entry || kind.0.as_ref() != "entry" {
+                            return Ok(None);
+                        }
+                        is_entry = true;
+                    }
+                    "type" => {
+                        let entry_type = map.next_value::<KeyStr<'de>>()?;
+                        if is_message || entry_type.0.as_ref() != "message" {
+                            return Ok(None);
+                        }
+                        is_message = true;
+                    }
+                    "lane" => {
+                        if lane.is_some() {
+                            return Ok(None);
+                        }
+                        lane = Some(map.next_value::<String>()?);
+                    }
+                    "id" => {
+                        if id.is_some() {
+                            return Ok(None);
+                        }
+                        id = Some(map.next_value::<String>()?);
+                    }
+                    "seq" => {
+                        if seq.is_some() {
+                            return Ok(None);
+                        }
+                        seq = Some(map.next_value::<u64>()?);
+                    }
+                    "parentId" => {
+                        if saw_parent_id {
+                            return Ok(None);
+                        }
+                        saw_parent_id = true;
+                        parent_id = map.next_value::<Option<String>>()?;
+                    }
+                    "timestamp" => {
+                        if timestamp_ms.is_some() {
+                            return Ok(None);
+                        }
+                        timestamp_ms = Some(map.next_value::<TimestampDe>()?.0);
+                    }
+                    "message" => {
+                        if message.is_some() {
+                            return Ok(None);
+                        }
+                        message = Some(map.next_value::<AgentMessage>()?);
+                    }
+                    "terminate" => {
+                        if saw_terminate {
+                            return Ok(None);
+                        }
+                        let flag = map.next_value::<bool>()?;
+                        if !flag {
+                            // Fall back to preserve explicit `"terminate": false` via `raw`.
+                            return Ok(None);
+                        }
+                        saw_terminate = true;
+                        terminate = true;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+
+            if !is_entry || !is_message || !saw_parent_id {
+                return Ok(None);
+            }
+            let (Some(id), Some(seq), Some(timestamp_ms), Some(message)) =
+                (id, seq, timestamp_ms, message)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(SessionMutation::Entry {
+                lane,
+                record: Arc::new(SessionRecord {
+                    id,
+                    seq,
+                    parent_id,
+                    timestamp_ms,
+                    entry: Arc::new(SessionEntry::Message(crate::MessageEntry {
+                        message,
+                        terminate,
+                    })),
+                    raw: None,
+                }),
+            }))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(line);
+    let parsed = match serde::de::Deserializer::deserialize_map(
+        &mut deserializer,
+        FastMessageEntryVisitor,
+    ) {
+        Ok(Some(parsed)) => {
+            deserializer.end().ok()?;
+            parsed
+        }
+        Ok(None) => return None,
+        Err(error) if is_recursion_limit_error(&error) => {
+            let mut deserializer = serde_json::Deserializer::from_slice(line);
+            deserializer.disable_recursion_limit();
+            let parsed = serde::de::Deserializer::deserialize_map(
+                serde_stacker::Deserializer::new(&mut deserializer),
+                FastMessageEntryVisitor,
+            )
+            .ok()??;
+            deserializer.end().ok()?;
+            parsed
+        }
+        Err(_) => return None,
+    };
+    Some(parsed)
+}
+
+fn is_recursion_limit_error(error: &serde_json::Error) -> bool {
+    error.to_string().contains("recursion limit")
+}
+
+fn decode_mutation(line: &[u8]) -> Result<SessionMutation, MutationDecodeError> {
+    if let Some(mutation) = try_decode_fast_message_entry(line) {
+        return Ok(mutation);
+    }
     let raw: Arc<RawValue> = deserialize_shallow(line).map_err(MutationDecodeError::Json)?;
     decode_mutation_raw(raw).map_err(MutationDecodeError::Json)
 }
@@ -650,10 +855,20 @@ where
     T: Deserialize<'de>,
 {
     let mut deserializer = serde_json::Deserializer::from_slice(line);
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
-    deserializer.end()?;
-    Ok(value)
+    match T::deserialize(&mut deserializer) {
+        Ok(value) => {
+            deserializer.end()?;
+            Ok(value)
+        }
+        Err(error) if is_recursion_limit_error(&error) => {
+            let mut deserializer = serde_json::Deserializer::from_slice(line);
+            deserializer.disable_recursion_limit();
+            let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+            deserializer.end()?;
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -663,56 +878,70 @@ enum ReadMode {
 }
 
 impl ReadMode {
-    fn decode(
-        self,
-        line: &[u8],
-        source: &Arc<[u8]>,
-    ) -> Result<SessionMutation, MutationDecodeError> {
+    fn decode(self, line: &[u8]) -> Result<SessionMutation, MutationDecodeError> {
         if matches!(self, Self::Transcript)
             && let Ok(custom) = crate::transcript::decode_custom_mutation(line)
         {
             return Ok(custom);
         }
-        decode_mutation(line, source)
+        decode_mutation(line)
     }
 }
 
 fn decode_mutations_parallel(
     lines: &[&[u8]],
-    source: &Arc<[u8]>,
     mode: ReadMode,
-) -> Vec<Result<SessionMutation, MutationDecodeError>> {
+) -> Vec<Vec<Result<SessionMutation, MutationDecodeError>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(PARALLEL_REPLAY_MAX_WORKERS)
-        .min(lines.len());
+        .min(lines.len().div_ceil(PARALLEL_REPLAY_TILE_SIZE));
     if workers <= 1 {
-        return lines.iter().map(|line| mode.decode(line, source)).collect();
+        return vec![lines.iter().map(|line| mode.decode(line)).collect()];
     }
 
-    let chunk_size = lines.len().div_ceil(workers);
+    let tile_count = lines.len().div_ceil(PARALLEL_REPLAY_TILE_SIZE);
+    let next_tile = AtomicUsize::new(0);
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+            if tile_idx >= tile_count {
+                break;
+            }
+            let start = tile_idx * PARALLEL_REPLAY_TILE_SIZE;
+            let end = (start + PARALLEL_REPLAY_TILE_SIZE).min(lines.len());
+            let decoded = lines[start..end]
+                .iter()
+                .map(|line| mode.decode(line))
+                .collect::<Vec<_>>();
+            local.push((tile_idx, decoded));
+        }
+        local
+    };
+
+    let mut ordered: Vec<Vec<_>> = (0..tile_count).map(|_| Vec::new()).collect();
     std::thread::scope(|scope| {
-        let handles = lines
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let source = Arc::clone(source);
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|line| mode.decode(line, &source))
-                        .collect::<Vec<_>>()
-                })
-            })
+        let handles = (1..workers)
+            .map(|_| scope.spawn(run_worker))
             .collect::<Vec<_>>();
-        let mut decoded = Vec::with_capacity(lines.len());
+        for (tile_idx, decoded) in run_worker() {
+            ordered[tile_idx] = decoded;
+        }
         for handle in handles {
             match handle.join() {
-                Ok(mut chunk) => decoded.append(&mut chunk),
+                Ok(local) => {
+                    for (tile_idx, decoded) in local {
+                        ordered[tile_idx] = decoded;
+                    }
+                }
                 Err(payload) => std::panic::resume_unwind(payload),
             }
         }
-        decoded
-    })
+    });
+    ordered
 }
 
 fn replay_capacities(lines: &[&[u8]]) -> (usize, usize) {
@@ -739,6 +968,11 @@ fn replay_capacities(lines: &[&[u8]]) -> (usize, usize) {
 /// Decodes a complete Pi v4 JSONL byte stream in memory (with parallel replay
 /// on large logs and torn-tail detection).
 pub fn decode_jsonl_bytes(bytes: Arc<[u8]>) -> Result<DecodedJsonl, HistoryError> {
+    decode_jsonl_slice(&bytes)
+}
+
+/// Decodes a complete Pi v4 JSONL byte slice in memory without copying into an `Arc`.
+pub fn decode_jsonl_slice(bytes: &[u8]) -> Result<DecodedJsonl, HistoryError> {
     let (header, state, tail_repair) = load_bytes(bytes, ReadMode::Complete)?;
     Ok(DecodedJsonl {
         header,
@@ -750,12 +984,17 @@ pub fn decode_jsonl_bytes(bytes: Arc<[u8]>) -> Result<DecodedJsonl, HistoryError
 /// Decodes a Pi v4 JSONL byte stream directly into a display-oriented
 /// [`SessionTranscript`], skipping opaque custom payloads.
 pub fn decode_jsonl_transcript_bytes(bytes: Arc<[u8]>) -> Result<SessionTranscript, HistoryError> {
+    decode_jsonl_transcript_slice(&bytes)
+}
+
+/// Decodes a Pi v4 JSONL byte slice directly into a display-oriented [`SessionTranscript`].
+pub fn decode_jsonl_transcript_slice(bytes: &[u8]) -> Result<SessionTranscript, HistoryError> {
     let (header, state, _repair) = load_bytes(bytes, ReadMode::Transcript)?;
     state.into_transcript(header)
 }
 
 fn load_bytes(
-    bytes: Arc<[u8]>,
+    bytes: &[u8],
     mode: ReadMode,
 ) -> Result<(SessionHeader, SessionState, JsonlTailRepair), HistoryError> {
     if bytes.is_empty() {
@@ -778,12 +1017,16 @@ fn load_bytes(
     let mut offset = header_line.len() + usize::from(lines.len() > 1 || terminated);
     let mut decoded = (lines.len().saturating_sub(1) >= PARALLEL_REPLAY_MIN_MUTATIONS
         && bytes.len() >= PARALLEL_REPLAY_MIN_BYTES)
-        .then(|| decode_mutations_parallel(&lines[1..], &bytes, mode).into_iter());
+        .then(|| {
+            decode_mutations_parallel(&lines[1..], mode)
+                .into_iter()
+                .flatten()
+        });
     for (index, line) in lines.iter().enumerate().skip(1) {
         let line_number = index + 1;
         let is_last = index == lines.len() - 1;
         let result = decoded.as_mut().map_or_else(
-            || mode.decode(line, &bytes),
+            || mode.decode(line),
             |decoded| {
                 decoded
                     .next()
@@ -825,8 +1068,10 @@ fn validate_ambiguous_optional_fields(
     mutation: &SessionMutation,
     line: usize,
 ) -> Result<(), HistoryError> {
+    // `SessionMutation::Entry` lines already strictly reject `"lane": null` in every
+    // decode path (`try_decode_fast_message_entry`, `EntryMutationFields`, and
+    // `transcript::decode_custom_mutation`), so only fact lines need re-validation.
     let field = match mutation {
-        SessionMutation::Entry { lane: None, .. } => Some("lane"),
         SessionMutation::Fact {
             fact: SessionFact::Name { name: None },
             ..
@@ -840,14 +1085,6 @@ fn validate_ambiguous_optional_fields(
     let Some(field) = field else {
         return Ok(());
     };
-    #[derive(Deserialize)]
-    struct LaneField {
-        #[serde(
-            default,
-            deserialize_with = "crate::types::strict_optional::deserialize"
-        )]
-        lane: Option<String>,
-    }
     #[derive(Deserialize)]
     struct NameField {
         #[serde(
@@ -866,7 +1103,6 @@ fn validate_ambiguous_optional_fields(
     }
 
     let result = match field {
-        "lane" => deserialize_shallow::<LaneField>(line_bytes).map(|field| field.lane),
         "name" => deserialize_shallow::<NameField>(line_bytes).map(|field| field.name),
         "label" => deserialize_shallow::<LabelField>(line_bytes).map(|field| field.label),
         _ => unreachable!("optional field match is exhaustive"),
@@ -950,12 +1186,22 @@ pub fn encode_mutation_line(
     encode_json_line(mutation, line)
 }
 
+/// Streams a batch of [`SessionMutation`]s as `\n`-terminated Pi v4 JSONL lines
+/// directly into `writer` without per-mutation heap allocations.
+pub fn write_mutations_jsonl(
+    writer: &mut impl Write,
+    mutations: &[SessionMutation],
+) -> Result<(), HistoryError> {
+    for (index, mutation) in mutations.iter().enumerate() {
+        write_json_line(writer, mutation, index + 2)?;
+    }
+    Ok(())
+}
+
 /// Encodes a batch of [`SessionMutation`]s as `\n`-terminated Pi v4 JSONL bytes.
 pub fn encode_mutations_jsonl(mutations: &[SessionMutation]) -> Result<Vec<u8>, HistoryError> {
-    let mut encoded = Vec::new();
-    for (index, mutation) in mutations.iter().enumerate() {
-        encoded.extend_from_slice(&encode_mutation_line(mutation, index + 2)?);
-    }
+    let mut encoded = Vec::with_capacity(mutations.len().saturating_mul(256));
+    write_mutations_jsonl(&mut encoded, mutations)?;
     Ok(encoded)
 }
 
@@ -964,8 +1210,10 @@ pub fn encode_session_jsonl(
     header: &SessionHeader,
     mutations: &[SessionMutation],
 ) -> Result<String, HistoryError> {
-    let mut bytes = encode_header_line(header)?;
-    bytes.extend_from_slice(&encode_mutations_jsonl(mutations)?);
+    let mut bytes =
+        Vec::with_capacity(256usize.saturating_add(mutations.len().saturating_mul(256)));
+    write_json_line(&mut bytes, header, 1)?;
+    write_mutations_jsonl(&mut bytes, mutations)?;
     String::from_utf8(bytes)
         .map_err(|error| HistoryError::Storage(format!("encoded JSONL was not UTF-8: {error}")))
 }
@@ -1108,7 +1356,7 @@ mod tests {
         let (_ids, batch) = state
             .prepare_append_batch((0..2_048).map(|index| {
                 SessionEntry::message(
-                    AgentMessage::from_message(Message::User(UserMessage::text(
+                    AgentMessage::from_message(Message::user(UserMessage::text(
                         format!("{index}:{payload}"),
                         index,
                     )))
@@ -1127,5 +1375,110 @@ mod tests {
         let replayed = decoded.into_state();
         let entries = replayed.branch_entries().unwrap();
         assert_eq!(entries.len(), 2_048);
+    }
+
+    #[test]
+    fn write_mutations_jsonl_matches_line_by_line_encoding_byte_for_byte() {
+        let mut state = SessionState::new();
+        let (_ids, batch) = state
+            .prepare_append_batch([
+                SessionEntry::message(
+                    AgentMessage::from_message(Message::user(UserMessage::text("first", 1)))
+                        .unwrap(),
+                ),
+                SessionEntry::message(
+                    AgentMessage::from_message(Message::user(UserMessage::text("second", 2)))
+                        .unwrap(),
+                ),
+            ])
+            .unwrap();
+        state.apply(batch);
+        let mutations = state.mutations();
+
+        let mut expected = Vec::new();
+        for (index, mutation) in mutations.iter().enumerate() {
+            expected.extend_from_slice(&encode_mutation_line(mutation, index + 2).unwrap());
+        }
+
+        let mut streamed = Vec::new();
+        write_mutations_jsonl(&mut streamed, &mutations).unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(encode_mutations_jsonl(&mutations).unwrap(), expected);
+    }
+
+    #[test]
+    fn fast_message_entry_decode_preserves_wire_compatibility_and_unknown_extensions() {
+        let hdr = header();
+        let hdr_line = String::from_utf8(encode_header_line(&hdr).unwrap()).unwrap();
+
+        // Standard message entry hits the single-pass fast path (`raw == None`) and roundtrips identically.
+        let standard = serde_json::json!({
+            "kind": "entry",
+            "lane": "main",
+            "id": "m-1",
+            "seq": 1,
+            "parentId": null,
+            "timestamp": "1970-01-01T00:00:01.234Z",
+            "type": "message",
+            "message": {"role": "user", "content": "hello", "timestamp": 1234}
+        });
+        let standard_line = serde_json::to_string(&standard).unwrap();
+        let decoded = decode_jsonl_bytes(Arc::from(
+            format!("{hdr_line}{standard_line}\n").into_bytes(),
+        ))
+        .unwrap();
+        let state = decoded.into_state();
+        let record = state.get_entry("m-1").unwrap();
+        assert!(record.raw.is_none());
+        let re_encoded = state.encode_jsonl(&hdr).unwrap();
+        let re_encoded_val: serde_json::Value =
+            serde_json::from_str(re_encoded.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(re_encoded_val, standard);
+
+        // Unknown top-level entry field falls back to slow path, retains `raw`, and survives re-encoding.
+        let extended = serde_json::json!({
+            "kind": "entry",
+            "lane": "main",
+            "id": "m-ext",
+            "seq": 1,
+            "parentId": null,
+            "timestamp": "1970-01-01T00:00:01.234Z",
+            "type": "message",
+            "message": {"role": "user", "content": "hello", "timestamp": 1234},
+            "futureEntryExtension": {"keep": [1, 2, 3]}
+        });
+        let ext_line = serde_json::to_string(&extended).unwrap();
+        let decoded_ext =
+            decode_jsonl_bytes(Arc::from(format!("{hdr_line}{ext_line}\n").into_bytes())).unwrap();
+        let ext_state = decoded_ext.into_state();
+        assert!(ext_state.get_entry("m-ext").unwrap().raw.is_some());
+        let ext_roundtrip: serde_json::Value = serde_json::from_str(
+            ext_state
+                .encode_jsonl(&hdr)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ext_roundtrip, extended);
+
+        // Explicit `"lane": null` must still be rejected just like strict_optional.
+        let null_lane = serde_json::json!({
+            "kind": "entry",
+            "lane": null,
+            "id": "m-bad",
+            "seq": 1,
+            "parentId": null,
+            "timestamp": 1234,
+            "type": "message",
+            "message": {"role": "user", "content": "hello", "timestamp": 1234}
+        });
+        assert!(matches!(
+            decode_jsonl_bytes(Arc::from(
+                format!("{hdr_line}{}\n", serde_json::to_string(&null_lane).unwrap()).into_bytes()
+            )),
+            Err(HistoryError::InvalidJson { .. })
+        ));
     }
 }

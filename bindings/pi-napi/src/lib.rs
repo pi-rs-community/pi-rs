@@ -20,6 +20,7 @@ use pi_js_plugin::{
     JsHookSnapshot, JsHostOperation, JsInvocation, JsPluginHost, JsProjectTrustOutcome,
     JsProjectTrustRequest, JsProviderStreamSink, JsStreamHookBatchInvocation, PluginContextHandle,
     execute_context_notification, execute_context_query, execute_context_request,
+    try_execute_sync_context_notification,
 };
 use pi_plugin::ToolUpdateSink;
 use serde_json::Value;
@@ -78,11 +79,14 @@ impl NativeExtensionContext {
     pub fn notify(&self, operation: String) -> napi::Result<()> {
         let operation =
             decode_context_operation::<ExtensionContextNotification>(&operation, "notification")?;
-        napi::bindgen_prelude::block_on(execute_context_notification(
-            &self.current_handle(),
-            operation,
-        ))
-        .map_err(context_error)
+        let handle = self.current_handle();
+        let Some(operation) =
+            try_execute_sync_context_notification(&handle, operation).map_err(context_error)?
+        else {
+            return Ok(());
+        };
+        napi::bindgen_prelude::block_on(execute_context_notification(&handle, operation))
+            .map_err(context_error)
     }
 
     #[napi]
@@ -238,27 +242,55 @@ fn context_error(error: pi_js_plugin::PluginContextError) -> napi::Error {
 
 struct NativePiHost {
     dispatch: Arc<DispatchFunction>,
-    encode_buffer: Mutex<Vec<u8>>,
     generations: Mutex<BTreeSet<String>>,
 }
 
 impl NativePiHost {
     fn encode(&self, operation: &JsHostOperation) -> Result<String, JsCallbackError> {
-        let mut buffer = self
-            .encode_buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        buffer.clear();
-        serde_json::to_writer(&mut *buffer, operation).map_err(|error| {
-            JsCallbackError::new(format!("cannot encode host operation: {error}"))
-        })?;
-        let encoded = String::from_utf8(buffer.clone()).map_err(|error| {
-            JsCallbackError::new(format!("host operation was not valid UTF-8: {error}"))
-        })?;
-        if buffer.capacity() > 1024 * 1024 {
-            *buffer = Vec::with_capacity(2 * 1024);
-        }
-        Ok(encoded)
+        serde_json::to_string(operation)
+            .map_err(|error| JsCallbackError::new(format!("cannot encode host operation: {error}")))
+    }
+
+    async fn request_raw_with_channels(
+        &self,
+        operation: JsHostOperation,
+        context: Option<PluginContextHandle>,
+        updates: Option<ToolUpdateSink>,
+        bash_output: Option<pi_plugin::BashOutputSink>,
+        provider_stream: Option<JsProviderStreamSink>,
+    ) -> Result<String, JsCallbackError> {
+        let operation = self.encode(&operation)?;
+        let promise = self
+            .dispatch
+            .call_async(FnArgs::from((
+                operation,
+                context.map(|handle| NativeExtensionContext {
+                    handle: RwLock::new(handle),
+                    updates,
+                    bash_output,
+                    provider_stream,
+                    pending_requests: Default::default(),
+                }),
+            )))
+            .await
+            .map_err(napi_callback_error)?;
+        promise.await.map_err(napi_callback_error)
+    }
+
+    async fn request_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: JsHostOperation,
+        context: Option<PluginContextHandle>,
+        error_kind: &str,
+    ) -> Result<T, JsCallbackError> {
+        let response = self
+            .request_raw_with_channels(operation, context, None, None, None)
+            .await?;
+        serde_json::from_str(&response).map_err(|error| {
+            JsCallbackError::new(format!(
+                "JavaScript host returned an invalid {error_kind}: {error}"
+            ))
+        })
     }
 
     async fn request(
@@ -279,22 +311,9 @@ impl NativePiHost {
         bash_output: Option<pi_plugin::BashOutputSink>,
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<Value, JsCallbackError> {
-        let operation = self.encode(&operation)?;
-        let promise = self
-            .dispatch
-            .call_async(FnArgs::from((
-                operation,
-                context.map(|handle| NativeExtensionContext {
-                    handle: RwLock::new(handle),
-                    updates,
-                    bash_output,
-                    provider_stream,
-                    pending_requests: Default::default(),
-                }),
-            )))
-            .await
-            .map_err(napi_callback_error)?;
-        let response = promise.await.map_err(napi_callback_error)?;
+        let response = self
+            .request_raw_with_channels(operation, context, updates, bash_output, provider_stream)
+            .await?;
         serde_json::from_str(&response).map_err(|error| {
             JsCallbackError::new(format!("JavaScript host returned invalid JSON: {error}"))
         })
@@ -341,21 +360,16 @@ impl JsCallbackDispatcher for NativePiHost {
         generation_id: &str,
         hook: &str,
     ) -> Result<Option<Vec<JsHookSnapshot>>, JsCallbackError> {
-        let response = self
-            .request(
+        let response: HookSnapshotResponse = self
+            .request_typed(
                 JsHostOperation::SnapshotHooks {
                     generation_id: generation_id.to_string(),
                     hook: hook.to_string(),
                 },
                 None,
-                None,
+                "hook snapshot",
             )
             .await?;
-        let response: HookSnapshotResponse = serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid hook snapshot: {error}"
-            ))
-        })?;
         Ok(Some(response.callbacks))
     }
 
@@ -419,18 +433,12 @@ impl JsCallbackDispatcher for NativePiHost {
         invocation: JsHookBatchInvocation,
         context: PluginContextHandle,
     ) -> Result<JsHookBatchResult, JsCallbackError> {
-        let response = self
-            .request(
-                JsHostOperation::InvokeHookBatch { invocation },
-                Some(context),
-                None,
-            )
-            .await?;
-        serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid hook batch result: {error}"
-            ))
-        })
+        self.request_typed(
+            JsHostOperation::InvokeHookBatch { invocation },
+            Some(context),
+            "hook batch result",
+        )
+        .await
     }
 
     async fn invoke_context_hook_batch(
@@ -438,18 +446,12 @@ impl JsCallbackDispatcher for NativePiHost {
         invocation: JsContextHookBatchInvocation,
         context: PluginContextHandle,
     ) -> Result<JsContextHookBatchResult, JsCallbackError> {
-        let response = self
-            .request(
-                JsHostOperation::InvokeContextHookBatch { invocation },
-                Some(context),
-                None,
-            )
-            .await?;
-        serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid context hook batch result: {error}"
-            ))
-        })
+        self.request_typed(
+            JsHostOperation::InvokeContextHookBatch { invocation },
+            Some(context),
+            "context hook batch result",
+        )
+        .await
     }
 
     async fn invoke_stream_hook_batch(
@@ -457,18 +459,12 @@ impl JsCallbackDispatcher for NativePiHost {
         invocation: JsStreamHookBatchInvocation,
         context: PluginContextHandle,
     ) -> Result<JsHookBatchResult, JsCallbackError> {
-        let response = self
-            .request(
-                JsHostOperation::InvokeStreamHookBatch { invocation },
-                Some(context),
-                None,
-            )
-            .await?;
-        serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid stream hook batch result: {error}"
-            ))
-        })
+        self.request_typed(
+            JsHostOperation::InvokeStreamHookBatch { invocation },
+            Some(context),
+            "stream hook batch result",
+        )
+        .await
     }
 
     fn cancel(&self, invocation_id: &str) {
@@ -501,14 +497,13 @@ impl JsPluginHost for NativePiHost {
         &self,
         request: JsGenerationRequest,
     ) -> Result<JsGenerationManifest, JsCallbackError> {
-        let response = self
-            .request(JsHostOperation::PrepareGeneration { request }, None, None)
+        let manifest: JsGenerationManifest = self
+            .request_typed(
+                JsHostOperation::PrepareGeneration { request },
+                None,
+                "manifest",
+            )
             .await?;
-        let manifest: JsGenerationManifest = serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid manifest: {error}"
-            ))
-        })?;
         self.generations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -520,18 +515,12 @@ impl JsPluginHost for NativePiHost {
         &self,
         request: JsProjectTrustRequest,
     ) -> Result<JsProjectTrustOutcome, JsCallbackError> {
-        let response = self
-            .request(
-                JsHostOperation::EvaluateProjectTrust { request },
-                None,
-                None,
-            )
-            .await?;
-        serde_json::from_value(response).map_err(|error| {
-            JsCallbackError::new(format!(
-                "JavaScript host returned an invalid project trust outcome: {error}"
-            ))
-        })
+        self.request_typed(
+            JsHostOperation::EvaluateProjectTrust { request },
+            None,
+            "project trust outcome",
+        )
+        .await
     }
 }
 
@@ -563,7 +552,6 @@ fn finish_native_run<T>(
 fn native_host(dispatch: DispatchFunction) -> Arc<NativePiHost> {
     Arc::new(NativePiHost {
         dispatch: Arc::new(dispatch),
-        encode_buffer: Mutex::new(Vec::with_capacity(2 * 1024)),
         generations: Mutex::new(BTreeSet::new()),
     })
 }

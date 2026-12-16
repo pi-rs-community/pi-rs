@@ -135,8 +135,8 @@ pub fn save_inbox_note(
     Ok(path)
 }
 
-/// Lists and hashes every regular `.md` file currently inside `<store_dir>/inbox-notes/`.
-pub fn snapshot_inbox_notes(store_dir: &Path) -> Result<InboxSnapshot, WikiMemoryError> {
+/// Lists validated regular `.md` filenames currently inside `<store_dir>/inbox-notes/` in sorted order.
+fn list_inbox_note_filenames(store_dir: &Path) -> Result<Vec<String>, WikiMemoryError> {
     let inbox_dir = store_dir.join(INBOX_NOTES_DIRNAME);
     match fs::symlink_metadata(&inbox_dir) {
         Ok(meta) => {
@@ -147,7 +147,7 @@ pub fn snapshot_inbox_notes(store_dir: &Path) -> Result<InboxSnapshot, WikiMemor
                 )));
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(InboxSnapshot::default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(WikiMemoryError::Io(err)),
     }
 
@@ -170,7 +170,16 @@ pub fn snapshot_inbox_notes(store_dir: &Path) -> Result<InboxSnapshot, WikiMemor
         }
     }
     filenames.sort();
+    Ok(filenames)
+}
 
+/// Lists and hashes every regular `.md` file currently inside `<store_dir>/inbox-notes/`.
+pub fn snapshot_inbox_notes(store_dir: &Path) -> Result<InboxSnapshot, WikiMemoryError> {
+    let filenames = list_inbox_note_filenames(store_dir)?;
+    if filenames.is_empty() {
+        return Ok(InboxSnapshot::default());
+    }
+    let inbox_dir = store_dir.join(INBOX_NOTES_DIRNAME);
     let mut entries = Vec::with_capacity(filenames.len());
     for filename in filenames {
         let path = inbox_dir.join(&filename);
@@ -223,7 +232,7 @@ pub fn consume_unchanged_inbox_notes(
 
 /// Counts regular `.md` files currently awaiting Dreaming consolidation in `inbox-notes/`.
 pub fn count_inbox_notes(store_dir: &Path) -> Result<usize, WikiMemoryError> {
-    Ok(snapshot_inbox_notes(store_dir)?.entries.len())
+    Ok(list_inbox_note_filenames(store_dir)?.len())
 }
 
 /// Renders a bounded wakeup prompt section summarizing pending `inbox-notes/*.md`.
@@ -231,29 +240,36 @@ pub fn render_inbox_notes_prompt_section(
     store_dir: &Path,
     max_bytes: usize,
 ) -> Result<Option<String>, WikiMemoryError> {
-    let snap = snapshot_inbox_notes(store_dir)?;
-    if snap.entries.is_empty() {
+    let filenames = list_inbox_note_filenames(store_dir)?;
+    if filenames.is_empty() {
         return Ok(None);
     }
 
     let inbox_dir = store_dir.join(INBOX_NOTES_DIRNAME);
     let mut body = String::new();
-    for entry in &snap.entries {
-        let path = inbox_dir.join(&entry.filename);
+    let mut pending_count = 0usize;
+    let mut truncated = false;
+    for filename in &filenames {
+        let path = inbox_dir.join(filename);
         let Some(bytes) =
             read_private_file_nofollow(&path, MAX_SINGLE_INBOX_NOTE_BYTES, "inbox note")?
         else {
             continue;
         };
+        pending_count += 1;
+        if truncated {
+            continue;
+        }
         let raw = String::from_utf8_lossy(&bytes);
-        let block = format!("### {}\n{}\n\n", entry.filename, raw.trim());
+        let block = format!("### {}\n{}\n\n", filename, raw.trim());
         if body.len().saturating_add(block.len()) > max_bytes {
             let remaining = max_bytes.saturating_sub(body.len());
             if remaining > 64 {
                 body.push_str(truncate_utf8_at_char_boundary(&block, remaining));
             }
             body.push_str("\n[additional pending inbox-notes truncated; read files directly from inbox-notes/]\n");
-            break;
+            truncated = true;
+            continue;
         }
         body.push_str(&block);
     }
@@ -266,7 +282,7 @@ pub fn render_inbox_notes_prompt_section(
         "## Pending Inbox Notes ({}, {} pending)\n\
          Recent unmerged notes awaiting the next Dreaming pass:\n\n{}",
         inbox_dir.display(),
-        snap.entries.len(),
+        pending_count,
         body.trim_end()
     )))
 }

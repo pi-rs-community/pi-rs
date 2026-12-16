@@ -125,7 +125,7 @@ fn build_transcript_context(request: &ProviderRequest) -> Value {
                 request.system_prompt.clone(),
             ))]
         };
-        messages.push(Message::System(SystemMessage {
+        messages.push(Message::system(SystemMessage {
             content,
             sections: Vec::new(),
             tools_added: (!tools.is_empty()).then_some(tools),
@@ -392,13 +392,13 @@ impl Provider for PiMessagesProvider {
             let mut started = false;
             let mut blocks_has_deltas: Vec<bool> = Vec::new();
 
-            let make_start = || StreamEvent::Start {
-                metadata: ResponseMetadata::new(
+            let make_start = || {
+                StreamEvent::start(ResponseMetadata::new(
                     provider_id.clone(),
                     model_id.clone(),
                     PI_MESSAGES_API,
                     unix_ms(),
-                ),
+                ))
             };
 
             loop {
@@ -650,17 +650,15 @@ impl Provider for PiMessagesProvider {
                                 || response_model.is_some()
                                 || diagnostics.is_some()
                             {
-                                yield StreamEvent::Metadata {
-                                    patch: ResponseMetadataPatch {
-                                        usage: Some(usage.clone()),
-                                        response_id,
-                                        response_model,
-                                        diagnostics,
-                                        ..ResponseMetadataPatch::default()
-                                    },
-                                };
+                                yield StreamEvent::metadata(ResponseMetadataPatch {
+                                    usage: Some(usage.clone()),
+                                    response_id,
+                                    response_model,
+                                    diagnostics,
+                                    ..ResponseMetadataPatch::default()
+                                });
                             }
-                            yield StreamEvent::Done { reason, usage };
+                            yield StreamEvent::done(reason, usage);
                             return;
                         }
                         "error" => {
@@ -727,7 +725,7 @@ mod tests {
                 .chunks
                 .clone()
                 .into_iter()
-                .map(|chunk| Ok(chunk.into_bytes()));
+                .map(|chunk| Ok(crate::Bytes::from(chunk)));
             Ok(HttpResponse {
                 status: self.status,
                 content_type: Some("text/event-stream".to_owned()),
@@ -796,7 +794,7 @@ mod tests {
             model: ModelId::new("balanced"),
             model_spec: None,
             system_prompt: "Be concise.".into(),
-            messages: vec![Message::User(UserMessage::text("Hello", 123))],
+            messages: vec![Message::user(UserMessage::text("Hello", 123))],
             tools: Vec::new(),
             thinking_level: ThinkingLevel::High,
             thinking_budgets: None,
@@ -891,7 +889,7 @@ mod tests {
             model: ModelId::new("balanced"),
             model_spec: None,
             system_prompt: String::new(),
-            messages: vec![Message::User(UserMessage::text("Hi", 1))],
+            messages: vec![Message::user(UserMessage::text("Hi", 1))],
             tools: Vec::new(),
             thinking_level: ThinkingLevel::Off,
             thinking_budgets: None,

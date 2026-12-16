@@ -11,8 +11,8 @@ pub(crate) mod codec;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum Message {
-    System(SystemMessage),
-    User(UserMessage),
+    System(Arc<SystemMessage>),
+    User(Arc<UserMessage>),
     Assistant(Arc<AssistantMessage>),
     ToolResult(Arc<ToolResultMessage>),
     Custom(Arc<CustomMessage>),
@@ -20,28 +20,68 @@ pub enum Message {
 
 impl<'de> Deserialize<'de> for Message {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        if let Some(role) = Self::peek_standard_role(raw.get()) {
+            return Self::deserialize_raw_with_role(role, raw.as_ref())
+                .map_err(serde::de::Error::custom);
+        }
         #[derive(Deserialize)]
         struct Head {
             role: String,
         }
-        let raw = Arc::<RawValue>::deserialize(deserializer)?;
         let Head { role } = deserialize_raw(raw.as_ref()).map_err(serde::de::Error::custom)?;
-        match role.as_str() {
-            "system" => deserialize_raw(raw.as_ref()).map(Self::System),
-            "user" => deserialize_raw(raw.as_ref()).map(Self::User),
-            "assistant" => deserialize_raw(raw.as_ref()).map(Self::assistant),
-            "toolResult" => deserialize_raw(raw.as_ref()).map(Self::tool_result),
-            "custom" => deserialize_raw(raw.as_ref()).map(Self::custom),
+        Self::deserialize_raw_with_role(role.as_str(), raw.as_ref())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Message {
+    pub(crate) fn peek_standard_role(json: &str) -> Option<&'static str> {
+        let rest = json.as_bytes().strip_prefix(br#"{"role":""#)?;
+        for (prefix, role) in [
+            (b"user\"".as_slice(), "user"),
+            (b"assistant\"".as_slice(), "assistant"),
+            (b"toolResult\"".as_slice(), "toolResult"),
+            (b"system\"".as_slice(), "system"),
+            (b"custom\"".as_slice(), "custom"),
+        ] {
+            if let Some(after) = rest.strip_prefix(prefix)
+                && matches!(
+                    after.first(),
+                    Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                )
+            {
+                return Some(role);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn deserialize_raw_with_role(
+        role: &str,
+        raw: &RawValue,
+    ) -> Result<Self, serde_json::Error> {
+        match role {
+            "system" => deserialize_raw(raw).map(Self::system),
+            "user" => deserialize_raw(raw).map(Self::user),
+            "assistant" => deserialize_raw(raw).map(Self::assistant),
+            "toolResult" => deserialize_raw(raw).map(Self::tool_result),
+            "custom" => deserialize_raw(raw).map(Self::custom),
             _ => Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "unsupported message role",
             ))),
         }
-        .map_err(serde::de::Error::custom)
     }
-}
 
-impl Message {
+    pub fn system(message: SystemMessage) -> Self {
+        Self::System(Arc::new(message))
+    }
+
+    pub fn user(message: UserMessage) -> Self {
+        Self::User(Arc::new(message))
+    }
+
     pub fn assistant(message: AssistantMessage) -> Self {
         Self::Assistant(Arc::new(message))
     }
@@ -68,7 +108,7 @@ impl Message {
                     Ok(message) => (message.content.into_blocks(), message.timestamp_ms),
                     Err(message) => (message.content.to_blocks(), message.timestamp_ms),
                 };
-                Self::User(UserMessage {
+                Self::user(UserMessage {
                     content,
                     timestamp_ms,
                 })
@@ -362,7 +402,7 @@ pub struct AssistantMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub deferred: Option<DeferredHandle>,
+    pub deferred: Option<Box<DeferredHandle>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,7 +438,7 @@ impl AssistantMessage {
         self.content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::ToolCall(call) => Some(call.clone()),
+                ContentBlock::ToolCall(call) => Some((**call).clone()),
                 _ => None,
             })
             .collect()
@@ -446,7 +486,7 @@ pub struct ToolResultMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Arc<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
+    pub usage: Option<Box<Usage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_tool_names: Option<Vec<String>>,
     pub is_error: bool,
@@ -474,30 +514,215 @@ pub enum ContentBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
     Image(ImageContent),
-    ToolCall(ToolCall),
+    ToolCall(Box<ToolCall>),
+}
+
+impl ContentBlock {
+    pub fn tool_call(call: ToolCall) -> Self {
+        Self::ToolCall(Box::new(call))
+    }
 }
 
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Head {
-            #[serde(rename = "type")]
-            block_type: String,
+        use std::borrow::Cow;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BlockKind {
+            Text,
+            Thinking,
+            Image,
+            ToolCall,
         }
-        let raw = Arc::<RawValue>::deserialize(deserializer)?;
-        let Head { block_type } =
-            deserialize_raw(raw.as_ref()).map_err(serde::de::Error::custom)?;
-        match block_type.as_str() {
-            "text" => deserialize_raw(raw.as_ref()).map(Self::Text),
-            "thinking" => deserialize_raw(raw.as_ref()).map(Self::Thinking),
-            "image" => deserialize_raw(raw.as_ref()).map(Self::Image),
-            "toolCall" => deserialize_raw(raw.as_ref()).map(Self::ToolCall),
-            _ => Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unsupported content block type",
-            ))),
+
+        struct KeyStr<'de>(Cow<'de, str>);
+
+        impl<'de> Deserialize<'de> for KeyStr<'de> {
+            fn deserialize<D2: serde::Deserializer<'de>>(
+                deserializer: D2,
+            ) -> Result<Self, D2::Error> {
+                struct KeyVisitor;
+                impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+                    type Value = KeyStr<'de>;
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a JSON object key")
+                    }
+                    fn visit_borrowed_str<E: serde::de::Error>(
+                        self,
+                        value: &'de str,
+                    ) -> Result<Self::Value, E> {
+                        Ok(KeyStr(Cow::Borrowed(value)))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(KeyStr(Cow::Owned(value.to_owned())))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        value: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(KeyStr(Cow::Owned(value)))
+                    }
+                }
+                deserializer.deserialize_str(KeyVisitor)
+            }
         }
-        .map_err(serde::de::Error::custom)
+
+        struct ContentBlockVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ContentBlockVisitor {
+            type Value = ContentBlock;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a content block object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<BlockKind> = None;
+                let mut text: Option<String> = None;
+                let mut text_signature: Option<Option<String>> = None;
+                let mut thinking: Option<String> = None;
+                let mut thinking_signature: Option<Option<String>> = None;
+                let mut redacted: Option<Option<bool>> = None;
+                let mut data: Option<String> = None;
+                let mut mime_type: Option<String> = None;
+                let mut id: Option<ToolCallId> = None;
+                let mut name: Option<String> = None;
+                let mut arguments: Option<Arc<RawValue>> = None;
+                let mut thought_signature: Option<Option<String>> = None;
+                let mut namespace: Option<Option<String>> = None;
+
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "type" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("type"));
+                            }
+                            let tag = map.next_value::<KeyStr<'de>>()?;
+                            kind = Some(match tag.0.as_ref() {
+                                "text" => BlockKind::Text,
+                                "thinking" => BlockKind::Thinking,
+                                "image" => BlockKind::Image,
+                                "toolCall" => BlockKind::ToolCall,
+                                _ => {
+                                    return Err(serde::de::Error::custom(
+                                        "unsupported content block type",
+                                    ));
+                                }
+                            });
+                        }
+                        "text" if matches!(kind, None | Some(BlockKind::Text)) => {
+                            if text.is_some() {
+                                return Err(serde::de::Error::duplicate_field("text"));
+                            }
+                            text = Some(map.next_value()?);
+                        }
+                        "textSignature" if matches!(kind, None | Some(BlockKind::Text)) => {
+                            if text_signature.is_some() {
+                                return Err(serde::de::Error::duplicate_field("textSignature"));
+                            }
+                            text_signature = Some(map.next_value()?);
+                        }
+                        "thinking" if matches!(kind, None | Some(BlockKind::Thinking)) => {
+                            if thinking.is_some() {
+                                return Err(serde::de::Error::duplicate_field("thinking"));
+                            }
+                            thinking = Some(map.next_value()?);
+                        }
+                        "thinkingSignature" if matches!(kind, None | Some(BlockKind::Thinking)) => {
+                            if thinking_signature.is_some() {
+                                return Err(serde::de::Error::duplicate_field("thinkingSignature"));
+                            }
+                            thinking_signature = Some(map.next_value()?);
+                        }
+                        "redacted" if matches!(kind, None | Some(BlockKind::Thinking)) => {
+                            if redacted.is_some() {
+                                return Err(serde::de::Error::duplicate_field("redacted"));
+                            }
+                            redacted = Some(map.next_value()?);
+                        }
+                        "data" if matches!(kind, None | Some(BlockKind::Image)) => {
+                            if data.is_some() {
+                                return Err(serde::de::Error::duplicate_field("data"));
+                            }
+                            data = Some(map.next_value()?);
+                        }
+                        "mimeType" if matches!(kind, None | Some(BlockKind::Image)) => {
+                            if mime_type.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mimeType"));
+                            }
+                            mime_type = Some(map.next_value()?);
+                        }
+                        "id" if matches!(kind, None | Some(BlockKind::ToolCall)) => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "name" if matches!(kind, None | Some(BlockKind::ToolCall)) => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "arguments" if matches!(kind, None | Some(BlockKind::ToolCall)) => {
+                            if arguments.is_some() {
+                                return Err(serde::de::Error::duplicate_field("arguments"));
+                            }
+                            arguments = Some(map.next_value()?);
+                        }
+                        "thoughtSignature" if matches!(kind, None | Some(BlockKind::ToolCall)) => {
+                            if thought_signature.is_some() {
+                                return Err(serde::de::Error::duplicate_field("thoughtSignature"));
+                            }
+                            thought_signature = Some(map.next_value()?);
+                        }
+                        "namespace" if matches!(kind, None | Some(BlockKind::ToolCall)) => {
+                            if namespace.is_some() {
+                                return Err(serde::de::Error::duplicate_field("namespace"));
+                            }
+                            namespace = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                match kind.ok_or_else(|| serde::de::Error::missing_field("type"))? {
+                    BlockKind::Text => Ok(ContentBlock::Text(TextContent {
+                        text: text.ok_or_else(|| serde::de::Error::missing_field("text"))?,
+                        text_signature: text_signature.flatten(),
+                    })),
+                    BlockKind::Thinking => Ok(ContentBlock::Thinking(ThinkingContent {
+                        thinking: thinking
+                            .ok_or_else(|| serde::de::Error::missing_field("thinking"))?,
+                        thinking_signature: thinking_signature.flatten(),
+                        redacted: redacted.flatten(),
+                    })),
+                    BlockKind::Image => Ok(ContentBlock::Image(ImageContent {
+                        data: data.ok_or_else(|| serde::de::Error::missing_field("data"))?,
+                        mime_type: mime_type
+                            .ok_or_else(|| serde::de::Error::missing_field("mimeType"))?,
+                    })),
+                    BlockKind::ToolCall => Ok(ContentBlock::ToolCall(Box::new(ToolCall {
+                        id: id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                        name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                        arguments: arguments
+                            .ok_or_else(|| serde::de::Error::missing_field("arguments"))?,
+                        thought_signature: thought_signature.flatten(),
+                        namespace: namespace.flatten(),
+                    }))),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(ContentBlockVisitor)
     }
 }
 

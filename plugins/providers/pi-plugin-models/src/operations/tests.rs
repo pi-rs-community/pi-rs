@@ -42,9 +42,9 @@ impl HttpTransport for Transport {
             headers.clone(),
             serde_json::from_slice(body.get().as_bytes()).unwrap(),
         ));
-        let body = json!({"answers":{},"usage":{"input_tokens":100,"output_tokens":20}})
-            .to_string()
-            .into_bytes();
+        let body = pi_provider::Bytes::from(
+            json!({"answers":{},"usage":{"input_tokens":100,"output_tokens":20}}).to_string(),
+        );
         Ok(HttpResponse {
             status: 200,
             content_type: Some("application/json".into()),
@@ -192,7 +192,7 @@ impl HttpTransport for LlamaTransport {
             content_type: Some("application/json".into()),
             headers: vec![],
             body: Box::pin(futures::stream::once(async move {
-                Ok(response.to_string().into_bytes())
+                Ok(pi_provider::Bytes::from(response.to_string()))
             })),
         })
     }
@@ -355,7 +355,7 @@ impl HttpTransport for ProtocolCaptureTransport {
             content_type: Some("application/json".into()),
             headers: vec![],
             body: Box::pin(futures::stream::once(async move {
-                Ok(response.to_string().into_bytes())
+                Ok(pi_provider::Bytes::from(response.to_string()))
             })),
         })
     }

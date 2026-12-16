@@ -104,7 +104,7 @@ async fn assert_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F
 }
 
 fn user(text: &str) -> Vec<Message> {
-    vec![Message::User(UserMessage::text(text, 1))]
+    vec![Message::user(UserMessage::text(text, 1))]
 }
 
 #[tokio::test]

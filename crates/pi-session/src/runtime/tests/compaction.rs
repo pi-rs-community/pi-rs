@@ -11,7 +11,7 @@ async fn compaction_uses_persisted_retained_tail() {
         .unwrap();
     session
         .store()
-        .append_message(Message::User(UserMessage::text("old", 1)))
+        .append_message(Message::user(UserMessage::text("old", 1)))
         .await
         .unwrap();
     session
@@ -21,7 +21,7 @@ async fn compaction_uses_persisted_retained_tail() {
             system_message: None,
             retained_entry_ids: Vec::new(),
             summary: "short".to_string(),
-            retained_tail: vec![agent_message(Message::User(UserMessage::text(
+            retained_tail: vec![agent_message(Message::user(UserMessage::text(
                 "retained", 2,
             )))],
             tokens_before: 100,

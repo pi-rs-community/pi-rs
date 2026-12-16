@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -46,7 +46,7 @@ pub async fn start_oauth() -> Result<OAuthLogin, String> {
         .map_err(|error| format!("failed to inspect OpenRouter OAuth callback server: {error}"))?
         .port();
     let mut random = [0_u8; 32];
-    rand::thread_rng().fill_bytes(&mut random);
+    rand::rng().fill_bytes(&mut random);
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));

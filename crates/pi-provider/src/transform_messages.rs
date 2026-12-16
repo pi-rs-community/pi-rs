@@ -1,10 +1,12 @@
 //! Cross-provider message normalization matching `legacy/pi/packages/ai/src/api/transform-messages.ts`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pi_core::{
-    AssistantMessage, ContentBlock, ImageContent, Message, ModelId, ModelInput, ModelSpec,
-    ProviderId, StopReason, TextContent, ToolCall, ToolCallId, ToolResultMessage,
+    AssistantMessage, ContentBlock, CustomMessageContent, ImageContent, Message, ModelId,
+    ModelInput, ModelSpec, ProviderId, StopReason, TextContent, ToolCallId, ToolResultMessage,
+    UserMessage,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
@@ -137,51 +139,91 @@ where
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
 
     // Pass 1: downgrade unsupported images, strip cross-model thinking/signatures, remap tool IDs.
+    // Copy-on-write: reuse Arc payloads verbatim whenever no block/id requires rewriting.
     let mut transformed = Vec::with_capacity(messages.len());
     for message in messages {
         match message {
-            Message::System(sys) => transformed.push(Message::System(sys.clone())),
+            Message::System(sys) => transformed.push(Message::System(Arc::clone(sys))),
             Message::User(user) => {
-                if target.supports_images {
-                    transformed.push(Message::User(user.clone()));
+                if target.supports_images
+                    || !user
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Image(_)))
+                {
+                    transformed.push(Message::User(Arc::clone(user)));
                 } else {
-                    let mut downgraded = user.clone();
-                    downgraded.content = replace_images_with_placeholder(
-                        &user.content,
-                        NON_VISION_USER_IMAGE_PLACEHOLDER,
-                    );
-                    transformed.push(Message::User(downgraded));
+                    transformed.push(Message::user(UserMessage {
+                        content: replace_images_with_placeholder(
+                            &user.content,
+                            NON_VISION_USER_IMAGE_PLACEHOLDER,
+                        ),
+                        timestamp_ms: user.timestamp_ms,
+                    }));
                 }
             }
             Message::Custom(custom) => {
-                if target.supports_images {
-                    transformed.push(Message::Custom(custom.clone()));
+                let has_images = !target.supports_images
+                    && matches!(
+                        &custom.content,
+                        CustomMessageContent::Blocks(blocks)
+                            if blocks.iter().any(|block| matches!(block, ContentBlock::Image(_)))
+                    );
+                if !has_images {
+                    transformed.push(Message::Custom(Arc::clone(custom)));
                 } else {
                     let mut downgraded = (**custom).clone();
                     let blocks = downgraded.content.into_blocks();
-                    downgraded.content = pi_core::CustomMessageContent::Blocks(
+                    downgraded.content = CustomMessageContent::Blocks(
                         replace_images_with_placeholder(&blocks, NON_VISION_USER_IMAGE_PLACEHOLDER),
                     );
                     transformed.push(Message::custom(downgraded));
                 }
             }
             Message::ToolResult(result) => {
-                let mut next = (**result).clone();
-                if !target.supports_images {
-                    next.content = replace_images_with_placeholder(
-                        &next.content,
-                        NON_VISION_TOOL_IMAGE_PLACEHOLDER,
-                    );
+                let needs_image_downgrade = !target.supports_images
+                    && result
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Image(_)));
+                let remapped_id = tool_call_id_map
+                    .get(result.tool_call_id.as_str())
+                    .filter(|normalized| normalized.as_str() != result.tool_call_id.as_str());
+                if !needs_image_downgrade && remapped_id.is_none() {
+                    transformed.push(Message::ToolResult(Arc::clone(result)));
+                } else {
+                    let mut next = (**result).clone();
+                    if needs_image_downgrade {
+                        next.content = replace_images_with_placeholder(
+                            &result.content,
+                            NON_VISION_TOOL_IMAGE_PLACEHOLDER,
+                        );
+                    }
+                    if let Some(normalized) = remapped_id {
+                        next.tool_call_id = ToolCallId::new(normalized.as_str());
+                    }
+                    transformed.push(Message::tool_result(next));
                 }
-                if let Some(normalized) = tool_call_id_map.get(next.tool_call_id.as_str())
-                    && normalized != next.tool_call_id.as_str()
-                {
-                    next.tool_call_id = ToolCallId::new(normalized.clone());
-                }
-                transformed.push(Message::tool_result(next));
             }
             Message::Assistant(assistant) => {
                 let same_model = target.is_same_model(assistant);
+                let unmodified_same_model = same_model
+                    && !assistant.content.iter().any(|block| {
+                        let ContentBlock::Thinking(thinking) = block else {
+                            return false;
+                        };
+                        let has_signature = thinking
+                            .thinking_signature
+                            .as_deref()
+                            .is_some_and(|sig| !sig.is_empty());
+                        !(thinking.redacted == Some(true)
+                            || has_signature
+                            || !thinking.thinking.trim().is_empty())
+                    });
+                if unmodified_same_model {
+                    transformed.push(Message::Assistant(Arc::clone(assistant)));
+                    continue;
+                }
                 let mut content = Vec::with_capacity(assistant.content.len());
                 for block in &assistant.content {
                     match block {
@@ -209,7 +251,7 @@ where
                             }
                         }
                         ContentBlock::ToolCall(call) => {
-                            let mut next = call.clone();
+                            let mut next = (**call).clone();
                             if !same_model {
                                 next.thought_signature = None;
                                 if let Some(normalize) = normalize_tool_call_id.as_mut() {
@@ -223,35 +265,53 @@ where
                                     }
                                 }
                             }
-                            content.push(ContentBlock::ToolCall(next));
+                            content.push(ContentBlock::tool_call(next));
                         }
                         other => content.push(other.clone()),
                     }
                 }
-                let mut next = (**assistant).clone();
-                next.content = content;
-                transformed.push(Message::assistant(next));
+                transformed.push(Message::assistant(AssistantMessage {
+                    duration_ms: assistant.duration_ms,
+                    thinking_level: assistant.thinking_level,
+                    provider_thinking_level: assistant.provider_thinking_level.clone(),
+                    content,
+                    api: assistant.api.clone(),
+                    provider: assistant.provider.clone(),
+                    model: assistant.model.clone(),
+                    response_model: assistant.response_model.clone(),
+                    response_id: assistant.response_id.clone(),
+                    diagnostics: assistant.diagnostics.clone(),
+                    usage: assistant.usage.clone(),
+                    stop_reason: assistant.stop_reason,
+                    error_message: assistant.error_message.clone(),
+                    deferred: assistant.deferred.clone(),
+                    raw_stop_reason: assistant.raw_stop_reason.clone(),
+                    end_turn: assistant.end_turn,
+                    timestamp_ms: assistant.timestamp_ms,
+                }));
             }
         }
     }
 
     // Pass 2: skip errored/aborted assistant turns and close orphaned tool calls with synthetic results.
     let mut result = Vec::with_capacity(transformed.len());
-    let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
-    let mut existing_result_ids: HashSet<String> = HashSet::new();
+    let mut pending_assistant: Option<Arc<AssistantMessage>> = None;
+    let mut existing_result_ids: HashSet<ToolCallId> = HashSet::new();
     let mut held_system_messages: Vec<Message> = Vec::new();
 
     let close_pending = |result: &mut Vec<Message>,
-                         pending: &mut Vec<ToolCall>,
-                         existing: &mut HashSet<String>,
+                         pending: &mut Option<Arc<AssistantMessage>>,
+                         existing: &mut HashSet<ToolCallId>,
                          held: &mut Vec<Message>| {
-        if !pending.is_empty() {
-            for call in pending.drain(..) {
-                if !existing.contains(call.id.as_str()) {
+        if let Some(assistant) = pending.take() {
+            for block in &assistant.content {
+                if let ContentBlock::ToolCall(call) = block
+                    && !existing.contains(&call.id)
+                {
                     result.push(Message::tool_result(ToolResultMessage {
                         duration_ms: None,
-                        tool_call_id: call.id,
-                        tool_name: call.name,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
                         content: vec![ContentBlock::Text(TextContent::new("No result provided"))],
                         details: None,
                         added_tool_names: None,
@@ -271,7 +331,7 @@ where
             Message::Assistant(assistant) => {
                 close_pending(
                     &mut result,
-                    &mut pending_tool_calls,
+                    &mut pending_assistant,
                     &mut existing_result_ids,
                     &mut held_system_messages,
                 );
@@ -281,19 +341,24 @@ where
                 ) {
                     continue;
                 }
-                let calls = assistant.tool_calls();
-                if !calls.is_empty() {
-                    pending_tool_calls = calls;
+                if assistant
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                {
+                    pending_assistant = Some(Arc::clone(&assistant));
                     existing_result_ids.clear();
                 }
                 result.push(Message::Assistant(assistant));
             }
             Message::ToolResult(tool_result) => {
-                existing_result_ids.insert(tool_result.tool_call_id.as_str().to_string());
+                if pending_assistant.is_some() {
+                    existing_result_ids.insert(tool_result.tool_call_id.clone());
+                }
                 result.push(Message::ToolResult(tool_result));
             }
             Message::System(sys) => {
-                if !pending_tool_calls.is_empty() {
+                if pending_assistant.is_some() {
                     held_system_messages.push(Message::System(sys));
                 } else {
                     result.push(Message::System(sys));
@@ -302,7 +367,7 @@ where
             Message::User(user) => {
                 close_pending(
                     &mut result,
-                    &mut pending_tool_calls,
+                    &mut pending_assistant,
                     &mut existing_result_ids,
                     &mut held_system_messages,
                 );
@@ -316,7 +381,7 @@ where
 
     close_pending(
         &mut result,
-        &mut pending_tool_calls,
+        &mut pending_assistant,
         &mut existing_result_ids,
         &mut held_system_messages,
     );
@@ -337,7 +402,7 @@ pub fn target_for<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_core::{SystemMessage, ThinkingContent, Usage, UserMessage, json::parse_raw_value};
+    use pi_core::{SystemMessage, ThinkingContent, ToolCall, Usage, json::parse_raw_value};
 
     fn assistant(
         provider: &str,
@@ -380,7 +445,7 @@ mod tests {
                 thinking_signature: Some("enc_123".to_string()),
                 redacted: None,
             }),
-            ContentBlock::ToolCall(ToolCall {
+            ContentBlock::tool_call(ToolCall {
                 id: ToolCallId::new("call_1|fc_very_long"),
                 name: "read".to_string(),
                 arguments: parse_raw_value(br#"{"path":"a.rs"}"#).expect("raw json"),
@@ -397,7 +462,7 @@ mod tests {
         aborted.content = vec![ContentBlock::Text(TextContent::new("partial"))];
 
         let messages = vec![
-            Message::User(UserMessage {
+            Message::user(UserMessage {
                 content: vec![ContentBlock::Image(ImageContent {
                     data: "AAAA".to_string(),
                     mime_type: "image/png".to_string(),
@@ -405,9 +470,9 @@ mod tests {
                 timestamp_ms: 1,
             }),
             Message::assistant(foreign),
-            Message::System(SystemMessage::text("mid-convo", 2)),
+            Message::system(SystemMessage::text("mid-convo", 2)),
             Message::assistant(aborted),
-            Message::User(UserMessage::text("next", 3)),
+            Message::user(UserMessage::text("next", 3)),
         ];
 
         let target = TransformTarget {

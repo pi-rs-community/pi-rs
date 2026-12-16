@@ -53,6 +53,18 @@ impl Generation {
         if message.provider != provider || message.model != model {
             return Ok(None);
         }
+        let explicit = self.classify_assistant_error(message)
+            == pi_plugin::ProviderErrorClass::ContextOverflow;
+        let implicit = message.stop_reason != StopReason::Error
+            && is_implicit_context_overflow(message, self.active_context_window());
+        let max_output = self
+            .runtime
+            .model(&provider, &model)
+            .map_or(0, |model| model.max_tokens);
+        let length_candidate = is_recoverable_length(message, max_output);
+        if !explicit && !implicit && !length_candidate {
+            return Ok(None);
+        }
         let branch = self.log.branch_entries()?;
         if predates_compaction(message, &branch) {
             return Ok(None);
@@ -109,17 +121,9 @@ impl Generation {
                 )
             }
         };
-        let explicit = self.classify_assistant_error(message)
-            == pi_plugin::ProviderErrorClass::ContextOverflow;
-        let context_overflow = (explicit && retained_for_explicit_recovery)
-            || (usage_matches
-                && message.stop_reason != StopReason::Error
-                && is_implicit_context_overflow(message, self.active_context_window()));
-        let max_output = self
-            .runtime
-            .model(&provider, &model)
-            .map_or(0, |model| model.max_tokens);
-        let recoverable_length = projected && is_recoverable_length(message, max_output);
+        let context_overflow =
+            (explicit && retained_for_explicit_recovery) || (usage_matches && implicit);
+        let recoverable_length = projected && length_candidate;
         if !context_overflow && !recoverable_length {
             return Ok(None);
         }

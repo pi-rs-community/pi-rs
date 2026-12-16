@@ -171,7 +171,7 @@ pub struct ModelSpec {
     pub reasoning: bool,
     pub input: Vec<ModelInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limits: Option<ModelInputLimits>,
+    pub input_limits: Option<Box<ModelInputLimits>>,
     /// Rare cache hints are boxed so ordinary catalog entries stay compact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<Box<ModelPromptCache>>,
@@ -183,7 +183,7 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sampling_params: BTreeMap<String, Arc<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sampling_params_by_thinking_level: Option<ModelSamplingParamsByThinkingLevel>,
+    pub sampling_params_by_thinking_level: Option<Box<ModelSamplingParamsByThinkingLevel>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compat: Option<Arc<RawValue>>,
 }
@@ -330,6 +330,7 @@ mod cost_tests {
         assert_eq!(
             model
                 .input_limits
+                .as_ref()
                 .unwrap()
                 .images
                 .unwrap()
@@ -533,7 +534,7 @@ pub struct ResponseMetadata {
     pub response_model: Option<String>,
     pub response_id: Option<String>,
     pub diagnostics: Option<Vec<Arc<RawValue>>>,
-    pub deferred: Option<DeferredHandle>,
+    pub deferred: Option<Box<DeferredHandle>>,
     pub raw_stop_reason: Option<String>,
     pub end_turn: Option<bool>,
 }
@@ -617,8 +618,8 @@ fn document_map_eq(
 }
 
 fn option_nested_document_map_eq(
-    left: &Option<ModelSamplingParamsByThinkingLevel>,
-    right: &Option<ModelSamplingParamsByThinkingLevel>,
+    left: &Option<Box<ModelSamplingParamsByThinkingLevel>>,
+    right: &Option<Box<ModelSamplingParamsByThinkingLevel>>,
 ) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => {

@@ -982,7 +982,7 @@ impl McpPeer {
     fn allocate_id(&self) -> Result<McpRequestId, McpPeerError> {
         let value = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 (current <= i64::MAX as u64).then(|| current + 1)
             })
             .map_err(|_| McpPeerError::Protocol("request id space exhausted".to_owned()))?;

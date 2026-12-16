@@ -44,3 +44,9 @@ pub use library::{
 };
 pub use login::{McpOAuthHost, McpOAuthLoginRequest, McpOAuthPrompt};
 pub use policy::McpExposure;
+
+pub(crate) fn install_default_tls_provider() {
+    // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

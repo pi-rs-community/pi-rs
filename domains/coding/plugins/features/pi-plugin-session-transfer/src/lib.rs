@@ -152,8 +152,7 @@ impl Command for ImportCommand {
             .await
             .map_err(|error| CommandError::Execution(error.to_string()))?;
         staged
-            .loaded()
-            .header
+            .header()
             .workspace()
             .map_err(|error| CommandError::Execution(error.to_string()))?;
         let prepared = PreparedImport::from_staged(staged, tokio::runtime::Handle::current())
@@ -662,7 +661,7 @@ mod tests {
         )
         .unwrap();
         initial_log
-            .append_message(Message::User(UserMessage::text("portable conversation", 1)))
+            .append_message(Message::user(UserMessage::text("portable conversation", 1)))
             .await
             .unwrap();
         drop(initial_log);
@@ -782,7 +781,7 @@ mod tests {
                 .unwrap();
                 pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
                     .unwrap()
-                    .append_message(Message::User(UserMessage::text("keep me", 1)))
+                    .append_message(Message::user(UserMessage::text("keep me", 1)))
                     .await
                     .unwrap();
             }
@@ -849,7 +848,7 @@ mod tests {
         .unwrap();
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
-            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .append_message(Message::user(UserMessage::text("keep me", 1)))
             .await
             .unwrap();
 
@@ -929,7 +928,7 @@ mod tests {
             .unwrap();
         pi_session::SessionStore::from_opened(reopened, tokio::runtime::Handle::current())
             .unwrap()
-            .append_message(Message::User(UserMessage::text("still writable", 2)))
+            .append_message(Message::user(UserMessage::text("still writable", 2)))
             .await
             .unwrap();
 
@@ -953,7 +952,7 @@ mod tests {
         .unwrap();
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
-            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .append_message(Message::user(UserMessage::text("keep me", 1)))
             .await
             .unwrap();
         let mut original = std::fs::read(&source).unwrap();
@@ -1043,7 +1042,7 @@ mod tests {
         .unwrap();
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
-            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .append_message(Message::user(UserMessage::text("keep me", 1)))
             .await
             .unwrap();
         let mut original = std::fs::read(&source).unwrap();
@@ -1102,7 +1101,7 @@ mod tests {
         .unwrap();
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
-            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .append_message(Message::user(UserMessage::text("keep me", 1)))
             .await
             .unwrap();
 

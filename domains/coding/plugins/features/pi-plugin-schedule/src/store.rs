@@ -1,6 +1,9 @@
-use std::fs::{File, OpenOptions};
+use std::collections::HashMap;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use fs2::FileExt;
 use pi_plugin::IsolatedSessionOptions;
@@ -13,6 +16,88 @@ use crate::{Error, Result};
 const MAX_JOBS: usize = 100;
 const MAX_HISTORY: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_SCHEDULE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobsFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl JobsFileStamp {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedScheduleSummary {
+    stamp: JobsFileStamp,
+    earliest_next_run_at: Option<i64>,
+    has_manual_requested: bool,
+    has_running_runs: bool,
+}
+
+impl CachedScheduleSummary {
+    fn from_db(stamp: JobsFileStamp, db: &Database) -> Self {
+        let earliest_next_run_at = db
+            .jobs
+            .iter()
+            .filter(|job| job.enabled)
+            .filter_map(|job| job.next_run_at)
+            .min();
+        let has_manual_requested = db.jobs.iter().any(|job| job.manual_requested);
+        let has_running_runs = db.runs.iter().any(|run| run.status == Status::Running);
+        Self {
+            stamp,
+            earliest_next_run_at,
+            has_manual_requested,
+            has_running_runs,
+        }
+    }
+}
+
+fn schedule_summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedScheduleSummary>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedScheduleSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn update_schedule_summary_cache(jobs_path: &Path, db: &Database) {
+    let Ok(meta) = std::fs::metadata(jobs_path) else {
+        return;
+    };
+    let summary = CachedScheduleSummary::from_db(JobsFileStamp::from_metadata(&meta), db);
+    let mut cache = schedule_summary_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_SCHEDULE_CACHE_ENTRIES && !cache.contains_key(jobs_path) {
+        cache.clear();
+    }
+    cache.insert(jobs_path.to_path_buf(), summary);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -220,10 +305,25 @@ impl Store {
     }
 
     pub fn claim_all_due(&self, now: i64) -> Result<Vec<Claim>> {
-        if !self.root.join("jobs.json").exists() {
+        let jobs_path = self.root.join("jobs.json");
+        let Ok(meta) = std::fs::metadata(&jobs_path) else {
+            return Ok(Vec::new());
+        };
+        let stamp = JobsFileStamp::from_metadata(&meta);
+        if let Some(summary) = schedule_summary_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&jobs_path)
+            .copied()
+            && summary.stamp == stamp
+            && !summary.has_manual_requested
+            && !summary.has_running_runs
+            && summary.earliest_next_run_at.is_none_or(|at| at > now)
+        {
             return Ok(Vec::new());
         }
-        self.transaction(|db| {
+        self.transaction_mut(|db| {
+            let mut dirty = false;
             for run in db
                 .runs
                 .iter_mut()
@@ -235,6 +335,7 @@ impl Store {
                     run.error = Some(
                         "execution owner stopped without a terminal record; not replayed".into(),
                     );
+                    dirty = true;
                 }
             }
             let mut candidates: Vec<usize> = (0..db.jobs.len()).collect();
@@ -293,8 +394,9 @@ impl Store {
                     store: self.clone(),
                     _lock: lock,
                 });
+                dirty = true;
             }
-            Ok(claims)
+            Ok((claims, dirty))
         })
     }
 
@@ -304,10 +406,25 @@ impl Store {
         now: i64,
     ) -> Result<Option<Claim>> {
         let cwd = workspace.cwd();
-        if !self.root.join("jobs.json").exists() {
+        let jobs_path = self.root.join("jobs.json");
+        let Ok(meta) = std::fs::metadata(&jobs_path) else {
+            return Ok(None);
+        };
+        let stamp = JobsFileStamp::from_metadata(&meta);
+        if let Some(summary) = schedule_summary_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&jobs_path)
+            .copied()
+            && summary.stamp == stamp
+            && !summary.has_manual_requested
+            && !summary.has_running_runs
+            && summary.earliest_next_run_at.is_none_or(|at| at > now)
+        {
             return Ok(None);
         }
-        self.transaction(|db| {
+        self.transaction_mut(|db| {
+            let mut dirty = false;
             // Recover only attempts whose OS lock is available. Never infer
             // death from a timestamp or lease timeout while a tool may run.
             for run in db
@@ -321,6 +438,7 @@ impl Store {
                     run.error = Some(
                         "execution owner stopped without a terminal record; not replayed".into(),
                     );
+                    dirty = true;
                 }
             }
             let mut candidates = (0..db.jobs.len())
@@ -385,14 +503,17 @@ impl Store {
                     job.next_run_at = Some(job.schedule.next(now)?);
                 }
                 db.runs.push(run.clone());
-                return Ok(Some(Claim {
-                    job: job.clone(),
-                    run,
-                    store: self.clone(),
-                    _lock: lock,
-                }));
+                return Ok((
+                    Some(Claim {
+                        job: job.clone(),
+                        run,
+                        store: self.clone(),
+                        _lock: lock,
+                    }),
+                    true,
+                ));
             }
-            Ok(None)
+            Ok((None, dirty))
         })
     }
 
@@ -461,6 +582,13 @@ impl Store {
     }
 
     fn transaction<T>(&self, operation: impl FnOnce(&mut Database) -> Result<T>) -> Result<T> {
+        self.transaction_mut(|db| operation(db).map(|value| (value, true)))
+    }
+
+    fn transaction_mut<T>(
+        &self,
+        operation: impl FnOnce(&mut Database) -> Result<(T, bool)>,
+    ) -> Result<T> {
         std::fs::create_dir_all(&self.root)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -471,35 +599,40 @@ impl Store {
         // Short metadata transactions never hold this lock during agent work.
         lock.lock_exclusive()?;
         let mut db = self.read()?;
-        let previous = serde_json::to_vec(&db)?;
-        let result = operation(&mut db)?;
+        let jobs_path = self.root.join("jobs.json");
+        let (result, mut dirty) = operation(&mut db)?;
         let terminal = db
             .runs
             .iter()
             .filter(|run| run.status != Status::Running)
             .count();
         let mut to_remove = terminal.saturating_sub(MAX_HISTORY);
-        db.runs.retain(|run| {
-            if to_remove > 0 && run.status != Status::Running {
-                to_remove -= 1;
-                false
-            } else {
-                true
-            }
-        });
-        let bytes = serde_json::to_vec(&db)?;
-        if bytes == previous {
+        if to_remove > 0 {
+            dirty = true;
+            db.runs.retain(|run| {
+                if to_remove > 0 && run.status != Status::Running {
+                    to_remove -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !dirty {
+            update_schedule_summary_cache(&jobs_path, &db);
             return Ok(result);
         }
+        let bytes = serde_json::to_vec(&db)?;
         let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
         temporary.write_all(&bytes)?;
         temporary.flush()?;
         temporary.as_file().sync_all()?;
         temporary
-            .persist(self.root.join("jobs.json"))
+            .persist(&jobs_path)
             .map_err(|error| Error::Io(error.error))?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
+        update_schedule_summary_cache(&jobs_path, &db);
         Ok(result)
     }
 }

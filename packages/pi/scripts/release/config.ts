@@ -6,7 +6,7 @@ import { z } from "zod";
 import { supportedNativeTargets } from "../../src/shared/native-target.js";
 import { runCapture, sourcePackagePath, workspaceDirectory } from "./process.js";
 
-const linuxBuildContainer = "rust:1.98.0-bookworm";
+const linuxBuildContainer = "rust:1.100.1-bookworm";
 
 export const packageManifestSchema = z.looseObject({
   name: z.string().min(1),

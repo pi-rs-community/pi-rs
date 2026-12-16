@@ -146,9 +146,7 @@ impl ProviderPlugin for AmazonBedrockPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in amazon_bedrock_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(catalog::amazon_bedrock_shared_models())?;
         Ok(())
     }
 }
@@ -821,7 +819,7 @@ mod tests {
                 status: 200,
                 content_type: Some("application/vnd.amazon.eventstream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(frames)])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from(frames))])),
             })
         }
     }
@@ -857,7 +855,7 @@ mod tests {
                     }
                     .into(),
                 ),
-                body: Box::pin(stream::iter([Ok(body)])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from(body))])),
             })
         }
     }

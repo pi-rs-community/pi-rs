@@ -60,6 +60,9 @@ pub struct Config {
     pub load_workspace_config: bool,
     /// ACP clients supply their own transient MCP servers instead of local files.
     pub load_mcp_config: bool,
+    /// Controls whether local JSONL session journals call `sync_data()` on every
+    /// commit (`Strict`) or only at external side-effect / turn boundaries (`Boundary`).
+    pub session_sync_policy: pi_session_jsonl::SyncPolicy,
     pub extension_flag_values: BTreeMap<String, serde_json::Value>,
 }
 
@@ -110,6 +113,7 @@ impl Config {
             additional_dirs: Vec::new(),
             load_workspace_config: true,
             load_mcp_config: true,
+            session_sync_policy: pi_session_jsonl::SyncPolicy::Boundary,
             extension_flag_values: BTreeMap::new(),
         }
     }

@@ -2168,6 +2168,10 @@ impl SubagentRuntime {
         }
     }
 
+    pub(crate) fn clear_observed_messages(&self, session_id: &str) {
+        self.lock().observed_messages.remove(session_id);
+    }
+
     pub(crate) fn project_collaboration_context(
         &self,
         session_id: &str,

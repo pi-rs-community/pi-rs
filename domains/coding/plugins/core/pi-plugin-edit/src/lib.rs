@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::sync::Arc;
+#[cfg(test)]
+use std::{future::Future, path::PathBuf};
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
@@ -16,9 +18,9 @@ use pi_tool_support::{
 use serde_json::{Value, json, value::RawValue};
 use similar::ChangeTag;
 mod replacement;
-use replacement::{
-    AppliedEdits, EditInput, Replacement, apply_edits, apply_to_original, normalize_lf_cow,
-};
+#[cfg(test)]
+use replacement::AppliedEdits;
+use replacement::{EditInput, Replacement, apply_edits, apply_to_original, normalize_lf_cow};
 
 pub struct EditPlugin;
 pub struct EditTool;
@@ -143,48 +145,67 @@ impl Tool for EditTool {
         let cwd = require_tool_cwd(&context)?;
         let path = resolve_to_cwd(&cwd, &requested)?;
         with_file_mutation_queue(path.clone(), async move {
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            // Match Pi's preflight access check: the edit target must be both readable and
-            // writable before any content is read or transformed. Opening without truncation is
-            // side-effect free and gives portable ENOENT/EACCES classification.
-            let access = tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .await;
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            access.map_err(|error| {
-                execution(format!(
-                    "Could not edit file: {requested}. {}.",
-                    file_access_error(&error)
-                ))
-            })?;
-            let bytes = tokio::fs::read(&path).await;
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            let bytes = bytes.map_err(|error| execution(error.to_string()))?;
-            let original = String::from_utf8_lossy(&bytes);
-            let (bom, content) = original
-                .strip_prefix('\u{feff}')
-                .map_or(("", original.as_ref()), |text| ("\u{feff}", text));
-            let base = normalize_lf_cow(content);
-            let applied = apply_edits(base.as_ref(), &edits, &requested)?;
-            let edit_diff = finish_edit(
-                path.clone(),
-                &requested,
-                EditSource {
-                    content,
-                    base: base.as_ref(),
-                    bom,
-                },
-                applied,
-                context.signal(),
-                generate_edit_diff,
-                tokio::fs::write,
-            )
-            .await?;
+            let signal = context.signal().clone();
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            let edit_count = edits.len();
+            let requested_for_result = requested.clone();
+            let edit_diff = tokio::task::spawn_blocking(move || {
+                use std::io::Read as _;
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                // Match Pi's preflight access check: the edit target must be both readable and
+                // writable before any content is read or transformed. Opening once without
+                // truncation checks ENOENT/EACCES and reads the bytes on the same handle.
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|error| {
+                        execution(format!(
+                            "Could not edit file: {requested}. {}.",
+                            file_access_error(&error)
+                        ))
+                    })?;
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|error| execution(error.to_string()))?;
+                drop(file);
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                let original = String::from_utf8_lossy(&bytes);
+                let (bom, content) = original
+                    .strip_prefix('\u{feff}')
+                    .map_or(("", original.as_ref()), |text| ("\u{feff}", text));
+                let base = normalize_lf_cow(content);
+                let applied = apply_edits(base.as_ref(), &edits, &requested)?;
+                let edit_diff = generate_edit_diff(
+                    &requested,
+                    base.as_ref(),
+                    &applied.new_content,
+                    &applied.replacements,
+                    4,
+                )?;
+                let changed = if content == base.as_ref() {
+                    applied.new_content
+                } else {
+                    apply_to_original(content, &applied.replacements)
+                };
+                let restored = if bom.is_empty() {
+                    changed
+                } else {
+                    let mut restored = String::with_capacity(bom.len() + changed.len());
+                    restored.push_str(bom);
+                    restored.push_str(&changed);
+                    restored
+                };
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                std::fs::write(&path, restored).map_err(|error| execution(error.to_string()))?;
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                Ok::<_, ToolError>(edit_diff)
+            })
+            .await
+            .map_err(|error| execution(error.to_string()))??;
             let mut result = ToolResult::text(format!(
-                "Successfully replaced {} block(s) in {requested}.",
-                edits.len()
+                "Successfully replaced {edit_count} block(s) in {requested_for_result}."
             ));
             result.details = Some(raw_json(json!({
                 "diff": edit_diff.diff,
@@ -197,12 +218,14 @@ impl Tool for EditTool {
     }
 }
 
+#[cfg(test)]
 struct EditSource<'a> {
     content: &'a str,
     base: &'a str,
     bom: &'a str,
 }
 
+#[cfg(test)]
 async fn finish_edit<GenerateDiff, Write, WriteFuture>(
     path: PathBuf,
     requested: &str,
@@ -270,17 +293,10 @@ fn count_lines(text: &str) -> usize {
     count_line_feeds(text, 0, text.len()) + 1
 }
 
-fn generate_diff_with_offsets(
-    old: &str,
-    new: &str,
-    old_start_line: usize,
-    new_start_line: usize,
-    width: usize,
-    context: usize,
-) -> (Vec<String>, Option<usize>) {
+fn build_text_diff<'a>(old: &'a str, new: &'a str) -> similar::TextDiff<'a, 'a, str> {
     let old_lines = count_lines(old);
     let new_lines = count_lines(new);
-    let diff = if old_lines.max(new_lines) > 10_000 {
+    if old_lines.max(new_lines) > 10_000 {
         let algorithm = if old_lines.min(new_lines) <= 256 {
             similar::Algorithm::Lcs
         } else {
@@ -291,22 +307,22 @@ fn generate_diff_with_offsets(
             .diff_lines(old, new)
     } else {
         similar::TextDiff::from_lines(old, new)
-    };
-    let changes = diff
-        .iter_all_changes()
-        .map(|change| {
-            (
-                change.tag(),
-                change.value().trim_end_matches('\n').to_string(),
-            )
-        })
-        .collect::<Vec<_>>();
+    }
+}
+
+fn format_numbered_diff_from_text_diff(
+    diff: &similar::TextDiff<'_, '_, str>,
+    old_start_line: usize,
+    new_start_line: usize,
+    width: usize,
+    context: usize,
+) -> (Vec<String>, Option<usize>) {
     let mut old_line = old_start_line;
     let mut new_line = new_start_line;
     let mut first = None;
     let mut out = Vec::new();
-    let mut equal = Vec::new();
-    let flush = |equal: &mut Vec<(usize, usize, String)>,
+    let mut equal: Vec<(usize, usize, &str)> = Vec::new();
+    let flush = |equal: &mut Vec<(usize, usize, &str)>,
                  before: bool,
                  after: bool,
                  out: &mut Vec<String>| {
@@ -317,7 +333,7 @@ fn generate_diff_with_offsets(
         let marker = |out: &mut Vec<String>| out.push(format!(" {}...", " ".repeat(width)));
         let lines = |range: std::ops::Range<usize>, out: &mut Vec<String>| {
             for index in range {
-                let (line, _, text) = &equal[index];
+                let (line, _, text) = equal[index];
                 out.push(format!(" {line:>width$} {text}"));
             }
         };
@@ -343,9 +359,11 @@ fn generate_diff_with_offsets(
         equal.clear();
     };
     let mut last_change = false;
-    for (tag, text) in &changes {
-        if *tag == ChangeTag::Equal {
-            equal.push((old_line, new_line, text.clone()));
+    for change in diff.iter_all_changes() {
+        let text = change.value().trim_end_matches('\n');
+        let tag = change.tag();
+        if tag == ChangeTag::Equal {
+            equal.push((old_line, new_line, text));
             old_line += 1;
             new_line += 1;
             continue;
@@ -367,6 +385,19 @@ fn generate_diff_with_offsets(
     }
     flush(&mut equal, last_change, false, &mut out);
     (out, first)
+}
+
+#[cfg(test)]
+fn generate_diff_with_offsets(
+    old: &str,
+    new: &str,
+    old_start_line: usize,
+    new_start_line: usize,
+    width: usize,
+    context: usize,
+) -> (Vec<String>, Option<usize>) {
+    let diff = build_text_diff(old, new);
+    format_numbered_diff_from_text_diff(&diff, old_start_line, new_start_line, width, context)
 }
 
 #[cfg(test)]
@@ -546,9 +577,9 @@ fn generate_edit_diff(
         }
         let old_window = &base[window.old_start..window.old_end];
         let new_window = &new[window.new_start..window.new_end];
-        let (mut shown, first) = generate_diff_with_offsets(
-            old_window,
-            new_window,
+        let local_diff = build_text_diff(old_window, new_window);
+        let (mut shown, first) = format_numbered_diff_from_text_diff(
+            &local_diff,
             window.old_line + 1,
             window.new_line + 1,
             width,
@@ -560,20 +591,6 @@ fn generate_edit_diff(
         }
         output.extend(shown);
 
-        let old_lines = count_lines(old_window);
-        let new_lines = count_lines(new_window);
-        let local_diff = if old_lines.max(new_lines) > 10_000 {
-            let algorithm = if old_lines.min(new_lines) <= 256 {
-                similar::Algorithm::Lcs
-            } else {
-                similar::Algorithm::Patience
-            };
-            similar::TextDiff::configure()
-                .algorithm(algorithm)
-                .diff_lines(old_window, new_window)
-        } else {
-            similar::TextDiff::from_lines(old_window, new_window)
-        };
         let mut unified = local_diff.unified_diff();
         unified.context_radius(context);
         for hunk in unified.iter_hunks() {

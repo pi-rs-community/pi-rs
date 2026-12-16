@@ -177,27 +177,20 @@ impl ScriptedProvider {
                 poll_after_ms,
                 expires_at,
             } => vec![
-                StreamEvent::Start {
-                    metadata: self.metadata(),
-                },
-                StreamEvent::Metadata {
-                    patch: ResponseMetadataPatch {
-                        deferred: Some(DeferredHandle {
-                            provider: self.id.clone(),
-                            model_id: self.model.clone(),
-                            api: "scripted".to_string(),
-                            id: handle_id,
-                            expires_at,
-                            poll_after_ms,
-                            data: None,
-                        }),
-                        ..Default::default()
-                    },
-                },
-                StreamEvent::Done {
-                    reason: StopReason::Deferred,
-                    usage: Usage::default(),
-                },
+                StreamEvent::start(self.metadata()),
+                StreamEvent::metadata(ResponseMetadataPatch {
+                    deferred: Some(Box::new(DeferredHandle {
+                        provider: self.id.clone(),
+                        model_id: self.model.clone(),
+                        api: "scripted".to_string(),
+                        id: handle_id,
+                        expires_at,
+                        poll_after_ms,
+                        data: None,
+                    })),
+                    ..Default::default()
+                }),
+                StreamEvent::done(StopReason::Deferred, Usage::default()),
             ],
             ScriptedTurn::Events(events) => events,
             ScriptedTurn::Error(message) => return Err(ProviderError::Failure(message)),
@@ -213,7 +206,7 @@ impl ScriptedProvider {
 
     fn text_events(metadata: ResponseMetadata, text: String, usage: Usage) -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Start { metadata },
+            StreamEvent::start(metadata),
             StreamEvent::TextStart { content_index: 0 },
             StreamEvent::TextDelta {
                 content_index: 0,
@@ -223,10 +216,7 @@ impl ScriptedProvider {
                 content_index: 0,
                 text_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage,
-            },
+            StreamEvent::done(StopReason::Stop, usage),
         ]
     }
 
@@ -235,7 +225,7 @@ impl ScriptedProvider {
         calls: Vec<ToolCall>,
         usage: Usage,
     ) -> Vec<StreamEvent> {
-        let mut events = vec![StreamEvent::Start { metadata }];
+        let mut events = vec![StreamEvent::start(metadata)];
         for (content_index, call) in calls.into_iter().enumerate() {
             let namespace = call.namespace.clone();
             events.push(StreamEvent::ToolCallStart {
@@ -258,10 +248,7 @@ impl ScriptedProvider {
                 thought_signature: call.thought_signature,
             });
         }
-        events.push(StreamEvent::Done {
-            reason: StopReason::ToolUse,
-            usage,
-        });
+        events.push(StreamEvent::done(StopReason::ToolUse, usage));
         events
     }
 }

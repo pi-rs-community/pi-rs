@@ -7,12 +7,12 @@ use std::sync::{Arc, RwLock};
 use serde_json::value::RawValue;
 
 use crate::history::{
-    BranchQuery, EntryQuery, ForkOptions, HistoryError, IntoJournalMessage, LanePointer,
-    LoadedSessionJournal, LogItem, MAIN_LANE, NewLaneRecord, OpenedJournal, ProvisionedEntry,
-    RecordQuery, SessionContext, SessionContextBuildOptions, SessionDocument, SessionEntry,
-    SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionState, SessionStats,
-    SessionSummary, SharedLaneRecord, SharedSessionEntry, SharedSessionRecord, ValidatedBatch,
-    validate_header,
+    BranchQuery, CommitDurability, EntryQuery, ForkOptions, HistoryError, IntoJournalMessage,
+    LanePointer, LoadedSessionJournal, LogItem, MAIN_LANE, NewLaneRecord, OpenedJournal,
+    PreparedFork, ProvisionedEntry, RecordQuery, SessionContext, SessionContextBuildOptions,
+    SessionDocument, SessionEntry, SessionHeader, SessionJournal, SessionLocation, SessionMutation,
+    SessionState, SessionStats, SessionSummary, SharedLaneRecord, SharedSessionEntry,
+    SharedSessionRecord, ValidatedBatch, validate_header,
 };
 
 /// Durable acknowledgement returned after a [`SessionStore`] commit succeeds.
@@ -41,6 +41,7 @@ pub struct SessionStore {
 struct SessionStoreInner {
     header: SessionHeader,
     location: SessionLocation,
+    has_journal: bool,
     materialized: AtomicBool,
     initial_modified_at_ms: f64,
     state: RwLock<SessionState>,
@@ -72,6 +73,7 @@ impl SessionStore {
             inner: Arc::new(SessionStoreInner {
                 header,
                 location: SessionLocation::Ephemeral,
+                has_journal: false,
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(SessionState::new()),
@@ -94,6 +96,7 @@ impl SessionStore {
             inner: Arc::new(SessionStoreInner {
                 header,
                 location: SessionLocation::Ephemeral,
+                has_journal: false,
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
@@ -116,6 +119,7 @@ impl SessionStore {
             inner: Arc::new(SessionStoreInner {
                 header: loaded.header,
                 location: SessionLocation::Ephemeral,
+                has_journal: false,
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
@@ -140,6 +144,7 @@ impl SessionStore {
             inner: Arc::new(SessionStoreInner {
                 header,
                 location,
+                has_journal: true,
                 materialized: AtomicBool::new(materialized),
                 initial_modified_at_ms,
                 state: RwLock::new(SessionState::new()),
@@ -149,26 +154,25 @@ impl SessionStore {
         })
     }
 
-    /// Replays and attaches an already-opened [`OpenedJournal`].
+    /// Attaches an already-opened [`OpenedJournal`], adopting its pre-validated
+    /// [`SessionState`] directly when available or replaying its mutations once.
     pub fn from_opened(
         opened: OpenedJournal,
         executor: tokio::runtime::Handle,
     ) -> Result<Self, HistoryError> {
-        let state = SessionState::from_loaded(&opened.loaded)?;
-        let location = opened.journal.location().clone();
-        let materialized = opened.journal.is_materialized();
-        let initial_modified_at_ms = opened
-            .loaded
-            .modified_at_ms
-            .unwrap_or(opened.loaded.header.created_at as f64);
+        let (header, state, modified_at_ms, journal) = opened.into_state_and_journal()?;
+        let location = journal.location().clone();
+        let materialized = journal.is_materialized();
+        let initial_modified_at_ms = modified_at_ms.unwrap_or(header.created_at as f64);
         Ok(Self {
             inner: Arc::new(SessionStoreInner {
-                header: opened.loaded.header,
+                header,
                 location,
+                has_journal: true,
                 materialized: AtomicBool::new(materialized),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
-                writer: tokio::sync::Mutex::new(Some(opened.journal)),
+                writer: tokio::sync::Mutex::new(Some(journal)),
                 executor,
             }),
         })
@@ -185,15 +189,55 @@ impl SessionStore {
         Ok(receipt)
     }
 
-    /// Atomically prepares, persists (write-ahead), and applies a [`ValidatedBatch`].
+    /// Atomically prepares, persists (write-ahead), and applies a [`ValidatedBatch`]
+    /// with [`CommitDurability::Durable`] semantics.
     ///
-    /// Execution runs inside a spawned task on the store's executor so caller
-    /// cancellation never leaves external storage ahead of in-memory state.
+    /// For persistent stores, execution runs inside a spawned task on the store's
+    /// executor so caller cancellation never leaves external storage ahead of
+    /// in-memory state. Ephemeral stores (with no attached journal) commit
+    /// synchronously under the state write lock with zero task-spawning overhead.
     pub async fn commit_with<T, F>(&self, prepare: F) -> Result<(T, CommitReceipt), HistoryError>
     where
         T: Send + 'static,
         F: FnOnce(&SessionState) -> Result<(T, ValidatedBatch), HistoryError> + Send + 'static,
     {
+        self.commit_with_durability(CommitDurability::Durable, prepare)
+            .await
+    }
+
+    /// Atomically prepares, persists (write-ahead), and applies a [`ValidatedBatch`]
+    /// using the requested [`CommitDurability`].
+    ///
+    /// Initial materialization of a deferred journal always invokes
+    /// [`SessionJournal::materialize`] regardless of `durability`.
+    pub async fn commit_with_durability<T, F>(
+        &self,
+        durability: CommitDurability,
+        prepare: F,
+    ) -> Result<(T, CommitReceipt), HistoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SessionState) -> Result<(T, ValidatedBatch), HistoryError> + Send + 'static,
+    {
+        if !self.inner.has_journal {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (value, batch) = prepare(&state)?;
+            if !batch.is_empty() {
+                state.apply(batch);
+            }
+            return Ok((
+                value,
+                CommitReceipt {
+                    sequence: state.sequence(),
+                    materialized_now: false,
+                },
+            ));
+        }
+
         let inner = Arc::clone(&self.inner);
         let handle = self.inner.executor.spawn(async move {
             let mut writer = inner.writer.lock().await;
@@ -235,7 +279,7 @@ impl SessionStore {
                         materialized_now = journal.materialize(&inner.header, &backlog).await?;
                     }
                 } else {
-                    journal.append(batch.mutations()).await?;
+                    journal.append(batch.mutations(), durability).await?;
                 }
             }
 
@@ -263,6 +307,28 @@ impl SessionStore {
         handle
             .await
             .map_err(|err| HistoryError::Storage(format!("session commit task failed: {err}")))?
+    }
+
+    /// Flushes any prior [`CommitDurability::Buffered`] writes on an attached
+    /// materialized journal to stable storage.
+    pub async fn sync(&self) -> Result<(), HistoryError> {
+        if !self.inner.has_journal || !self.is_materialized() {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        let handle = self.inner.executor.spawn(async move {
+            let mut writer = inner.writer.lock().await;
+            let Some(journal) = writer.as_mut() else {
+                return Ok(());
+            };
+            if journal.is_materialized() {
+                journal.sync().await?;
+            }
+            Ok(())
+        });
+        handle
+            .await
+            .map_err(|err| HistoryError::Storage(format!("session sync task failed: {err}")))?
     }
 
     /// Explicitly materializes a deferred persistent journal with its current backlog.
@@ -486,6 +552,15 @@ impl SessionStore {
     }
 
     pub fn shared_document(&self) -> Result<Arc<SessionDocument>, HistoryError> {
+        if let Some(cached) = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cached_shared_document(&self.inner.header)
+        {
+            return Ok(cached);
+        }
         let mut state = self
             .inner
             .state
@@ -513,7 +588,7 @@ impl SessionStore {
         &self,
         target_header: SessionHeader,
         options: &ForkOptions,
-    ) -> Result<(SessionHeader, Vec<SessionMutation>, SessionState), HistoryError> {
+    ) -> Result<PreparedFork, HistoryError> {
         self.read(|state| state.prepare_fork(&self.inner.header, target_header, options))
     }
 
@@ -547,9 +622,21 @@ impl SessionStore {
         provisioned: ProvisionedEntry,
         lane: impl Into<String>,
     ) -> Result<SharedSessionRecord, HistoryError> {
+        self.append_entry_with_durability(provisioned, lane, CommitDurability::Durable)
+            .await
+    }
+
+    pub(crate) async fn append_entry_with_durability(
+        &self,
+        provisioned: ProvisionedEntry,
+        lane: impl Into<String>,
+        durability: CommitDurability,
+    ) -> Result<SharedSessionRecord, HistoryError> {
         let lane = lane.into();
         let (record, _) = self
-            .commit_with(move |state| state.prepare_append_provisioned_entry(provisioned, &lane))
+            .commit_with_durability(durability, move |state| {
+                state.prepare_append_provisioned_entry(provisioned, &lane)
+            })
             .await?;
         Ok(record)
     }
@@ -657,9 +744,20 @@ impl SessionStore {
         &self,
         entries: impl IntoIterator<Item = ProvisionedEntry>,
     ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        self.append_provisioned_batch_records_with_durability(entries, CommitDurability::Durable)
+            .await
+    }
+
+    pub(crate) async fn append_provisioned_batch_records_with_durability(
+        &self,
+        entries: impl IntoIterator<Item = ProvisionedEntry>,
+        durability: CommitDurability,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let entries: Vec<ProvisionedEntry> = entries.into_iter().collect();
         let (records, _) = self
-            .commit_with(move |state| state.prepare_append_provisioned_batch_records(entries))
+            .commit_with_durability(durability, move |state| {
+                state.prepare_append_provisioned_batch_records(entries)
+            })
             .await?;
         Ok(records)
     }
@@ -679,8 +777,19 @@ impl SessionStore {
         &self,
         new_record: NewLaneRecord,
     ) -> Result<SharedLaneRecord, HistoryError> {
+        self.append_record_with_durability(new_record, CommitDurability::Durable)
+            .await
+    }
+
+    pub(crate) async fn append_record_with_durability(
+        &self,
+        new_record: NewLaneRecord,
+        durability: CommitDurability,
+    ) -> Result<SharedLaneRecord, HistoryError> {
         let (record, _) = self
-            .commit_with(move |state| state.prepare_append_lane_record(new_record))
+            .commit_with_durability(durability, move |state| {
+                state.prepare_append_lane_record(new_record)
+            })
             .await?;
         Ok(record)
     }
@@ -689,9 +798,20 @@ impl SessionStore {
         &self,
         new_records: impl IntoIterator<Item = NewLaneRecord>,
     ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
+        self.append_records_batch_with_durability(new_records, CommitDurability::Durable)
+            .await
+    }
+
+    pub(crate) async fn append_records_batch_with_durability(
+        &self,
+        new_records: impl IntoIterator<Item = NewLaneRecord>,
+        durability: CommitDurability,
+    ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         let new_records: Vec<NewLaneRecord> = new_records.into_iter().collect();
         let (records, _) = self
-            .commit_with(move |state| state.prepare_append_lane_records_batch(new_records))
+            .commit_with_durability(durability, move |state| {
+                state.prepare_append_lane_records_batch(new_records)
+            })
             .await?;
         Ok(records)
     }

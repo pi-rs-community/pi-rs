@@ -201,6 +201,7 @@ impl GitHubCopilotPlugin {
         })
     }
 
+    #[cfg(test)]
     fn models(&self) -> Vec<pi_core::ModelSpec> {
         github_copilot_models()
     }
@@ -214,9 +215,7 @@ impl ProviderPlugin for GitHubCopilotPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in self.models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(catalog::github_copilot_shared_models())?;
         Ok(())
     }
 }
@@ -317,6 +316,18 @@ impl Provider for GitHubCopilotProvider {
             pi_core::ModelType::Image => false,
         };
         if disallowed {
+            ProviderAvailability::MissingCredentials
+        } else {
+            self.availability()
+        }
+    }
+
+    fn chat_model_availability(&self, model: &pi_core::ModelSpec) -> ProviderAvailability {
+        if self
+            .available_model_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(model.id.as_str()))
+        {
             ProviderAvailability::MissingCredentials
         } else {
             self.availability()
@@ -603,10 +614,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(
-                    b"data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-                        .to_vec(),
-                )])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                    b"data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ))])),
             })
         }
     }

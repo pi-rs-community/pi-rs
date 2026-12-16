@@ -16,7 +16,7 @@ use crate::host::settings::GenerationSettings;
 pub async fn check_auth(config: &Config, options: &AuthCheckOptions) -> AuthCheckResult {
     let settings =
         GenerationSettings::load(&SettingsManager::new(&config.agent_dir), config, false);
-    let catalog_config = load_provider_catalog_config(config, &settings.values);
+    let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     let defaults = AuthCheckDefaults {
         default_provider: settings.values.default_provider.clone(),
         default_model: settings.values.default_model.clone(),

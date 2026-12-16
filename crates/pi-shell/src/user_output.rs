@@ -71,14 +71,32 @@ fn incomplete_ansi_suffix(text: &str) -> Option<usize> {
 }
 
 fn sanitize(text: &str) -> String {
+    if text
+        .bytes()
+        .all(|byte| (0x20..0x80).contains(&byte) || byte == b'\t' || byte == b'\n')
+    {
+        return text.to_owned();
+    }
     let mut output = String::with_capacity(text.len());
     let mut offset = 0;
+    let mut clean_start = 0;
     let mut no_osc_terminator = false;
     while offset < text.len() {
         let rest = &text[offset..];
+        let first_byte = rest.as_bytes()[0];
+        if (0x20..0x80).contains(&first_byte) {
+            offset += 1;
+            continue;
+        }
+        if first_byte == b'\t' || first_byte == b'\n' {
+            offset += 1;
+            continue;
+        }
         if rest.starts_with("\u{1b}]") && !no_osc_terminator {
             if let Some(end) = osc_end(rest) {
+                output.push_str(&text[clean_start..offset]);
                 offset += end;
+                clean_start = offset;
                 continue;
             }
             // No later OSC can find a terminator either. Avoid repeatedly
@@ -86,17 +104,24 @@ fn sanitize(text: &str) -> String {
             no_osc_terminator = true;
         }
         if let Some(end) = csi_end(rest) {
+            output.push_str(&text[clean_start..offset]);
             offset += end;
+            clean_start = offset;
             continue;
         }
         let character = rest.chars().next().expect("nonempty suffix");
+        let char_len = character.len_utf8();
         // sanitizeBinaryOutput, followed by removal of every CR. DEL and C1
         // controls not consumed by the ANSI grammar are intentionally retained.
-        if !matches!(character, '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{fff9}'..='\u{fffb}') {
-            output.push(character);
+        if matches!(character, '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{fff9}'..='\u{fffb}') {
+            output.push_str(&text[clean_start..offset]);
+            offset += char_len;
+            clean_start = offset;
+        } else {
+            offset += char_len;
         }
-        offset += character.len_utf8();
     }
+    output.push_str(&text[clean_start..]);
     output
 }
 

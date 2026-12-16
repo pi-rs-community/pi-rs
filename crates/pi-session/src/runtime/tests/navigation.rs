@@ -102,25 +102,25 @@ async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_or
     let repo = InMemorySessionRepository::new();
     let log = create_repo_store(&repo, SessionHeader::new("session")).await;
     let root = log
-        .append_message(Message::User(UserMessage::text("root", 1)))
+        .append_message(Message::user(UserMessage::text("root", 1)))
         .await
         .unwrap();
     let common = log
-        .append_message(Message::User(UserMessage::text("common", 2)))
+        .append_message(Message::user(UserMessage::text("common", 2)))
         .await
         .unwrap();
     let abandoned = [
-        log.append_message(Message::User(UserMessage::text("abandoned one", 3)))
+        log.append_message(Message::user(UserMessage::text("abandoned one", 3)))
             .await
             .unwrap(),
-        log.append_message(Message::User(UserMessage::text("abandoned two", 4)))
+        log.append_message(Message::user(UserMessage::text("abandoned two", 4)))
             .await
             .unwrap(),
     ];
     log.create_lane("target", Some(&common)).await.unwrap();
     let target = log
         .append_to_lane(
-            message_entry(Message::User(UserMessage::text("target", 5))),
+            message_entry(Message::user(UserMessage::text("target", 5))),
             "target",
         )
         .await
@@ -151,7 +151,7 @@ async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_or
     empty_log.create_lane("target", None).await.unwrap();
     let only_target = empty_log
         .append_to_lane(
-            message_entry(Message::User(UserMessage::text("target", 1))),
+            message_entry(Message::user(UserMessage::text("target", 1))),
             "target",
         )
         .await
@@ -165,8 +165,8 @@ async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_or
 fn branch_summary_reserve_keeps_newest_messages_within_model_budget() {
     let selected = branch_summary_input_messages(
         vec![
-            agent_message(Message::User(UserMessage::text("old ".repeat(200), 1))),
-            agent_message(Message::User(UserMessage::text("new", 2))),
+            agent_message(Message::user(UserMessage::text("old ".repeat(200), 1))),
+            agent_message(Message::user(UserMessage::text("new", 2))),
         ],
         100,
         90,

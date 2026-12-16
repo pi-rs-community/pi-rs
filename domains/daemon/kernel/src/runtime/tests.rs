@@ -2702,4 +2702,112 @@ mod engine_tests {
         assert_eq!(guest_claims, 2);
         assert_eq!(owner_claims, 1);
     }
+
+    #[tokio::test]
+    async fn idle_daemon_performs_zero_sqlite_write_transactions_over_five_seconds() {
+        struct IdleNoopHost;
+        #[async_trait::async_trait]
+        impl DaemonSessionHost for IdleNoopHost {
+            async fn execute_claim(
+                &self,
+                _claim: InboxClaim,
+            ) -> Result<HostClaimOutcome, DaemonError> {
+                unreachable!()
+            }
+            async fn evict_idle_sessions(&self) -> usize {
+                0
+            }
+            fn active_in_memory_session_count(&self) -> usize {
+                0
+            }
+            fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+                None
+            }
+            async fn list_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn session_snapshot(
+                &self,
+                target: &str,
+                _now_ms: i64,
+            ) -> Result<DaemonSessionSnapshot, DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn steer_or_resolve_idle_session(
+                &self,
+                target: &str,
+                _text: &str,
+            ) -> Result<(String, ThreadKey, bool), DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn interrupt_session(
+                &self,
+                _target: &str,
+            ) -> Result<(String, bool), DaemonError> {
+                Ok((String::new(), false))
+            }
+            async fn release_session_lease(
+                &self,
+                target: &str,
+            ) -> Result<SessionLeaseRelease, DaemonError> {
+                Err(DaemonError::InvalidInput(target.to_owned()))
+            }
+            async fn handoff_session(
+                &self,
+                thread: &ThreadKey,
+                session_id_or_path: &str,
+            ) -> Result<DaemonHandoffReport, DaemonError> {
+                Ok(DaemonHandoffReport {
+                    session_id: session_id_or_path.to_owned(),
+                    thread: thread.clone(),
+                    session_jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+                })
+            }
+            fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            fn prune_worktrees(
+                &self,
+                _max_idle_ms: i64,
+            ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+                Ok(Vec::new())
+            }
+            async fn shutdown(&self) -> Result<(), DaemonError> {
+                Ok(())
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).expect("open private daemon dir");
+        let store = DaemonStore::open(&daemon_dir).expect("open daemon store");
+
+        let bound = DaemonEngine::bind_with_dir(
+            daemon_dir,
+            store.clone(),
+            Arc::new(ChannelPluginDriver::empty()),
+            Arc::new(IdleNoopHost),
+            None,
+            DaemonEngineOptions::default(),
+        )
+        .expect("bind DaemonEngine");
+        let spawned = bound.spawn();
+
+        // Wait briefly for initial startup recovery pass to settle.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let baseline_tx = store.immediate_tx_count();
+
+        // Remain completely idle for 5 seconds; previously this opened ~300 BEGIN IMMEDIATE txs.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let idle_tx_delta = store.immediate_tx_count().saturating_sub(baseline_tx);
+        assert_eq!(
+            idle_tx_delta, 0,
+            "idle daemon should open zero SQLite BEGIN IMMEDIATE write transactions over 5s, got {idle_tx_delta}"
+        );
+
+        spawned.stop_and_join().await.expect("stop engine cleanly");
+    }
 }

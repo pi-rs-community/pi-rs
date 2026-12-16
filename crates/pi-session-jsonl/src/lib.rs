@@ -16,10 +16,11 @@ mod store;
 mod writer;
 
 pub use import::stage_session_import;
-pub use journal::JsonlJournal;
+pub use journal::{JsonlJournal, SyncPolicy};
 pub use paths::{comparable_path, isolated_session_directory, isolated_session_path};
 pub use repo::{ExactSessionIdResolution, JsonlSessionRepo, NewSessionTarget};
 pub use store::{
-    JsonlSessionMetadata, create_jsonl_journal, jsonl_metadata, open_jsonl_journal, read_jsonl,
+    JsonlSessionMetadata, create_jsonl_journal, create_jsonl_journal_with_sync_policy,
+    jsonl_metadata, open_jsonl_journal, open_jsonl_journal_with_sync_policy, read_jsonl,
     read_jsonl_transcript, stage_jsonl_fork,
 };

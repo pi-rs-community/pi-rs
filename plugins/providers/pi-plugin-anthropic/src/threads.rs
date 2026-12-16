@@ -104,21 +104,20 @@ pub(crate) struct ThreadContext {
 
 impl ThreadContext {
     pub(crate) fn record_reply(&self, reply_id: &str, assistant_wire_message: Option<Value>) {
-        let mut prefix = self
+        let base_messages = self
             .full_params
             .get("messages")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(reply) = assistant_wire_message {
-            prefix.push(reply);
-        }
-        let prefix_hash = hash_thread_prefix(
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let prefix_count = base_messages.len() + usize::from(assistant_wire_message.is_some());
+        let prefix_hash = hash_thread_prefix_with_extra(
             &self.provider,
             &self.base_url,
             &self.betas,
             &self.full_params,
-            &prefix,
+            base_messages,
+            assistant_wire_message.as_ref(),
         );
         let mut guard = store()
             .lock()
@@ -126,7 +125,7 @@ impl ThreadContext {
         guard.set(
             self.session_id.clone(),
             SessionThreadState::Entry(ThreadEntry {
-                prefix_count: prefix.len(),
+                prefix_count,
                 prefix_hash,
                 reply_id: reply_id.to_string(),
             }),
@@ -148,6 +147,32 @@ pub(crate) fn create_thread_request(
     }
 }
 
+fn build_continue_thread_body(
+    full_params: &Value,
+    delta_messages: &[Value],
+    reply_id: &str,
+) -> Value {
+    let Some(obj) = full_params.as_object() else {
+        return full_params.clone();
+    };
+    let mut next = serde_json::Map::with_capacity(obj.len().saturating_add(1));
+    for (key, value) in obj {
+        if matches!(key.as_str(), "system" | "tools" | "messages") {
+            continue;
+        }
+        next.insert(key.clone(), value.clone());
+    }
+    next.insert(
+        "messages".to_string(),
+        Value::Array(delta_messages.to_vec()),
+    );
+    next.insert(
+        "thread".to_string(),
+        json!({"type": "continue", "previous_message_id": reply_id}),
+    );
+    Value::Object(next)
+}
+
 pub(crate) fn prepare_thread_request(
     session_id: &str,
     provider: &str,
@@ -155,10 +180,13 @@ pub(crate) fn prepare_thread_request(
     betas: &[String],
     full_params: &Value,
 ) -> Option<PreparedThreadRequest> {
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.get(session_id).cloned() {
+    let state_snapshot = {
+        let guard = store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(session_id).cloned()
+    };
+    match state_snapshot {
         Some(SessionThreadState::Off) => None,
         Some(SessionThreadState::Entry(entry)) => {
             let messages = full_params.get("messages").and_then(Value::as_array)?;
@@ -171,25 +199,33 @@ pub(crate) fn prepare_thread_request(
                     &messages[..entry.prefix_count],
                 ) == entry.prefix_hash
             {
-                // Each reply can be continued once; deleting prevents concurrent continue races.
-                guard.remove(session_id);
-                let mut body = full_params.clone();
-                if let Value::Object(obj) = &mut body {
-                    obj.remove("system");
-                    obj.remove("tools");
-                    obj.insert(
-                        "messages".to_string(),
-                        Value::Array(messages[entry.prefix_count..].to_vec()),
+                // Re-lock and consume atomically so each reply_id can only be continued once.
+                let consumed = {
+                    let mut guard = store()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.get(session_id) {
+                        Some(SessionThreadState::Entry(current))
+                            if current.reply_id == entry.reply_id =>
+                        {
+                            guard.remove(session_id);
+                            true
+                        }
+                        Some(SessionThreadState::Off) => return None,
+                        _ => false,
+                    }
+                };
+                if consumed {
+                    let body = build_continue_thread_body(
+                        full_params,
+                        &messages[entry.prefix_count..],
+                        &entry.reply_id,
                     );
-                    obj.insert(
-                        "thread".to_string(),
-                        json!({"type": "continue", "previous_message_id": entry.reply_id}),
-                    );
+                    return Some(PreparedThreadRequest {
+                        session_id: session_id.to_string(),
+                        body,
+                    });
                 }
-                return Some(PreparedThreadRequest {
-                    session_id: session_id.to_string(),
-                    body,
-                });
             }
             Some(create_thread_request(session_id, full_params))
         }
@@ -234,31 +270,90 @@ pub(crate) fn classify_thread_error(status: u16, error_message: &str) -> Option<
     None
 }
 
-fn normalize_message_for_thread_hash(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut next = serde_json::Map::new();
-            for (key, val) in map {
-                if key == "cache_control" {
-                    continue;
-                }
-                if key == "content"
-                    && let Some(text) = val.as_str()
-                {
-                    next.insert(key.clone(), json!([{"type": "text", "text": text}]));
-                    continue;
-                }
-                next.insert(key.clone(), normalize_message_for_thread_hash(val));
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct NormalizedTextBlock<'a>(&'a str);
+
+impl serde::Serialize for NormalizedTextBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        struct Inner<'a>(&'a str);
+        impl serde::Serialize for Inner<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "text")?;
+                map.serialize_entry("text", self.0)?;
+                map.end()
             }
-            Value::Object(next)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(normalize_message_for_thread_hash)
-                .collect(),
-        ),
-        other => other.clone(),
+        let mut seq = serializer.serialize_seq(Some(1))?;
+        seq.serialize_element(&Inner(self.0))?;
+        seq.end()
+    }
+}
+
+struct NormalizedValue<'a>(&'a Value);
+
+impl serde::Serialize for NormalizedValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Object(map) => {
+                let mut out = serializer.serialize_map(None)?;
+                for (key, val) in map {
+                    if key == "cache_control" {
+                        continue;
+                    }
+                    if key == "content"
+                        && let Some(text) = val.as_str()
+                    {
+                        out.serialize_entry(key, &NormalizedTextBlock(text))?;
+                        continue;
+                    }
+                    out.serialize_entry(key, &NormalizedValue(val))?;
+                }
+                out.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&NormalizedValue(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+struct NormalizedMessages<'a> {
+    base: &'a [Value],
+    extra: Option<&'a Value>,
+}
+
+impl serde::Serialize for NormalizedMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let len = self.base.len() + usize::from(self.extra.is_some());
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for message in self.base {
+            seq.serialize_element(&NormalizedValue(message))?;
+        }
+        if let Some(extra) = self.extra {
+            seq.serialize_element(&NormalizedValue(extra))?;
+        }
+        seq.end()
     }
 }
 
@@ -269,7 +364,18 @@ pub(crate) fn hash_thread_prefix(
     params: &Value,
     messages: &[Value],
 ) -> String {
-    let settings = json!([
+    hash_thread_prefix_with_extra(provider, base_url, betas, params, messages, None)
+}
+
+fn hash_thread_prefix_with_extra(
+    provider: &str,
+    base_url: &str,
+    betas: &[String],
+    params: &Value,
+    messages: &[Value],
+    extra: Option<&Value>,
+) -> String {
+    let settings = (
         provider,
         base_url,
         params.get("model"),
@@ -280,15 +386,17 @@ pub(crate) fn hash_thread_prefix(
         params.get("tool_choice"),
         betas,
         params.get("fallbacks"),
-    ]);
-    let normalized_messages: Vec<Value> = messages
-        .iter()
-        .map(normalize_message_for_thread_hash)
-        .collect();
+    );
     let mut hasher = Sha256::new();
-    hasher.update(settings.to_string().as_bytes());
+    let _ = serde_json::to_writer(Sha256Writer(&mut hasher), &settings);
     hasher.update(b"|");
-    hasher.update(Value::Array(normalized_messages).to_string().as_bytes());
+    let _ = serde_json::to_writer(
+        Sha256Writer(&mut hasher),
+        &NormalizedMessages {
+            base: messages,
+            extra,
+        },
+    );
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(32);
     for byte in &digest[..16] {
@@ -296,4 +404,104 @@ pub(crate) fn hash_thread_prefix(
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_normalize(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut next = serde_json::Map::new();
+                for (key, val) in map {
+                    if key == "cache_control" {
+                        continue;
+                    }
+                    if key == "content"
+                        && let Some(text) = val.as_str()
+                    {
+                        next.insert(key.clone(), json!([{"type": "text", "text": text}]));
+                        continue;
+                    }
+                    next.insert(key.clone(), legacy_normalize(val));
+                }
+                Value::Object(next)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(legacy_normalize).collect()),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn streaming_hash_matches_legacy_materialized_hash_and_appends_reply_without_cloning() {
+        let params = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [{"type": "text", "text": "You are Pi", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "hello", "cache_control": {"type": "ephemeral"}},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}},
+                        {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.rs"}}
+                    ]
+                }
+            ]
+        });
+        let extra = json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
+        });
+        let base = params["messages"].as_array().unwrap();
+        let mut combined = base.clone();
+        combined.push(extra.clone());
+
+        let betas = vec!["message-threads-2026-08-12".to_string()];
+        let legacy_settings = json!([
+            "anthropic",
+            "https://api.anthropic.com",
+            params.get("model"),
+            params.get("system"),
+            params.get("tools"),
+            params.get("thinking"),
+            params.get("output_config"),
+            params.get("tool_choice"),
+            &betas,
+            params.get("fallbacks"),
+        ]);
+        let legacy_msgs: Vec<Value> = combined.iter().map(legacy_normalize).collect();
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(legacy_settings.to_string().as_bytes());
+        expected_hasher.update(b"|");
+        expected_hasher.update(Value::Array(legacy_msgs).to_string().as_bytes());
+        let expected_digest = expected_hasher.finalize();
+        let mut expected_hex = String::with_capacity(32);
+        for byte in &expected_digest[..16] {
+            use std::fmt::Write;
+            let _ = write!(&mut expected_hex, "{byte:02x}");
+        }
+
+        let streamed = hash_thread_prefix_with_extra(
+            "anthropic",
+            "https://api.anthropic.com",
+            &betas,
+            &params,
+            base,
+            Some(&extra),
+        );
+        assert_eq!(streamed, expected_hex);
+        assert_eq!(
+            hash_thread_prefix(
+                "anthropic",
+                "https://api.anthropic.com",
+                &betas,
+                &params,
+                &combined
+            ),
+            expected_hex
+        );
+    }
 }

@@ -82,9 +82,7 @@ impl ProviderPlugin for XAiPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in xai_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(xai_shared_models())?;
         Ok(())
     }
 }
@@ -145,8 +143,20 @@ impl Provider for XAiProvider {
     }
 }
 
+fn xai_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let models: Vec<ModelSpec> =
+            serde_json::from_str(include_str!("data/xai.json")).expect("checked-in xai catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
+
 pub fn xai_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/xai.json")).expect("checked-in xai catalog")
+    xai_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 fn env(name: &str) -> Option<String> {
@@ -222,7 +232,7 @@ mod tests {
                 .into_iter()
                 .find(|model| model.id == ModelId::new("grok-4.6")),
             system_prompt: "system".to_string(),
-            messages: vec![Message::User(UserMessage::text("hello", 0))],
+            messages: vec![Message::user(UserMessage::text("hello", 0))],
             tools: Vec::new(),
             thinking_level: ThinkingLevel::XHigh,
             thinking_budgets: None,

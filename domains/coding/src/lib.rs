@@ -29,7 +29,8 @@ pub use host::{
     ProjectTrustOption, ProjectTrustPromptRequest, ProjectTrustService, ResolvedCodingWorkspace,
     default_agent_dir, load_coding_workspace, load_offline_model_catalog, mcp_client_auth,
     resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
-    resolve_workspace_preset_name, sync_agent_schemas, workspace_settings_context,
+    resolve_workspace_preset_name, spawn_sync_agent_schemas, sync_agent_schemas,
+    workspace_settings_context,
 };
 pub use pi::provider::{StoredCredential, pkce_s256_challenge};
 pub use pi::providers::catalog::{AuthCheckOptions, AuthCheckResult, AuthCheckStatus};
@@ -41,7 +42,7 @@ pub use pi_plugin_workspace::{
 pub use pi_session_jsonl as session_jsonl;
 pub use pi_session_jsonl::{
     ExactSessionIdResolution, JsonlJournal, JsonlSessionMetadata, JsonlSessionRepo,
-    NewSessionTarget, stage_session_import,
+    NewSessionTarget, SyncPolicy, stage_session_import,
 };
 pub use pi_workspace::{
     AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, CreateSessionOptionsWorkspaceExt,
@@ -52,12 +53,22 @@ pub use pi_workspace::{
 };
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
 
-/// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`.
+/// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`
+/// using [`SyncPolicy::Strict`].
 pub fn jsonl_session_options(
     path: impl Into<std::path::PathBuf>,
 ) -> Result<pi::CreateSessionOptions, pi::HistoryError> {
+    jsonl_session_options_with_sync_policy(path, SyncPolicy::Strict)
+}
+
+/// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`
+/// with an explicit [`SyncPolicy`].
+pub fn jsonl_session_options_with_sync_policy(
+    path: impl Into<std::path::PathBuf>,
+    sync_policy: SyncPolicy,
+) -> Result<pi::CreateSessionOptions, pi::HistoryError> {
     Ok(pi::CreateSessionOptions::journal(Box::new(
-        pi_session_jsonl::JsonlJournal::deferred(path)?,
+        pi_session_jsonl::JsonlJournal::deferred_with_sync_policy(path, sync_policy)?,
     )))
 }
 

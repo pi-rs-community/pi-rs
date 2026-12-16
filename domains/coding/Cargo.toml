@@ -68,7 +68,7 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23.1"
 pi-agent.workspace = true
 pi-bench = { path = "../../crates/pi-bench" }
 pi-plugin-copilot.workspace = true

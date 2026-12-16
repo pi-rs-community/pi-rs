@@ -601,10 +601,7 @@ impl McpToolSet {
                 .map(|(config, _)| config.clone())
                 .collect::<Vec<_>>(),
         )?;
-        let mut builder = McpToolSetBuilder::default();
-        let mut authorization_required = Vec::new();
-        let mut owners = BTreeMap::new();
-
+        let mut prepared = Vec::with_capacity(configs.len());
         for (config, policy) in configs {
             // Explicit pools use the same bounded exact-slot replacement mechanism,
             // but own their slots directly instead of borrowing a generation lease.
@@ -615,7 +612,26 @@ impl McpToolSet {
                 auth.clone(),
                 [0; 32],
             )?;
-            let discovered = connect_inventory(config, options, auth.clone()).await;
+            prepared.push((config, policy, options, input));
+        }
+
+        // Connect all configured MCP servers concurrently while preserving exact
+        // deterministic input ordering when assembling owners, tools, and diagnostics.
+        let connect_results = futures::future::join_all(prepared.into_iter().map(
+            |(config, policy, options, input)| {
+                let auth = auth.clone();
+                async move {
+                    let discovered = connect_inventory(config, options, auth).await;
+                    (policy, input, discovered)
+                }
+            },
+        ))
+        .await;
+
+        let mut builder = McpToolSetBuilder::default();
+        let mut authorization_required = Vec::new();
+        let mut owners = BTreeMap::new();
+        for (policy, input, discovered) in connect_results {
             let (connection, remote_tools) = match discovered {
                 Ok(discovered) => discovered,
                 Err(McpError::AuthorizationRequired(required)) if allow_pending_authorization => {
@@ -965,7 +981,7 @@ async fn connect_once(
             // reqwest 0.13's no-provider feature requires an explicit default.
             // Respect an embedding host's choice, otherwise match Pi's ring backend.
             if rustls::crypto::CryptoProvider::get_default().is_none() {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                crate::install_default_tls_provider();
             }
             let headers = http_headers(name, headers)?;
             let has_static_authorization = headers.contains_key(&http::header::AUTHORIZATION);

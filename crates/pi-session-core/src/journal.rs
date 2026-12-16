@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use crate::{HistoryError, SessionHeader, SessionMutation};
+use crate::{
+    DecodedJsonl, HistoryError, PreparedFork, SessionDocument, SessionHeader, SessionMutation,
+    SessionState,
+};
 
 /// Storage location and persistence classification of a session journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +48,17 @@ pub struct LoadedSessionJournal {
     pub modified_at_ms: Option<f64>,
 }
 
+/// Durability expectation for a single [`SessionJournal::append`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitDurability {
+    /// Write and synchronously flush to stable storage before returning.
+    #[default]
+    Durable,
+    /// Write to the OS page cache without forcing an immediate fsync;
+    /// survives process crashes and is flushed by the next `Durable` commit or [`SessionJournal::sync`].
+    Buffered,
+}
+
 /// Async durable storage port for one Pi v4 session journal.
 ///
 /// Newly created journals start deferred (`is_materialized() == false`) and do not
@@ -74,18 +88,192 @@ pub trait SessionJournal: Send + Sync {
     ) -> Result<bool, HistoryError>;
 
     /// Appends a newly validated batch of mutations to an already-materialized journal.
-    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), HistoryError>;
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        durability: CommitDurability,
+    ) -> Result<(), HistoryError>;
+
+    /// Flushes any prior [`CommitDurability::Buffered`] writes to stable storage.
+    async fn sync(&mut self) -> Result<(), HistoryError> {
+        Ok(())
+    }
+}
+
+/// Decomposed parts returned by [`OpenedJournal::into_state_and_journal`].
+pub type OpenedJournalParts = (
+    SessionHeader,
+    SessionState,
+    Option<f64>,
+    Box<dyn SessionJournal>,
+);
+
+enum JournalContent {
+    Loaded(LoadedSessionJournal),
+    Prevalidated {
+        header: SessionHeader,
+        state: Box<SessionState>,
+        modified_at_ms: Option<f64>,
+    },
+}
+
+impl JournalContent {
+    fn header(&self) -> &SessionHeader {
+        match self {
+            Self::Loaded(loaded) => &loaded.header,
+            Self::Prevalidated { header, .. } => header,
+        }
+    }
+
+    fn modified_at_ms(&self) -> Option<f64> {
+        match self {
+            Self::Loaded(loaded) => loaded.modified_at_ms,
+            Self::Prevalidated { modified_at_ms, .. } => *modified_at_ms,
+        }
+    }
+
+    fn is_prevalidated(&self) -> bool {
+        matches!(self, Self::Prevalidated { .. })
+    }
+
+    fn document(&self) -> Result<SessionDocument, HistoryError> {
+        match self {
+            Self::Loaded(loaded) => Ok(SessionState::from_loaded(loaded)?.document(&loaded.header)),
+            Self::Prevalidated { header, state, .. } => Ok(state.document(header)),
+        }
+    }
+
+    fn prevalidated_state(&self) -> Option<&SessionState> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Prevalidated { state, .. } => Some(state.as_ref()),
+        }
+    }
+
+    fn into_parts(self) -> Result<(SessionHeader, SessionState, Option<f64>), HistoryError> {
+        match self {
+            Self::Loaded(loaded) => {
+                let state = SessionState::from_loaded(&loaded)?;
+                Ok((loaded.header, state, loaded.modified_at_ms))
+            }
+            Self::Prevalidated {
+                header,
+                state,
+                modified_at_ms,
+            } => Ok((header, *state, modified_at_ms)),
+        }
+    }
+
+    fn entry_count_hint(&self) -> usize {
+        match self {
+            Self::Loaded(loaded) => loaded.mutations.len(),
+            Self::Prevalidated { state, .. } => state.sequence() as usize,
+        }
+    }
 }
 
 /// Result of opening an existing persisted session journal from a [`crate::SessionRepository`].
 pub struct OpenedJournal {
-    pub loaded: LoadedSessionJournal,
-    pub journal: Box<dyn SessionJournal>,
+    content: JournalContent,
+    journal: Box<dyn SessionJournal>,
 }
 
 impl OpenedJournal {
+    /// Wraps raw persisted mutations returned by an external repository.
+    ///
+    /// Mutations are validated and replayed into a [`SessionState`] when consumed
+    /// via [`Self::into_state`] or [`Self::into_state_and_journal`].
+    pub fn from_loaded(loaded: LoadedSessionJournal, journal: Box<dyn SessionJournal>) -> Self {
+        Self {
+            content: JournalContent::Loaded(loaded),
+            journal,
+        }
+    }
+
+    /// Wraps an already-validated [`DecodedJsonl`] without re-extracting or
+    /// replaying its mutations a second time.
+    pub fn from_decoded(
+        decoded: DecodedJsonl,
+        modified_at_ms: Option<f64>,
+        journal: Box<dyn SessionJournal>,
+    ) -> Self {
+        let (header, state, _) = decoded.into_parts();
+        Self {
+            content: JournalContent::Prevalidated {
+                header,
+                state: Box::new(state),
+                modified_at_ms,
+            },
+            journal,
+        }
+    }
+
+    /// Wraps an already-validated [`PreparedFork`] without replaying its
+    /// mutations a second time.
+    pub fn from_prepared_fork(
+        fork: PreparedFork,
+        modified_at_ms: Option<f64>,
+        journal: Box<dyn SessionJournal>,
+    ) -> Self {
+        let (header, state) = fork.into_header_and_state();
+        Self {
+            content: JournalContent::Prevalidated {
+                header,
+                state: Box::new(state),
+                modified_at_ms,
+            },
+            journal,
+        }
+    }
+
+    pub fn header(&self) -> &SessionHeader {
+        self.content.header()
+    }
+
+    pub fn modified_at_ms(&self) -> Option<f64> {
+        self.content.modified_at_ms()
+    }
+
     pub fn location(&self) -> &SessionLocation {
         self.journal.location()
+    }
+
+    pub fn journal(&self) -> &dyn SessionJournal {
+        self.journal.as_ref()
+    }
+
+    pub fn journal_mut(&mut self) -> &mut dyn SessionJournal {
+        self.journal.as_mut()
+    }
+
+    /// Returns `true` when this handle already carries a pre-validated
+    /// [`SessionState`] and will skip replay when consumed.
+    pub fn is_prevalidated(&self) -> bool {
+        self.content.is_prevalidated()
+    }
+
+    /// Borrows the pre-validated [`SessionState`] when available without replaying.
+    pub fn prevalidated_state(&self) -> Option<&SessionState> {
+        self.content.prevalidated_state()
+    }
+
+    /// Projects a [`SessionDocument`] snapshot without consuming this handle.
+    pub fn document(&self) -> Result<SessionDocument, HistoryError> {
+        self.content.document()
+    }
+
+    /// Consumes this handle and returns its validated [`SessionHeader`] and
+    /// [`SessionState`], dropping the journal handle.
+    pub fn into_state(self) -> Result<(SessionHeader, SessionState), HistoryError> {
+        let (header, state, _) = self.content.into_parts()?;
+        Ok((header, state))
+    }
+
+    /// Consumes this handle and returns its validated header, state, optional
+    /// modified timestamp, and attached [`SessionJournal`].
+    pub fn into_state_and_journal(self) -> Result<OpenedJournalParts, HistoryError> {
+        let (header, state, modified_at_ms) = self.content.into_parts()?;
+        Ok((header, state, modified_at_ms, self.journal))
     }
 }
 
@@ -93,10 +281,11 @@ impl std::fmt::Debug for OpenedJournal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("OpenedJournal")
-            .field("session_id", &self.loaded.header.id)
+            .field("session_id", &self.content.header().id)
             .field("location", self.journal.location())
             .field("materialized", &self.journal.is_materialized())
-            .field("mutations", &self.loaded.mutations.len())
+            .field("prevalidated", &self.content.is_prevalidated())
+            .field("mutations", &self.content.entry_count_hint())
             .finish()
     }
 }
@@ -153,7 +342,7 @@ impl Drop for StagedPublicationGuard {
 /// [`crate::SessionRepository::import`]) that rolls itself back on drop unless
 /// explicitly converted via [`Self::commit`].
 pub struct StagedJournal {
-    loaded: Option<LoadedSessionJournal>,
+    content: Option<JournalContent>,
     journal: Option<Box<dyn SessionJournal>>,
     rollback: Option<Box<dyn FnOnce() + Send>>,
     validate_publication: Option<PublicationValidator>,
@@ -163,8 +352,15 @@ impl std::fmt::Debug for StagedJournal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("StagedJournal")
-            .field("session_id", &self.loaded.as_ref().map(|l| &l.header.id))
+            .field("session_id", &self.content.as_ref().map(|c| &c.header().id))
             .field("location", &self.journal.as_ref().map(|j| j.location()))
+            .field(
+                "prevalidated",
+                &self
+                    .content
+                    .as_ref()
+                    .is_some_and(JournalContent::is_prevalidated),
+            )
             .field("armed", &self.rollback.is_some())
             .field("has_validator", &self.validate_publication.is_some())
             .finish()
@@ -178,7 +374,49 @@ impl StagedJournal {
         rollback: impl FnOnce() + Send + 'static,
     ) -> Self {
         Self {
-            loaded: Some(loaded),
+            content: Some(JournalContent::Loaded(loaded)),
+            journal: Some(journal),
+            rollback: Some(Box::new(rollback)),
+            validate_publication: None,
+        }
+    }
+
+    /// Creates a staged journal carrying an already-validated [`DecodedJsonl`]
+    /// so committing or splitting it avoids replaying mutations a second time.
+    pub fn from_decoded(
+        decoded: DecodedJsonl,
+        modified_at_ms: Option<f64>,
+        journal: Box<dyn SessionJournal>,
+        rollback: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (header, state, _) = decoded.into_parts();
+        Self {
+            content: Some(JournalContent::Prevalidated {
+                header,
+                state: Box::new(state),
+                modified_at_ms,
+            }),
+            journal: Some(journal),
+            rollback: Some(Box::new(rollback)),
+            validate_publication: None,
+        }
+    }
+
+    /// Creates a staged journal carrying an already-validated [`PreparedFork`]
+    /// so committing or splitting it adopts the fork state with zero replay.
+    pub fn from_prepared_fork(
+        fork: PreparedFork,
+        modified_at_ms: Option<f64>,
+        journal: Box<dyn SessionJournal>,
+        rollback: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (header, state) = fork.into_header_and_state();
+        Self {
+            content: Some(JournalContent::Prevalidated {
+                header,
+                state: Box::new(state),
+                modified_at_ms,
+            }),
             journal: Some(journal),
             rollback: Some(Box::new(rollback)),
             validate_publication: None,
@@ -193,10 +431,39 @@ impl StagedJournal {
         self
     }
 
-    pub fn loaded(&self) -> &LoadedSessionJournal {
-        self.loaded
+    pub fn header(&self) -> &SessionHeader {
+        self.content
             .as_ref()
-            .expect("staged journal loaded state is present until commit")
+            .expect("staged journal content is present until commit")
+            .header()
+    }
+
+    pub fn modified_at_ms(&self) -> Option<f64> {
+        self.content
+            .as_ref()
+            .expect("staged journal content is present until commit")
+            .modified_at_ms()
+    }
+
+    pub fn is_prevalidated(&self) -> bool {
+        self.content
+            .as_ref()
+            .expect("staged journal content is present until commit")
+            .is_prevalidated()
+    }
+
+    pub fn prevalidated_state(&self) -> Option<&SessionState> {
+        self.content
+            .as_ref()
+            .expect("staged journal content is present until commit")
+            .prevalidated_state()
+    }
+
+    pub fn document(&self) -> Result<SessionDocument, HistoryError> {
+        self.content
+            .as_ref()
+            .expect("staged journal content is present until commit")
+            .document()
     }
 
     pub fn location(&self) -> &SessionLocation {
@@ -218,10 +485,10 @@ impl StagedJournal {
     /// journal while retaining rollback-on-drop semantics until publication.
     pub fn into_parts(mut self) -> (OpenedJournal, StagedPublicationGuard) {
         let opened = OpenedJournal {
-            loaded: self
-                .loaded
+            content: self
+                .content
                 .take()
-                .expect("staged journal loaded state is present until commit or into_parts"),
+                .expect("staged journal content is present until commit or into_parts"),
             journal: self
                 .journal
                 .take()
@@ -239,10 +506,10 @@ impl StagedJournal {
         self.rollback = None;
         drop(self.validate_publication.take());
         OpenedJournal {
-            loaded: self
-                .loaded
+            content: self
+                .content
                 .take()
-                .expect("staged journal loaded state is present until commit"),
+                .expect("staged journal content is present until commit"),
             journal: self
                 .journal
                 .take()
@@ -257,7 +524,7 @@ impl Drop for StagedJournal {
             // Release the journal and validator handles before running rollback so
             // file-backed journals close open descriptors prior to cleanup.
             drop(self.journal.take());
-            drop(self.loaded.take());
+            drop(self.content.take());
             drop(self.validate_publication.take());
             rollback();
         }
@@ -294,7 +561,11 @@ mod tests {
             Ok(false)
         }
 
-        async fn append(&mut self, _batch: &[SessionMutation]) -> Result<(), HistoryError> {
+        async fn append(
+            &mut self,
+            _batch: &[SessionMutation],
+            _durability: CommitDurability,
+        ) -> Result<(), HistoryError> {
             Ok(())
         }
     }
@@ -350,7 +621,7 @@ mod tests {
                 }
             },
         );
-        assert_eq!(staged.loaded().header.id, "stage-1");
+        assert_eq!(staged.header().id, "stage-1");
         assert_eq!(
             staged.location(),
             &SessionLocation::Memory {
@@ -382,7 +653,7 @@ mod tests {
             },
         );
         let opened = committed_staged.commit();
-        assert_eq!(opened.loaded.header.id, "stage-2");
+        assert_eq!(opened.header().id, "stage-2");
         assert_eq!(
             opened.location(),
             &SessionLocation::Memory {
@@ -458,7 +729,7 @@ mod tests {
         });
 
         let (opened, guard) = staged_drop.into_parts();
-        assert_eq!(opened.loaded.header.id, "parts-drop");
+        assert_eq!(opened.header().id, "parts-drop");
         assert_eq!(rollback_count.load(Ordering::SeqCst), 0);
         assert!(guard.validate_publication().is_ok());
         assert!(matches!(
@@ -489,7 +760,7 @@ mod tests {
         .with_publication_validator(|| Ok(()));
 
         let (opened_commit, guard_commit) = staged_commit.into_parts();
-        assert_eq!(opened_commit.loaded.header.id, "parts-commit");
+        assert_eq!(opened_commit.header().id, "parts-commit");
         assert!(guard_commit.validate_publication().is_ok());
         guard_commit.commit();
         drop(opened_commit);
@@ -601,5 +872,72 @@ mod tests {
         assert_eq!(keyless_opaque.storage_key(), None);
         assert_eq!(keyless_opaque.file_path(), None);
         assert!(keyless_opaque.is_persistent());
+    }
+
+    #[test]
+    fn prevalidated_opened_and_staged_journals_preserve_state_across_handoff() {
+        let mut state = SessionState::new();
+        let (first_id, batch) = state
+            .prepare_append_message(pi_core::Message::user(pi_core::UserMessage::text(
+                "hello", 1,
+            )))
+            .unwrap();
+        state.apply(batch);
+        let source_header = SessionHeader::new("source");
+
+        // DecodedJsonl -> OpenedJournal::from_decoded stays prevalidated.
+        let encoded = state.encode_jsonl(&source_header).unwrap();
+        let decoded = crate::decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
+        let opened = OpenedJournal::from_decoded(
+            decoded,
+            Some(42.0),
+            Box::new(StubJournal {
+                location: SessionLocation::Memory {
+                    key: "memory://source".to_string(),
+                },
+                dropped: None,
+            }),
+        );
+        assert!(opened.is_prevalidated());
+        assert_eq!(opened.header().id, "source");
+        assert_eq!(opened.modified_at_ms(), Some(42.0));
+        let (header, restored_state, modified_at_ms, _journal) =
+            opened.into_state_and_journal().unwrap();
+        assert_eq!(header.id, "source");
+        assert_eq!(modified_at_ms, Some(42.0));
+        assert_eq!(restored_state.sequence(), 1);
+        assert_eq!(restored_state.document(&header).messages().len(), 1);
+
+        // PreparedFork -> StagedJournal::from_prepared_fork stays prevalidated across commit and into_parts.
+        let fork = state
+            .prepare_fork(
+                &source_header,
+                SessionHeader::new("fork-prevalidated"),
+                &crate::ForkOptions::Branch {
+                    entry_id: Some(first_id),
+                    position: Some(crate::ForkPosition::At),
+                },
+            )
+            .unwrap();
+        let staged = StagedJournal::from_prepared_fork(
+            fork,
+            Some(99.0),
+            Box::new(StubJournal {
+                location: SessionLocation::Memory {
+                    key: "memory://fork-prevalidated".to_string(),
+                },
+                dropped: None,
+            }),
+            || {},
+        );
+        assert!(staged.is_prevalidated());
+        assert_eq!(staged.header().id, "fork-prevalidated");
+        assert_eq!(staged.modified_at_ms(), Some(99.0));
+        let (opened_fork, guard) = staged.into_parts();
+        assert!(opened_fork.is_prevalidated());
+        let (fork_header, fork_state) = opened_fork.into_state().unwrap();
+        assert_eq!(fork_header.id, "fork-prevalidated");
+        assert_eq!(fork_state.document(&fork_header).messages().len(), 1);
+        guard.commit();
     }
 }

@@ -157,38 +157,39 @@ pub(crate) fn query_sessions(
     engine: &SqliteEngine,
     request: &SessionQuery,
 ) -> Result<SessionQueryResult, StoreError> {
-    let connection = engine.open()?;
-    let session_id = request
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let around_message_id = request
-        .around_message_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let query = request
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    engine.with_read_connection(|connection| {
+        let session_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let around_message_id = request
+            .around_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let query = request
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
 
-    match (session_id, around_message_id, query) {
-        (None, Some(_), _) => Ok(SessionQueryResult::NotFound {
-            message: "session_id is required when around_message_id is specified.".to_string(),
-        }),
-        (Some(session_ref), Some(anchor_ref), _) => {
-            scroll_session(&connection, session_ref, anchor_ref, request).map_err(Into::into)
+        match (session_id, around_message_id, query) {
+            (None, Some(_), _) => Ok(SessionQueryResult::NotFound {
+                message: "session_id is required when around_message_id is specified.".to_string(),
+            }),
+            (Some(session_ref), Some(anchor_ref), _) => {
+                scroll_session(connection, session_ref, anchor_ref, request).map_err(Into::into)
+            }
+            (Some(session_ref), None, _) => {
+                read_session(connection, session_ref, request).map_err(Into::into)
+            }
+            (None, None, Some(search_text)) => {
+                discover_sessions(connection, search_text, request).map_err(Into::into)
+            }
+            (None, None, None) => browse_sessions(connection, request).map_err(Into::into),
         }
-        (Some(session_ref), None, _) => {
-            read_session(&connection, session_ref, request).map_err(Into::into)
-        }
-        (None, None, Some(search_text)) => {
-            discover_sessions(&connection, search_text, request).map_err(Into::into)
-        }
-        (None, None, None) => browse_sessions(&connection, request).map_err(Into::into),
-    }
+    })
 }
 
 fn browse_sessions(

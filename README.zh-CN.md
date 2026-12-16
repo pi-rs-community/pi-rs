@@ -83,8 +83,8 @@ pi
 
 ### 从源码运行
 
-仓库开发要求 Rust 1.98 或更新版本以及 Node.js 20 或更新版本。仓库通过
-`rust-toolchain.toml` 固定使用 Rust 1.98.0。
+仓库开发要求 Rust 1.100 或更新版本以及 Node.js 20 或更新版本。仓库通过
+`rust-toolchain.toml` 固定使用 Rust 1.100.1。
 
 ```bash
 git clone https://github.com/pi-rs-community/pi-rs.git
@@ -497,6 +497,38 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 - `/resume` 会恢复会话 cwd、模型、消息树、队列和压缩状态；插件代码与资源始终从当前
   generation 重新构建，不从会话文件反序列化。
 - 打开中断会话保持严格零副作用（不发起任何 Provider 或工具 I/O）并暴露待恢复状态：直接发送新消息或切分支会自动补齐中断 tool result 并将旧操作闭合为 aborted；显式执行 `/continue`、`--continue --resume-run` 或 RPC `resume_interrupted` 时，仅安全兑现 `DeferredHandle` 后台响应并重放 `ToolReplay::Safe` 工具（含带边界重放账本的 `codemode` 脚本），绝不盲目重跑 `ToolReplay::Never` 外部副作用工具，同时也支持对按 `Esc` 手动停止或因 Provider 报错中断的已结算轮次直接原地续跑而无需重新输入消息。
+
+## 性能基准
+
+同机（Apple Silicon `aarch64-macos`）下以 TypeScript 版 Pi（`pi-ts`，`legacy/pi` 生产打包产物，Node.js 运行）作为基线，在相同测试夹具与工作负载下对比 `pi-rs` release 构建（除特殊说明外均为 p50 延迟；完整 11 套 Rust 基准明细见 [crates/pi-bench/README.md](crates/pi-bench/README.md)）：
+
+| 工作负载 | `pi-ts`（基线） | `pi-rs` | 对比 |
+| --- | ---: | ---: | ---: |
+| 读取 16,384 条分支最新 50 条 | 583.46 µs | 2.62 µs | **快 222.3×** |
+| 上下文 Token 估算（256 / 1,024 条消息） | 2.58 / 2.50 µs | 42 ns / 42 ns | **快 59.5–61.5×** |
+| CLI `--help` 冷启动 | 168.55 ms | 7.26 ms | **快 23.2×** |
+| CLI `--version` 冷启动 | 140.27 ms | 7.04 ms | **快 19.9×** |
+| 峰值内存 RSS（`--help`） | 111.9 MiB | 9.9 MiB | **省 11.3×** |
+| 新建会话路径分配（1,000 既有会话） | 14.71 µs | 1.58 µs | **快 9.3×** |
+| Fork 16,384 条会话落盘 | 91.99 ms | 19.25 ms | **快 4.8×** |
+| TUI `/resume` 目录扫描（20 本项目 + 200 其他） | 12.88 ms | 3.24 ms | **快 4.0×** |
+| 发现 64 / 400 个 Skills（`SKILL.md`） | 8.78 ms / 71.00 ms | 4.27 ms / 21.55 ms | **快 2.1–3.3×** |
+| 进程内创建空项目会话 | 4.54 ms | 1.51 ms | **快 3.0×** |
+| 进程内创建会话（1,000 既有会话 / 400 Skills） | 4.49 ms / 68.95 ms | 1.78 ms / 27.91 ms | **快 2.5×** |
+| `find` `**/*.rs`（1,000 跟踪 + 100 忽略文件） | 10.64 ms | 5.45 ms | **快 2.0×** |
+| 进程内创建会话（含 `auth.json`） | 3.90 ms | 2.11 ms | **快 1.8×** |
+| 恢复大历史会话（12,288 条） | 19.59 ms | 12.86 ms | **快 1.5×** |
+| TUI 流式 Markdown 增量渲染（20 块） | 181.79 µs | 123.12 µs | **快 1.5×** |
+| 恢复中等历史会话（3,072 条） | 4.75 ms | 3.73 ms | **快 1.3×** |
+| 内存追加 1 条消息（16,384 条后） | 792 ns | 625 ns | **快 1.3×** |
+| 按 ID 查找已知 / 不存在会话（1,000 文件） | 49.82 ms / 47.90 ms | 43.38 ms / 44.03 ms | **快 1.09–1.1×** |
+| 恢复小历史会话（192 条） | 407.38 µs | 416.33 µs | 慢 1.02× |
+| `grep` 字面量未命中 / 正则匹配（1,000 文件） | 49.78 ms / 43.16 ms | 54.86 ms / 51.67 ms | 慢 1.10–1.20× |
+
+说明：
+- `pi-rs` 的 Fork 包含原子暂存 + `sync_data` 刷盘 + 重命名（`pi-ts` 为无 `fsync` 的 `writeFileSync`）；`find`/`grep` 为进程内纯 Rust 实现（无需拉起外部 `fd`/`rg` 子进程）；TUI 流式 Markdown 基准包含完整 `120×40` Ratatui 帧布局与绘制（`pi-ts` 仅测 `Markdown.render`）。
+- 27 项直接对比基准中，`pi-rs` 在 **24 项**上领先 `pi-ts`（覆盖冷启动、内存占用、进程内会话创建——空项目 1.51 ms、远端目录超时挂起场景非阻塞 SWR 仅 4.21 ms——Skills/会话发现、上下文估算、内存追加、中大型会话恢复、`find`、会话 ID 查找与 4.8× 更快的 Fork）；其余三项（小会话恢复与 1,000 个小临时文件进程内 `grep`）主要受 macOS APFS 逐文件 `open`/`read` 开销主导。
+- `SyncPolicy::Boundary` 下交互与 Daemon 单轮写入降至 **7.94 ms**（较 `Strict` 降 50.3%），8 路并行只读工具降至 **9.93 ms**（较 `Strict` 降 80.0% / 快 5.0×）；`TidyPlugin` 在 300 轮历史 + 200 行未闭合代码块流式重绘下全屏与 `--no-fullscreen` 均稳定在 **0.67 ms** p50。
 
 ## 架构
 

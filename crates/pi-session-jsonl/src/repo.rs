@@ -1,29 +1,35 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pi_session_core::{
-    HistoryError, OpenedJournal, SESSION_SCHEMA_VERSION, SessionDocument, SessionHeader,
-    SessionJournal, SessionLocation, SessionMutation, SessionRepository, SessionSummary,
+    HistoryError, OpenedJournal, PreparedFork, SESSION_SCHEMA_VERSION, SessionDocument,
+    SessionHeader, SessionJournal, SessionLocation, SessionRepository, SessionSummary,
     StagedJournal, decode_header_line, validate_header, validate_session_id,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
-use crate::import::stage_session_import_sync;
-use crate::journal::{JsonlJournal, stage_fork_to_path_sync};
+use crate::import::stage_session_import_sync_with_policy;
+use crate::journal::{JsonlJournal, SyncPolicy, stage_fork_to_path_sync};
 use crate::paths::{comparable_path, isolated_session_directory, isolated_session_path};
 use crate::store::{
-    JsonlSessionMetadata, metadata_modified_at, open_jsonl_journal_parts, read_first_line_bytes,
-    read_jsonl,
+    JsonlSessionMetadata, metadata_modified_at, open_jsonl_journal_parts_with_policy,
+    read_first_line_bytes, read_jsonl,
 };
 
 const PARALLEL_LOOKUP_MIN_FILES: usize = 64;
-const MAX_LOOKUP_WORKERS: usize = 8;
+const PARALLEL_LIST_MIN_FILES: usize = 16;
+const MAX_LOOKUP_WORKERS: usize = 12;
+const LOOKUP_TILE_SIZE: usize = 16;
+const LIST_TILE_SIZE: usize = 8;
 const PARENT_SESSION_METADATA_KEY: &str = "pi.coding-agent.parentSession";
 
 #[derive(Debug, Clone)]
 pub struct JsonlSessionRepo {
     sessions_root: PathBuf,
+    sync_policy: SyncPolicy,
 }
 
 /// A fresh UUID and its Pi-compatible location; allocation performs no writes
@@ -49,7 +55,17 @@ impl JsonlSessionRepo {
     pub fn new(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             sessions_root: sessions_root.into(),
+            sync_policy: SyncPolicy::Strict,
         }
+    }
+
+    pub fn with_sync_policy(mut self, sync_policy: SyncPolicy) -> Self {
+        self.sync_policy = sync_policy;
+        self
+    }
+
+    pub fn sync_policy(&self) -> SyncPolicy {
+        self.sync_policy
     }
 
     pub fn sessions_root(&self) -> &Path {
@@ -218,6 +234,14 @@ impl SessionRepository for JsonlSessionRepo {
             .map_err(|error| HistoryError::Storage(format!("JSONL list task failed: {error}")))?
     }
 
+    async fn find_by_id(&self, session_id: &str) -> Result<Option<SessionSummary>, HistoryError> {
+        let sessions_root = self.sessions_root.clone();
+        let target_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || find_session_by_id_sync(&sessions_root, &target_id))
+            .await
+            .map_err(|error| HistoryError::Storage(format!("JSONL lookup task failed: {error}")))?
+    }
+
     async fn create(
         &self,
         header: &SessionHeader,
@@ -225,6 +249,7 @@ impl SessionRepository for JsonlSessionRepo {
         validate_header(header)?;
         validate_session_id(&header.id)?;
         let sessions_root = self.sessions_root.clone();
+        let sync_policy = self.sync_policy;
         let session_id = header.id.clone();
         tokio::task::spawn_blocking(move || {
             let root = absolute_path(&sessions_root)?;
@@ -232,7 +257,7 @@ impl SessionRepository for JsonlSessionRepo {
                 "{}_{session_id}.jsonl",
                 session_timestamp(now_ms())
             ));
-            let journal = JsonlJournal::deferred(path)?;
+            let journal = JsonlJournal::deferred_with_sync_policy(path, sync_policy)?;
             Ok(Box::new(journal) as Box<dyn SessionJournal>)
         })
         .await
@@ -241,12 +266,15 @@ impl SessionRepository for JsonlSessionRepo {
 
     async fn open(&self, locator: &str) -> Result<OpenedJournal, HistoryError> {
         let path = PathBuf::from(locator);
+        let sync_policy = self.sync_policy;
         tokio::task::spawn_blocking(move || {
-            let (loaded, journal) = open_jsonl_journal_parts(path, false)?;
-            Ok(OpenedJournal {
-                loaded,
-                journal: Box::new(journal),
-            })
+            let (decoded, modified_at, journal) =
+                open_jsonl_journal_parts_with_policy(path, false, sync_policy)?;
+            Ok(OpenedJournal::from_decoded(
+                decoded,
+                Some(modified_at),
+                Box::new(journal),
+            ))
         })
         .await
         .map_err(|error| HistoryError::Storage(format!("JSONL open task failed: {error}")))?
@@ -259,24 +287,19 @@ impl SessionRepository for JsonlSessionRepo {
             .map_err(|error| HistoryError::Storage(format!("JSONL read task failed: {error}")))?
     }
 
-    async fn fork(
-        &self,
-        header: &SessionHeader,
-        snapshot: &[SessionMutation],
-    ) -> Result<StagedJournal, HistoryError> {
-        validate_header(header)?;
-        validate_session_id(&header.id)?;
+    async fn fork(&self, fork: PreparedFork) -> Result<StagedJournal, HistoryError> {
+        validate_header(fork.header())?;
+        validate_session_id(&fork.header().id)?;
         let sessions_root = self.sessions_root.clone();
-        let header = header.clone();
-        let snapshot = snapshot.to_vec();
+        let sync_policy = self.sync_policy;
         tokio::task::spawn_blocking(move || {
-            let target_dir = resolve_fork_directory(&sessions_root, &header)?;
+            let target_dir = resolve_fork_directory(&sessions_root, fork.header())?;
             let target_path = target_dir.join(format!(
                 "{}_{}.jsonl",
                 session_timestamp(now_ms()),
-                header.id
+                fork.header().id
             ));
-            stage_fork_to_path_sync(target_path, header, snapshot)
+            stage_fork_to_path_sync(target_path, fork, sync_policy)
         })
         .await
         .map_err(|error| HistoryError::Storage(format!("JSONL fork task failed: {error}")))?
@@ -290,10 +313,11 @@ impl SessionRepository for JsonlSessionRepo {
         validate_header(header)?;
         validate_session_id(&header.id)?;
         let parent_path = parent_file_path(parent)?.to_path_buf();
+        let sync_policy = self.sync_policy;
         let child_id = header.id.clone();
         tokio::task::spawn_blocking(move || {
             let child_path = isolated_session_path(&parent_path, &child_id);
-            let journal = JsonlJournal::deferred(child_path)?;
+            let journal = JsonlJournal::deferred_with_sync_policy(child_path, sync_policy)?;
             Ok(Box::new(journal) as Box<dyn SessionJournal>)
         })
         .await
@@ -362,11 +386,12 @@ impl SessionRepository for JsonlSessionRepo {
 
     async fn import(&self, source: &str) -> Result<StagedJournal, HistoryError> {
         let sessions_root = self.sessions_root.clone();
+        let sync_policy = self.sync_policy;
         let source_path = PathBuf::from(source);
         tokio::task::spawn_blocking(move || {
             let root = absolute_path(&sessions_root)?;
             let destination = import_destination_in(&root, &source_path);
-            stage_session_import_sync(&source_path, &destination)
+            stage_session_import_sync_with_policy(&source_path, &destination, sync_policy)
         })
         .await
         .map_err(|error| HistoryError::Storage(format!("JSONL import task failed: {error}")))?
@@ -390,54 +415,243 @@ impl SessionRepository for JsonlSessionRepo {
     }
 }
 
-fn list_sessions_sync(sessions_root: &Path) -> Result<Vec<SessionSummary>, HistoryError> {
+struct ListCandidate {
+    path: PathBuf,
+    storage_key: Option<String>,
+}
+
+fn read_session_summary(
+    candidate: &ListCandidate,
+    line_buf: &mut Vec<u8>,
+) -> Option<SessionSummary> {
+    let mut file = std::fs::File::open(&candidate.path).ok()?;
+    read_first_line_bytes(&mut file, line_buf)?;
+    let header = decode_header_line(line_buf, 1).ok()?;
+    let modified_at = file
+        .metadata()
+        .ok()
+        .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+    let storage_key = candidate.storage_key.clone().unwrap_or_else(|| {
+        comparable_path(&candidate.path)
+            .to_string_lossy()
+            .into_owned()
+    });
+    Some(SessionSummary {
+        id: header.id,
+        created_at: header.created_at,
+        modified_at,
+        source_format: SESSION_SCHEMA_VERSION,
+        storage_key: Some(storage_key),
+        session_file: Some(candidate.path.clone()),
+        parent_session_id: header.parent_session_id,
+        metadata: header.metadata,
+        wire_fields: header.extra,
+    })
+}
+
+fn collect_list_candidates(sessions_root: &Path) -> Vec<ListCandidate> {
     if !sessions_root.exists() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let mut summaries = Vec::new();
-    let mut line_buf = Vec::with_capacity(512);
+    let mut candidates = Vec::new();
     let mut dirs = vec![sessions_root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let canonical_dir = std::fs::canonicalize(&dir).ok();
         for entry in entries.filter_map(Result::ok) {
+            let file_name = entry.file_name();
             let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                if path.parent() == Some(sessions_root) {
-                    dirs.push(path);
+            match entry.file_type().ok() {
+                Some(kind) if kind.is_dir() => {
+                    if path.parent() == Some(sessions_root) {
+                        dirs.push(path);
+                    }
                 }
-                continue;
+                Some(kind) if kind.is_file() => {
+                    if path.extension() != Some(OsStr::new("jsonl")) {
+                        continue;
+                    }
+                    let storage_key = canonical_dir
+                        .as_ref()
+                        .map(|root| root.join(&file_name).to_string_lossy().into_owned());
+                    candidates.push(ListCandidate { path, storage_key });
+                }
+                _ => {
+                    if path.extension() == Some(OsStr::new("jsonl")) {
+                        candidates.push(ListCandidate {
+                            path,
+                            storage_key: None,
+                        });
+                    }
+                }
             }
-            if path.extension() != Some(OsStr::new("jsonl")) {
-                continue;
-            }
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
-                continue;
-            }
-            let Ok(header) = decode_header_line(&line_buf, 1) else {
-                continue;
-            };
-            let modified_at = file
-                .metadata()
-                .ok()
-                .map_or(0.0, |metadata| metadata_modified_at(&metadata));
-            summaries.push(SessionSummary {
-                id: header.id,
-                created_at: header.created_at,
-                modified_at,
-                source_format: SESSION_SCHEMA_VERSION,
-                storage_key: Some(comparable_path(&path).to_string_lossy().into_owned()),
-                session_file: Some(path),
-                parent_session_id: header.parent_session_id,
-                metadata: header.metadata,
-                wire_fields: header.extra,
-            });
         }
     }
+    candidates
+}
+
+fn filename_matches_session_id(path: &Path, session_id: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+        return false;
+    };
+    stem == session_id
+        || stem
+            .strip_suffix(session_id)
+            .is_some_and(|prefix| prefix.ends_with('_'))
+}
+
+fn read_matching_session_summary(
+    candidate: &ListCandidate,
+    session_id: &str,
+    id_bytes: &[u8],
+    line_buf: &mut Vec<u8>,
+) -> Option<SessionSummary> {
+    let mut file = std::fs::File::open(&candidate.path).ok()?;
+    read_first_line_bytes(&mut file, line_buf)?;
+    if !line_buf.contains(&b'\\') && !contains_subslice(line_buf, id_bytes) {
+        return None;
+    }
+    let header = decode_header_line(line_buf, 1).ok()?;
+    if header.id != session_id {
+        return None;
+    }
+    let modified_at = file
+        .metadata()
+        .ok()
+        .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+    let storage_key = candidate.storage_key.clone().unwrap_or_else(|| {
+        comparable_path(&candidate.path)
+            .to_string_lossy()
+            .into_owned()
+    });
+    Some(SessionSummary {
+        id: header.id,
+        created_at: header.created_at,
+        modified_at,
+        source_format: SESSION_SCHEMA_VERSION,
+        storage_key: Some(storage_key),
+        session_file: Some(candidate.path.clone()),
+        parent_session_id: header.parent_session_id,
+        metadata: header.metadata,
+        wire_fields: header.extra,
+    })
+}
+
+fn pick_newer_summary(best: &mut Option<SessionSummary>, candidate: SessionSummary) {
+    let replace = best.as_ref().is_none_or(|current| {
+        candidate.modified_at.total_cmp(&current.modified_at) == std::cmp::Ordering::Greater
+    });
+    if replace {
+        *best = Some(candidate);
+    }
+}
+
+fn find_session_by_id_sync(
+    sessions_root: &Path,
+    session_id: &str,
+) -> Result<Option<SessionSummary>, HistoryError> {
+    let candidates = collect_list_candidates(sessions_root);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let id_bytes = session_id.as_bytes();
+    let mut line_buf = Vec::with_capacity(512);
+    let mut best: Option<SessionSummary> = None;
+
+    // Fast path: standard Pi filenames end with `_{session_id}.jsonl`, so open
+    // only matching filenames first before scanning arbitrary filenames.
+    for candidate in &candidates {
+        if filename_matches_session_id(&candidate.path, session_id)
+            && let Some(summary) =
+                read_matching_session_summary(candidate, session_id, id_bytes, &mut line_buf)
+        {
+            pick_newer_summary(&mut best, summary);
+        }
+    }
+    if best.is_some() {
+        return Ok(best);
+    }
+
+    // Fallback: scan remaining `.jsonl` files (e.g. imported or renamed files),
+    // skipping JSON parsing whenever the raw header line lacks `session_id`.
+    for candidate in &candidates {
+        if filename_matches_session_id(&candidate.path, session_id) {
+            continue;
+        }
+        if let Some(summary) =
+            read_matching_session_summary(candidate, session_id, id_bytes, &mut line_buf)
+        {
+            pick_newer_summary(&mut best, summary);
+        }
+    }
+    Ok(best)
+}
+
+fn list_sessions_sync(sessions_root: &Path) -> Result<Vec<SessionSummary>, HistoryError> {
+    let candidates = collect_list_candidates(sessions_root);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tile_count = candidates.len().div_ceil(LIST_TILE_SIZE);
+    let workers = if candidates.len() >= PARALLEL_LIST_MIN_FILES {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_LOOKUP_WORKERS)
+            .min(tile_count)
+    } else {
+        1
+    };
+
+    let mut summaries = if workers <= 1 {
+        let mut line_buf = Vec::with_capacity(512);
+        candidates
+            .iter()
+            .filter_map(|candidate| read_session_summary(candidate, &mut line_buf))
+            .collect::<Vec<_>>()
+    } else {
+        let next_tile = AtomicUsize::new(0);
+        let collected = Mutex::new(Vec::<SessionSummary>::with_capacity(candidates.len()));
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                let mut line_buf = Vec::with_capacity(512);
+                let mut local = Vec::new();
+                loop {
+                    let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tile_idx >= tile_count {
+                        break;
+                    }
+                    let start = tile_idx * LIST_TILE_SIZE;
+                    let end = (start + LIST_TILE_SIZE).min(candidates.len());
+                    for candidate in &candidates[start..end] {
+                        if let Some(summary) = read_session_summary(candidate, &mut line_buf) {
+                            local.push(summary);
+                        }
+                    }
+                }
+                if !local.is_empty() {
+                    collected
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(local);
+                }
+            };
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(run_worker));
+            }
+            run_worker();
+            for handle in handles {
+                handle.join().expect("session list worker panicked");
+            }
+        });
+        collected
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+
     summaries.sort_by(|left, right| {
         right
             .modified_at
@@ -486,14 +700,18 @@ fn find_exact_metadata(
     }
     let entries = std::fs::read_dir(directory)?
         .filter_map(Result::ok)
-        .filter(|entry| Path::new(&entry.file_name()).extension() == Some(OsStr::new("jsonl")))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            bytes.len() > 6 && bytes.ends_with(b".jsonl")
+        })
         .collect::<Vec<_>>();
     let workers = if entries.len() < PARALLEL_LOOKUP_MIN_FILES {
         1
     } else {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(MAX_LOOKUP_WORKERS)
+            .clamp(1, MAX_LOOKUP_WORKERS)
     };
     latest_matching_entry(&entries, id, workers)
 }
@@ -507,30 +725,76 @@ fn latest_matching_entry(
         return Ok(None);
     }
     if workers <= 1 {
-        return Ok(latest_in_chunk(entries, id));
+        return Ok(latest_in_slice(entries, 0, id).map(|(_, metadata)| metadata));
     }
+    let tile_count = entries.len().div_ceil(LOOKUP_TILE_SIZE);
+    let worker_count = workers.min(tile_count);
+    let next_tile = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let mut chunks = entries.chunks(entries.len().div_ceil(workers));
-        let first = chunks.next().expect("nonempty directory entries");
-        let pending = chunks
-            .map(|chunk| scope.spawn(move || latest_in_chunk(chunk, id)))
-            .collect::<Vec<_>>();
-        let mut latest = latest_in_chunk(first, id);
+        let run_worker = || {
+            let mut local_best: Option<(usize, JsonlSessionMetadata)> = None;
+            let mut line_buf = Vec::with_capacity(512);
+            let id_bytes = id.as_bytes();
+            loop {
+                let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tile_idx >= tile_count {
+                    break;
+                }
+                let start = tile_idx * LOOKUP_TILE_SIZE;
+                let end = (start + LOOKUP_TILE_SIZE).min(entries.len());
+                scan_entries_into_best(
+                    &entries[start..end],
+                    start,
+                    id,
+                    id_bytes,
+                    &mut line_buf,
+                    &mut local_best,
+                );
+            }
+            local_best
+        };
+        let mut pending = Vec::with_capacity(worker_count.saturating_sub(1));
+        for _ in 1..worker_count {
+            pending.push(scope.spawn(run_worker));
+        }
+        let mut latest = run_worker();
         for worker in pending {
             let candidate = worker.join().map_err(|_| {
                 HistoryError::Storage("session header lookup worker panicked".into())
             })?;
-            select_newer(&mut latest, candidate);
+            select_newer_indexed(&mut latest, candidate);
         }
-        Ok(latest)
+        Ok(latest.map(|(_, metadata)| metadata))
     })
 }
 
-fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessionMetadata> {
+fn latest_in_slice(
+    entries: &[std::fs::DirEntry],
+    base_index: usize,
+    id: &str,
+) -> Option<(usize, JsonlSessionMetadata)> {
     let mut latest = None;
     let mut line_buf = Vec::with_capacity(512);
-    let id_bytes = id.as_bytes();
-    for entry in entries {
+    scan_entries_into_best(
+        entries,
+        base_index,
+        id,
+        id.as_bytes(),
+        &mut line_buf,
+        &mut latest,
+    );
+    latest
+}
+
+fn scan_entries_into_best(
+    entries: &[std::fs::DirEntry],
+    base_index: usize,
+    id: &str,
+    id_bytes: &[u8],
+    line_buf: &mut Vec<u8>,
+    latest: &mut Option<(usize, JsonlSessionMetadata)>,
+) {
+    for (offset, entry) in entries.iter().enumerate() {
         if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
             continue;
         }
@@ -538,13 +802,13 @@ fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessi
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
-        if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
+        if read_first_line_bytes(&mut file, line_buf).is_none() {
             continue;
         }
-        if !line_buf.contains(&b'\\') && !contains_subslice(&line_buf, id_bytes) {
+        if !line_buf.contains(&b'\\') && !contains_subslice(line_buf, id_bytes) {
             continue;
         }
-        let Ok(header) = decode_header_line(&line_buf, 1) else {
+        let Ok(header) = decode_header_line(line_buf, 1) else {
             continue;
         };
         if header.id != id {
@@ -554,36 +818,52 @@ fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessi
             .metadata()
             .ok()
             .map_or(0.0, |metadata| metadata_modified_at(&metadata));
-        select_newer(
-            &mut latest,
-            Some(JsonlSessionMetadata::from_header(
-                path,
-                &header,
-                modified_at,
+        select_newer_indexed(
+            latest,
+            Some((
+                base_index + offset,
+                JsonlSessionMetadata::from_header(path, &header, modified_at),
             )),
         );
     }
-    latest
 }
 
-fn select_newer(
-    latest: &mut Option<JsonlSessionMetadata>,
-    candidate: Option<JsonlSessionMetadata>,
+fn select_newer_indexed(
+    latest: &mut Option<(usize, JsonlSessionMetadata)>,
+    candidate: Option<(usize, JsonlSessionMetadata)>,
 ) {
-    if let Some(candidate) = candidate
-        && latest
-            .as_ref()
-            .is_none_or(|previous| candidate.modified_at > previous.modified_at)
+    if let Some((candidate_index, candidate_meta)) = candidate
+        && latest.as_ref().is_none_or(|(prev_index, previous)| {
+            candidate_meta.modified_at > previous.modified_at
+                || (candidate_meta.modified_at == previous.modified_at
+                    && candidate_index < *prev_index)
+        })
     {
-        *latest = Some(candidate);
+        *latest = Some((candidate_index, candidate_meta));
     }
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut pos = 0;
+    while pos <= last_start {
+        if let Some(rel) = haystack[pos..=last_start].iter().position(|&b| b == first) {
+            let start = pos + rel;
+            if haystack[start + 1..start + needle.len()] == *rest {
+                return true;
+            }
+            pos = start + 1;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, HistoryError> {
@@ -947,11 +1227,19 @@ mod tests {
         assert!(!state.has_conversation());
         assert!(!journal.is_materialized());
         assert!(!path.exists());
-        assert!(journal.append(&state.mutations()).await.is_err());
+        assert!(
+            journal
+                .append(
+                    &state.mutations(),
+                    pi_session_core::CommitDurability::Durable
+                )
+                .await
+                .is_err()
+        );
         assert!(repo.list().await.unwrap().is_empty());
 
         let (_msg_id, msg_batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
             .unwrap();
         assert!(msg_batch.contains_conversation());
         let mut backlog = state.mutations();
@@ -969,7 +1257,8 @@ mod tests {
             .open(journal.location().storage_key().unwrap())
             .await
             .unwrap();
-        let reopened = SessionState::from_loaded(&opened.loaded).unwrap();
+        assert!(opened.is_prevalidated());
+        let (_, reopened) = opened.into_state().unwrap();
         assert_eq!(reopened.name().as_deref(), Some("draft"));
         assert_eq!(reopened.sequence(), 3);
         assert_eq!(reopened.stats().message_count, 1);
@@ -987,16 +1276,19 @@ mod tests {
         let mut state = SessionState::new();
 
         let (_id1, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("one", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("one", 1)))
             .unwrap();
         assert!(journal.materialize(&header, b1.mutations()).await.unwrap());
         state.apply(b1);
 
         journal.test_set_fail_sync();
         let (_id2, b2) = state
-            .prepare_append_message(Message::User(UserMessage::text("two", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("two", 2)))
             .unwrap();
-        let error = journal.append(b2.mutations()).await.unwrap_err();
+        let error = journal
+            .append(b2.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("injected journal sync failure"));
         assert_eq!(state.stats().message_count, 1);
         assert_eq!(state.sequence(), 1);
@@ -1055,19 +1347,28 @@ mod tests {
         let b2 = state
             .prepare_set_name(Some("Fixture Session".into()))
             .unwrap();
-        journal.append(b2.mutations()).await.unwrap();
+        journal
+            .append(b2.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b2);
 
         let b3 = state
             .prepare_set_label(&first_id, Some("start".into()))
             .unwrap();
-        journal.append(b3.mutations()).await.unwrap();
+        journal
+            .append(b3.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b3);
 
         let b4 = state
             .prepare_create_lane("review", Some(&first_id))
             .unwrap();
-        journal.append(b4.mutations()).await.unwrap();
+        journal
+            .append(b4.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b4);
 
         let (_rec, b5) = state
@@ -1083,19 +1384,25 @@ mod tests {
                 })),
             })
             .unwrap();
-        journal.append(b5.mutations()).await.unwrap();
+        journal
+            .append(b5.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b5);
 
         let (_second_id, b6) = state
             .prepare_append_entry(
                 SessionEntry::message(
-                    AgentMessage::from_message(Message::User(UserMessage::text("second", 200)))
+                    AgentMessage::from_message(Message::user(UserMessage::text("second", 200)))
                         .unwrap(),
                 ),
                 MAIN_LANE,
             )
             .unwrap();
-        journal.append(b6.mutations()).await.unwrap();
+        journal
+            .append(b6.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b6);
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
@@ -1128,12 +1435,13 @@ mod tests {
         assert_eq!(lines[6]["seq"], 6);
 
         let opened = crate::open_jsonl_journal(&path).await.unwrap();
-        let reopened_state = SessionState::from_loaded(&opened.loaded).unwrap();
+        assert!(opened.is_prevalidated());
+        let (reopened_header, reopened_state) = opened.into_state().unwrap();
         assert_eq!(
-            reopened_state.encode_jsonl(&opened.loaded.header).unwrap(),
+            reopened_state.encode_jsonl(&reopened_header).unwrap(),
             on_disk
         );
-        let doc_from_open = reopened_state.document(&opened.loaded.header);
+        let doc_from_open = reopened_state.document(&reopened_header);
         let doc_from_read = read_jsonl(&path).unwrap();
         assert_eq!(doc_from_open.header, doc_from_read.header);
         assert_eq!(doc_from_open.entries, doc_from_read.entries);
@@ -1161,15 +1469,18 @@ mod tests {
 
         let mut state = SessionState::new();
         let (first_id, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
             .unwrap();
         assert!(journal.materialize(&header, b1.mutations()).await.unwrap());
         state.apply(b1);
 
         let (_second_id, b2) = state
-            .prepare_append_message(Message::User(UserMessage::text("world", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("world", 2)))
             .unwrap();
-        journal.append(b2.mutations()).await.unwrap();
+        journal
+            .append(b2.mutations(), pi_session_core::CommitDurability::Durable)
+            .await
+            .unwrap();
         state.apply(b2);
 
         let parent_location = journal.location().clone();
@@ -1189,17 +1500,20 @@ mod tests {
         );
 
         // 2. Fork: uncommitted drop rolls back; committed fork persists; bucket preserved when under root.
-        let fork_snapshot = state
-            .create_fork_mutations(&ForkOptions::Branch {
-                entry_id: Some(first_id.clone()),
-                position: Some(ForkPosition::At),
-            })
-            .unwrap();
+        let fork_options = ForkOptions::Branch {
+            entry_id: Some(first_id.clone()),
+            position: Some(ForkPosition::At),
+        };
         let dropped_fork = repo
-            .fork(&SessionHeader::new("fork-drop"), &fork_snapshot)
+            .fork(
+                state
+                    .prepare_fork(&header, SessionHeader::new("fork-drop"), &fork_options)
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let dropped_fork_path = dropped_fork.location().file_path().unwrap().to_path_buf();
+        assert!(dropped_fork.is_prevalidated());
         assert!(dropped_fork_path.exists());
         assert!(dropped_fork.validate_publication().is_ok());
         drop(dropped_fork);
@@ -1207,7 +1521,11 @@ mod tests {
 
         // Replaced fork destination fails publication validation and is preserved on rollback.
         let replaced_fork = repo
-            .fork(&SessionHeader::new("fork-replaced"), &fork_snapshot)
+            .fork(
+                state
+                    .prepare_fork(&header, SessionHeader::new("fork-replaced"), &fork_options)
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let replaced_fork_path = replaced_fork.location().file_path().unwrap().to_path_buf();
@@ -1232,14 +1550,18 @@ mod tests {
                 Some(&bucket_dir.join("parent.jsonl").to_string_lossy().as_ref()),
             )
             .unwrap();
-        let committed_fork = repo
-            .fork(&bucket_fork_header, &fork_snapshot)
-            .await
-            .unwrap()
-            .commit();
+        let prepared_bucket_fork = state
+            .prepare_fork(&header, bucket_fork_header, &fork_options)
+            .unwrap();
+        let expected_fork_seq = prepared_bucket_fork.state().sequence();
+        let committed_fork = repo.fork(prepared_bucket_fork).await.unwrap().commit();
         let fork_path = committed_fork.location().file_path().unwrap().to_path_buf();
         assert_eq!(fork_path.parent(), Some(bucket_dir.as_path()));
-        assert_eq!(committed_fork.loaded.mutations.len(), fork_snapshot.len());
+        assert!(committed_fork.is_prevalidated());
+        assert_eq!(
+            committed_fork.prevalidated_state().unwrap().sequence(),
+            expected_fork_seq
+        );
         assert_eq!(repo.list().await.unwrap().len(), 2);
 
         // Outside-root parentSession metadata falls back safely into sessions_root.
@@ -1257,7 +1579,11 @@ mod tests {
             )
             .unwrap();
         let outside_fork = repo
-            .fork(&outside_fork_header, &fork_snapshot)
+            .fork(
+                state
+                    .prepare_fork(&header, outside_fork_header, &fork_options)
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let outside_fork_path = outside_fork.location().file_path().unwrap().to_path_buf();
@@ -1283,7 +1609,7 @@ mod tests {
 
         let mut child_state = SessionState::new();
         let (_cid, cb) = child_state
-            .prepare_append_message(Message::User(UserMessage::text("subtask", 3)))
+            .prepare_append_message(Message::user(UserMessage::text("subtask", 3)))
             .unwrap();
         assert!(
             child_journal
@@ -1343,12 +1669,8 @@ mod tests {
             .open_child(&parent_location, &child_path.to_string_lossy())
             .await
             .unwrap();
-        assert_eq!(
-            SessionState::from_loaded(&opened_child.loaded)
-                .unwrap()
-                .sequence(),
-            1
-        );
+        assert!(opened_child.is_prevalidated());
+        assert_eq!(opened_child.into_state().unwrap().1.sequence(), 1);
 
         // 4. Delete removes existing file and returns false when absent.
         let fork_key = committed_fork.location().storage_key().unwrap().to_string();
@@ -1373,7 +1695,7 @@ mod tests {
         let mut parent_journal = repo.create(&parent_header).await.unwrap();
         let parent_state = SessionState::new();
         let (_id, batch) = parent_state
-            .prepare_append_message(Message::User(UserMessage::text("parent", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("parent", 1)))
             .unwrap();
         parent_journal
             .materialize(&parent_header, batch.mutations())
@@ -1385,7 +1707,7 @@ mod tests {
         let external_path = directory.path().join("external-secret.jsonl");
         let external_state = SessionState::new();
         let (_eid, ebatch) = external_state
-            .prepare_append_message(Message::User(UserMessage::text("secret", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("secret", 2)))
             .unwrap();
         create_jsonl_journal_parts(
             external_path.clone(),

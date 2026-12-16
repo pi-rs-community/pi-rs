@@ -132,7 +132,7 @@ impl HttpAuth for GateCallAuth {
 
 #[tokio::test]
 async fn cancelled_request_waiting_for_auth_never_dispatches() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let application_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancellation_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,7 +191,7 @@ async fn cancelled_request_waiting_for_auth_never_dispatches() {
 
 #[tokio::test]
 async fn cancelled_auth_wait_releases_the_data_admission_slot() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let auth = std::sync::Arc::new(GateAuth {
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
@@ -224,7 +224,7 @@ async fn cancelled_auth_wait_releases_the_data_admission_slot() {
 
 #[tokio::test]
 async fn cancelled_refresh_wait_releases_the_data_admission_slot() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
     let router = axum::Router::new().route(
@@ -265,7 +265,7 @@ async fn cancelled_refresh_wait_releases_the_data_admission_slot() {
 
 #[tokio::test]
 async fn cancelled_response_waiting_for_admission_drops_its_body() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     assert_eq!(
         super::http::cancelled_admission_without_ack_for_test()
             .await
@@ -276,7 +276,7 @@ async fn cancelled_response_waiting_for_admission_drops_its_body() {
 
 #[tokio::test]
 async fn ordinary_http_requests_have_bounded_parallel_admission() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let auth = std::sync::Arc::new(GateAuth {
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
@@ -308,7 +308,7 @@ async fn ordinary_http_requests_have_bounded_parallel_admission() {
 
 #[tokio::test]
 async fn common_stream_is_replaced_when_session_rotates() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let sessions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -420,7 +420,7 @@ async fn common_stream_is_replaced_when_session_rotates() {
 
 #[tokio::test]
 async fn common_stream_replays_auth_once_and_cleanup_reuses_the_latest_token() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let gets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -530,7 +530,7 @@ async fn common_stream_replays_auth_once_and_cleanup_reuses_the_latest_token() {
 
 #[tokio::test]
 async fn common_stream_resumes_from_the_latest_event_id() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -630,7 +630,7 @@ async fn common_stream_resumes_from_the_latest_event_id() {
 
 #[tokio::test]
 async fn common_get_405_disables_the_stream_without_closing_the_transport() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -715,7 +715,7 @@ async fn common_get_405_disables_the_stream_without_closing_the_transport() {
 
 #[tokio::test]
 async fn common_get_404_disables_the_stream_and_preserves_initialized_ordering() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -819,7 +819,7 @@ async fn common_get_404_disables_the_stream_and_preserves_initialized_ordering()
 
 #[tokio::test]
 async fn common_stream_retries_transient_open_and_body_failures() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -906,7 +906,7 @@ async fn common_stream_retries_transient_open_and_body_failures() {
 
 #[tokio::test]
 async fn response_stream_resumes_and_ignores_tail_failure_after_the_answer() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let resume_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let response_id = std::sync::Arc::new(std::sync::Mutex::new(None::<McpRequestId>));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1022,7 +1022,7 @@ async fn response_stream_resumes_and_ignores_tail_failure_after_the_answer() {
 
 #[tokio::test]
 async fn resumed_response_get_pins_server_request_responses_to_its_opening_session() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let initialize_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let response_id = std::sync::Arc::new(std::sync::Mutex::new(None::<McpRequestId>));
     let response_session = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
@@ -1205,7 +1205,7 @@ async fn resumed_response_get_pins_server_request_responses_to_its_opening_sessi
 
 #[tokio::test]
 async fn response_sse_releases_post_admission_at_headers() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let second_opened = std::sync::Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1256,7 +1256,7 @@ async fn response_sse_releases_post_admission_at_headers() {
 
 #[tokio::test]
 async fn setup_ping_uses_the_response_stream_opening_session() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let pong_seen = std::sync::Arc::new(tokio::sync::Notify::new());
     let pong_session = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1348,7 +1348,7 @@ async fn setup_ping_uses_the_response_stream_opening_session() {
 
 #[tokio::test]
 async fn modern_private_transport_emits_cached_raw_standard_headers_and_protocol_only_cleanup() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let call_headers = std::sync::Arc::new(std::sync::Mutex::new(None::<HeaderMap>));
     let delete_headers = std::sync::Arc::new(std::sync::Mutex::new(None::<HeaderMap>));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1474,7 +1474,7 @@ async fn modern_private_transport_emits_cached_raw_standard_headers_and_protocol
 
 #[tokio::test]
 async fn malformed_response_sse_reports_the_error_and_continues() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let diagnostics = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1552,7 +1552,7 @@ async fn malformed_response_sse_reports_the_error_and_continues() {
 
 #[tokio::test]
 async fn cancelled_response_does_not_open_a_resume_get_after_token_wait() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let resume_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cleanup_token = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1656,7 +1656,7 @@ async fn cancelled_response_does_not_open_a_resume_get_after_token_wait() {
 
 #[tokio::test]
 async fn delayed_older_headers_cannot_restore_an_obsolete_session() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let slow_entered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release_slow = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let deleted_session = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
@@ -2097,7 +2097,7 @@ async fn natural_child_exit_settles_stdout_eof_before_transport_completion() {
 
 #[tokio::test]
 async fn shared_http_fixture_matches_current_and_pi_owned_transports() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_default_tls_provider();
     let private = private_http_parity().await;
     let custom = Some(support::http::CUSTOM_HEADER_VALUE.to_owned());
     let expected = vec![

@@ -1,16 +1,73 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
 use crate::{
     FeatureSettingsPatch, PackageSource, PermissionsSettings, SessionPreference, SettingsContext,
     SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot,
-    UiSettingUpdate, document, store,
+    SettingsValues, UiSettingUpdate, document, store,
 };
 
 const CONFIG_DIRECTORY: &str = ".pi";
+const MAX_CACHED_SETTINGS_FILES: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                ino: meta.ino(),
+                dev: meta.dev(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+struct CachedSettingsDoc {
+    stamp: FileStamp,
+    document: Arc<Map<String, Value>>,
+}
+
+fn settings_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedSettingsDoc>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSettingsDoc>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_settings_file_cache(path: &Path) {
+    settings_file_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
 
 #[derive(Default)]
 struct ManagerState {
@@ -61,31 +118,52 @@ impl SettingsManager {
             .as_ref()
             .map(|overlay| overlay.settings.clone())
             .unwrap_or_default();
-        let raw_effective = if has_workspace_overlay {
-            document::deep_merge(&raw_global, &raw_workspace)
+        let global = if raw_global.is_empty() {
+            SettingsValues::default()
         } else {
-            document::deep_merge(&raw_global, &raw_project)
+            document::decode_values(
+                &raw_global,
+                Some((SettingsScope::Global, &global_path)),
+                &mut diagnostics,
+            )
         };
-
-        let global = document::decode_values(
-            &raw_global,
-            Some((SettingsScope::Global, &global_path)),
-            &mut diagnostics,
-        );
-        let project = document::decode_values(
-            &raw_project,
-            load_project.then_some((SettingsScope::Project, project_path.as_path())),
-            &mut diagnostics,
-        );
-        let workspace = document::decode_values(
-            &raw_workspace,
-            context
-                .workspace_overlay
-                .as_ref()
-                .map(|overlay| (SettingsScope::Workspace, overlay.path.as_path())),
-            &mut diagnostics,
-        );
-        let mut effective = document::decode_values(&raw_effective, None, &mut diagnostics);
+        let project = if raw_project.is_empty() {
+            SettingsValues::default()
+        } else {
+            document::decode_values(
+                &raw_project,
+                load_project.then_some((SettingsScope::Project, project_path.as_path())),
+                &mut diagnostics,
+            )
+        };
+        let workspace = if raw_workspace.is_empty() {
+            SettingsValues::default()
+        } else {
+            document::decode_values(
+                &raw_workspace,
+                context
+                    .workspace_overlay
+                    .as_ref()
+                    .map(|overlay| (SettingsScope::Workspace, overlay.path.as_path())),
+                &mut diagnostics,
+            )
+        };
+        let overlay_empty = if has_workspace_overlay {
+            raw_workspace.is_empty()
+        } else {
+            raw_project.is_empty()
+        };
+        let (raw_effective, mut effective) = if overlay_empty {
+            (raw_global.clone(), global.clone())
+        } else {
+            let raw_effective = if has_workspace_overlay {
+                document::deep_merge(&raw_global, &raw_workspace)
+            } else {
+                document::deep_merge(&raw_global, &raw_project)
+            };
+            let effective = document::decode_values(&raw_effective, None, &mut diagnostics);
+            (raw_effective, effective)
+        };
         let workspace_trust = raw_workspace
             .get("defaultProjectTrust")
             .and_then(Value::as_str)
@@ -490,6 +568,7 @@ impl SettingsManager {
         path: PathBuf,
         result: Result<Map<String, Value>, SettingsError>,
     ) -> Result<(), SettingsError> {
+        invalidate_settings_file_cache(&path);
         match result {
             Ok(document) => {
                 self.state
@@ -511,8 +590,54 @@ impl SettingsManager {
         scope: SettingsScope,
         path: &Path,
     ) -> (Map<String, Value>, Vec<SettingsDiagnostic>) {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => Some(FileStamp::from_metadata(&meta)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_settings_file_cache(path);
+                let empty = Map::new();
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .insert(path.to_path_buf(), empty.clone());
+                return (empty, Vec::new());
+            }
+            Err(_) => None,
+        };
+        if let Some(stamp) = meta {
+            let cached = settings_file_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .filter(|entry| entry.stamp == stamp)
+                .map(|entry| Arc::clone(&entry.document));
+            if let Some(doc) = cached {
+                let owned = (*doc).clone();
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .insert(path.to_path_buf(), owned.clone());
+                return (owned, Vec::new());
+            }
+        }
         match document::read(path) {
             Ok(document) => {
+                if let Some(stamp) = meta {
+                    let mut cache = settings_file_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.len() >= MAX_CACHED_SETTINGS_FILES && !cache.contains_key(path) {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        path.to_path_buf(),
+                        CachedSettingsDoc {
+                            stamp,
+                            document: Arc::new(document.clone()),
+                        },
+                    );
+                }
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -521,6 +646,7 @@ impl SettingsManager {
                 (document, Vec::new())
             }
             Err(error) => {
+                invalidate_settings_file_cache(path);
                 let diagnostic = SettingsDiagnostic {
                     scope,
                     path: path.to_path_buf(),

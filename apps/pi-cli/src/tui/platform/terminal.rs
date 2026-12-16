@@ -506,32 +506,31 @@ pub(in crate::tui) fn parse_color_scheme_report(data: &str) -> Option<TerminalAp
     result
 }
 
-/// Detect whether the active terminal supports OSC 8 clickable hyperlinks.
+/// Detect whether the active terminal supports OSC 8 clickable hyperlinks (cached once per process).
 pub(in crate::tui) fn supports_osc8_hyperlinks() -> bool {
-    if std::env::var("NO_HYPERLINKS").ok().as_deref() == Some("1") {
-        return false;
-    }
-    if matches!(
-        std::env::var("TERM_PROGRAM").as_deref(),
-        Ok("iTerm.app"
-            | "WezTerm"
-            | "ghostty"
-            | "kitty"
-            | "vscode"
-            | "WarpTerminal"
-            | "Hyper"
-            | "Tabby")
-    ) {
-        return true;
-    }
-    if std::env::var("KITTY_WINDOW_ID").is_ok()
-        || std::env::var("GHOSTTY_RESOURCES_DIR").is_ok()
-        || std::env::var("WT_SESSION").is_ok()
-        || std::env::var("VTE_VERSION").is_ok()
-    {
-        return true;
-    }
-    false
+    static SUPPORTS_OSC8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS_OSC8.get_or_init(|| {
+        if std::env::var("NO_HYPERLINKS").ok().as_deref() == Some("1") {
+            return false;
+        }
+        if matches!(
+            std::env::var("TERM_PROGRAM").as_deref(),
+            Ok("iTerm.app"
+                | "WezTerm"
+                | "ghostty"
+                | "kitty"
+                | "vscode"
+                | "WarpTerminal"
+                | "Hyper"
+                | "Tabby")
+        ) {
+            return true;
+        }
+        std::env::var("KITTY_WINDOW_ID").is_ok()
+            || std::env::var("GHOSTTY_RESOURCES_DIR").is_ok()
+            || std::env::var("WT_SESSION").is_ok()
+            || std::env::var("VTE_VERSION").is_ok()
+    })
 }
 
 /// Query OSC 10 (fg) and OSC 11 (bg) fenced by DA1 (`\x1b[c`), bounded by
@@ -790,13 +789,16 @@ fn record_terminal_cleanup_error(first_error: &mut Option<io::Error>, result: io
 /// left window margin, while still respecting explicit `settings.showHardwareCursor = false` or
 /// `PI_HARDWARE_CURSOR=0`.
 pub(crate) fn hardware_cursor_enabled() -> bool {
-    !matches!(
-        std::env::var("PI_HARDWARE_CURSOR").ok().as_deref(),
-        Some("0" | "false" | "FALSE" | "no" | "NO")
-    )
+    static HARDWARE_CURSOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HARDWARE_CURSOR.get_or_init(|| {
+        !matches!(
+            std::env::var("PI_HARDWARE_CURSOR").ok().as_deref(),
+            Some("0" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
 }
 
-pub(crate) fn sync_ime_cursor<B: ratatui::backend::Backend>(
+pub(crate) fn sync_ime_cursor_queued<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     cursor: Option<ratatui::layout::Position>,
     show_hardware_cursor: bool,
@@ -814,6 +816,15 @@ pub(crate) fn sync_ime_cursor<B: ratatui::backend::Backend>(
             terminal.hide_cursor()?;
         }
     }
+    Ok(())
+}
+
+pub(crate) fn sync_ime_cursor<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    cursor: Option<ratatui::layout::Position>,
+    show_hardware_cursor: bool,
+) -> Result<(), B::Error> {
+    sync_ime_cursor_queued(terminal, cursor, show_hardware_cursor)?;
     terminal.backend_mut().flush()
 }
 

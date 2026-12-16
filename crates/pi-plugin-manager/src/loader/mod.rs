@@ -10,13 +10,13 @@ use libloading::{Library, Symbol};
 
 use pi_plugin::channel::ChannelPlugin;
 use pi_plugin::native::{
-    BUILD_FINGERPRINT, CHANNEL_PLUGIN_ABI_VERSION, ChannelPluginCreateV47,
-    NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV47, PluginDescriptorFnV1,
-    PluginOptionsValue, ProviderPluginCreateV47,
+    BUILD_FINGERPRINT, CHANNEL_PLUGIN_ABI_VERSION, ChannelPluginCreateV48,
+    NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV48, PluginDescriptorFnV1,
+    PluginOptionsValue, ProviderPluginCreateV48,
 };
 #[cfg(feature = "ratatui")]
 use pi_plugin::native::{
-    PluginCreateTuiV47, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
+    PluginCreateTuiV48, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
 use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
 use pi_runtime::PiRuntimeBuilder;
@@ -24,11 +24,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v47\0";
+const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v48\0";
 #[cfg(feature = "ratatui")]
-const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v47\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v47\0";
-const CHANNEL_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_channel_plugin_create_v47\0";
+const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v48\0";
+const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v48\0";
+const CHANNEL_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_channel_plugin_create_v48\0";
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -280,9 +280,9 @@ struct FactoryCommon {
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV47,
+    create: PluginCreateV48,
     #[cfg(feature = "ratatui")]
-    create_tui: Option<PluginCreateTuiV47>,
+    create_tui: Option<PluginCreateTuiV48>,
 }
 
 impl NativePluginFactory {
@@ -333,7 +333,7 @@ pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::Tui
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV47,
+    create: ProviderPluginCreateV48,
 }
 
 impl NativeProviderPluginFactory {
@@ -357,7 +357,7 @@ impl NativeProviderPluginFactory {
 #[derive(Clone)]
 pub struct NativeChannelPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ChannelPluginCreateV47,
+    create: ChannelPluginCreateV48,
 }
 
 impl NativeChannelPluginFactory {
@@ -592,11 +592,11 @@ fn load_library(
             // SAFETY: The exact build fingerprint was verified before resolving
             // this Rust-ABI constructor, and the library remains pinned.
             let create = unsafe {
-                load_symbol::<PluginCreateV47>(
+                load_symbol::<PluginCreateV48>(
                     &pinned._library,
                     &package.artifact,
                     PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v47",
+                    "pi_plugin_create_v48",
                 )?
             };
             #[cfg(feature = "ratatui")]
@@ -604,11 +604,11 @@ fn load_library(
                 // SAFETY: Both the base build fingerprint and the Ratatui ABI version
                 // and fingerprint matched before resolving the Ratatui constructor.
                 Some(unsafe {
-                    load_symbol::<PluginCreateTuiV47>(
+                    load_symbol::<PluginCreateTuiV48>(
                         &pinned._library,
                         &package.artifact,
                         PLUGIN_TUI_CONSTRUCTOR_SYMBOL,
-                        "pi_plugin_create_tui_v47",
+                        "pi_plugin_create_tui_v48",
                     )?
                 })
             } else {
@@ -624,11 +624,11 @@ fn load_library(
         NativePluginKind::Provider => {
             // SAFETY: See the agent constructor branch above.
             let create = unsafe {
-                load_symbol::<ProviderPluginCreateV47>(
+                load_symbol::<ProviderPluginCreateV48>(
                     &pinned._library,
                     &package.artifact,
                     PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v47",
+                    "pi_provider_plugin_create_v48",
                 )?
             };
             Ok(LoadedFactory::Provider(NativeProviderPluginFactory {
@@ -647,11 +647,11 @@ fn load_library(
             // SAFETY: Both the base build fingerprint and the Channel ABI version
             // matched before resolving the Channel constructor.
             let create = unsafe {
-                load_symbol::<ChannelPluginCreateV47>(
+                load_symbol::<ChannelPluginCreateV48>(
                     &pinned._library,
                     &package.artifact,
                     CHANNEL_CONSTRUCTOR_SYMBOL,
-                    "pi_channel_plugin_create_v47",
+                    "pi_channel_plugin_create_v48",
                 )?
             };
             Ok(LoadedFactory::Channel(NativeChannelPluginFactory {
@@ -681,7 +681,15 @@ fn snapshot_artifact(artifact: &Path, agent_dir: &Path) -> Result<PathBuf, Nativ
     })?;
     let mut hasher = Sha256::new();
     hasher.update(&contents);
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = {
+        use std::fmt::Write as _;
+        let bytes = hasher.finalize();
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    };
     let file_name = artifact
         .file_name()
         .ok_or_else(|| NativePluginError::InvalidArtifactPath {

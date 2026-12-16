@@ -128,8 +128,17 @@ impl OutboxDispatcher {
         now_ms: i64,
         signal: AbortSignal,
     ) -> Result<DispatchReport, DaemonError> {
-        let mut report = self.release_and_merge_quiet_hours_due(now_ms)?;
-        let (claim_token, due_pending) = self.claim_due_pending(now_ms)?;
+        let this = self.clone();
+        let (mut report, claim_token, due_pending) =
+            tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
+                let report = this.release_and_merge_quiet_hours_due(now_ms)?;
+                let (claim_token, due_pending) = this.claim_due_pending(now_ms)?;
+                Ok((report, claim_token, due_pending))
+            })
+            .await
+            .map_err(|err| {
+                DaemonError::TransientStorage(format!("outbox blocking task failed: {err}"))
+            })??;
 
         for (idx, record) in due_pending.iter().enumerate() {
             if signal.is_aborted() {
@@ -257,6 +266,23 @@ impl OutboxDispatcher {
         &self,
         now_ms: i64,
     ) -> Result<DispatchReport, DaemonError> {
+        let has_held = self.outbox.store().with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM outbox_items
+                    WHERE status = 'held_for_quiet_hours'
+                      AND next_attempt_at_ms <= ?1
+                )",
+                params![now_ms],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(classify_sqlite_error)
+        })?;
+        if !has_held {
+            return Ok(DispatchReport::default());
+        }
+
         self.outbox.store().with_immediate_tx(|tx| {
             let mut report = DispatchReport::default();
             let quiet = quiet_hours_in_conn(tx)?;
@@ -411,6 +437,24 @@ impl OutboxDispatcher {
     }
 
     fn claim_due_pending(&self, now_ms: i64) -> Result<(String, Vec<OutboxRecord>), DaemonError> {
+        let has_due = self.outbox.store().with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM outbox_items
+                    WHERE status = 'pending'
+                      AND next_attempt_at_ms <= ?1
+                      AND (claim_token IS NULL OR lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                )",
+                params![now_ms],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(classify_sqlite_error)
+        })?;
+        if !has_due {
+            return Ok((String::new(), Vec::new()));
+        }
+
         let claim_token = Uuid::now_v7().to_string();
         let lease_until_ms = now_ms.saturating_add(self.lease_ttl_ms);
 

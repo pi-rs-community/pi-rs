@@ -169,7 +169,7 @@ fn calls(tools: &[(&str, &str)]) -> AgentMessage {
             .iter()
             .enumerate()
             .map(|(index, (name, path))| {
-                ContentBlock::ToolCall(ToolCall::new(
+                ContentBlock::tool_call(ToolCall::new(
                     index.to_string(),
                     *name,
                     raw_json(&json!({"path": path})),
@@ -255,7 +255,7 @@ fn file_tracking_carries_previous_checkpoint_and_excludes_retained_tail() {
         seq: 0,
         parent_id: None,
         timestamp_ms: 0,
-        entry: Arc::new(SessionEntry::Compaction(CompactionEntry {
+        entry: Arc::new(SessionEntry::compaction(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -484,7 +484,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
     let log =
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let root = log
-        .append_message(Message::User(pi_core::UserMessage::text("root", 0)))
+        .append_message(Message::user(pi_core::UserMessage::text("root", 0)))
         .await
         .unwrap();
     log.append_message(calls(&[("read", "over-budget.md")]))
@@ -499,7 +499,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
     )
     .await
     .unwrap();
-    log.append_message(Message::User(pi_core::UserMessage::text("new", 2)))
+    log.append_message(Message::user(pi_core::UserMessage::text("new", 2)))
         .await
         .unwrap();
     drop(log);

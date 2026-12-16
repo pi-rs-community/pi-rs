@@ -9,14 +9,18 @@ publish = false
 [dependencies]
 pi-plugin.workspace = true
 async-trait.workspace = true
-base64 = "0.22"
+base64 = "0.23.1"
+flate2.workspace = true
 pi-core.workspace = true
 pi-plugin-openai.workspace = true
 pi-plugin-anthropic.workspace = true
 pi-provider.workspace = true
-rand = "0.8"
+rand = "0.10.5"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11.3"
 tokio = { workspace = true, features = ["io-util", "net"] }
+
+[build-dependencies]
+flate2.workspace = true

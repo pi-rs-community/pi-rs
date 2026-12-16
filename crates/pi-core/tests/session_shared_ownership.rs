@@ -27,7 +27,7 @@ fn serde_agent_message_preserves_raw_extension_bytes() {
 fn custom_tool_message(argument_depth: usize) -> Message {
     Message::custom(CustomMessage {
         custom_type: "depth-boundary".into(),
-        content: CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(ToolCall::new(
+        content: CustomMessageContent::Blocks(vec![ContentBlock::tool_call(ToolCall::new(
             "call-depth",
             "depth_tool",
             nested_document(argument_depth),
@@ -127,16 +127,15 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let message =
-                CustomMessage {
-                    custom_type: "deep-extension".into(),
-                    content: CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(
-                        ToolCall::new("call-1", "deep_tool", nested_document(DEEP_VALUE_DEPTH)),
-                    )]),
-                    display: true,
-                    details: Some(nested_document(DEEP_VALUE_DEPTH)),
-                    timestamp_ms: 41,
-                };
+            let message = CustomMessage {
+                custom_type: "deep-extension".into(),
+                content: CustomMessageContent::Blocks(vec![ContentBlock::tool_call(
+                    ToolCall::new("call-1", "deep_tool", nested_document(DEEP_VALUE_DEPTH)),
+                )]),
+                display: true,
+                details: Some(nested_document(DEEP_VALUE_DEPTH)),
+                timestamp_ms: 41,
+            };
 
             let entry = SessionEntry::clone_custom_message(&message);
             let SessionEntry::CustomMessage(entry) = entry else {
@@ -224,14 +223,12 @@ fn borrowed_custom_content_clone_is_depth_independent_for_raw_arguments() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let accepted = CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(
+            let accepted = CustomMessageContent::Blocks(vec![ContentBlock::tool_call(
                 ToolCall::new("accepted", "depth", nested_document(510)),
             )]);
-            let deeper = CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(ToolCall::new(
-                "deeper",
-                "depth",
-                nested_document(4_096),
-            ))]);
+            let deeper = CustomMessageContent::Blocks(vec![ContentBlock::tool_call(
+                ToolCall::new("deeper", "depth", nested_document(4_096)),
+            )]);
 
             let blocks = accepted.to_blocks();
             assert_eq!(blocks.len(), 1);

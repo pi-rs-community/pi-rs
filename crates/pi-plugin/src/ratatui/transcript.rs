@@ -119,6 +119,10 @@ pub struct TranscriptEntryMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub index: usize,
+    /// Monotonic version of the item's semantic payload (`0` when unversioned in synthetic tests).
+    pub item_version: u64,
+    /// Monotonic version of the item's metadata/override state (`0` when unversioned).
+    pub meta_version: u64,
     pub kind: TranscriptEntryKind,
     pub meta: TranscriptEntryMeta,
 }

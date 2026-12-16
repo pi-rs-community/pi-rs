@@ -5,7 +5,7 @@ use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSessionEvent, ForkOptions, InMemorySessionRepository, Session, SessionEntry,
-    SessionHeader, SessionOptions, SessionRecord, SessionRepository, SessionState, SessionStore,
+    SessionHeader, SessionOptions, SessionRecord, SessionRepository, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
@@ -118,10 +118,10 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         session.close().await.unwrap();
 
         let opened = repo.open(name).await.unwrap();
-        let replayed = SessionState::from_loaded(&opened.loaded).unwrap();
-        let document = replayed.document(&opened.loaded.header);
+        let (opened_header, replayed) = opened.into_state().unwrap();
+        let document = replayed.document(&opened_header);
         assert_eq!(
-            replayed.context(&opened.loaded.header).unwrap().messages,
+            replayed.context(&opened_header).unwrap().messages,
             live_context
         );
         assert_eq!(
@@ -144,11 +144,12 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         {
             let (fork_header, _, fork_state) = replayed
                 .prepare_fork(
-                    &opened.loaded.header,
+                    &opened_header,
                     SessionHeader::new(format!("fork-{index}")),
                     &options,
                 )
-                .unwrap();
+                .unwrap()
+                .into_parts();
             let document = fork_state.document(&fork_header);
             assert_eq!(
                 fork_state.context(&fork_header).unwrap().messages,

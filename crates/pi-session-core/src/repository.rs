@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::{
-    HistoryError, LoadedSessionJournal, OpenedJournal, SESSION_SCHEMA_VERSION, SessionDocument,
-    SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionState, SessionSummary,
-    StagedJournal, now_ms, validate_header,
+    CommitDurability, HistoryError, LoadedSessionJournal, OpenedJournal, PreparedFork,
+    SESSION_SCHEMA_VERSION, SessionDocument, SessionHeader, SessionJournal, SessionLocation,
+    SessionMutation, SessionState, SessionSummary, StagedJournal, now_ms, validate_header,
 };
 
 /// Async high-level persistence repository for discovering, allocating, opening,
@@ -18,6 +18,17 @@ use crate::{
 pub trait SessionRepository: Send + Sync {
     /// Lists persisted top-level sessions known to this repository (newest first when available).
     async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError>;
+
+    /// Looks up a single persisted session summary by exact `session_id`.
+    /// Repositories with direct ID lookup (such as JSONL filename suffix resolution)
+    /// override this to avoid scanning every stored session on disk.
+    async fn find_by_id(&self, session_id: &str) -> Result<Option<SessionSummary>, HistoryError> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .find(|summary| summary.id == session_id))
+    }
 
     /// Allocates a new (deferred, unmaterialized) [`SessionJournal`] for `header`.
     async fn create(&self, header: &SessionHeader)
@@ -29,18 +40,14 @@ pub trait SessionRepository: Send + Sync {
     /// Reads an existing session document without modifying storage.
     async fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
         let opened = self.open(locator).await?;
-        let state = SessionState::from_loaded(&opened.loaded)?;
-        Ok(state.document(&opened.loaded.header))
+        let (header, state) = opened.into_state()?;
+        Ok(state.document(&header))
     }
 
-    /// Persists a staged fork destination initialized with `header` and `snapshot`.
+    /// Persists a staged fork destination initialized from a [`PreparedFork`].
     /// Dropping the returned [`StagedJournal`] before [`StagedJournal::commit`]
     /// rolls back the staged destination.
-    async fn fork(
-        &self,
-        header: &SessionHeader,
-        snapshot: &[SessionMutation],
-    ) -> Result<StagedJournal, HistoryError>;
+    async fn fork(&self, fork: PreparedFork) -> Result<StagedJournal, HistoryError>;
 
     /// Allocates a deferred [`SessionJournal`] for an isolated child session scoped
     /// to `parent`'s namespace.
@@ -177,10 +184,7 @@ impl InMemorySessionRepository {
 
         let journal =
             InMemoryJournal::materialized(Arc::clone(&self.inner), key, isolated_parent_key);
-        Ok(OpenedJournal {
-            loaded,
-            journal: Box::new(journal),
-        })
+        Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)))
     }
 }
 
@@ -262,13 +266,9 @@ impl SessionRepository for InMemorySessionRepository {
         Ok(state.document(&loaded.header))
     }
 
-    async fn fork(
-        &self,
-        header: &SessionHeader,
-        snapshot: &[SessionMutation],
-    ) -> Result<StagedJournal, HistoryError> {
-        validate_header(header)?;
-        let target_key = Self::storage_key_for(&header.id);
+    async fn fork(&self, fork: PreparedFork) -> Result<StagedJournal, HistoryError> {
+        validate_header(fork.header())?;
+        let target_key = Self::storage_key_for(&fork.header().id);
         let modified_at_ms = now_ms() as f64;
         {
             let mut guard = self
@@ -282,19 +282,14 @@ impl SessionRepository for InMemorySessionRepository {
                 target_key.clone(),
                 InMemorySessionRecord {
                     storage_key: target_key.clone(),
-                    header: header.clone(),
-                    mutations: snapshot.to_vec(),
+                    header: fork.header().clone(),
+                    mutations: fork.mutations().to_vec(),
                     modified_at_ms,
                     isolated_parent_key: None,
                 },
             );
         }
 
-        let loaded = LoadedSessionJournal {
-            header: header.clone(),
-            mutations: snapshot.to_vec(),
-            modified_at_ms: Some(modified_at_ms),
-        };
         let journal = Box::new(InMemoryJournal::materialized(
             Arc::clone(&self.inner),
             target_key.clone(),
@@ -302,12 +297,17 @@ impl SessionRepository for InMemorySessionRepository {
         ));
         let rollback_inner = Arc::clone(&self.inner);
         let rollback_key = target_key;
-        Ok(StagedJournal::new(loaded, journal, move || {
-            let mut guard = rollback_inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.sessions.remove(&rollback_key);
-        }))
+        Ok(StagedJournal::from_prepared_fork(
+            fork,
+            Some(modified_at_ms),
+            journal,
+            move || {
+                let mut guard = rollback_inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.sessions.remove(&rollback_key);
+            },
+        ))
     }
 
     async fn create_child(
@@ -481,7 +481,11 @@ impl SessionJournal for InMemoryJournal {
         Ok(true)
     }
 
-    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), HistoryError> {
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        _durability: CommitDurability,
+    ) -> Result<(), HistoryError> {
         if !self.materialized {
             return Err(HistoryError::Storage(format!(
                 "session journal {} is not materialized",
@@ -536,7 +540,7 @@ mod tests {
 
             let mut state = SessionState::new();
             let (first_id, batch) = state
-                .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+                .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
                 .unwrap();
             assert!(batch.contains_conversation());
             assert!(
@@ -551,13 +555,16 @@ mod tests {
             assert_eq!(repo.list().await.unwrap().len(), 1);
 
             let (_second_id, batch2) = state
-                .prepare_append_message(Message::User(UserMessage::text("world", 2)))
+                .prepare_append_message(Message::user(UserMessage::text("world", 2)))
                 .unwrap();
-            journal.append(batch2.mutations()).await.unwrap();
+            journal
+                .append(batch2.mutations(), CommitDurability::Durable)
+                .await
+                .unwrap();
             state.apply(batch2);
 
             let opened = repo.open("sess-async").await.unwrap();
-            let reopened_state = SessionState::from_loaded(&opened.loaded).unwrap();
+            let (_, reopened_state) = opened.into_state().unwrap();
             assert_eq!(reopened_state.sequence(), 2);
             assert_eq!(
                 repo.read_document("sess-async")
@@ -569,26 +576,28 @@ mod tests {
             );
 
             // Fork: dropped staged journal rolls back; committed fork persists.
-            let fork_snapshot = state
-                .create_fork_mutations(&ForkOptions::Branch {
-                    entry_id: Some(first_id.clone()),
-                    position: Some(ForkPosition::At),
-                })
+            let fork_options = ForkOptions::Branch {
+                entry_id: Some(first_id.clone()),
+                position: Some(ForkPosition::At),
+            };
+            let aborted_prepared = state
+                .prepare_fork(&header, SessionHeader::new("fork-drop"), &fork_options)
                 .unwrap();
-            let aborted_fork = repo
-                .fork(&SessionHeader::new("fork-drop"), &fork_snapshot)
-                .await
-                .unwrap();
+            let aborted_fork = repo.fork(aborted_prepared).await.unwrap();
             assert!(repo.open("fork-drop").await.is_ok());
             drop(aborted_fork);
             assert!(repo.open("fork-drop").await.is_err());
 
-            let committed_fork = repo
-                .fork(&SessionHeader::new("fork-keep"), &fork_snapshot)
-                .await
-                .unwrap()
-                .commit();
-            assert_eq!(committed_fork.loaded.mutations.len(), fork_snapshot.len());
+            let keep_prepared = state
+                .prepare_fork(&header, SessionHeader::new("fork-keep"), &fork_options)
+                .unwrap();
+            let expected_fork_seq = keep_prepared.state().sequence();
+            let committed_fork = repo.fork(keep_prepared).await.unwrap().commit();
+            assert!(committed_fork.is_prevalidated());
+            assert_eq!(
+                committed_fork.into_state().unwrap().1.sequence(),
+                expected_fork_seq
+            );
             assert!(repo.open("fork-keep").await.is_ok());
 
             // Child lifecycle: create_child, materialize, validate_child_locator, open_child.
@@ -598,7 +607,7 @@ mod tests {
             assert!(!child_journal.is_materialized());
             let mut child_state = SessionState::new();
             let (_child_msg, child_batch) = child_state
-                .prepare_append_message(Message::User(UserMessage::text("subtask", 3)))
+                .prepare_append_message(Message::user(UserMessage::text("subtask", 3)))
                 .unwrap();
             assert!(
                 child_journal
@@ -617,12 +626,7 @@ mod tests {
                 .unwrap();
             assert_eq!(child_key, "memory://sess-async/isolated/child-async");
             let opened_child = repo.open_child(&parent_loc, &child_key).await.unwrap();
-            assert_eq!(
-                SessionState::from_loaded(&opened_child.loaded)
-                    .unwrap()
-                    .sequence(),
-                1
-            );
+            assert_eq!(opened_child.into_state().unwrap().1.sequence(), 1);
             assert!(
                 repo.open_child(&parent_loc, "memory://other/isolated/child-async")
                     .await
@@ -651,9 +655,14 @@ mod tests {
             // Pre-materialization mutations live in SessionState; append before materialize errors.
             let mut state = SessionState::new();
             let (first_id, b1) = state
-                .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+                .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
                 .unwrap();
-            assert!(journal.append(b1.mutations()).await.is_err());
+            assert!(
+                journal
+                    .append(b1.mutations(), CommitDurability::Durable)
+                    .await
+                    .is_err()
+            );
             state.apply(b1);
             let b2 = state
                 .prepare_set_label(&first_id, Some("greeting".to_string()))
@@ -672,24 +681,24 @@ mod tests {
 
             // Append after materialization and reopen via SessionRepository::open.
             let (_second_id, b3) = state
-                .prepare_append_message(Message::User(UserMessage::text("follow-up", 2)))
+                .prepare_append_message(Message::user(UserMessage::text("follow-up", 2)))
                 .unwrap();
-            journal.append(b3.mutations()).await.unwrap();
+            journal
+                .append(b3.mutations(), CommitDurability::Durable)
+                .await
+                .unwrap();
             state.apply(b3);
 
             let reopened = repo.open("sess-1").await.unwrap();
-            let reopened_state = SessionState::from_loaded(&reopened.loaded).unwrap();
+            let (reopened_header, reopened_state) = reopened.into_state().unwrap();
             assert_eq!(
-                reopened_state
-                    .document(&reopened.loaded.header)
-                    .messages()
-                    .len(),
+                reopened_state.document(&reopened_header).messages().len(),
                 2
             );
             assert_eq!(reopened_state.label(&first_id).as_deref(), Some("greeting"));
 
             // Staged fork rolled back removes the forked entry cleanly.
-            let (fork_header, fork_mutations, _) = state
+            let prepared_aborted = state
                 .prepare_fork(
                     &header,
                     SessionHeader::new("fork-aborted"),
@@ -699,21 +708,14 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let staged_aborted = repo.fork(&fork_header, &fork_mutations).await.unwrap();
-            assert_eq!(
-                SessionState::from_loaded(staged_aborted.loaded())
-                    .unwrap()
-                    .document(&staged_aborted.loaded().header)
-                    .messages()
-                    .len(),
-                1
-            );
+            let staged_aborted = repo.fork(prepared_aborted).await.unwrap();
+            assert_eq!(staged_aborted.document().unwrap().messages().len(), 1);
             assert!(repo.open("fork-aborted").await.is_ok());
             drop(staged_aborted);
             assert!(repo.open("fork-aborted").await.is_err());
 
             // Committed fork persists and accepts further mutations independently.
-            let (fork_header2, fork_mutations2, mut fork_state) = state
+            let prepared_committed = state
                 .prepare_fork(
                     &header,
                     SessionHeader::new("fork-committed"),
@@ -723,17 +725,14 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let mut committed_fork = repo
-                .fork(&fork_header2, &fork_mutations2)
-                .await
-                .unwrap()
-                .commit();
+            let committed_fork = repo.fork(prepared_committed).await.unwrap().commit();
+            let (_fork_header, mut fork_state, _, mut fork_journal) =
+                committed_fork.into_state_and_journal().unwrap();
             let (_branched_id, branched_batch) = fork_state
-                .prepare_append_message(Message::User(UserMessage::text("branched", 3)))
+                .prepare_append_message(Message::user(UserMessage::text("branched", 3)))
                 .unwrap();
-            committed_fork
-                .journal
-                .append(branched_batch.mutations())
+            fork_journal
+                .append(branched_batch.mutations(), CommitDurability::Durable)
                 .await
                 .unwrap();
             fork_state.apply(branched_batch);
@@ -756,7 +755,7 @@ mod tests {
             let child_key = child_journal.location().storage_key().unwrap().to_string();
             let mut child_state = SessionState::new();
             let (_sub_id, sub_batch) = child_state
-                .prepare_append_message(Message::User(UserMessage::text("subagent task", 4)))
+                .prepare_append_message(Message::user(UserMessage::text("subagent task", 4)))
                 .unwrap();
             child_journal
                 .materialize(&child_header, sub_batch.mutations())
@@ -767,14 +766,8 @@ mod tests {
             // Isolated children are excluded from top-level list().
             assert_eq!(repo.list().await.unwrap().len(), 2);
             let restored_child = repo.open_child(&parent_location, &child_key).await.unwrap();
-            assert_eq!(
-                SessionState::from_loaded(&restored_child.loaded)
-                    .unwrap()
-                    .document(&restored_child.loaded.header)
-                    .messages()
-                    .len(),
-                1
-            );
+            let (child_header, child_state) = restored_child.into_state().unwrap();
+            assert_eq!(child_state.document(&child_header).messages().len(), 1);
             assert!(
                 repo.open_child(&parent_location, "memory://other/isolated/child-1")
                     .await
@@ -841,15 +834,15 @@ mod tests {
 
                 check(&mut state);
                 let (root, b) = state
-                    .prepare_append_message(Message::User(UserMessage::text("root", 1)))
+                    .prepare_append_message(Message::user(UserMessage::text("root", 1)))
                     .unwrap();
                 state.apply(b);
                 check(&mut state);
 
                 let (_ids, b) = state
                     .prepare_append_batch([
-                        message_entry(Message::User(UserMessage::text("second", 2))),
-                        message_entry(Message::User(UserMessage::text("third", 3))),
+                        message_entry(Message::user(UserMessage::text("second", 2))),
+                        message_entry(Message::user(UserMessage::text("third", 3))),
                     ])
                     .unwrap();
                 state.apply(b);
@@ -868,7 +861,7 @@ mod tests {
 
                 let (_id, b) = state
                     .prepare_append_entry(
-                        message_entry(Message::User(UserMessage::text("worker", 4))),
+                        message_entry(Message::user(UserMessage::text("worker", 4))),
                         "worker",
                     )
                     .unwrap();

@@ -238,7 +238,7 @@ impl PreparedRuntimePrompt {
     ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.runtime
             .prompt_locked(
-                PromptInput::Messages(vec![Message::User(input_user_message(
+                PromptInput::Messages(vec![Message::user(input_user_message(
                     self.text,
                     self.images,
                     self.timestamp_ms,

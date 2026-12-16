@@ -178,7 +178,7 @@ mod tests {
     fn request() -> RuntimeCompletionRequest {
         RuntimeCompletionRequest {
             system_prompt: "Summarize".into(),
-            messages: vec![Message::User(UserMessage::text("history", 1))],
+            messages: vec![Message::user(UserMessage::text("history", 1))],
             model: None,
             thinking_level: ThinkingLevel::Medium,
             thinking_budgets: None,
@@ -327,7 +327,7 @@ mod tests {
             "provider":"scripted", "model":"test", "usage":usage, "stopReason":"stop", "timestamp":2
         })).unwrap());
         req.messages
-            .push(Message::User(UserMessage::text("tail", 3)));
+            .push(Message::user(UserMessage::text("tail", 3)));
         assert_eq!(
             runtime
                 .prepare_summarization_request(req.clone())
@@ -335,7 +335,7 @@ mod tests {
             Some(15_902)
         );
         // New summary inserted before an old response invalidates that old usage.
-        req.messages[0] = Message::User(UserMessage::text("history", 4));
+        req.messages[0] = Message::user(UserMessage::text("history", 4));
         assert_eq!(
             runtime.prepare_summarization_request(req).max_output_tokens,
             Some(35_896)
@@ -363,7 +363,7 @@ mod tests {
         })];
         let mut projected = request();
         projected.system_prompt.clear();
-        projected.messages = vec![Message::User(UserMessage::text(content, 7))];
+        projected.messages = vec![Message::user(UserMessage::text(content, 7))];
 
         let custom = runtime.prepare_summarization_request(custom);
         let projected = runtime.prepare_summarization_request(projected);
@@ -393,7 +393,7 @@ mod tests {
             let mut req = request();
             req.system_prompt.clear();
             // Seven UTF-16 units for every two tokens. Surrogate pairs count twice.
-            req.messages = vec![Message::User(UserMessage::text(
+            req.messages = vec![Message::user(UserMessage::text(
                 format!(
                     "{}{}",
                     "😀abcde".repeat(input / 2),

@@ -203,11 +203,11 @@ impl NestedToolExecutor for FakeExecutor {
         }
         let arguments: Value = crate::deserialize_json(arguments.get().as_bytes()).unwrap();
         let mut result = ToolResult::text(arguments["value"].as_str().unwrap_or("text"));
-        result.usage = Some(Usage {
+        result.usage = Some(Box::new(Usage {
             output: 2,
             total_tokens: 2,
             ..Usage::default()
-        });
+        }));
         let structured_content = (name == "structured").then(|| {
             super::raw(
                 &json!({"content":[{"type":"text","text":"raw"}],"structuredContent":arguments}),
@@ -269,11 +269,11 @@ impl NestedToolExecutor for CancellationFinalizer {
         } else {
             ToolResult::text("ready")
         };
-        result.usage = Some(Usage {
+        result.usage = Some(Box::new(Usage {
             output: 3,
             total_tokens: 3,
             ..Usage::default()
-        });
+        }));
         Ok(NestedToolResult {
             call_id: ToolCallId::new(format!("script/{name}")),
             result,
@@ -600,13 +600,13 @@ fn codemode_loadout_changes_actual_registered_declarations_without_mutating_the_
         builder
             .register_tool(
                 PluginId::new("codemode"),
-                Arc::new(CodemodeTool {
-                    options: CodemodeOptions {
+                Arc::new(CodemodeTool::new(
+                    CodemodeOptions {
                         mode,
                         ..CodemodeOptions::default()
                     },
-                    replay_store: None,
-                }),
+                    None,
+                )),
             )
             .unwrap();
         for tool in context.nested_tools() {
@@ -806,13 +806,13 @@ async fn deadline_after_admission_uses_only_the_remaining_time() {
 async fn plain_codemode_has_no_models_but_configured_feature_exposes_them() {
     assert!(text_of(&script("return typeof models").await).ends_with("undefined"));
     let (_abort, signal) = AbortHandle::new();
-    let result = CodemodeTool {
-        options: CodemodeOptions {
+    let result = CodemodeTool::new(
+        CodemodeOptions {
             models: true,
             ..CodemodeOptions::default()
         },
-        replay_store: None,
-    }
+        None,
+    )
     .execute(
         ToolContext::standalone(signal),
         ToolCallId::new("models-test"),
@@ -1202,19 +1202,19 @@ fn deterministic_vm_reproduces_random_and_utc_virtual_clock_across_timezones_and
             // and verifies monotonic clamping (`Math.max(virtualNowMs, settledAtMs)`).
             let req1: vm::Request = requests_rx.blocking_recv().expect("first read request");
             replies_tx
-                .send(Reply {
+                .send(vm::VmMessage::Reply(Reply {
                     id: req1.id,
                     result: super::capture_reply_result(req1.id, Ok(Some("\"ok1\"".into()))),
                     settled_at_ms: Some(started_at_ms + 450),
-                })
+                }))
                 .unwrap();
             let req2: vm::Request = requests_rx.blocking_recv().expect("second read request");
             replies_tx
-                .send(Reply {
+                .send(vm::VmMessage::Reply(Reply {
                     id: req2.id,
                     result: super::capture_reply_result(req2.id, Ok(Some("\"ok2\"".into()))),
                     settled_at_ms: Some(started_at_ms + 100),
-                })
+                }))
                 .unwrap();
         });
         let outcome = vm::execute(VmInput {
@@ -1597,11 +1597,11 @@ mod codemode_replay_tests {
                 .unwrap_or("ok")
                 .to_string();
             let mut result = ToolResult::text(format!("{name}:{val}#{n}"));
-            result.usage = Some(Usage {
+            result.usage = Some(Box::new(Usage {
                 output: 2,
                 total_tokens: 2,
                 ..Usage::default()
-            });
+            }));
             Ok(NestedToolResult {
                 call_id: ToolCallId::new(format!("nested/{name}/{n}")),
                 result,
@@ -2006,10 +2006,7 @@ mod codemode_replay_tests {
         let path_c = store.file_path(&key_c);
         std::fs::create_dir_all(store.replay_dir()).unwrap();
         // Replace codeSha256 and runId so Header passes, while the journal still requires a 2nd call (`grep`)!
-        let code_c_sha = {
-            use sha2::{Digest, Sha256};
-            format!("{:x}", Sha256::digest(code_c.as_bytes()))
-        };
+        let code_c_sha = crate::replay::sha256_hex(code_c.as_bytes());
         let patched_c = {
             let mut lines: Vec<Value> = original_journal
                 .lines()

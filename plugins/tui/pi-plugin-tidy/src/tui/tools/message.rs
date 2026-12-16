@@ -47,7 +47,7 @@ impl TidyMessageWidgetRenderer {
 
 impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
     fn revision(&self) -> u64 {
-        self.ui_state.revision()
+        self.ui_state.message_widget_revision()
     }
 
     fn render_message(

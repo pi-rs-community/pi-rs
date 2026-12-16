@@ -40,7 +40,7 @@ impl TidyMarkdownMiddleware {
 
 impl MarkdownMiddleware for TidyMarkdownMiddleware {
     fn revision(&self) -> u64 {
-        self.ui_state.revision()
+        self.ui_state.markdown_revision()
     }
 
     fn preprocess(&self, source: &str, _ctx: &MarkdownContext<'_>) -> Option<String> {
@@ -48,8 +48,7 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
         if !cfg.enabled || !cfg.render_latex {
             return None;
         }
-        let rewritten = transform_latex_environments(source);
-        (rewritten != source).then_some(rewritten)
+        transform_latex_environments_if_changed(source)
     }
 
     fn transform_inline(
@@ -61,8 +60,20 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
         if !cfg.enabled || !cfg.hex_swatches {
             return spans;
         }
+        // Fast path: color swatches require `#` (hex) or `(` (`rgb(...)` / `hsl(...)`).
+        if !spans.iter().any(|span| {
+            let bytes = span.content.as_bytes();
+            bytes.contains(&b'#') || bytes.contains(&b'(')
+        }) {
+            return spans;
+        }
         let mut out = Vec::with_capacity(spans.len());
         for span in spans {
+            let bytes = span.content.as_bytes();
+            if !bytes.contains(&b'#') && !bytes.contains(&b'(') {
+                out.push(span);
+                continue;
+            }
             out.extend(expand_hex_swatches(
                 span.content.as_ref(),
                 span.style,
@@ -532,12 +543,20 @@ fn normalize_indented_blocks(markdown: &str) -> String {
     lines.join("\n")
 }
 
-/// Wraps standalone LaTeX display-math environments in `$$...$$` and dedents indented `\[`/`$$` blocks.
-pub(crate) fn transform_latex_environments(markdown: &str) -> String {
+/// Zero-allocation fast path for [`TidyMarkdownMiddleware::preprocess`]: returns `None`
+/// without allocating when no LaTeX environment or indented display-math block is present.
+pub(crate) fn transform_latex_environments_if_changed(markdown: &str) -> Option<String> {
     if !markdown.contains("\\begin{") && !markdown.contains("\\[") && !markdown.contains("$$") {
-        return markdown.to_string();
+        return None;
     }
-    normalize_indented_blocks(&wrap_display_environments(markdown))
+    let rewritten = normalize_indented_blocks(&wrap_display_environments(markdown));
+    (rewritten != markdown).then_some(rewritten)
+}
+
+/// Wraps standalone LaTeX display-math environments in `$$...$$` and dedents indented `\[`/`$$` blocks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn transform_latex_environments(markdown: &str) -> String {
+    transform_latex_environments_if_changed(markdown).unwrap_or_else(|| markdown.to_string())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

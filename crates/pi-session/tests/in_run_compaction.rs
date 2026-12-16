@@ -22,14 +22,12 @@ fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
 
 fn text_turn_with_usage(text: &str, input_tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                i64::MAX,
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            i64::MAX,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -39,14 +37,14 @@ fn text_turn_with_usage(text: &str, input_tokens: u64) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: input_tokens,
                 total_tokens: input_tokens,
                 ..Usage::default()
             },
-        },
+        ),
     ])
 }
 

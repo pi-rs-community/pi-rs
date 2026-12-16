@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -361,14 +361,25 @@ fn prefixed_command(prefix: Option<&str>, command: &str) -> String {
 
 #[derive(Default)]
 struct BashUpdateState {
-    tail: String,
+    tail: VecDeque<u8>,
     last_update: Option<Instant>,
 }
 
 impl BashUpdateState {
     fn push(&mut self, chunk: &str) -> Option<String> {
-        self.tail.push_str(chunk);
-        trim_rolling_tail(&mut self.tail);
+        let max_bytes = MAX_OUTPUT_BYTES * 2;
+        let bytes = chunk.as_bytes();
+        if bytes.len() >= max_bytes {
+            self.tail.clear();
+            let start = bytes.len() - max_bytes;
+            self.tail.extend(&bytes[start..]);
+        } else {
+            self.tail.extend(bytes);
+            if self.tail.len() > max_bytes {
+                let excess = self.tail.len() - max_bytes;
+                self.tail.drain(..excess);
+            }
+        }
         let now = Instant::now();
         if self
             .last_update
@@ -377,20 +388,14 @@ impl BashUpdateState {
             return None;
         }
         self.last_update = Some(now);
-        Some(update_snapshot(&self.tail))
+        let contiguous = self.tail.make_contiguous();
+        let start = contiguous
+            .iter()
+            .position(|byte| byte & 0xc0 != 0x80)
+            .unwrap_or(contiguous.len());
+        let text = String::from_utf8_lossy(&contiguous[start..]);
+        Some(update_snapshot(&text))
     }
-}
-
-fn trim_rolling_tail(output: &mut String) {
-    let max_bytes = MAX_OUTPUT_BYTES * 2;
-    if output.len() <= max_bytes {
-        return;
-    }
-    let mut start = output.len() - max_bytes;
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
-    output.drain(..start);
 }
 
 fn update_snapshot(output: &str) -> String {
@@ -1001,7 +1006,8 @@ mod tests {
             .filter_map(|line| state.push(&format!("line {line}\n")))
             .collect::<Vec<_>>();
         assert!(updates.len() < 25);
-        assert!(state.tail.contains("line 4999\n"));
+        let tail = String::from_utf8_lossy(state.tail.make_contiguous());
+        assert!(tail.contains("line 4999\n"));
     }
 
     #[test]

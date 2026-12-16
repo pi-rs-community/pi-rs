@@ -117,36 +117,35 @@ impl Tool for HashlineEditTool {
         }
         let cwd = require_tool_cwd(&context)?;
         let path = resolve_to_cwd(&cwd, requested)?;
-        let metadata = tokio::fs::symlink_metadata(&path)
-            .await
-            .map_err(|e| execution(e.to_string()))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(execution("target must be a regular non-symlink file"));
-        }
-        if metadata.len() > MAX_WRITE_BYTES as u64 {
-            return Err(execution("file is too large"));
-        }
-        let original = tokio::fs::read(&path)
-            .await
-            .map_err(|e| execution(e.to_string()))?;
-        let prepared = prepare_hashline_edits(&original, edits, || {
-            context.signal().check().map_err(|_| ToolError::Aborted)
-        })?;
-        context.signal().check().map_err(|_| ToolError::Aborted)?;
-        let path_copy = path.clone();
-        let bytes = prepared.output_bytes;
-        tokio::task::spawn_blocking(move || {
-            snapshot_and_atomic_replace(&path_copy, &original, &bytes)
+        let requested_owned = requested.to_owned();
+        let signal = context.signal().clone();
+        let context_diff = tokio::task::spawn_blocking(move || {
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            let metadata =
+                std::fs::symlink_metadata(&path).map_err(|e| execution(e.to_string()))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(execution("target must be a regular non-symlink file"));
+            }
+            if metadata.len() > MAX_WRITE_BYTES as u64 {
+                return Err(execution("file is too large"));
+            }
+            let original = std::fs::read(&path).map_err(|e| execution(e.to_string()))?;
+            let prepared = prepare_hashline_edits(&original, edits, || {
+                signal.check().map_err(|_| ToolError::Aborted)
+            })?;
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            snapshot_and_atomic_replace(&path, &original, &prepared.output_bytes)
+                .map_err(|e| execution(e.to_string()))?;
+            Ok::<_, ToolError>(prepared.context_diff)
         })
         .await
-        .map_err(|e| execution(e.to_string()))?
-        .map_err(|e| execution(e.to_string()))?;
+        .map_err(|e| execution(e.to_string()))??;
         let mut result = ToolResult::text(format!(
-            "Successfully applied hashline edits to {requested}."
+            "Successfully applied hashline edits to {requested_owned}."
         ));
         result.details = Some(raw_json(json!({
-            "diff": prepared.context_diff.diff,
-            "firstChangedLine": prepared.context_diff.first_changed_line,
+            "diff": context_diff.diff,
+            "firstChangedLine": context_diff.first_changed_line,
         })));
         Ok(result)
     }
@@ -218,57 +217,70 @@ fn prepare_hashline_edits(
             });
         }
     }
+    // Sort ascending by line position and check adjacency for overlaps in O(K log K).
     resolved.sort_by(|a, b| {
-        b.start
-            .cmp(&a.start)
-            .then_with(|| a.op.precedence().cmp(&b.op.precedence()))
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| b.op.precedence().cmp(&a.op.precedence()))
     });
     for i in 0..resolved.len() {
         for j in i + 1..resolved.len() {
+            if resolved[j].start > resolved[i].end {
+                break;
+            }
             if resolved[i].start <= resolved[j].end && resolved[j].start <= resolved[i].end {
                 return Err(invalid("overlapping edits; combine them"));
             }
         }
     }
-    let mut file_lines = old_lines.clone();
+    // O(N) forward assembly instead of O(N * K) repeated Vec::splice shifts.
+    let mut file_lines = Vec::with_capacity(old_lines.len());
+    let mut spans = Vec::with_capacity(resolved.len());
+    let mut cursor = 0usize;
     let mut changed = false;
-    let mut reverse_spans = Vec::with_capacity(resolved.len());
     for edit in resolved {
         match edit.op {
             Operation::Replace => {
-                if file_lines[edit.start..=edit.end] != edit.lines {
+                if old_lines[edit.start..=edit.end] != edit.lines {
+                    file_lines.extend(old_lines[cursor..edit.start].iter().cloned());
                     let new_len = edit.lines.len();
-                    file_lines.splice(edit.start..=edit.end, edit.lines);
-                    reverse_spans.push(LineEditSpan {
+                    file_lines.extend(edit.lines);
+                    spans.push(LineEditSpan {
                         old_start: edit.start,
                         old_end: edit.end + 1,
                         new_len,
                     });
+                    cursor = edit.end + 1;
                     changed = true;
                 }
             }
             Operation::Prepend => {
                 if !edit.lines.is_empty() {
+                    file_lines.extend(old_lines[cursor..edit.start].iter().cloned());
                     let new_len = edit.lines.len();
-                    file_lines.splice(edit.start..edit.start, edit.lines);
-                    reverse_spans.push(LineEditSpan {
+                    file_lines.extend(edit.lines);
+                    spans.push(LineEditSpan {
                         old_start: edit.start,
                         old_end: edit.start,
                         new_len,
                     });
+                    cursor = edit.start;
                     changed = true;
                 }
             }
             Operation::Append => {
                 if !edit.lines.is_empty() {
-                    let new_len = edit.lines.len();
                     let insert_at = edit.start + 1;
-                    file_lines.splice(insert_at..insert_at, edit.lines);
-                    reverse_spans.push(LineEditSpan {
+                    file_lines.extend(old_lines[cursor..insert_at].iter().cloned());
+                    let new_len = edit.lines.len();
+                    file_lines.extend(edit.lines);
+                    spans.push(LineEditSpan {
                         old_start: insert_at,
                         old_end: insert_at,
                         new_len,
                     });
+                    cursor = insert_at;
                     changed = true;
                 }
             }
@@ -277,9 +289,9 @@ fn prepare_hashline_edits(
     if !changed {
         return Err(execution("no changes made; all edits were no-ops"));
     }
-    reverse_spans.reverse();
+    file_lines.extend(old_lines[cursor..].iter().cloned());
     let context_diff =
-        generate_windowed_line_diff(&old_lines, &file_lines, trailing_newline, &reverse_spans, 4);
+        generate_windowed_line_diff(&old_lines, &file_lines, trailing_newline, &spans, 4);
 
     let mut new_normalized = file_lines.join("\n");
     if trailing_newline {
@@ -364,7 +376,8 @@ fn validate_anchor(anchor: &str, lines: &[String], had_bom: bool) -> Result<usiz
         return Err(invalid(format!("line {line} out of range")));
     }
     let actual = hashline_tag(line - 1, &lines[line - 1], had_bom);
-    if actual != format!("{}#{}", line, &caps[2]) {
+    let actual_hash = actual.split_once('#').map(|(_, h)| h).unwrap_or("");
+    if actual_hash != &caps[2] {
         return Err(execution(format!(
             "hash mismatch at line {line}; actual is {actual}. Re-read the file."
         )));

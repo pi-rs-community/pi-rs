@@ -8,9 +8,10 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::raw_frame::{RawRpcCodec, RawRpcSink, RpcOutputField, RpcRequestId};
+use crate::raw_frame::RpcRequestId;
 
 type Completion = oneshot::Sender<Result<(), String>>;
+type StdoutFrame = (Vec<u8>, Option<Completion>);
 
 struct Write {
     bytes: Vec<u8>,
@@ -21,7 +22,6 @@ struct Output {
     sender: mpsc::UnboundedSender<Write>,
     worker: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
-    codec: RawRpcCodec,
 }
 
 impl Drop for Output {
@@ -35,45 +35,82 @@ pub(crate) struct RpcOutput(Arc<Output>);
 
 pub(crate) struct PreparedRpcWrite(Vec<u8>);
 
-#[derive(Default)]
-struct PreparedSink(Option<Vec<u8>>);
-
-impl RawRpcSink for PreparedSink {
-    fn publish(&mut self, complete_frame: Vec<u8>) {
-        debug_assert!(self.0.is_none(), "one RPC value must publish one frame");
-        self.0 = Some(complete_frame);
-    }
-}
-
 enum Destination {
-    Stdout,
+    Stdout {
+        tx: std::sync::mpsc::Sender<StdoutFrame>,
+        cancelled: Arc<AtomicBool>,
+    },
     #[cfg(test)]
     Writer(Box<dyn AsyncWrite + Unpin + Send>),
 }
 
-#[derive(Default)]
-struct WriteCancellation(Arc<AtomicBool>);
-
-impl Drop for WriteCancellation {
+impl Drop for Destination {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        match self {
+            Self::Stdout { cancelled, .. } => {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            Self::Writer(_) => {}
+        }
     }
 }
 
 impl Destination {
-    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+    fn stdout() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<StdoutFrame>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread_cancelled = Arc::clone(&cancelled);
+        let _ = std::thread::Builder::new()
+            .name("pi-rpc-stdout".into())
+            .spawn(move || {
+                while let Ok((mut bytes, first_ack)) = rx.recv() {
+                    let mut acks = Vec::new();
+                    if let Some(ack) = first_ack {
+                        acks.push(ack);
+                    }
+                    // Coalesce any immediately queued frames into one stdout write syscall.
+                    while let Ok((more, ack)) = rx.try_recv() {
+                        bytes.extend_from_slice(&more);
+                        if let Some(ack) = ack {
+                            acks.push(ack);
+                        }
+                    }
+                    let result = if bytes.is_empty() {
+                        Ok(())
+                    } else {
+                        write_stdout(&bytes, &thread_cancelled).map_err(|error| error.to_string())
+                    };
+                    let failed = result.is_err();
+                    for ack in acks {
+                        let _ = ack.send(result.clone());
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+            });
+        Self::Stdout { tx, cancelled }
+    }
+
+    async fn write(&mut self, bytes: Vec<u8>, wait_ack: bool) -> Result<(), String> {
         match self {
-            Self::Stdout => {
-                let cancellation = WriteCancellation::default();
-                let cancelled = cancellation.0.clone();
-                tokio::task::spawn_blocking(move || write_stdout(&bytes, &cancelled))
-                    .await
-                    .map_err(|error| format!("RPC output task failed: {error}"))?
-                    .map_err(|error| error.to_string())
+            Self::Stdout { tx, .. } => {
+                if wait_ack {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    tx.send((bytes, Some(ack_tx)))
+                        .map_err(|_| "RPC output closed".to_string())?;
+                    ack_rx.await.map_err(|_| "RPC output closed".to_string())?
+                } else {
+                    tx.send((bytes, None))
+                        .map_err(|_| "RPC output closed".to_string())
+                }
             }
             #[cfg(test)]
             Self::Writer(writer) => async {
-                writer.write_all(&bytes).await?;
+                if !bytes.is_empty() {
+                    writer.write_all(&bytes).await?;
+                }
                 writer.flush().await
             }
             .await
@@ -140,26 +177,35 @@ fn write_fd(
 
 impl RpcOutput {
     pub(crate) fn new() -> Self {
-        Self::with_destination(Destination::Stdout, RawRpcCodec::standard())
+        Self::with_destination(Destination::stdout())
     }
 
     #[cfg(test)]
     pub(crate) fn with_writer(writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        Self::with_destination(
-            Destination::Writer(Box::new(writer)),
-            RawRpcCodec::standard(),
-        )
+        Self::with_destination(Destination::Writer(Box::new(writer)))
     }
 
-    fn with_destination(mut destination: Destination, codec: RawRpcCodec) -> Self {
+    fn with_destination(mut destination: Destination) -> Self {
         let (sender, mut receiver) = mpsc::unbounded_channel::<Write>();
         let (closing, closed) = watch::channel(false);
         let worker = tokio::spawn(async move {
-            while let Some(write) = receiver.recv().await {
-                let result = destination.write(write.bytes).await;
+            while let Some(first) = receiver.recv().await {
+                let mut batch = first.bytes;
+                let mut completions = Vec::new();
+                if let Some(completion) = first.completion {
+                    completions.push(completion);
+                }
+                while let Ok(next) = receiver.try_recv() {
+                    batch.extend_from_slice(&next.bytes);
+                    if let Some(completion) = next.completion {
+                        completions.push(completion);
+                    }
+                }
+                let wait_ack = !completions.is_empty();
+                let result = destination.write(batch, wait_ack).await;
                 let failed = result.is_err();
-                if let Some(completion) = write.completion {
-                    let _ = completion.send(result);
+                for completion in completions {
+                    let _ = completion.send(result.clone());
                 }
                 if failed {
                     break;
@@ -171,21 +217,13 @@ impl RpcOutput {
             sender,
             worker,
             closed,
-            codec,
         }))
     }
 
     pub(crate) fn prepare(&self, value: Value) -> Result<PreparedRpcWrite, String> {
-        let encoded = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-        let mut sink = PreparedSink::default();
-        self.0
-            .codec
-            .publisher(&mut sink)
-            .publish_bytes(encoded)
-            .map_err(|error| error.to_string())?;
-        sink.0
-            .map(PreparedRpcWrite)
-            .ok_or_else(|| "RPC frame construction produced no output".to_string())
+        let mut encoded = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+        encoded.push(b'\n');
+        Ok(PreparedRpcWrite(encoded))
     }
 
     pub(crate) fn prepare_response(
@@ -202,42 +240,34 @@ impl RpcOutput {
         let Some(success) = object.get("success").and_then(Value::as_bool) else {
             return self.prepare(value);
         };
-        let data = object
-            .get("data")
-            .map(|value| {
-                serde_json::to_vec(value)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| {
-                        self.0
-                            .codec
-                            .parse_value(bytes)
-                            .map_err(|error| error.to_string())
-                    })
-            })
-            .transpose()?;
+        let data = object.get("data");
         let error = object.get("error").and_then(Value::as_str);
-        let mut fields = Vec::with_capacity(6);
+        // Serialize response JSON directly into one contiguous buffer, skipping redundant
+        // RawValue re-parsing and extra byte copies.
+        let mut out = Vec::with_capacity(128);
+        out.push(b'{');
         if let Some(id) = id {
-            fields.push(RpcOutputField::Raw("id", id.document()));
+            out.extend_from_slice(br#""id":"#);
+            out.extend_from_slice(id.as_bytes());
+            out.push(b',');
         }
-        fields.push(RpcOutputField::String("type", "response"));
-        fields.push(RpcOutputField::String("command", command));
-        fields.push(RpcOutputField::Bool("success", success));
-        if let Some(data) = &data {
-            fields.push(RpcOutputField::Raw("data", data));
+        out.extend_from_slice(br#""type":"response","command":"#);
+        serde_json::to_writer(&mut out, command).map_err(|e| e.to_string())?;
+        out.extend_from_slice(if success {
+            br#","success":true"#
+        } else {
+            br#","success":false"#
+        });
+        if let Some(data) = data {
+            out.extend_from_slice(br#","data":"#);
+            serde_json::to_writer(&mut out, data).map_err(|e| e.to_string())?;
         }
         if let Some(error) = error {
-            fields.push(RpcOutputField::String("error", error));
+            out.extend_from_slice(br#","error":"#);
+            serde_json::to_writer(&mut out, error).map_err(|e| e.to_string())?;
         }
-        let mut sink = PreparedSink::default();
-        self.0
-            .codec
-            .publisher(&mut sink)
-            .publish_fields(&fields)
-            .map_err(|error| error.to_string())?;
-        sink.0
-            .map(PreparedRpcWrite)
-            .ok_or_else(|| "RPC response construction produced no output".to_string())
+        out.extend_from_slice(b"}\n");
+        Ok(PreparedRpcWrite(out))
     }
 
     fn send_prepared(
@@ -366,16 +396,16 @@ mod tests {
         let (mut writer, _reader) = UnixStream::pair().unwrap();
         writer.set_nonblocking(true).unwrap();
         while writer.write(&[b' '; 8192]).is_ok() {}
-        let cancellation = WriteCancellation::default();
-        let cancelled = cancellation.0.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let (finished, result) = std::sync::mpsc::channel();
         let writing = std::thread::spawn(move || {
             finished
-                .send(write_fd(&writer, b"pending", &cancelled))
+                .send(write_fd(&writer, b"pending", &worker_cancelled))
                 .unwrap();
         });
         assert!(result.recv_timeout(Duration::from_millis(20)).is_err());
-        drop(cancellation);
+        cancelled.store(true, Ordering::Relaxed);
         assert_eq!(
             result
                 .recv_timeout(Duration::from_secs(1))

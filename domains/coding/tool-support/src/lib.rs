@@ -360,27 +360,78 @@ pub fn truncate_lines_by_bytes(lines: &[String], maximum_bytes: usize) -> (Strin
 const NIBBLE_STR: &[u8; 16] = b"ZPMQVRWSNKTXJBYH";
 
 pub fn hashline_tag(line_index: usize, line: &str, had_bom: bool) -> String {
-    let mut significant = String::new();
-    if had_bom && line_index == 0 {
-        significant.push('\u{feff}');
-    }
-    significant.extend(
-        line.trim_end_matches('\r')
-            .chars()
-            .filter(|c| !c.is_whitespace()),
-    );
-    let seed = if significant.chars().any(char::is_alphanumeric) {
-        0
-    } else {
-        line_index as u32
+    let trimmed = line.trim_end_matches('\r');
+    let mut stack_buf = [0u8; 256];
+    let mut stack_len = 0usize;
+    let mut heap_buf: Option<Vec<u8>> = None;
+    let mut has_alnum = false;
+
+    let mut push_bytes = |bytes: &[u8]| {
+        if let Some(ref mut vec) = heap_buf {
+            vec.extend_from_slice(bytes);
+        } else if stack_len + bytes.len() <= stack_buf.len() {
+            stack_buf[stack_len..stack_len + bytes.len()].copy_from_slice(bytes);
+            stack_len += bytes.len();
+        } else {
+            let mut vec = Vec::with_capacity(stack_len + bytes.len() + 64);
+            vec.extend_from_slice(&stack_buf[..stack_len]);
+            vec.extend_from_slice(bytes);
+            heap_buf = Some(vec);
+        }
     };
-    let byte = (xxhash_rust::xxh32::xxh32(significant.as_bytes(), seed) & 0xff) as usize;
-    format!(
-        "{}#{}{}",
+
+    if had_bom && line_index == 0 {
+        push_bytes("\u{feff}".as_bytes());
+    }
+    if trimmed.is_ascii() {
+        for &b in trimmed.as_bytes() {
+            if !b.is_ascii_whitespace() {
+                has_alnum |= b.is_ascii_alphanumeric();
+                push_bytes(&[b]);
+            }
+        }
+    } else {
+        let mut char_buf = [0u8; 4];
+        for ch in trimmed.chars() {
+            if !ch.is_whitespace() {
+                has_alnum |= ch.is_alphanumeric();
+                let encoded = ch.encode_utf8(&mut char_buf);
+                push_bytes(encoded.as_bytes());
+            }
+        }
+    }
+
+    let significant = heap_buf.as_deref().unwrap_or(&stack_buf[..stack_len]);
+    let seed = if has_alnum { 0 } else { line_index as u32 };
+    let byte = (xxhash_rust::xxh32::xxh32(significant, seed) & 0xff) as usize;
+    let tag_bytes = [NIBBLE_STR[byte & 0x0f], NIBBLE_STR[(byte >> 4) & 0x0f]];
+    let mut out = String::with_capacity(16);
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{}#{}",
         line_index + 1,
-        NIBBLE_STR[byte & 0x0f] as char,
-        NIBBLE_STR[(byte >> 4) & 0x0f] as char
-    )
+        std::str::from_utf8(&tag_bytes).expect("ASCII nibble table")
+    );
+    out
+}
+
+fn file_equals_bytes(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(offset == expected.len());
+        }
+        let end = offset.saturating_add(n);
+        if end > expected.len() || buf[..n] != expected[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
+    }
 }
 
 pub fn snapshot_and_atomic_replace(
@@ -397,15 +448,9 @@ pub fn snapshot_and_atomic_replace(
             "target must be a regular non-symlink file",
         ));
     }
-    if std::fs::read(path)? != expected {
+    if before.len() != expected.len() as u64 {
         return Err(std::io::Error::other(
             "file changed while edit was in progress",
-        ));
-    }
-    let after = std::fs::symlink_metadata(path)?;
-    if !same_file_identity(&before, &after) {
-        return Err(std::io::Error::other(
-            "file identity changed while edit was in progress",
         ));
     }
     let parent = path
@@ -416,9 +461,8 @@ pub fn snapshot_and_atomic_replace(
     temp.write_all(replacement)?;
     temp.as_file().set_permissions(before.permissions())?;
     temp.as_file().sync_all()?;
-    if std::fs::read(path)? != expected
-        || !same_file_identity(&before, &std::fs::symlink_metadata(path)?)
-    {
+    let after = std::fs::symlink_metadata(path)?;
+    if !same_file_identity(&before, &after) || !file_equals_bytes(path, expected)? {
         return Err(std::io::Error::other("file changed before persist"));
     }
     temp.persist(path).map_err(|error| error.error)?;

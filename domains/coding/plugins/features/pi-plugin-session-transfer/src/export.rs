@@ -618,16 +618,16 @@ mod tests {
             .unwrap();
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let root = log
-            .append_message(Message::User(UserMessage::text("root", 1)))
+            .append_message(Message::user(UserMessage::text("root", 1)))
             .await
             .unwrap();
         let abandoned = log
-            .append_message(Message::User(UserMessage::text("abandoned", 2)))
+            .append_message(Message::user(UserMessage::text("abandoned", 2)))
             .await
             .unwrap();
         log.branch(Some(&root)).await.unwrap();
         let active = log
-            .append_message(Message::User(UserMessage::text("active", 3)))
+            .append_message(Message::user(UserMessage::text("active", 3)))
             .await
             .unwrap();
         log.set_name(Some("portable name".to_string()))
@@ -670,7 +670,7 @@ mod tests {
         .await
         .unwrap();
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
-        log.append_message(Message::User(UserMessage::text("root", 1)))
+        log.append_message(Message::user(UserMessage::text("root", 1)))
             .await
             .unwrap();
         let custom = log
@@ -722,7 +722,7 @@ mod tests {
         .await
         .unwrap();
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
-        log.append_message(Message::User(UserMessage::text(
+        log.append_message(Message::user(UserMessage::text(
             "# Request\n<script>alert(1)</script>\n[bad](javascript:alert(1))",
             1,
         )))

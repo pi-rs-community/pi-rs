@@ -323,10 +323,18 @@ impl InputStream {
                 Mode::empty(),
             )?;
             self.source = Some(UnixInput {
-                fd: tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
-                    .map_err(|error| {
-                        io::Error::new(error.kind(), format!("register terminal input: {error}"))
-                    })?,
+                // SAFETY: `fd` is a freshly opened `OwnedFd` owned exclusively by `AsyncFd`;
+                // it remains open and refers to the same file description until dropped.
+                fd: unsafe {
+                    tokio::io::unix::AsyncFd::register_with_interest(
+                        fd,
+                        tokio::io::Interest::READABLE,
+                    )
+                }
+                .map_err(|error| {
+                    let (_, cause) = error.into_parts();
+                    io::Error::new(cause.kind(), format!("register terminal input: {cause}"))
+                })?,
                 resize: tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::window_change(),
                 )?,

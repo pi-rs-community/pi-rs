@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pi_session_core::{
-    AgentMessage, HistoryError, SessionHeader, SessionRepository, SessionState, StagedJournal,
+    AgentMessage, CommitDurability, HistoryError, SessionHeader, SessionRepository, SessionState,
+    StagedJournal,
 };
 use pi_session_jsonl::{JsonlSessionRepo, create_jsonl_journal, read_jsonl, stage_session_import};
 use serde_json::{Value, json};
@@ -72,10 +73,10 @@ async fn stages_v4_as_an_exact_validated_copy() {
 
     let staged = stage_session_import(&source, &destination).await.unwrap();
 
+    assert!(staged.is_prevalidated());
     assert_eq!(staged.location().file_path(), Some(destination.as_path()));
     assert_eq!(fs::read(&destination).unwrap(), original);
-    let state = SessionState::from_loaded(staged.loaded()).unwrap();
-    assert_eq!(state.document(&staged.loaded().header).entries.len(), 1);
+    assert_eq!(staged.document().unwrap().entries.len(), 1);
     let _opened = staged.commit();
     assert_eq!(fs::read(&destination).unwrap(), original);
     assert_eq!(fs::read(&source).unwrap(), original);
@@ -93,8 +94,9 @@ async fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
 
     let staged = stage_session_import(&source, &destination).await.unwrap();
     assert_eq!(fs::read(&destination).unwrap(), original);
-    let (mut opened, guard) = staged.into_parts();
-    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (opened, guard) = staged.into_parts();
+    assert!(opened.is_prevalidated());
+    let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
     let (_id, batch) = state
         .prepare_append_message(custom_message(json!({
             "role": "user",
@@ -102,7 +104,10 @@ async fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
             "timestamp": 2
         })))
         .unwrap();
-    opened.journal.append(batch.mutations()).await.unwrap();
+    journal
+        .append(batch.mutations(), CommitDurability::Durable)
+        .await
+        .unwrap();
     state.apply(batch);
 
     let repaired = fs::read(&destination).unwrap();
@@ -127,8 +132,8 @@ async fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
 
     let staged = stage_session_import(&source, &destination).await.unwrap();
     assert_eq!(fs::read(&destination).unwrap(), original);
-    let (mut opened, guard) = staged.into_parts();
-    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (opened, guard) = staged.into_parts();
+    let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
     let (_id, batch) = state
         .prepare_append_message(custom_message(json!({
             "role": "user",
@@ -136,7 +141,10 @@ async fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
             "timestamp": 2
         })))
         .unwrap();
-    opened.journal.append(batch.mutations()).await.unwrap();
+    journal
+        .append(batch.mutations(), CommitDurability::Durable)
+        .await
+        .unwrap();
     state.apply(batch);
 
     let repaired = fs::read(&destination).unwrap();
@@ -186,8 +194,8 @@ async fn stage_uses_destination_permissions_instead_of_readonly_source_permissio
 
     let staged = stage_session_import(&source, &destination).await.unwrap();
     assert!(!fs::metadata(&destination).unwrap().permissions().readonly());
-    let (mut opened, guard) = staged.into_parts();
-    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (opened, guard) = staged.into_parts();
+    let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
     let (_id, batch) = state
         .prepare_append_message(custom_message(json!({
             "role": "user",
@@ -195,7 +203,10 @@ async fn stage_uses_destination_permissions_instead_of_readonly_source_permissio
             "timestamp": 2
         })))
         .unwrap();
-    opened.journal.append(batch.mutations()).await.unwrap();
+    journal
+        .append(batch.mutations(), CommitDurability::Durable)
+        .await
+        .unwrap();
     state.apply(batch);
     guard.commit();
 
@@ -253,8 +264,8 @@ async fn rollback_retires_the_shared_writer_before_removing_the_stage() {
     create_current_session(&source, directory.path()).await;
 
     let staged = stage_session_import(&source, &destination).await.unwrap();
-    let (mut opened, guard) = staged.into_parts();
-    let mut state = SessionState::from_loaded(&opened.loaded).unwrap();
+    let (opened, guard) = staged.into_parts();
+    let (_, mut state, _, mut journal) = opened.into_state_and_journal().unwrap();
     let (_id, first_batch) = state
         .prepare_append_message(custom_message(json!({
             "role": "user",
@@ -262,9 +273,8 @@ async fn rollback_retires_the_shared_writer_before_removing_the_stage() {
             "timestamp": 3
         })))
         .unwrap();
-    opened
-        .journal
-        .append(first_batch.mutations())
+    journal
+        .append(first_batch.mutations(), CommitDurability::Durable)
         .await
         .unwrap();
     state.apply(first_batch);
@@ -281,9 +291,8 @@ async fn rollback_retires_the_shared_writer_before_removing_the_stage() {
             "timestamp": 4
         })))
         .unwrap();
-    let error = opened
-        .journal
-        .append(second_batch.mutations())
+    let error = journal
+        .append(second_batch.mutations(), CommitDurability::Durable)
         .await
         .unwrap_err();
     assert!(
@@ -356,7 +365,8 @@ async fn jsonl_import_rollback_removes_only_created_file() {
         .unwrap()
         .to_path_buf();
     let opened = committed_stage.commit();
-    assert_eq!(opened.loaded.header.id, "native-session");
+    assert!(opened.is_prevalidated());
+    assert_eq!(opened.header().id, "native-session");
     drop(opened);
     assert_eq!(fs::read(&committed_path).unwrap(), source_bytes);
 }

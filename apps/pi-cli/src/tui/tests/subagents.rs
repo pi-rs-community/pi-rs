@@ -83,7 +83,7 @@ fn spawn_agent_renders_tree_card_streams_live_activity_and_updates_editor_border
         AgentEvent::ToolExecutionEnd {
             tool_call_id: call_id,
             tool_name: "spawn_agent".to_string(),
-            result: ToolResult {
+            result: Box::new(ToolResult {
                 details: Some(raw_json(json!({
                     "agentId": agent_id,
                     "isolatedSessionId": "isolated-session-1",
@@ -96,7 +96,7 @@ fn spawn_agent_renders_tree_card_streams_live_activity_and_updates_editor_border
                 ..ToolResult::text(format!(
                     "Agent scout started asynchronously.\nAgent ID: {agent_id}"
                 ))
-            },
+            }),
             is_error: false,
             duration_ms: Some(5),
         },
@@ -238,7 +238,7 @@ fn wait_agent_resolves_target_roles_and_renders_collapsible_markdown_report() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: wait_call_id,
             tool_name: "wait_agent".to_string(),
-            result: ToolResult {
+            result: Box::new(ToolResult {
                 details: Some(raw_json(json!({
                     "state": "ready",
                     "mode": "all",
@@ -260,7 +260,7 @@ fn wait_agent_resolves_target_roles_and_renders_collapsible_markdown_report() {
                     "messages": []
                 }))),
                 ..ToolResult::text("Agent wait condition satisfied.")
-            },
+            }),
             is_error: false,
             duration_ms: Some(1200),
         },
@@ -317,7 +317,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
         AgentEvent::ToolExecutionEnd {
             tool_call_id: spawn_id,
             tool_name: "spawn_agent".to_string(),
-            result: ToolResult {
+            result: Box::new(ToolResult {
                 details: Some(raw_json(json!({
                     "agentId": agent_id,
                     "agent": "worker",
@@ -325,7 +325,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
                     "state": "running"
                 }))),
                 ..ToolResult::text("started")
-            },
+            }),
             is_error: false,
             duration_ms: Some(2),
         },
@@ -377,7 +377,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
         seq: 3,
         parent_id: None,
         timestamp_ms: 3_000,
-        entry: Arc::new(SessionEntry::CustomMessage(
+        entry: Arc::new(SessionEntry::CustomMessage(Box::new(
             pi_session::CustomMessageEntry {
                 custom_type: "agent_settled".to_string(),
                 content: CustomMessageContent::Text(format!(
@@ -396,7 +396,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
                     }
                 }))),
             },
-        )),
+        ))),
         raw: None,
     });
     app.apply_session_event(AgentSessionEvent::EntryAppended {

@@ -422,7 +422,11 @@ impl SessionJournal for FaultyJournal {
         Ok(newly_materialized)
     }
 
-    async fn append(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+    async fn append(
+        &mut self,
+        _mutations: &[SessionMutation],
+        _durability: pi_session::CommitDurability,
+    ) -> Result<(), HistoryError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(HistoryError::Io(std::io::Error::other(
                 "simulated journal write failure",

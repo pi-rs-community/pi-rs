@@ -17,7 +17,7 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
         .prepare_append_provisioned_entry(
             pi_session::ProvisionedEntry {
                 id: raw["id"].as_str().unwrap().into(),
-                entry: SessionEntry::Compaction(payload).into(),
+                entry: SessionEntry::compaction(payload).into(),
             },
             pi_session::MAIN_LANE,
         )
@@ -41,7 +41,7 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
     for from_hook in [None, Some(false), Some(true)] {
         let (record, batch) = state
             .prepare_append_session_record(
-                SessionEntry::BranchSummary(BranchSummaryEntry {
+                SessionEntry::branch_summary(BranchSummaryEntry {
                     from_hook,
                     from_id: record.id.clone(),
                     summary: "branch".into(),

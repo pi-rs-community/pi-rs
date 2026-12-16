@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -184,6 +184,31 @@ pub fn discover_incremental_sessions(
     active_session_ids: &BTreeSet<String>,
     force_reanalyze_offsets: Option<&BTreeMap<String, u64>>,
 ) -> Result<Vec<DiscoveredSessionWork>, WikiMemoryError> {
+    discover_incremental_sessions_bounded(
+        agent_dir,
+        dreaming_cfg,
+        cursors,
+        active_session_ids,
+        force_reanalyze_offsets,
+        None,
+        true,
+    )
+}
+
+/// Bounded variant used by gate checks to short-circuit as soon as `max_sessions` incremental
+/// sessions are found, and skip chunk packing when only existence/count is needed.
+pub(crate) fn discover_incremental_sessions_bounded(
+    agent_dir: &Path,
+    dreaming_cfg: &WikiDreamingConfig,
+    cursors: &CursorTable,
+    active_session_ids: &BTreeSet<String>,
+    force_reanalyze_offsets: Option<&BTreeMap<String, u64>>,
+    max_sessions: Option<usize>,
+    build_chunks: bool,
+) -> Result<Vec<DiscoveredSessionWork>, WikiMemoryError> {
+    if max_sessions == Some(0) {
+        return Ok(Vec::new());
+    }
     let mut candidates = Vec::new();
     for source in &dreaming_cfg.session_sources {
         match source {
@@ -209,10 +234,29 @@ pub fn discover_incremental_sessions(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    // Fast path: index cursor entries by path so unchanged files (same mtime + exact analyzed length)
+    // can be skipped purely from `stat` metadata without opening or parsing their JSONL header.
+    let mut cursors_by_path: HashMap<&Path, &crate::cursors::SessionCursorEntry> =
+        HashMap::with_capacity(cursors.sessions.len());
+    for entry in cursors.sessions.values() {
+        cursors_by_path.insert(entry.jsonl_path.as_path(), entry);
+    }
+
     let mut seen_sessions = BTreeSet::new();
     let mut work_items = Vec::new();
 
     for cand in candidates {
+        if max_sessions.is_some_and(|limit| work_items.len() >= limit) {
+            break;
+        }
+        if let Some(cursor) = cursors_by_path.get(cand.path.as_path())
+            && cursor.last_mtime_ms == cand.mtime_ms
+            && cand.file_len == cursor.analyzed_byte_offset
+            && force_reanalyze_offsets.is_none_or(|forced| !forced.contains_key(&cursor.session_id))
+        {
+            seen_sessions.insert(cursor.session_id.clone());
+            continue;
+        }
         let Some((session_id, header_cwd)) = read_session_header_info(&cand.path) else {
             continue;
         };
@@ -243,30 +287,35 @@ pub fn discover_incremental_sessions(
             continue;
         }
 
-        let iso_date = Utc
-            .timestamp_millis_opt(cand.mtime_ms)
-            .single()
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        let chunks = if build_chunks {
+            let iso_date = Utc
+                .timestamp_millis_opt(cand.mtime_ms)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
 
-        let header_prefix = match header_cwd {
-            Some(cwd) => format!(
-                "# Session {session_id} (source: {}, cwd: {cwd})\n",
-                cand.source_kind
-            ),
-            None => format!("# Session {session_id} (source: {})\n", cand.source_kind),
+            let header_prefix = match header_cwd {
+                Some(cwd) => format!(
+                    "# Session {session_id} (source: {}, cwd: {cwd})\n",
+                    cand.source_kind
+                ),
+                None => format!("# Session {session_id} (source: {})\n", cand.source_kind),
+            };
+            let packed = pack_turns_into_chunks(
+                &session_id,
+                &cand.source_kind,
+                &iso_date,
+                &header_prefix,
+                &turns,
+                dreaming_cfg.max_bytes_per_session_chunk,
+            );
+            if packed.is_empty() {
+                continue;
+            }
+            packed
+        } else {
+            Vec::new()
         };
-        let chunks = pack_turns_into_chunks(
-            &session_id,
-            &cand.source_kind,
-            &iso_date,
-            &header_prefix,
-            &turns,
-            dreaming_cfg.max_bytes_per_session_chunk,
-        );
-        if chunks.is_empty() {
-            continue;
-        }
 
         work_items.push(DiscoveredSessionWork {
             session_id,

@@ -19,7 +19,7 @@ pub struct ResponseMetadataPatch {
     pub response_model: Option<String>,
     pub response_id: Option<String>,
     pub diagnostics: Option<Vec<Arc<RawValue>>>,
-    pub deferred: Option<DeferredHandle>,
+    pub deferred: Option<Box<DeferredHandle>>,
     pub raw_stop_reason: Option<String>,
     pub end_turn: Option<bool>,
 }
@@ -68,10 +68,10 @@ pub enum ContentMetadata {
 )]
 pub enum StreamEvent {
     Start {
-        metadata: ResponseMetadata,
+        metadata: Box<ResponseMetadata>,
     },
     Metadata {
-        patch: ResponseMetadataPatch,
+        patch: Box<ResponseMetadataPatch>,
     },
     ContentMetadata {
         content_index: usize,
@@ -114,8 +114,29 @@ pub enum StreamEvent {
     },
     Done {
         reason: StopReason,
-        usage: Usage,
+        usage: Box<Usage>,
     },
+}
+
+impl StreamEvent {
+    pub fn start(metadata: ResponseMetadata) -> Self {
+        Self::Start {
+            metadata: Box::new(metadata),
+        }
+    }
+
+    pub fn metadata(patch: ResponseMetadataPatch) -> Self {
+        Self::Metadata {
+            patch: Box::new(patch),
+        }
+    }
+
+    pub fn done(reason: StopReason, usage: Usage) -> Self {
+        Self::Done {
+            reason,
+            usage: Box::new(usage),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for StreamEvent {
@@ -127,11 +148,11 @@ impl<'de> Deserialize<'de> for StreamEvent {
         }
         #[derive(Deserialize)]
         struct Start {
-            metadata: ResponseMetadata,
+            metadata: Box<ResponseMetadata>,
         }
         #[derive(Deserialize)]
         struct Metadata {
-            patch: ResponseMetadataPatch,
+            patch: Box<ResponseMetadataPatch>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -184,7 +205,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
         #[derive(Deserialize)]
         struct Done {
             reason: StopReason,
-            usage: Usage,
+            usage: Box<Usage>,
         }
         let raw = Arc::<RawValue>::deserialize(deserializer)?;
         let Head { kind } = from_raw(raw.as_ref()).map_err(serde::de::Error::custom)?;

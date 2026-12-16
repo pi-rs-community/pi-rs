@@ -230,6 +230,11 @@ pub trait Provider: Send + Sync {
         self.availability()
     }
 
+    /// Borrowed chat-model availability fast path avoiding `AnyModelSpec` cloning.
+    fn chat_model_availability(&self, _model: &crate::ModelSpec) -> ProviderAvailability {
+        self.availability()
+    }
+
     /// Query-time authentication and credential-specific filtering. Registries stay
     /// immutable; implementations must not refresh OAuth or return credentials.
     /// The default supports static providers through their configured availability.

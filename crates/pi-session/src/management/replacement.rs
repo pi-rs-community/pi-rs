@@ -780,7 +780,7 @@ impl SessionSlot {
             ));
         }
 
-        let (fork_header, mutations, fork_state) = current.store().prepare_fork(
+        let prepared_fork = current.store().prepare_fork(
             header,
             &ForkOptions::Branch {
                 entry_id: Some(entry_id),
@@ -796,11 +796,12 @@ impl SessionSlot {
         let fork = if current.store().is_persistent()
             && let Some(repo) = factory.session_repository()
         {
-            let staged = repo.fork(&fork_header, &mutations).await?;
+            let staged = repo.fork(prepared_fork).await?;
             let (opened, guard) = staged.into_parts();
             publication_guard = Some(guard);
             SessionStore::from_opened(opened, executor)?
         } else {
+            let (fork_header, _, fork_state) = prepared_fork.into_parts();
             SessionStore::from_ephemeral_state(fork_header, fork_state, executor)?
         };
 

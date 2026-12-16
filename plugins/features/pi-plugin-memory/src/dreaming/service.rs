@@ -18,7 +18,7 @@ use crate::dream_ops::{
 use crate::fs_guard::{atomic_write_private_file_0600, read_private_file_nofollow};
 use crate::inbox_notes::count_inbox_notes;
 use crate::store::{RevisionManifest, WikiMemoryStore};
-use crate::transcripts::discover_incremental_sessions;
+use crate::transcripts::discover_incremental_sessions_bounded;
 
 use super::orchestrator::{DreamSessionHost, run_wiki_dream};
 
@@ -202,7 +202,7 @@ pub struct DreamService {
     auto_gate: Option<AutoDreamGate>,
     observer: Option<Arc<dyn DreamOutcomeObserver>>,
     run_mutex: Arc<tokio::sync::Mutex<()>>,
-    last_scan_ms: Mutex<Option<i64>>,
+    last_scan_ms: Arc<Mutex<Option<i64>>>,
 }
 
 impl DreamService {
@@ -221,7 +221,7 @@ impl DreamService {
             auto_gate: None,
             observer: None,
             run_mutex: Arc::new(tokio::sync::Mutex::new(())),
-            last_scan_ms: Mutex::new(None),
+            last_scan_ms: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -469,12 +469,39 @@ impl DreamService {
         }
         let _in_proc_guard = self.run_mutex.lock().await;
         let store = self.current_store();
-        let Some(_file_lock) = try_acquire_dream_run_lock(store.store_dir())? else {
+        let cfg = self.current_dreaming_config(&store);
+        let active = self.merge_active_sessions(extra_active);
+        let agent_dir = self.agent_dir.clone();
+        let auto_gate = self.auto_gate.clone();
+        let last_scan_ms = Arc::clone(&self.last_scan_ms);
+        let store_for_blocking = Arc::clone(&store);
+        let gate_result = tokio::task::spawn_blocking(move || {
+            let Some(file_lock) = try_acquire_dream_run_lock(store_for_blocking.store_dir())?
+            else {
+                return Ok(None);
+            };
+            let due = check_three_gates_blocking(
+                &agent_dir,
+                &store_for_blocking,
+                &cfg,
+                auto_gate.as_ref(),
+                &last_scan_ms,
+                idle_elapsed,
+                &active,
+                now_ms,
+                true,
+            )?;
+            Ok::<_, WikiMemoryError>(due.then_some(file_lock))
+        })
+        .await
+        .map_err(|err| {
+            WikiMemoryError::Io(std::io::Error::other(format!(
+                "auto-dream gate check blocking task failed: {err}"
+            )))
+        })??;
+        let Some(_file_lock) = gate_result else {
             return Ok(None);
         };
-        if !self.check_three_gates(&store, idle_elapsed, extra_active, now_ms, true)? {
-            return Ok(None);
-        }
         let outcome = self
             .run_locked(
                 store,
@@ -496,76 +523,18 @@ impl DreamService {
         enforce_scan_throttle: bool,
     ) -> Result<bool, WikiMemoryError> {
         let cfg = self.current_dreaming_config(store);
-        if !cfg.enabled {
-            return Ok(false);
-        }
-        if let Some(gate) = &self.auto_gate
-            && !gate()?
-        {
-            return Ok(false);
-        }
-
-        // Gate 1: idle window, cooldown, interval, and 60s disk-scan throttle.
-        let min_idle_ms = u64::try_from(cfg.min_idle_ms.max(0)).unwrap_or(0);
-        if idle_elapsed < Duration::from_millis(min_idle_ms) {
-            return Ok(false);
-        }
-
-        let store_dir = store.store_dir();
-        let state = load_dream_state(store_dir)?;
-        if state.cooldown_until_ms > 0 && now_ms < state.cooldown_until_ms {
-            return Ok(false);
-        }
-        let last_published_ms = store
-            .current_revision()?
-            .map(|ptr| ptr.published_at_ms)
-            .unwrap_or(0);
-        let last_completed_ms = state.last_dream_at_ms.max(last_published_ms);
-        let interval_ms = cfg.interval_ms.max(0);
-        if last_completed_ms > 0 && now_ms.saturating_sub(last_completed_ms) < interval_ms {
-            return Ok(false);
-        }
-
-        if enforce_scan_throttle {
-            let mut last_scan = self
-                .last_scan_ms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev_ms) = *last_scan
-                && now_ms >= prev_ms
-                && now_ms.saturating_sub(prev_ms) < DREAM_SCAN_THROTTLE_MS
-            {
-                return Ok(false);
-            }
-            *last_scan = Some(now_ms);
-        }
-
-        // Gate 3 (proposal guard): never launch another staging run while one awaits review.
-        if cfg.publish_mode == PublishMode::Review
-            && find_pending_review_report(store_dir)?.is_some()
-        {
-            return Ok(false);
-        }
-
-        // Gate 2 (evidence threshold): pending inbox notes OR incremental sessions >= min_sessions.
-        let inbox_count = count_inbox_notes(store_dir)?;
-        if inbox_count == 0 {
-            let cursors = CursorTable::load(store_dir)?;
-            let active = self.merge_active_sessions(extra_active);
-            let discovered =
-                discover_incremental_sessions(&self.agent_dir, &cfg, &cursors, &active, None)?;
-            let evidence = discovered
-                .len()
-                .saturating_add(cursors.pending_reduce_count());
-            if evidence < cfg.min_sessions {
-                return Ok(false);
-            }
-        }
-
-        // Work confirmed: clear scan throttle so an immediate follow-up `poll_auto_dream`
-        // re-verification succeeds under locks.
-        self.reset_scan_throttle();
-        Ok(true)
+        let active = self.merge_active_sessions(extra_active);
+        check_three_gates_blocking(
+            &self.agent_dir,
+            store,
+            &cfg,
+            self.auto_gate.as_ref(),
+            &self.last_scan_ms,
+            idle_elapsed,
+            &active,
+            now_ms,
+            enforce_scan_throttle,
+        )
     }
 
     async fn run_locked(
@@ -695,6 +664,96 @@ impl DreamService {
             reused_existing_pending_review,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_three_gates_blocking(
+    agent_dir: &Path,
+    store: &WikiMemoryStore,
+    cfg: &WikiDreamingConfig,
+    auto_gate: Option<&AutoDreamGate>,
+    last_scan_ms: &Mutex<Option<i64>>,
+    idle_elapsed: Duration,
+    active: &BTreeSet<String>,
+    now_ms: i64,
+    enforce_scan_throttle: bool,
+) -> Result<bool, WikiMemoryError> {
+    if !cfg.enabled {
+        return Ok(false);
+    }
+    if let Some(gate) = auto_gate
+        && !gate()?
+    {
+        return Ok(false);
+    }
+
+    // Gate 1: idle window, cooldown, interval, and 60s disk-scan throttle.
+    let min_idle_ms = u64::try_from(cfg.min_idle_ms.max(0)).unwrap_or(0);
+    if idle_elapsed < Duration::from_millis(min_idle_ms) {
+        return Ok(false);
+    }
+
+    let store_dir = store.store_dir();
+    let state = load_dream_state(store_dir)?;
+    if state.cooldown_until_ms > 0 && now_ms < state.cooldown_until_ms {
+        return Ok(false);
+    }
+    let last_published_ms = store
+        .current_revision()?
+        .map(|ptr| ptr.published_at_ms)
+        .unwrap_or(0);
+    let last_completed_ms = state.last_dream_at_ms.max(last_published_ms);
+    let interval_ms = cfg.interval_ms.max(0);
+    if last_completed_ms > 0 && now_ms.saturating_sub(last_completed_ms) < interval_ms {
+        return Ok(false);
+    }
+
+    if enforce_scan_throttle {
+        let mut last_scan = last_scan_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev_ms) = *last_scan
+            && now_ms >= prev_ms
+            && now_ms.saturating_sub(prev_ms) < DREAM_SCAN_THROTTLE_MS
+        {
+            return Ok(false);
+        }
+        *last_scan = Some(now_ms);
+    }
+
+    // Gate 3 (proposal guard): never launch another staging run while one awaits review.
+    if cfg.publish_mode == PublishMode::Review && find_pending_review_report(store_dir)?.is_some() {
+        return Ok(false);
+    }
+
+    // Gate 2 (evidence threshold): pending inbox notes OR incremental sessions >= min_sessions.
+    let inbox_count = count_inbox_notes(store_dir)?;
+    if inbox_count == 0 {
+        let cursors = CursorTable::load(store_dir)?;
+        let pending_reduce = cursors.pending_reduce_count();
+        if pending_reduce < cfg.min_sessions {
+            let needed = cfg.min_sessions.saturating_sub(pending_reduce);
+            let discovered = discover_incremental_sessions_bounded(
+                agent_dir,
+                cfg,
+                &cursors,
+                active,
+                None,
+                Some(needed),
+                false,
+            )?;
+            if discovered.len().saturating_add(pending_reduce) < cfg.min_sessions {
+                return Ok(false);
+            }
+        }
+    }
+
+    // Work confirmed: clear scan throttle so an immediate follow-up `poll_auto_dream`
+    // re-verification succeeds under locks.
+    *last_scan_ms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    Ok(true)
 }
 
 fn apply_failed_state(

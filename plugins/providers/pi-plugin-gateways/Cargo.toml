@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+flate2.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-provider.workspace = true
@@ -19,3 +20,6 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
