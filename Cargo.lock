@@ -4421,7 +4421,7 @@ dependencies = [
  "pi-plugin-macros",
  "pi-plugin-openai",
  "pi-runtime",
- "pi-session-store",
+ "pi-session-core",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
@@ -4437,23 +4437,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-session-jsonl"
-version = "2.0.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-session-store",
- "pi-utils",
- "same-file",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "pi-session-store"
+name = "pi-session-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -4463,6 +4447,22 @@ dependencies = [
  "serde_json",
  "serde_stacker",
  "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pi-session-jsonl"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "pi-core",
+ "pi-session-core",
+ "pi-utils",
+ "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 

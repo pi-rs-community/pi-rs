@@ -1,11 +1,11 @@
-//! Local Pi v4 `.jsonl` session file helpers built on [`pi_session_store`].
+//! Local Pi v4 `.jsonl` session file helpers built on [`pi_session_core`].
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_session_store::{
+use pi_session_core::{
     HistoryError, JsonlTailRepair, LoadedSessionJournal, OpenedJournal, SESSION_SCHEMA_VERSION,
     SessionDocument, SessionHeader, SessionMutation, SessionTranscript, StagedJournal,
     decode_header_line, decode_jsonl_bytes, decode_jsonl_transcript_bytes, encode_header_line,
@@ -263,7 +263,7 @@ pub(crate) fn open_jsonl_journal_parts(
     Ok((loaded, journal))
 }
 
-fn decode_file_from_handle(file: &File) -> Result<pi_session_store::DecodedJsonl, HistoryError> {
+fn decode_file_from_handle(file: &File) -> Result<pi_session_core::DecodedJsonl, HistoryError> {
     let mut reader = file.try_clone()?;
     reader.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
@@ -351,7 +351,7 @@ pub(crate) fn read_first_line_bytes(file: &mut File, buf: &mut Vec<u8>) -> Optio
 #[cfg(test)]
 mod tests {
     use pi_core::{Message, UserMessage};
-    use pi_session_store::{
+    use pi_session_core::{
         AgentMessage, BranchQuery, EntryOrder, EntryQuery, ForkOptions, ForkPosition, HeaderKind,
         IntoJournalMessage, MAIN_LANE, SessionEntry, SessionEntryType, SessionJournal,
         SessionState,

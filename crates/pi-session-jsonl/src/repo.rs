@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use pi_session_store::{
+use pi_session_core::{
     HistoryError, OpenedJournal, SESSION_SCHEMA_VERSION, SessionDocument, SessionHeader,
     SessionJournal, SessionLocation, SessionMutation, SessionRepository, SessionSummary,
     StagedJournal, decode_header_line, validate_header, validate_session_id,
@@ -631,7 +631,7 @@ fn civil_date_from_unix_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use pi_session_store::SessionHeader;
+    use pi_session_core::SessionHeader;
 
     use super::*;
     use crate::store::create_jsonl_journal_parts;
@@ -921,7 +921,7 @@ mod tests {
     #[tokio::test]
     async fn deferred_journal_not_materialized_without_conversation() {
         use pi_core::{Message, UserMessage};
-        use pi_session_store::SessionState;
+        use pi_session_core::SessionState;
 
         let directory = tempfile::tempdir().unwrap();
         let sessions_root = directory.path().join("sessions");
@@ -978,7 +978,7 @@ mod tests {
     #[tokio::test]
     async fn jsonl_write_failure_leaves_memory_unchanged() {
         use pi_core::{Message, UserMessage};
-        use pi_session_store::{SessionJournal, SessionState};
+        use pi_session_core::{SessionJournal, SessionState};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("write-fail.jsonl");
@@ -1006,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn jsonl_round_trip_matches_pi_v4_fixture() {
         use pi_core::{Message, UserMessage};
-        use pi_session_store::{
+        use pi_session_core::{
             AgentMessage, HeaderKind, LaneRecordEntry, MAIN_LANE, NewLaneRecord, SessionEntry,
             SessionJournal, SessionState, SessionUsage, UsageAttribution, UsageRecord,
         };
@@ -1147,7 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn jsonl_repository_create_open_fork_child_import_delete() {
         use pi_core::{Message, UserMessage};
-        use pi_session_store::{ForkOptions, ForkPosition, SessionState};
+        use pi_session_core::{ForkOptions, ForkPosition, SessionState};
 
         let directory = tempfile::tempdir().unwrap();
         let sessions_root = directory.path().join("sessions");
@@ -1363,7 +1363,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         use pi_core::{Message, UserMessage};
-        use pi_session_store::SessionState;
+        use pi_session_core::SessionState;
 
         let directory = tempfile::tempdir().unwrap();
         let sessions_root = directory.path().join("sessions");

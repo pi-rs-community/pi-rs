@@ -9,14 +9,14 @@ extensions. These features require a session; a standalone `Agent` has no durabl
 
 | Module / Crate | Location | Responsibility |
 | --- | --- | --- |
-| Session Store | [`../pi-session-store/`](../pi-session-store/README.md) | zero-disk, zero-tokio v4 values, pure JSONL codec, `SessionState` / `ValidatedBatch` tree & lanes, projection, pure recovery reduction, async `SessionJournal` / `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard`, `SessionLocation`, `InMemorySessionRepository` |
+| Session Core | [`../pi-session-core/`](../pi-session-core/README.md) | zero-disk, zero-tokio v4 values, pure JSONL codec, `SessionState` / `ValidatedBatch` tree & lanes, projection, pure recovery reduction, async `SessionJournal` / `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard`, `SessionLocation`, `InMemorySessionRepository` |
 | Session Runtime | `src/store.rs`, `src/runtime/` | cancel-safe write-ahead async `SessionStore`, crate-private `Generation` (`LifecyclePhase`, `SessionLifecycle`, `RunFlags`, `SessionConfigState`), read-only `GenerationHandle` / `WeakGenerationHandle`, activity, delivery, configuration, context, compaction, provider-delegated error classification, and events |
 | Session Management | `src/management/` | `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles (`SessionConfig`, `SessionQueue`, `SessionNavigation`, `SessionCompaction`, `IsolatedSessions`), `RepositorySessionFactory`, `SessionReplacement`, child lifetime, and cross-generation observation |
 | Plugin Adapter | `src/plugin/` | `PiPluginContext`, `PluginContextBinding`, generation binding, and async/read model/session/UI capabilities |
 | Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | optional local `.jsonl` async `JsonlJournal`, `JsonlSessionRepo`, and `stage_session_import` |
 
-`pi-session` is strictly zero-disk and re-exports `pi-session-store` at the `pi_session` crate root.
-Runtime depends on `pi-session-store` and executable `pi-plugin` contracts. Management composes
+`pi-session` is strictly zero-disk and re-exports `pi-session-core` at the `pi_session` crate root.
+Runtime depends on `pi-session-core` and executable `pi-plugin` contracts. Management composes
 Runtime; the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime has
 zero `runtime/` → `management/` coupling (enforced by `tests/module_boundaries.rs`) and never
 imports concrete storage adapters. The dependency diagram and invariants are in

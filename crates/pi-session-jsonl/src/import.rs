@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use pi_session_store::{HistoryError, StagedJournal};
+use pi_session_core::{HistoryError, StagedJournal};
 
 use crate::journal::build_staged_journal;
 use crate::store::open_created_handle_preserving_bytes;
@@ -270,7 +270,7 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
 
-    use pi_session_store::SessionHeader;
+    use pi_session_core::SessionHeader;
 
     use super::*;
     use crate::store::create_jsonl_journal_parts;
