@@ -169,6 +169,15 @@ impl<'a> ProviderRegisterContext<'a> {
         self.registries.register_model(self.owner.clone(), model)
     }
 
+    pub fn register_shared_model(&mut self, model: Arc<ModelSpec>) -> Result<()> {
+        self.registries
+            .register_shared_model(self.owner.clone(), model)
+    }
+
+    pub fn register_shared_models(&mut self, models: &[Arc<ModelSpec>]) -> Result<()> {
+        self.registries.register_shared_models(&self.owner, models)
+    }
+
     pub fn register_classifier_model(&mut self, model: crate::ClassifierModelSpec) -> Result<()> {
         self.registries
             .register_model_of_type(self.owner.clone(), crate::AnyModelSpec::Classifier(model))
@@ -195,6 +204,20 @@ impl<'a> ProviderRegisterContext<'a> {
         models: Vec<crate::AnyModelSpec>,
     ) -> Result<()> {
         self.registries.replace_provider_models_of_type(
+            self.owner.clone(),
+            provider,
+            model_type,
+            models,
+        )
+    }
+
+    pub fn replace_shared_provider_models_of_type(
+        &mut self,
+        provider: ProviderId,
+        model_type: crate::ModelType,
+        models: &[Arc<crate::AnyModelSpec>],
+    ) -> Result<()> {
+        self.registries.replace_shared_provider_models_of_type(
             self.owner.clone(),
             provider,
             model_type,

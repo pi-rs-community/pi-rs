@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 pi-plugin.workspace = true
 async-trait.workspace = true
+flate2.workspace = true
 futures.workspace = true
 garde.workspace = true
 pi-core.workspace = true
@@ -25,6 +26,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 tokio = { workspace = true, features = ["process"] }
+
+[build-dependencies]
+flate2.workspace = true
 
 [dev-dependencies]
 pi-agent.workspace = true

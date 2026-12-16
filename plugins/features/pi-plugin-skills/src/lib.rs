@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pi_core::PluginId;
@@ -355,7 +356,7 @@ pub fn render_skill_prompt_options(
             disable_model_invocation: skill.disable_model_invocation,
         })
         .collect::<Vec<_>>();
-    let rendered = format_skills_for_prompt(&skills, reader);
+    let rendered = format_skills_for_prompt(skills.iter(), reader);
     SkillPromptText {
         text: rendered.prompt.trim().to_string(),
         contributions: rendered.contributions,
@@ -507,6 +508,13 @@ impl SkillCatalog {
             .unwrap_or_else(|| skill_source_info(skill))
     }
 
+    pub fn prompt_entry(&self, skill: &SkillInfo) -> SkillPromptEntry {
+        let mut entry = SkillPromptEntry::from(skill);
+        entry.source_info =
+            serde_json::to_value(self.source_info(skill)).unwrap_or(serde_json::Value::Null);
+        entry
+    }
+
     pub fn all_for_prompt(&self) -> SkillPromptProjection {
         SkillPromptProjection {
             skills: self.skills.as_ref().clone(),
@@ -612,6 +620,15 @@ impl SkillsPlugin {
         plugin
     }
 
+    pub fn from_catalog(catalog: SkillCatalog, enable_commands: bool) -> Self {
+        Self {
+            catalog,
+            enable_commands,
+            prompt_projector: None,
+            activity_observer: None,
+        }
+    }
+
     pub fn from_skills(skills: impl IntoIterator<Item = SkillInfo>) -> Self {
         Self {
             catalog: SkillCatalog::from_skills(skills),
@@ -655,10 +672,7 @@ impl SkillsPlugin {
     }
 
     pub fn prompt_entry(&self, skill: &SkillInfo) -> SkillPromptEntry {
-        let mut entry = SkillPromptEntry::from(skill);
-        entry.source_info =
-            serde_json::to_value(self.source_info(skill)).unwrap_or(serde_json::Value::Null);
-        entry
+        self.catalog.prompt_entry(skill)
     }
 }
 
@@ -698,9 +712,15 @@ pub fn load_sourced_skills<T: Clone>(
 }
 
 struct SkillCommand {
-    skill: SkillInfo,
+    catalog: SkillCatalog,
+    skill_index: usize,
     activity_observer: Option<Arc<dyn SkillActivityObserver>>,
-    source_info: pi_plugin::CommandSourceInfo,
+}
+
+impl SkillCommand {
+    fn skill(&self) -> &SkillInfo {
+        &self.catalog.skills()[self.skill_index]
+    }
 }
 
 fn skill_source_info(skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
@@ -731,13 +751,14 @@ impl Command for SkillCommand {
     fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
         Some(pi_plugin::CommandMetadata {
             source: pi_plugin::CommandSource::Skill,
-            source_info: self.source_info.clone(),
+            source_info: self.catalog.source_info(self.skill()),
         })
     }
     fn spec(&self) -> CommandSpec {
+        let skill = self.skill();
         CommandSpec {
-            name: format!("skill:{}", self.skill.name),
-            description: self.skill.description.clone(),
+            name: format!("skill:{}", skill.name),
+            description: skill.description.clone(),
             argument_hint: Some("[task]".to_string()),
         }
     }
@@ -750,12 +771,12 @@ impl Command for SkillCommand {
         if context.signal().is_aborted() {
             return Err(CommandError::Aborted);
         }
+        let skill = self.skill();
         if let Some(observer) = &self.activity_observer {
-            observer.used(&self.skill);
+            observer.used(skill);
         }
         Ok(CommandOutcome::TransformInput(render_skill_invocation(
-            &self.skill,
-            &arguments,
+            skill, &arguments,
         )))
     }
 }
@@ -798,11 +819,11 @@ impl Plugin for SkillsPlugin {
         if !self.enable_commands {
             return Ok(());
         }
-        for skill in self.catalog.skills() {
+        for skill_index in 0..self.catalog.skills().len() {
             context.register_command(Arc::new(SkillCommand {
-                skill: skill.clone(),
+                catalog: self.catalog.clone(),
+                skill_index,
                 activity_observer: self.activity_observer.clone(),
-                source_info: self.catalog.source_info(skill),
             }))?;
         }
         Ok(())
@@ -813,10 +834,14 @@ impl Plugin for SkillsPlugin {
         context: AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
-        let projection = self.prompt_projector.as_ref().map_or_else(
-            || self.catalog.all_for_prompt(),
-            |projector| projector.project(&context, &event, &self.catalog),
-        );
+        let projected;
+        let skills: &[SkillInfo] = match &self.prompt_projector {
+            Some(projector) => {
+                projected = projector.project(&context, &event, &self.catalog);
+                projected.skills()
+            }
+            None => self.catalog.skills(),
+        };
         if let Some(state) = &event.prompt_state {
             let mut deserializer = serde_json::Deserializer::from_str(state.options().get());
             deserializer.disable_recursion_limit();
@@ -827,8 +852,7 @@ impl Plugin for SkillsPlugin {
                 .end()
                 .map_err(|error| PluginError::Failure(error.to_string()))?;
             if options.get("skills").is_some() {
-                let entries = projection
-                    .skills()
+                let entries = skills
                     .iter()
                     .map(|skill| self.prompt_entry(skill))
                     .collect::<Vec<_>>();
@@ -848,14 +872,11 @@ impl Plugin for SkillsPlugin {
             .prompt_state
             .as_ref()
             .map_or(&[][..], |state| state.hidden_tools());
-        let file_skills = projection
-            .skills()
+        let file_skills = skills
             .iter()
             .filter(|skill| !skill.is_inline())
-            .cloned()
             .collect::<Vec<_>>();
-        let inline_skills = projection
-            .skills()
+        let inline_skills = skills
             .iter()
             .filter(|skill| skill.is_inline() && !skill.disable_model_invocation)
             .collect::<Vec<_>>();
@@ -865,7 +886,7 @@ impl Plugin for SkillsPlugin {
         if !file_skills.is_empty()
             && let Some(reader) = SkillFileReadTool::from_selection(&event.active_tools, hidden)
         {
-            let catalog = format_skills_for_prompt(&file_skills, reader);
+            let catalog = format_skills_for_prompt(file_skills.iter().copied(), reader);
             prompt_suffix.push_str(&catalog.prompt);
             contributions.extend(catalog.contributions);
         }
@@ -1164,6 +1185,7 @@ fn load_skill_entries(
 
 const PARALLEL_SKILL_LOAD_MIN_FILES: usize = 16;
 const MAX_SKILL_LOAD_WORKERS: usize = 8;
+const SKILL_LOAD_TILE_SIZE: usize = 8;
 
 fn collect_skill_entry(
     entry: &SkillPathEntry,
@@ -1320,41 +1342,58 @@ fn load_skill_candidates(candidates: &[(PathBuf, bool)]) -> Vec<ParsedSkillDocum
             .map(|(path, declared)| load_skill(path, *declared))
             .collect();
     }
+    let tile_count = candidates.len().div_ceil(SKILL_LOAD_TILE_SIZE);
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .clamp(1, MAX_SKILL_LOAD_WORKERS)
-        .min(candidates.len());
+        .min(tile_count);
     if workers <= 1 {
         return candidates
             .iter()
             .map(|(path, declared)| load_skill(path, *declared))
             .collect();
     }
-    let chunk_size = candidates.len().div_ceil(workers);
+    let next_tile = AtomicUsize::new(0);
+    let tile_results: Vec<std::sync::Mutex<Option<Vec<ParsedSkillDocument>>>> = (0..tile_count)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
     std::thread::scope(|scope| {
-        let mut chunks = candidates.chunks(chunk_size);
-        let first = chunks.next().expect("nonempty skill candidates");
-        let handles = chunks
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(path, declared)| load_skill(path, *declared))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut results = Vec::with_capacity(candidates.len());
-        results.extend(
-            first
-                .iter()
-                .map(|(path, declared)| load_skill(path, *declared)),
-        );
-        for handle in handles {
-            results.extend(handle.join().expect("skill loader worker panicked"));
+        let run_worker = || {
+            loop {
+                let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tile_idx >= tile_count {
+                    break;
+                }
+                let start = tile_idx * SKILL_LOAD_TILE_SIZE;
+                let end = (start + SKILL_LOAD_TILE_SIZE).min(candidates.len());
+                let parsed = candidates[start..end]
+                    .iter()
+                    .map(|(path, declared)| load_skill(path, *declared))
+                    .collect::<Vec<_>>();
+                *tile_results[tile_idx]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+            }
+        };
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
         }
-        results
-    })
+        run_worker();
+        for handle in handles {
+            handle.join().expect("skill loader worker panicked");
+        }
+    });
+    let mut results = Vec::with_capacity(candidates.len());
+    for slot in tile_results {
+        if let Some(tile) = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            results.extend(tile);
+        }
+    }
+    results
 }
 
 fn ancestor_agent_skill_dirs(cwd: &Path, user_skills: Option<&Path>) -> Vec<PathBuf> {
@@ -1891,12 +1930,12 @@ impl SkillFileReadTool {
     }
 }
 
-fn format_skills_for_prompt(
-    skills: &[SkillInfo],
+fn format_skills_for_prompt<'a>(
+    skills: impl IntoIterator<Item = &'a SkillInfo>,
     reader: SkillFileReadTool,
 ) -> FormattedSkillPrompt {
     let visible = skills
-        .iter()
+        .into_iter()
         .filter(|skill| !skill.disable_model_invocation)
         .collect::<Vec<_>>();
     if visible.is_empty() {

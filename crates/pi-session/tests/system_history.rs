@@ -18,7 +18,7 @@ async fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_resul
     log.append_message(AgentMessage::custom(raw_json(assistant.clone())).unwrap())
         .await
         .unwrap();
-    log.append_message(Message::System(SystemMessage::text("after tools", 3)))
+    log.append_message(Message::system(SystemMessage::text("after tools", 3)))
         .await
         .unwrap();
     log.append_message(

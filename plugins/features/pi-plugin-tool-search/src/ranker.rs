@@ -29,10 +29,14 @@ pub fn tokenize(text: &str) -> Vec<String> {
     let words = if normalized.is_ascii() {
         normalized.split(' ').collect::<Vec<_>>()
     } else {
-        let segmenter = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
+        static WORD_SEGMENTER: LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+            LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
         let mut start = 0;
         let mut words = Vec::new();
-        for (end, kind) in segmenter.segment_str(&normalized).iter_with_word_type() {
+        for (end, kind) in WORD_SEGMENTER
+            .segment_str(&normalized)
+            .iter_with_word_type()
+        {
             if kind.is_word_like() {
                 words.push(&normalized[start..end]);
             }
@@ -182,8 +186,9 @@ fn decode_uri_component(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-struct IndexedDocument<'a> {
-    name: &'a str,
+struct IndexedDocument {
+    name: String,
+    normalized_name: String,
     name_terms: HashSet<String>,
     local_name_terms: HashSet<String>,
     text_counts: HashMap<String, usize>,
@@ -191,8 +196,8 @@ struct IndexedDocument<'a> {
     namespace_terms: HashSet<String>,
 }
 
-impl<'a> IndexedDocument<'a> {
-    fn new(document: &'a ToolSearchDocument) -> Self {
+impl IndexedDocument {
+    fn new(document: &ToolSearchDocument) -> Self {
         let mut text_counts = HashMap::new();
         let text_terms = tokenize(&document.text);
         let text_length = text_terms.len();
@@ -200,7 +205,8 @@ impl<'a> IndexedDocument<'a> {
             *text_counts.entry(term).or_insert(0) += 1;
         }
         Self {
-            name: &document.name,
+            name: document.name.clone(),
+            normalized_name: normalize_name(&document.name),
             name_terms: tokenize(&document.name).into_iter().collect(),
             local_name_terms: tokenize(document.name.rsplit("__").next().unwrap_or(""))
                 .into_iter()
@@ -210,6 +216,35 @@ impl<'a> IndexedDocument<'a> {
             namespace_terms: tokenize(document.namespace_text.as_deref().unwrap_or(""))
                 .into_iter()
                 .collect(),
+        }
+    }
+}
+
+/// Pre-tokenized BM25 corpus reusable across queries against the same tool catalog.
+pub struct Bm25Corpus {
+    indexed: Vec<IndexedDocument>,
+    average_length: f64,
+}
+
+impl Bm25Corpus {
+    pub fn from_documents(documents: &[ToolSearchDocument]) -> Self {
+        let indexed = documents
+            .iter()
+            .map(IndexedDocument::new)
+            .collect::<Vec<_>>();
+        let average_length = if indexed.is_empty() {
+            1.0
+        } else {
+            let avg = indexed
+                .iter()
+                .map(|document| document.text_length)
+                .sum::<usize>() as f64
+                / indexed.len() as f64;
+            if avg == 0.0 { 1.0 } else { avg }
+        };
+        Self {
+            indexed,
+            average_length,
         }
     }
 }
@@ -235,28 +270,30 @@ impl Bm25Ranker {
         documents: &[ToolSearchDocument],
         limit: usize,
     ) -> Vec<ToolSearchMatch> {
+        if documents.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let corpus = Bm25Corpus::from_documents(documents);
+        self.rank_corpus(query, &corpus, limit)
+    }
+
+    /// Ranks nonzero matches against a pre-tokenized [`Bm25Corpus`].
+    pub fn rank_corpus(
+        &self,
+        query: &str,
+        corpus: &Bm25Corpus,
+        limit: usize,
+    ) -> Vec<ToolSearchMatch> {
         let mut seen = HashSet::new();
         let query_terms = tokenize(query)
             .into_iter()
             .filter(|term| seen.insert(term.clone()))
             .collect::<Vec<_>>();
-        if query_terms.is_empty() || documents.is_empty() || limit == 0 {
+        if query_terms.is_empty() || corpus.indexed.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let indexed = documents
-            .iter()
-            .map(IndexedDocument::new)
-            .collect::<Vec<_>>();
-        let average_length = indexed
-            .iter()
-            .map(|document| document.text_length)
-            .sum::<usize>() as f64
-            / indexed.len() as f64;
-        let average_length = if average_length == 0.0 {
-            1.0
-        } else {
-            average_length
-        };
+        let indexed = &corpus.indexed;
+        let average_length = corpus.average_length;
         let terms = query_terms
             .iter()
             .map(|term| {
@@ -276,6 +313,7 @@ impl Bm25Ranker {
             .collect::<Vec<_>>();
         let full_name_bonus = terms.iter().map(|(_, idf)| idf).sum::<f64>();
         let exact_query = normalize_name(query);
+        let exact_suffix = format!("__{exact_query}");
         let mut matches = Vec::new();
         for document in indexed {
             let norm =
@@ -309,11 +347,11 @@ impl Bm25Ranker {
             {
                 score += full_name_bonus;
             }
-            let name = normalize_name(document.name);
-            let exact = name == exact_query || name.ends_with(&format!("__{exact_query}"));
+            let exact = document.normalized_name == exact_query
+                || document.normalized_name.ends_with(&exact_suffix);
             matches.push((
                 ToolSearchMatch {
-                    name: document.name.into(),
+                    name: document.name.clone(),
                     score,
                 },
                 covered,

@@ -333,11 +333,7 @@ pub(crate) fn derive_turns(
             && (env.is_running || has_streaming || turn_store.active_started_at_ms.is_some());
 
         let matched_saved = if !is_live_turn {
-            turn_store
-                .saved_turns
-                .iter()
-                .rev()
-                .find(|saved| saved.keys.iter().any(|k| msg_keys.contains(k)))
+            turn_store.find_saved_turn(&msg_keys)
         } else {
             None
         };

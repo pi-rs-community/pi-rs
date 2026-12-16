@@ -13,7 +13,7 @@ pub fn session_entry_usage(entry: &SessionEntry) -> Option<&Usage> {
     match entry {
         SessionEntry::Message(entry) => match entry.message.as_standard() {
             Some(Message::Assistant(message)) => Some(&message.usage),
-            Some(Message::ToolResult(message)) => message.usage.as_ref(),
+            Some(Message::ToolResult(message)) => message.usage.as_deref(),
             Some(Message::System(_) | Message::User(_) | Message::Custom(_)) | None => None,
         },
         SessionEntry::Compaction(entry) => entry.usage.as_ref(),
@@ -224,12 +224,12 @@ mod tests {
             tool_name: "metered".to_string(),
             content: vec![ContentBlock::Text(TextContent::new("result"))],
             details: None,
-            usage: Some(usage(20, 5, 6, 7, 0.2)),
+            usage: Some(Box::new(usage(20, 5, 6, 7, 0.2))),
             added_tool_names: None,
             is_error: false,
             timestamp_ms: 2,
         }));
-        let compaction = SessionEntry::Compaction(CompactionEntry {
+        let compaction = SessionEntry::compaction(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -240,7 +240,7 @@ mod tests {
             details: None,
             usage: Some(usage(30, 8, 9, 10, 0.3)),
         });
-        let branch = SessionEntry::BranchSummary(BranchSummaryEntry {
+        let branch = SessionEntry::branch_summary(BranchSummaryEntry {
             from_hook: None,
             from_id: "root".to_string(),
             summary: "branch".to_string(),

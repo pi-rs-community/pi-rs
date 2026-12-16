@@ -1163,21 +1163,13 @@ pub enum SessionFact {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionMutation {
     Entry {
-        #[serde(skip_serializing_if = "Option::is_none")]
         lane: Option<String>,
-        #[serde(flatten)]
         record: SharedSessionRecord,
     },
     Record {
-        #[serde(flatten)]
         record: SharedLaneRecord,
     },
     Lane {
@@ -1187,9 +1179,57 @@ pub enum SessionMutation {
     },
     Fact {
         seq: u64,
-        #[serde(flatten)]
         fact: SessionFact,
     },
+}
+
+impl Serialize for SessionMutation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(
+            tag = "kind",
+            rename_all = "snake_case",
+            rename_all_fields = "camelCase"
+        )]
+        enum NonEntryMutation<'a> {
+            Record {
+                #[serde(flatten)]
+                record: &'a SharedLaneRecord,
+            },
+            Lane {
+                seq: u64,
+                lane: &'a str,
+                leaf_id: &'a Option<String>,
+            },
+            Fact {
+                seq: u64,
+                #[serde(flatten)]
+                fact: &'a SessionFact,
+            },
+        }
+
+        match self {
+            Self::Entry { lane, record } => {
+                let mut map = serializer.serialize_map(None)?;
+                map.serialize_entry("kind", "entry")?;
+                if let Some(lane) = lane {
+                    map.serialize_entry("lane", lane)?;
+                }
+                record.serialize_record_fields(&mut map)?;
+                map.end()
+            }
+            Self::Record { record } => NonEntryMutation::Record { record }.serialize(serializer),
+            Self::Lane { seq, lane, leaf_id } => NonEntryMutation::Lane {
+                seq: *seq,
+                lane,
+                leaf_id,
+            }
+            .serialize(serializer),
+            Self::Fact { seq, fact } => {
+                NonEntryMutation::Fact { seq: *seq, fact }.serialize(serializer)
+            }
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for SessionMutation {
@@ -1382,7 +1422,7 @@ fn saturating_i64(value: u64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use pi_core::{Message, UserMessage};
+    use pi_core::Message;
     use serde_json::json;
 
     use super::*;
@@ -1524,7 +1564,7 @@ mod tests {
         }));
         assert!(matches!(
             message.as_standard(),
-            Some(Message::User(UserMessage { content, timestamp_ms: 9 })) if content.len() == 1
+            Some(Message::User(user)) if user.timestamp_ms == 9 && user.content.len() == 1
         ));
 
         let extension = json!({

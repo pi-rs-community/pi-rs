@@ -351,7 +351,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(kind: ClientKind, mode: ConnectionMode) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let url = format!("{origin}/mcp");

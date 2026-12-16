@@ -24,13 +24,14 @@ mod validation;
 
 pub use codec::{
     DecodedJsonl, DecodedSessionState, JsonlTailRepair, decode_header_line, decode_jsonl_bytes,
-    decode_jsonl_transcript_bytes, decode_mutation_raw, decode_session_record, encode_header_line,
-    encode_mutation_line, encode_mutations_jsonl, encode_session_jsonl, normalize_entry_for_commit,
-    validate_header, write_json_line,
+    decode_jsonl_slice, decode_jsonl_transcript_bytes, decode_jsonl_transcript_slice,
+    decode_mutation_raw, decode_session_record, encode_header_line, encode_mutation_line,
+    encode_mutations_jsonl, encode_session_jsonl, normalize_entry_for_commit, validate_header,
+    write_json_line, write_mutations_jsonl,
 };
 pub use journal::{
-    LoadedSessionJournal, OpenedJournal, SessionJournal, SessionLocation, StagedJournal,
-    StagedPublicationGuard,
+    CommitDurability, LoadedSessionJournal, OpenedJournal, OpenedJournalParts, SessionJournal,
+    SessionLocation, StagedJournal, StagedPublicationGuard,
 };
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,
@@ -53,7 +54,7 @@ pub use reducer::{
     validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
-pub use state::{IntoJournalMessage, SessionState, ValidatedBatch};
+pub use state::{IntoJournalMessage, PreparedFork, SessionState, ValidatedBatch};
 pub use system_snapshot::current_system_snapshot;
 pub use types::*;
 pub use usage::{aggregate_document_usage, aggregate_session_usage, session_entry_usage};

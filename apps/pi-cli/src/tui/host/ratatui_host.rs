@@ -749,7 +749,13 @@ pub(in crate::tui) fn build_single_transcript_entry(
             expanded,
             ..Default::default()
         });
-    Some(TranscriptEntry { index, kind, meta })
+    Some(TranscriptEntry {
+        index,
+        item_version: app.transcript.items.version_at(index),
+        meta_version: app.transcript.meta.version_at(index),
+        kind,
+        meta,
+    })
 }
 
 /// Projects `App::transcript` and `App::transcript_meta` into domain-neutral [`TranscriptEntry`]s.
@@ -1032,7 +1038,6 @@ fn apply_sync_tui_effect(
         }
         TuiEffect::ToggleItem { transcript_index } => {
             app.toggle_item_expansion(transcript_index);
-            app.host.transcript_ui_revision = app.host.transcript_ui_revision.wrapping_add(1);
         }
         TuiEffect::RequestReload => {
             *needs_reload = true;

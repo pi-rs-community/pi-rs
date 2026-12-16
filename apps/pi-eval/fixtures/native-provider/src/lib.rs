@@ -62,7 +62,7 @@ impl Provider for EvalNativeProvider {
         );
         if request.system_prompt == ERROR_SYSTEM_PROMPT {
             let events = vec![
-                Ok(StreamEvent::Start { metadata }),
+                Ok(StreamEvent::start(metadata)),
                 Ok(StreamEvent::TextStart { content_index: 0 }),
                 Ok(StreamEvent::TextDelta {
                     content_index: 0,
@@ -74,7 +74,7 @@ impl Provider for EvalNativeProvider {
         }
 
         let events = vec![
-            StreamEvent::Start { metadata },
+            StreamEvent::start(metadata),
             StreamEvent::TextStart { content_index: 0 },
             StreamEvent::TextDelta {
                 content_index: 0,
@@ -88,15 +88,15 @@ impl Provider for EvalNativeProvider {
                 content_index: 0,
                 text_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage {
+            StreamEvent::done(
+                StopReason::Stop,
+                Usage {
                     input: 4,
                     output: 3,
                     total_tokens: 7,
                     ..Usage::default()
                 },
-            },
+            ),
         ];
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }

@@ -21,7 +21,7 @@ fn assistant_response_metadata_is_typed_and_survives_direct_serialization() {
 
 #[test]
 fn generated_system_text_uses_pi_scalar_content_without_rewriting_replayed_wire() {
-    let empty = Message::System(SystemMessage {
+    let empty = Message::system(SystemMessage {
         content: vec![],
         sections: vec![("preamble".into(), Some("fixture".into()))],
         tools_added: None,
@@ -29,7 +29,7 @@ fn generated_system_text_uses_pi_scalar_content_without_rewriting_replayed_wire(
         timestamp_ms: 1,
     });
     assert_eq!(serde_json::to_value(empty).unwrap()["content"], "");
-    let text = Message::System(SystemMessage::text("fixture", 1));
+    let text = Message::system(SystemMessage::text("fixture", 1));
     assert_eq!(serde_json::to_value(text).unwrap()["content"], "fixture");
     let original = json!({"role":"system","content":[],"timestamp":1,"future":{"keep":false}});
     let replay: pi_core::session::AgentMessage = serde_json::from_value(original.clone()).unwrap();

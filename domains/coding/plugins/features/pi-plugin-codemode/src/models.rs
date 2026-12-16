@@ -310,7 +310,7 @@ fn result(
     NestedToolResult {
         call_id: id,
         result: ToolResult {
-            usage,
+            usage: usage.map(Box::new),
             is_error,
             ..ToolResult::text("")
         },

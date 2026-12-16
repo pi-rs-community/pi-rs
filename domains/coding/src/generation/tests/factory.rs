@@ -880,7 +880,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
         pi_session::SessionStore::from_opened(resume_opened, tokio::runtime::Handle::current())
             .unwrap();
     let fork_point = resume_log
-        .append_message(pi_core::Message::User(pi_core::UserMessage::text(
+        .append_message(pi_core::Message::user(pi_core::UserMessage::text(
             "resume and fork boundary",
             1,
         )))
@@ -1257,21 +1257,19 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
                 .as_str()
                 .map(str::to_string);
             self.captured_api_keys.lock().unwrap().push(key);
-            sink(Ok(pi_core::StreamEvent::Start {
-                metadata: pi_core::ResponseMetadata {
-                    provider_thinking_level: None,
-                    provider: ProviderId::new("custom-oauth"),
-                    model: pi_core::ModelId::new("custom-1"),
-                    api: "custom-wire".to_string(),
-                    timestamp_ms: 1,
-                    response_model: None,
-                    response_id: None,
-                    diagnostics: None,
-                    deferred: None,
-                    raw_stop_reason: None,
-                    end_turn: None,
-                },
-            }));
+            sink(Ok(pi_core::StreamEvent::start(pi_core::ResponseMetadata {
+                provider_thinking_level: None,
+                provider: ProviderId::new("custom-oauth"),
+                model: pi_core::ModelId::new("custom-1"),
+                api: "custom-wire".to_string(),
+                timestamp_ms: 1,
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+            })));
             sink(Ok(pi_core::StreamEvent::TextStart { content_index: 0 }));
             sink(Ok(pi_core::StreamEvent::TextDelta {
                 content_index: 0,
@@ -1281,10 +1279,10 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
                 content_index: 0,
                 text_signature: None,
             }));
-            sink(Ok(pi_core::StreamEvent::Done {
-                reason: pi_core::StopReason::Stop,
-                usage: pi_core::Usage::default(),
-            }));
+            sink(Ok(pi_core::StreamEvent::done(
+                pi_core::StopReason::Stop,
+                pi_core::Usage::default(),
+            )));
             Ok(serde_json::Value::Null)
         }
     }

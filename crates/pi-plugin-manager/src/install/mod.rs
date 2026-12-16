@@ -273,6 +273,8 @@ impl PluginManager {
         // the first download's initialization, even if its original caller is cancelled.
         let client = async {
             tokio::task::spawn_blocking(|| {
+                // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::builder()
                     .user_agent(concat!("pi-rs/", env!("CARGO_PKG_VERSION")))
@@ -1804,9 +1806,15 @@ fn verify_hash(bytes: &[u8], expected: &str, source: &str) -> Result<(), PluginM
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn invalid_data(source: impl Into<String>, message: impl Into<String>) -> PluginManagerError {

@@ -46,12 +46,12 @@ async fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_a
         let before = open_encoded(&repo, "provenance").await;
         let count = log.load().unwrap().entries.len();
         let error = log
-            .append_session_record(SessionEntry::Compaction(checkpoint(Some(id))))
+            .append_session_record(SessionEntry::compaction(checkpoint(Some(id))))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not an ancestor"), "{error}");
         let error = log
-            .append_batch([metadata(), SessionEntry::Compaction(checkpoint(Some(id)))])
+            .append_batch([metadata(), SessionEntry::compaction(checkpoint(Some(id)))])
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not an ancestor"), "{error}");
@@ -60,7 +60,7 @@ async fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_a
     }
     log.append_batch([
         metadata(),
-        SessionEntry::Compaction(checkpoint(Some(&root.id))),
+        SessionEntry::compaction(checkpoint(Some(&root.id))),
     ])
     .await
     .unwrap();
@@ -98,14 +98,14 @@ async fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_loss
             .get("firstKeptEntryId")
             .is_none()
     );
-    log.append_session_record(SessionEntry::Compaction(old))
+    log.append_session_record(SessionEntry::compaction(old))
         .await
         .unwrap();
     let own = log
         .append_entry(
             ProvisionedEntry {
                 id: "self".into(),
-                entry: Arc::new(SessionEntry::Compaction(checkpoint(Some("self")))),
+                entry: Arc::new(SessionEntry::compaction(checkpoint(Some("self")))),
             },
             pi_session::MAIN_LANE,
         )
@@ -129,7 +129,7 @@ async fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_loss
         log.append_entry(
             ProvisionedEntry {
                 id: "invalid-self".into(),
-                entry: Arc::new(SessionEntry::Compaction(invalid)),
+                entry: Arc::new(SessionEntry::compaction(invalid)),
             },
             pi_session::MAIN_LANE
         )

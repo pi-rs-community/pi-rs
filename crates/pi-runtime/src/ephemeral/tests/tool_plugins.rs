@@ -329,7 +329,7 @@ async fn private_plugins_receive_normal_agent_hooks_in_order_without_parent_or_s
         ScriptedTurn::Text("done".into()),
     ]);
     let provider = scripted.provider();
-    let history = vec![Message::User(UserMessage::text("parent history", 0))];
+    let history = vec![Message::user(UserMessage::text("parent history", 0))];
     let runtime = PiRuntime::builder()
         .provider(scripted)
         .plugin(ParentPlugin(trace.clone()))

@@ -59,13 +59,14 @@ impl Command for JsCommand {
         context: CommandContext,
         arguments: String,
     ) -> Result<CommandOutcome, CommandError> {
+        let projected = crate::projection::env_workspace_projection(context.env());
         let result = self
             .lease
             .invoke(
                 &self.callback_id,
                 JsInvocationKind::Command,
                 json!({
-                    "context": { "cwd": crate::projection::env_cwd_string(context.env()), "workspace": crate::projection::env_workspace_value(context.env()) },
+                    "context": { "cwd": projected.cwd.as_ref(), "workspace": projected.workspace },
                     "arguments": arguments,
                 }),
                 context.plugin_context_handle(),

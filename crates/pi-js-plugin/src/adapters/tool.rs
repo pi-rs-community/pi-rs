@@ -147,7 +147,7 @@ impl TryFrom<JsToolResult> for ToolResult {
                 .map(raw_from_value)
                 .transpose()?,
             details: result.details.as_ref().map(raw_from_value).transpose()?,
-            usage: result.usage,
+            usage: result.usage.map(Box::new),
             added_tool_names: result.added_tool_names,
             is_error: result.is_error,
             terminate: result.terminate,
@@ -169,12 +169,13 @@ impl Tool for JsTool {
         let Some(callback_id) = &self.prepare_callback_id else {
             return Ok(input);
         };
+        let projected = crate::projection::env_workspace_projection(context.env());
         let result = self
             .lease
             .invoke(
                 callback_id,
                 JsInvocationKind::ToolPrepareArguments,
-                json!({ "input": input, "context": { "cwd": crate::projection::env_cwd_string(context.env()), "workspace": crate::projection::env_workspace_value(context.env()) } }),
+                json!({ "input": input, "context": { "cwd": projected.cwd.as_ref(), "workspace": projected.workspace } }),
                 context.plugin_context_handle(),
                 None,
             )
@@ -193,14 +194,15 @@ impl Tool for JsTool {
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let projected = crate::projection::env_workspace_projection(context.env());
         let response = self
             .lease
             .invoke_tool(
                 &self.callback_id,
                 json!({
                 "context": {
-                    "cwd": crate::projection::env_cwd_string(context.env()),
-                    "workspace": crate::projection::env_workspace_value(context.env()),
+                    "cwd": projected.cwd.as_ref(),
+                    "workspace": projected.workspace,
                     "toolCallId": tool_call_id.as_str(),
                 },
                 "input": input,

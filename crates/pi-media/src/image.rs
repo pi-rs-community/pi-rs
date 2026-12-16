@@ -82,6 +82,16 @@ pub fn normalize_tool_result_images(
             normalized.push(block.clone());
             continue;
         };
+        // Fast path: already-compliant non-BMP images with matching MIME need neither
+        // pixel decoding nor base64 re-encoding.
+        if let Some(mime) = detect_mime_type(&bytes)
+            && mime != "image/bmp"
+            && mime == original.mime_type
+            && is_passthrough_within_policy(&bytes, mime, policy)
+        {
+            normalized.push(block.clone());
+            continue;
+        }
         let Ok(processed) = process_image(&bytes, policy) else {
             normalized.push(block.clone());
             continue;
@@ -103,25 +113,31 @@ pub fn normalize_tool_result_images(
     changed.then_some(normalized)
 }
 
+fn policy_is_valid(policy: &ImagePolicy) -> bool {
+    policy.max_width != 0
+        && policy.max_height != 0
+        && policy.max_encoded_bytes != 0
+        && (1..=100).contains(&policy.jpeg_quality)
+}
+
+fn is_passthrough_within_policy(bytes: &[u8], mime: &str, policy: &ImagePolicy) -> bool {
+    if !policy.auto_resize {
+        return true;
+    }
+    if !policy_is_valid(policy) || base64_size(bytes.len()) >= policy.max_encoded_bytes {
+        return false;
+    }
+    probe_header_dimensions(bytes, mime)
+        .is_ok_and(|(width, height)| width <= policy.max_width && height <= policy.max_height)
+}
+
 /// Identify, normalize and encode one image. This performs CPU work synchronously;
 /// async callers should run it on a blocking worker.
 pub fn process_image(bytes: &[u8], policy: &ImagePolicy) -> Result<ProcessedImage, MediaError> {
     let source_mime = detect_mime_type(bytes).ok_or(MediaError::InvalidImage)?;
-    // Normalize BMP before applying inline limits, even with resizing disabled.
-    let converted = if source_mime == "image/bmp" {
-        let image = decode_image(bytes).map_err(|_| MediaError::InvalidImage)?;
-        Some(encode_image_png(&image).map_err(|_| MediaError::InvalidImage)?)
-    } else {
-        None
-    };
-    let bytes = converted.as_deref().unwrap_or(bytes);
-    let mime = if converted.is_some() {
-        "image/png"
-    } else {
-        source_mime
-    };
+    let is_bmp = source_mime == "image/bmp";
     let hints = |output_mime: &str| {
-        if converted.is_some() {
+        if is_bmp {
             vec![format!(
                 "[Image converted from {source_mime} to {output_mime}.]"
             )]
@@ -129,27 +145,54 @@ pub fn process_image(bytes: &[u8], policy: &ImagePolicy) -> Result<ProcessedImag
             Vec::new()
         }
     };
-    if !policy.auto_resize {
-        return Ok(processed(bytes, mime, hints(mime)));
-    }
-    if policy.max_width == 0
-        || policy.max_height == 0
-        || policy.max_encoded_bytes == 0
-        || !(1..=100).contains(&policy.jpeg_quality)
-    {
+
+    // Normalize BMP before applying inline limits, even with resizing disabled.
+    // Retain the decoded DynamicImage so resizing does not re-decode the temporary PNG.
+    let bmp_decoded = if is_bmp {
+        let image = decode_image(bytes).map_err(|_| MediaError::InvalidImage)?;
+        let png = encode_image_png(&image).map_err(|_| MediaError::InvalidImage)?;
+        if !policy.auto_resize {
+            return Ok(processed(&png, "image/png", hints("image/png")));
+        }
+        Some((image, png))
+    } else {
+        if !policy.auto_resize {
+            return Ok(processed(bytes, source_mime, Vec::new()));
+        }
+        None
+    };
+
+    if !policy_is_valid(policy) {
         return Err(MediaError::InvalidImagePolicy);
     }
-    // Pi treats decode failures during resize as an inline-size omission, not a
-    // normalization failure. EXIF orientation is measured before dimension limits.
-    let decoded = decode_image(bytes).map_err(|_| MediaError::ImageSizeLimit)?;
-    let original_width = decoded.width();
-    let original_height = decoded.height();
-    if original_width <= policy.max_width
-        && original_height <= policy.max_height
-        && base64_size(bytes.len()) < policy.max_encoded_bytes
-    {
-        return Ok(processed(bytes, mime, hints(mime)));
-    }
+
+    let (decoded, original_width, original_height) = if let Some((image, png)) = bmp_decoded {
+        let original_width = image.width();
+        let original_height = image.height();
+        if original_width <= policy.max_width
+            && original_height <= policy.max_height
+            && base64_size(png.len()) < policy.max_encoded_bytes
+        {
+            return Ok(processed(&png, "image/png", hints("image/png")));
+        }
+        (image, original_width, original_height)
+    } else {
+        // Pi treats decode failures during resize as an inline-size omission, not a
+        // normalization failure. EXIF orientation is measured before dimension limits.
+        let (original_width, original_height) =
+            probe_header_dimensions(bytes, source_mime).map_err(|_| MediaError::ImageSizeLimit)?;
+        if original_width <= policy.max_width
+            && original_height <= policy.max_height
+            && base64_size(bytes.len()) < policy.max_encoded_bytes
+        {
+            return Ok(processed(bytes, source_mime, Vec::new()));
+        }
+        let decoded = decode_image(bytes).map_err(|_| MediaError::ImageSizeLimit)?;
+        let width = decoded.width();
+        let height = decoded.height();
+        (decoded, width, height)
+    };
+
     let (mut width, mut height) = fit_dimensions(
         original_width,
         original_height,
@@ -178,6 +221,32 @@ pub fn process_image(bytes: &[u8], policy: &ImagePolicy) -> Result<ProcessedImag
     }
 }
 
+fn probe_header_dimensions(bytes: &[u8], mime: &str) -> image::ImageResult<(u32, u32)> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    let orientation = if matches!(mime, "image/jpeg" | "image/webp") {
+        decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms)
+    } else {
+        image::metadata::Orientation::NoTransforms
+    };
+    let swapped = matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    if swapped {
+        Ok((height, width))
+    } else {
+        Ok((width, height))
+    }
+}
+
 fn decode_image(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()?
@@ -194,10 +263,10 @@ fn decode_image(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
     Ok(DynamicImage::ImageRgba8(image.into_rgba8()))
 }
 
-fn encode_image_jpeg(image: &DynamicImage, quality: u8) -> Result<Vec<u8>, MediaError> {
+fn encode_rgb_jpeg(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>, MediaError> {
     let mut output = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality)
-        .encode_image(&image.to_rgb8())
+        .encode_image(rgb)
         .map_err(|_| MediaError::ImageSizeLimit)?;
     Ok(output)
 }
@@ -207,7 +276,8 @@ fn encode_within_limit(
     policy: &ImagePolicy,
 ) -> Result<Option<(Vec<u8>, &'static str)>, MediaError> {
     let png = encode_image_png(image)?;
-    let jpeg = encode_image_jpeg(image, policy.jpeg_quality)?;
+    let rgb = image.to_rgb8();
+    let jpeg = encode_rgb_jpeg(&rgb, policy.jpeg_quality)?;
     // Compare the encoded payload, not raw bytes: ties prefer PNG.
     let (preferred, mime) = if base64_size(jpeg.len()) < base64_size(png.len()) {
         (jpeg, "image/jpeg")
@@ -222,7 +292,7 @@ fn encode_within_limit(
         if quality == policy.jpeg_quality {
             continue;
         }
-        let jpeg = encode_image_jpeg(image, quality)?;
+        let jpeg = encode_rgb_jpeg(&rgb, quality)?;
         if base64_size(jpeg.len()) < policy.max_encoded_bytes {
             return Ok(Some((jpeg, "image/jpeg")));
         }

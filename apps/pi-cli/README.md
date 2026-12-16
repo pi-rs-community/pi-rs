@@ -53,7 +53,7 @@ mirror is stale.
 
 ### Run from source
 
-The repository pins Rust 1.98.0 through `rust-toolchain.toml`.
+The repository pins Rust 1.100.1 through `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/pi-rs-community/pi-rs.git

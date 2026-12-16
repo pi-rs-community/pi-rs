@@ -30,7 +30,8 @@ use pi_provider::{
     insert_header, post_json_with_provider_hooks, read_error_response, transform_messages,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 
 mod raw_payload_adapter {
     use std::sync::Arc;
@@ -127,9 +128,7 @@ impl ProviderPlugin for GooglePlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in google_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(catalog::google_shared_models())?;
         Ok(())
     }
 }
@@ -615,15 +614,15 @@ pub fn stream_response(
         "Google"
     };
     Box::pin(stream! {
-        yield Ok(StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                provider,
-                model.clone(),
-                api,
-                now_ms(),
-            ),
-        });
+        yield Ok(StreamEvent::start(ResponseMetadata::new(
+            provider,
+            model.clone(),
+            api,
+            now_ms(),
+        )));
         let mut decoder = SseDecoder::new();
+        let mut sse_events = Vec::new();
+        let mut out_events = Vec::new();
         let mut state = GoogleStreamState::new(&model, provider_label);
         loop {
             let next = tokio::select! {
@@ -632,14 +631,16 @@ pub fn stream_response(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    let decoded = match decoder.push(&bytes) {
-                        Ok(events) => events,
-                        Err(error) => { yield Err(map_transport_error(error)); return; }
-                    };
-                    for event in decoded {
-                        match state.consume(&event.data) {
-                            Ok(events) => {
-                                for event in events { yield Ok(event); }
+                    sse_events.clear();
+                    if let Err(error) = decoder.push_into(&bytes, &mut sse_events) {
+                        yield Err(map_transport_error(error));
+                        return;
+                    }
+                    for event in sse_events.drain(..) {
+                        out_events.clear();
+                        match state.consume_into(&event.data, &mut out_events) {
+                            Ok(()) => {
+                                for event in out_events.drain(..) { yield Ok(event); }
                             }
                             Err(error) => { yield Err(error); return; }
                         }
@@ -648,10 +649,13 @@ pub fn stream_response(
                 Some(Err(error)) => { yield Err(map_transport_error(error)); return; }
                 None => {
                     match decoder.finish() {
-                        Ok(Some(event)) => match state.consume(&event.data) {
-                            Ok(events) => for event in events { yield Ok(event); },
-                            Err(error) => { yield Err(error); return; }
-                        },
+                        Ok(Some(event)) => {
+                            out_events.clear();
+                            match state.consume_into(&event.data, &mut out_events) {
+                                Ok(()) => for event in out_events.drain(..) { yield Ok(event); },
+                                Err(error) => { yield Err(error); return; }
+                            }
+                        }
                         Ok(None) => {}
                         Err(error) => { yield Err(map_transport_error(error)); return; }
                     }
@@ -686,6 +690,48 @@ struct GoogleStreamState {
     provider_label: &'static str,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FastGoogleChunk<'a> {
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(borrow)]
+    prompt_feedback: Option<&'a RawValue>,
+    #[serde(borrow)]
+    usage_metadata: Option<&'a RawValue>,
+    #[serde(borrow)]
+    response_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    model_version: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    candidates: Vec<FastGoogleCandidate<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FastGoogleCandidate<'a> {
+    #[serde(borrow)]
+    content: Option<FastGoogleContent<'a>>,
+    finish_reason: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct FastGoogleContent<'a> {
+    #[serde(borrow, default)]
+    parts: Vec<FastGooglePart<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FastGooglePart<'a> {
+    #[serde(borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    thought: Option<bool>,
+    #[serde(borrow)]
+    thought_signature: Option<std::borrow::Cow<'a, str>>,
+    function_call: Option<&'a RawValue>,
+}
+
 impl GoogleStreamState {
     fn new(model: &pi_core::ModelId, provider_label: &'static str) -> Self {
         Self {
@@ -709,7 +755,122 @@ impl GoogleStreamState {
         }
     }
 
+    fn try_consume_fast_delta(&mut self, data: &str, events: &mut Vec<StreamEvent>) -> bool {
+        let Ok(chunk) = serde_json::from_str::<FastGoogleChunk<'_>>(data) else {
+            return false;
+        };
+        if chunk.error.is_some()
+            || chunk.prompt_feedback.is_some()
+            || chunk.usage_metadata.is_some()
+        {
+            return false;
+        }
+        let Some(candidate) = chunk.candidates.into_iter().next() else {
+            return false;
+        };
+        if candidate.finish_reason.is_some() {
+            return false;
+        }
+        let Some(content) = candidate.content else {
+            return false;
+        };
+        if content
+            .parts
+            .iter()
+            .any(|part| part.function_call.is_some())
+        {
+            return false;
+        }
+        self.received_chunks += 1;
+        let response_id = if !self.saw_response_id {
+            chunk.response_id.filter(|id| !id.is_empty()).map(|id| {
+                self.saw_response_id = true;
+                id.into_owned()
+            })
+        } else {
+            None
+        };
+        let response_patch = ResponseMetadataPatch {
+            response_model: chunk
+                .model_version
+                .filter(|model| model.as_ref() != self.requested_model.as_str())
+                .map(std::borrow::Cow::into_owned),
+            response_id,
+            ..ResponseMetadataPatch::default()
+        };
+        if response_patch.response_model.is_some() || response_patch.response_id.is_some() {
+            events.push(StreamEvent::metadata(response_patch));
+        }
+        for part in content.parts {
+            if let Some(text) = part.text {
+                let thinking = part.thought == Some(true);
+                let index = if thinking {
+                    if let Some(index) = self.text_index.take() {
+                        events.push(StreamEvent::TextEnd {
+                            content_index: index,
+                            text_signature: self.signatures.remove(&index),
+                        });
+                    }
+                    *self.thinking_index.get_or_insert_with(|| {
+                        let index = self.next_index;
+                        self.next_index += 1;
+                        events.push(StreamEvent::ThinkingStart {
+                            content_index: index,
+                        });
+                        index
+                    })
+                } else {
+                    if let Some(index) = self.thinking_index.take() {
+                        events.push(StreamEvent::ThinkingEnd {
+                            content_index: index,
+                            thinking_signature: self.signatures.remove(&index),
+                        });
+                    }
+                    *self.text_index.get_or_insert_with(|| {
+                        let index = self.next_index;
+                        self.next_index += 1;
+                        events.push(StreamEvent::TextStart {
+                            content_index: index,
+                        });
+                        index
+                    })
+                };
+                if let Some(signature) = part.thought_signature.filter(|sig| !sig.is_empty()) {
+                    self.signatures.insert(index, signature.into_owned());
+                }
+                if !text.is_empty() {
+                    events.push(if thinking {
+                        StreamEvent::ThinkingDelta {
+                            content_index: index,
+                            delta: text.into_owned(),
+                        }
+                    } else {
+                        StreamEvent::TextDelta {
+                            content_index: index,
+                            delta: text.into_owned(),
+                        }
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn consume(&mut self, data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        self.consume_into(data, &mut events)?;
+        Ok(events)
+    }
+
+    fn consume_into(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.try_consume_fast_delta(data, events) {
+            return Ok(());
+        }
         let value: Value = serde_json::from_str(data).map_err(|error| {
             ProviderError::Protocol(format!("invalid Google SSE JSON: {error}"))
         })?;
@@ -728,7 +889,6 @@ impl GoogleStreamState {
                 Some(format_prompt_block_error(self.provider_label, feedback));
         }
         self.update_usage(value.get("usageMetadata"));
-        let mut events = Vec::new();
         let response_id = if !self.saw_response_id {
             value
                 .get("responseId")
@@ -751,9 +911,7 @@ impl GoogleStreamState {
             ..ResponseMetadataPatch::default()
         };
         if response_patch.response_model.is_some() || response_patch.response_id.is_some() {
-            events.push(StreamEvent::Metadata {
-                patch: response_patch,
-            });
+            events.push(StreamEvent::metadata(response_patch));
         }
         if let Some(parts) = value
             .pointer("/candidates/0/content/parts")
@@ -815,7 +973,7 @@ impl GoogleStreamState {
                     }
                 }
                 if let Some(call) = part.get("functionCall") {
-                    self.close_text(&mut events);
+                    self.close_text(events);
                     let name = call
                         .get("name")
                         .and_then(Value::as_str)
@@ -871,14 +1029,12 @@ impl GoogleStreamState {
                 mapped = StopReason::ToolUse;
             }
             self.reason = Some(mapped);
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    raw_stop_reason: Some(reason.to_string()),
-                    ..ResponseMetadataPatch::default()
-                },
-            });
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                raw_stop_reason: Some(reason.to_string()),
+                ..ResponseMetadataPatch::default()
+            }));
         }
-        Ok(events)
+        Ok(())
     }
 
     fn close_text(&mut self, events: &mut Vec<StreamEvent>) {
@@ -956,10 +1112,7 @@ impl GoogleStreamState {
         }
         let mut events = Vec::new();
         self.close_text(&mut events);
-        events.push(StreamEvent::Done {
-            reason,
-            usage: self.usage.clone(),
-        });
+        events.push(StreamEvent::done(reason, self.usage.clone()));
         Ok(events)
     }
 }
@@ -1312,7 +1465,7 @@ mod tests {
             model: ModelId::new("gemini-3-pro"),
             model_spec: Some(model),
             system_prompt: "system".to_string(),
-            messages: vec![Message::User(UserMessage::text("hello", 0))],
+            messages: vec![Message::user(UserMessage::text("hello", 0))],
             tools: Vec::new(),
             thinking_level: ThinkingLevel::High,
             thinking_budgets: None,
@@ -1518,8 +1671,8 @@ mod tests {
 
         // Trailing usage chunk AFTER finishReason is captured before Done!
         let chunks = vec![
-            Ok(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\"ab-_\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec()),
-            Ok(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":2,\"totalTokenCount\":19}}\n\n".to_vec()),
+            Ok(pi_provider::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\"ab-_\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
+            Ok(pi_provider::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":2,\"totalTokenCount\":19}}\n\n")),
         ];
         let events = google_stream(
             ProviderId::new("google"),
@@ -1543,9 +1696,9 @@ mod tests {
         let safety = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(
-                b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n".to_vec(),
-            )])),
+            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
+            ))])),
             AbortHandle::new().1,
         )
         .collect::<Vec<_>>()
@@ -1560,9 +1713,9 @@ mod tests {
         let blocked = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(
-                b"data: {\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"policy\"}}\n\n".to_vec(),
-            )])),
+            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                b"data: {\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"policy\"}}\n\n",
+            ))])),
             AbortHandle::new().1,
         )
         .collect::<Vec<_>>()
@@ -1573,9 +1726,9 @@ mod tests {
         let cont = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(
-                b"data: {\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}\n\n".to_vec(),
-            )])),
+            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                b"data: {\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}\n\n",
+            ))])),
             AbortHandle::new().1,
         )
         .collect::<Vec<_>>()
@@ -1591,10 +1744,9 @@ mod tests {
 
     #[tokio::test]
     async fn adapts_google_sse_text_and_usage() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(
-            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n"
-                .to_vec(),
-        )]));
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n",
+        ))]));
         let (_, signal) = AbortHandle::new();
         let events = google_stream(
             ProviderId::new("google"),

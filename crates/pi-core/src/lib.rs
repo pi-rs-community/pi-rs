@@ -46,3 +46,44 @@ pub use tool::{
     ToolReplay, ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,
 };
 pub use usage::{Usage, UsageCost};
+
+#[cfg(test)]
+mod layout_tests {
+    use std::mem::size_of;
+
+    use crate::{AgentEvent, ContentBlock, Message, ModelSpec, StreamEvent, session::SessionEntry};
+
+    #[test]
+    fn hot_core_types_stay_compact() {
+        assert!(
+            size_of::<StreamEvent>() <= 64,
+            "StreamEvent grew to {} bytes",
+            size_of::<StreamEvent>()
+        );
+        assert!(
+            size_of::<SessionEntry>() <= 48,
+            "SessionEntry grew to {} bytes",
+            size_of::<SessionEntry>()
+        );
+        assert!(
+            size_of::<Message>() <= 24,
+            "Message grew to {} bytes",
+            size_of::<Message>()
+        );
+        assert!(
+            size_of::<ContentBlock>() <= 64,
+            "ContentBlock grew to {} bytes",
+            size_of::<ContentBlock>()
+        );
+        assert!(
+            size_of::<AgentEvent>() <= 80,
+            "AgentEvent grew to {} bytes",
+            size_of::<AgentEvent>()
+        );
+        assert!(
+            size_of::<ModelSpec>() <= 328,
+            "ModelSpec grew to {} bytes",
+            size_of::<ModelSpec>()
+        );
+    }
+}

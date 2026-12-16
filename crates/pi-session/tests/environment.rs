@@ -467,15 +467,14 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
     let reopened = repo.open("b").await.unwrap();
     assert_eq!(
         reopened
-            .loaded
-            .header
+            .header()
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
             .unwrap()
             .as_deref(),
         Some("shard-b")
     );
     let reopened_meta: serde_json::Value =
-        serde_json::from_str(reopened.loaded.header.metadata.as_ref().unwrap().get()).unwrap();
+        serde_json::from_str(reopened.header().metadata.as_ref().unwrap().get()).unwrap();
     assert!(reopened_meta.get("oldOnly").is_none());
     assert!(reopened_meta.get("extraFlag").is_none());
 

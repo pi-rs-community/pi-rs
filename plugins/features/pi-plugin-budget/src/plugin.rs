@@ -646,9 +646,12 @@ mod tests {
      {
         let service = make_service(30.0, 0.0);
         let expensive_tool_turn = ScriptedTurn::Events(vec![
-            StreamEvent::Start {
-                metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-            },
+            StreamEvent::start(ResponseMetadata::new(
+                "scripted".into(),
+                "test".into(),
+                "scripted",
+                0,
+            )),
             StreamEvent::ToolCallStart {
                 content_index: 0,
                 id: ToolCallId::new("call_1"),
@@ -662,9 +665,9 @@ mod tests {
                 content_index: 0,
                 thought_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::ToolUse,
-                usage: Usage {
+            StreamEvent::done(
+                StopReason::ToolUse,
+                Usage {
                     input: 1_000,
                     output: 500,
                     total_tokens: 1_500,
@@ -675,7 +678,7 @@ mod tests {
                     },
                     ..Default::default()
                 },
-            },
+            ),
         ]);
         let scripted = ScriptedProviderPlugin::scripted([
             expensive_tool_turn,

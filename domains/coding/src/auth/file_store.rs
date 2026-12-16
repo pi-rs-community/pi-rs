@@ -1,12 +1,118 @@
 //! Coding's file-locked `<agent_dir>/auth.json` implementation of `pi::CredentialRepository`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use pi::provider::{
     CredentialRepository, OAuthRefreshFuture, StoredCredential, needs_oauth_refresh,
 };
+
+const MAX_CACHED_AUTH_FILES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AuthFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl AuthFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                ino: meta.ino(),
+                dev: meta.dev(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+struct CachedCredentials {
+    stamp: AuthFileStamp,
+    credentials: Arc<BTreeMap<String, StoredCredential>>,
+}
+
+fn credentials_cache() -> &'static Mutex<HashMap<PathBuf, CachedCredentials>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCredentials>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_credentials_cache(path: &Path) {
+    credentials_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
+
+fn read_credentials_uncached(path: &Path) -> Result<BTreeMap<String, StoredCredential>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    serde_json::from_str(&content).map_err(|error| format!("invalid {}: {error}", path.display()))
+}
+
+fn read_credentials_shared(path: &Path) -> Result<Arc<BTreeMap<String, StoredCredential>>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => Some(AuthFileStamp::from_metadata(&meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_credentials_cache(path);
+            return Ok(Arc::new(BTreeMap::new()));
+        }
+        Err(_) => None,
+    };
+    if let Some(stamp) = meta {
+        let cached = credentials_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .filter(|entry| entry.stamp == stamp)
+            .map(|entry| Arc::clone(&entry.credentials));
+        if let Some(found) = cached {
+            return Ok(found);
+        }
+    }
+    let parsed = Arc::new(read_credentials_uncached(path)?);
+    if let Some(stamp) = meta {
+        let mut cache = credentials_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_AUTH_FILES && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedCredentials {
+                stamp,
+                credentials: Arc::clone(&parsed),
+            },
+        );
+    }
+    Ok(parsed)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct FileCredentialRepository {
@@ -58,7 +164,7 @@ impl CredentialRepository for FileCredentialRepository {
         if signal.is_aborted() {
             return Err("credential lock wait aborted".into());
         }
-        let mut credentials = read_credentials(&self.agent_dir.join("auth.json"))?;
+        let mut credentials = read_credentials_uncached(&self.agent_dir.join("auth.json"))?;
         let current = credentials.get(provider).cloned();
         if !needs_oauth_refresh(current.as_ref()) {
             return Ok(current);
@@ -77,16 +183,13 @@ pub fn read_stored_credential(
     agent_dir: &Path,
     provider: &str,
 ) -> Result<Option<StoredCredential>, String> {
-    Ok(read_credentials(&agent_dir.join("auth.json"))?.remove(provider))
+    Ok(read_credentials_shared(&agent_dir.join("auth.json"))?
+        .get(provider)
+        .cloned())
 }
 
 pub fn read_credentials(path: &Path) -> Result<BTreeMap<String, StoredCredential>, String> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
-    };
-    serde_json::from_str(&content).map_err(|error| format!("invalid {}: {error}", path.display()))
+    Ok((*read_credentials_shared(path)?).clone())
 }
 
 /// Shared atomic credential store used by login/logout and request-time refresh.
@@ -99,7 +202,7 @@ pub fn modify_credentials<T>(
     let lock = open_lock(agent_dir)?;
     lock.lock_exclusive()
         .map_err(|error| format!("failed to lock credentials: {error}"))?;
-    let mut credentials = read_credentials(&agent_dir.join("auth.json"))?;
+    let mut credentials = read_credentials_uncached(&agent_dir.join("auth.json"))?;
     let result = update(&mut credentials);
     save_credentials(agent_dir, &credentials)?;
     Ok(result)
@@ -134,8 +237,10 @@ fn save_credentials(
     file.write_all(b"\n")
         .and_then(|_| file.as_file().sync_all())
         .map_err(|error| error.to_string())?;
-    file.persist(agent_dir.join("auth.json"))
+    let auth_path = agent_dir.join("auth.json");
+    file.persist(&auth_path)
         .map_err(|error| error.to_string())?;
+    invalidate_credentials_cache(&auth_path);
     Ok(())
 }
 

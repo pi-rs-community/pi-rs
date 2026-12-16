@@ -1,8 +1,10 @@
 //! SQLite engine: connection management, in-process write serialization gate,
 //! WAL setup, schema migrations, corruption recovery, and recovery circuit breaker.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
@@ -23,27 +25,90 @@ struct RecoveryCircuitState {
     failures: Vec<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotIndexWatermark {
+    pub(crate) message_entry_count: usize,
+    pub(crate) last_entry_id: String,
+    pub(crate) last_seq: i64,
+}
+
+pub(crate) struct SharedSqliteState {
+    write_gate: Arc<Mutex<()>>,
+    write_conn: Mutex<Option<Connection>>,
+    read_conn: Mutex<Option<Connection>>,
+    initialized: AtomicBool,
+    indexed_watermarks: Mutex<HashMap<String, SnapshotIndexWatermark>>,
+    quick_check_count: AtomicU64,
+    schema_init_count: AtomicU64,
+}
+
+impl std::fmt::Debug for SharedSqliteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSqliteState")
+            .field("initialized", &self.initialized.load(Ordering::Relaxed))
+            .field(
+                "quick_check_count",
+                &self.quick_check_count.load(Ordering::Relaxed),
+            )
+            .field(
+                "schema_init_count",
+                &self.schema_init_count.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedSqliteState {
+    fn new() -> Self {
+        Self {
+            write_gate: Arc::new(Mutex::new(())),
+            write_conn: Mutex::new(None),
+            read_conn: Mutex::new(None),
+            initialized: AtomicBool::new(false),
+            indexed_watermarks: Mutex::new(HashMap::new()),
+            quick_check_count: AtomicU64::new(0),
+            schema_init_count: AtomicU64::new(0),
+        }
+    }
+
+    fn clear_connections_and_watermarks(&self) {
+        *self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.indexed_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.initialized.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SqliteEngine {
     pub(crate) path: PathBuf,
     pub(crate) session_roots: Vec<PathBuf>,
     pub(crate) write_gate: Arc<Mutex<()>>,
+    shared: Arc<SharedSqliteState>,
 }
 
-fn shared_write_gate(path: &Path) -> Arc<Mutex<()>> {
-    static GATES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<Mutex<()>>>>> =
-        OnceLock::new();
-    let gates = GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut gates = gates
+fn shared_sqlite_state(path: &Path) -> Arc<SharedSqliteState> {
+    static STATES: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedSqliteState>>>> = OnceLock::new();
+    let states = STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut states = states
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
-        return gate;
+    if let Some(state) = states.get(path).and_then(Weak::upgrade) {
+        return state;
     }
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    let gate = Arc::new(Mutex::new(()));
-    gates.insert(path.to_path_buf(), Arc::downgrade(&gate));
-    gate
+    states.retain(|_, state| state.strong_count() > 0);
+    let state = Arc::new(SharedSqliteState::new());
+    states.insert(path.to_path_buf(), Arc::downgrade(&state));
+    state
 }
 
 pub(crate) fn check_cancelled(signals: &[AbortSignal]) -> Result<(), StoreError> {
@@ -57,12 +122,14 @@ pub(crate) fn check_cancelled(signals: &[AbortSignal]) -> Result<(), StoreError>
 impl SqliteEngine {
     pub(crate) fn new(path: PathBuf, session_roots: Vec<PathBuf>) -> Result<Self, StoreError> {
         let path = canonical_storage_path(&path)?;
+        let shared = shared_sqlite_state(&path);
         let engine = Self {
-            write_gate: shared_write_gate(&path),
+            write_gate: Arc::clone(&shared.write_gate),
+            shared,
             path,
             session_roots,
         };
-        engine.open()?;
+        engine.ensure_initialized()?;
         Ok(engine)
     }
 
@@ -70,20 +137,183 @@ impl SqliteEngine {
         &self.session_roots
     }
 
-    pub(crate) fn open(&self) -> Result<Connection, StoreError> {
+    fn ensure_initialized(&self) -> Result<(), StoreError> {
+        if self.shared.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _write = self.lock_writes();
-        self.open_uncoordinated()
+        if self.shared.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let connection = self.open_uncoordinated_with_check(true)?;
+        *self
+            .shared
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connection);
+        self.shared.initialized.store(true, Ordering::Release);
+        Ok(())
     }
 
-    pub(crate) fn open_uncoordinated(&self) -> Result<Connection, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> Result<Connection, StoreError> {
+        let _write = self.lock_writes();
+        self.open_uncoordinated_with_check(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quick_check_count(&self) -> u64 {
+        self.shared.quick_check_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn schema_init_count(&self) -> u64 {
+        self.shared.schema_init_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot_watermark(&self, session_id: &str) -> Option<SnapshotIndexWatermark> {
+        self.shared
+            .indexed_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    pub(crate) fn set_snapshot_watermark(
+        &self,
+        session_id: String,
+        watermark: SnapshotIndexWatermark,
+    ) {
+        self.shared
+            .indexed_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, watermark);
+    }
+
+    pub(crate) fn clear_snapshot_watermark(&self, session_id: &str) {
+        self.shared
+            .indexed_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+    }
+
+    pub(crate) fn with_read_connection<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.ensure_initialized()?;
+        let first_attempt = {
+            let mut guard = self
+                .shared
+                .read_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                match self.open_read_connection() {
+                    Ok(conn) => *guard = Some(conn),
+                    Err(err) => {
+                        drop(guard);
+                        if database_is_corrupt(&err) && self.path.exists() {
+                            return self.recover_and_retry_read(f);
+                        }
+                        return Err(StoreError::Database(err));
+                    }
+                }
+            }
+            f(guard.as_ref().expect("read connection initialized"))
+        };
+        match first_attempt {
+            Ok(value) => Ok(value),
+            Err(StoreError::Database(err)) if database_is_corrupt(&err) && self.path.exists() => {
+                self.recover_and_retry_read(f)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn recover_and_retry_read<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        {
+            let _write = self.lock_writes();
+            self.shared.clear_connections_and_watermarks();
+            self.recover_corrupt_database()?;
+            let write_conn = self
+                .open_once_with_check(false)
+                .map_err(StoreError::Database)?;
+            *self
+                .shared
+                .write_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write_conn);
+            self.shared.initialized.store(true, Ordering::Release);
+        }
+        let mut guard = self
+            .shared
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self.open_read_connection().map_err(StoreError::Database)?;
+        *guard = Some(conn);
+        f(guard.as_ref().expect("recovered read connection"))
+    }
+
+    pub(crate) fn with_write_connection<T>(
+        &self,
+        mut f: impl FnMut(&mut Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.ensure_initialized()?;
+        let _write = self.lock_writes();
+        let first_attempt = {
+            let mut guard = self
+                .shared
+                .write_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(self.open_uncoordinated_with_check(false)?);
+            }
+            f(guard.as_mut().expect("write connection initialized"))
+        };
+        match first_attempt {
+            Ok(value) => Ok(value),
+            Err(StoreError::Database(err)) if database_is_corrupt(&err) && self.path.exists() => {
+                self.shared.clear_connections_and_watermarks();
+                self.recover_corrupt_database()?;
+                let conn = self
+                    .open_once_with_check(false)
+                    .map_err(StoreError::Database)?;
+                let mut guard = self
+                    .shared
+                    .write_conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(conn);
+                self.shared.initialized.store(true, Ordering::Release);
+                f(guard.as_mut().expect("recovered write connection"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_uncoordinated_with_check(
+        &self,
+        run_quick_check: bool,
+    ) -> Result<Connection, StoreError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        match self.open_once() {
+        match self.open_once_with_check(run_quick_check) {
             Ok(connection) => Ok(connection),
             Err(error) if database_is_corrupt(&error) && self.path.exists() => {
+                self.shared.clear_connections_and_watermarks();
                 self.recover_corrupt_database()?;
-                self.open_once().map_err(StoreError::Database)
+                self.open_once_with_check(false)
+                    .map_err(StoreError::Database)
             }
             Err(error) => Err(StoreError::Database(error)),
         }
@@ -96,13 +326,40 @@ impl SqliteEngine {
     }
 
     pub(crate) fn checkpoint(&self) -> Result<(), StoreError> {
+        self.ensure_initialized()?;
         let _write = self.lock_writes();
-        self.open_uncoordinated()?
+        // Drop cached reader handle so WAL truncation is never blocked by an idle reader.
+        *self
+            .shared
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut guard = self
+            .shared
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(self.open_uncoordinated_with_check(false)?);
+        }
+        guard
+            .as_mut()
+            .expect("write connection initialized")
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
-    fn open_once(&self) -> Result<Connection, rusqlite::Error> {
+    fn open_read_connection(&self) -> Result<Connection, rusqlite::Error> {
+        let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA query_only=ON;",
+        )?;
+        Ok(connection)
+    }
+
+    fn open_once_with_check(&self, run_quick_check: bool) -> Result<Connection, rusqlite::Error> {
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(std::time::Duration::from_millis(5_000))?;
         connection.execute_batch(
@@ -111,15 +368,31 @@ impl SqliteEngine {
              PRAGMA journal_size_limit=5242880;
              PRAGMA foreign_keys=ON;",
         )?;
-        initialize_schema(&connection)?;
-        let check: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        if check != "ok" {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                Some(format!("SQLite quick_check failed after open: {check}")),
-            ));
+        let user_version: i64 =
+            connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version < SCHEMA_VERSION {
+            self.shared
+                .schema_init_count
+                .fetch_add(1, Ordering::Relaxed);
+            initialize_schema(&connection)?;
+        }
+        if run_quick_check {
+            self.shared
+                .quick_check_count
+                .fetch_add(1, Ordering::Relaxed);
+            let check: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if check != "ok" {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    Some(format!("SQLite quick_check failed after open: {check}")),
+                ));
+            }
         }
         Ok(connection)
+    }
+
+    fn open_once(&self) -> Result<Connection, rusqlite::Error> {
+        self.open_once_with_check(true)
     }
 
     fn recover_corrupt_database(&self) -> Result<(), StoreError> {
@@ -1140,10 +1413,12 @@ mod tests {
     #[test]
     fn recovery_circuit_uses_recent_failures_and_ignores_legacy_attempt_shape() {
         let directory = tempfile::tempdir().expect("temp directory");
+        let shared = Arc::new(SharedSqliteState::new());
         let engine = SqliteEngine {
             path: directory.path().join("sessions.db"),
             session_roots: Vec::new(),
-            write_gate: Arc::new(Mutex::new(())),
+            write_gate: Arc::clone(&shared.write_gate),
+            shared,
         };
         let state_path = engine.recovery_circuit_path();
         fs::write(&state_path, r#"{"attempts":99}"#).expect("write legacy state");
@@ -1241,5 +1516,62 @@ mod tests {
             )
             .expect("fts query tool_args");
         assert_eq!(tool_hits, 1);
+    }
+
+    #[test]
+    fn cold_open_and_fifty_searches_reuse_cached_wal_connection_without_repeated_ddl_or_quick_check()
+     {
+        use crate::index::{MemorySearchOptions, SessionQuery};
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("sessions.db");
+        {
+            let initial = index_at(path.clone()).expect("create initial index");
+            insert_recovery_fixture(&path);
+            drop(initial);
+        }
+
+        // Cold open an existing v5 database: should run quick_check exactly once and skip DDL.
+        let engine = SqliteEngine::new(path.clone(), Vec::new()).expect("cold open existing db");
+        assert_eq!(engine.quick_check_count(), 1);
+        assert_eq!(engine.schema_init_count(), 0);
+
+        let index = SearchIndex::new(path, Vec::new()).expect("reuse initialized shared engine");
+        assert_eq!(engine.quick_check_count(), 1);
+        assert_eq!(engine.schema_init_count(), 0);
+
+        let started = std::time::Instant::now();
+        for i in 0..50 {
+            let mem_hits = index
+                .search_memories("recoverable", &MemorySearchOptions::default())
+                .expect("search memories");
+            assert_eq!(mem_hits.len(), 1);
+
+            let query = SessionQuery {
+                query: Some(format!("message {}", i % 25)),
+                ..SessionQuery::default()
+            };
+            let result = index.query_sessions(&query).expect("query sessions");
+            assert!(matches!(
+                result,
+                crate::index::SessionQueryResult::Discovery { .. }
+            ));
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            engine.quick_check_count(),
+            1,
+            "50 searches must not trigger any additional PRAGMA quick_check"
+        );
+        assert_eq!(
+            engine.schema_init_count(),
+            0,
+            "50 searches on a v5 database must not re-run initialize_schema DDL"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "50 cached SQLite FTS searches took unexpectedly long: {elapsed:?}"
+        );
     }
 }

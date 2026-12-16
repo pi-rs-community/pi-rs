@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use pi_core::{ContentBlock, Message};
 
@@ -81,8 +82,12 @@ fn filter_parent_message(
 }
 
 fn strip_marker(mut message: Message) -> Message {
-    if let Message::User(user) = &mut message {
-        for block in &mut user.content {
+    if let Message::User(user) = &mut message
+        && user.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text(text) if crate::runtime::run_marker(&text.text).is_some())
+        })
+    {
+        for block in &mut Arc::make_mut(user).content {
             if let ContentBlock::Text(text) = block
                 && crate::runtime::run_marker(&text.text).is_some()
             {
@@ -122,7 +127,7 @@ mod tests {
             thinking_level: None,
             content: vec![
                 ContentBlock::Text(TextContent::new("keep parent reasoning")),
-                ContentBlock::ToolCall(ToolCall::new(id, name, crate::raw_json(&json!({})))),
+                ContentBlock::tool_call(ToolCall::new(id, name, crate::raw_json(&json!({})))),
             ],
             api: "test".into(),
             provider: "test".into(),
@@ -158,7 +163,7 @@ mod tests {
             }
             .into(),
         );
-        let task = Message::User(UserMessage::text("<!-- pi-rs-agent:child -->\ninspect", 3));
+        let task = Message::user(UserMessage::text("<!-- pi-rs-agent:child -->\ninspect", 3));
         let child_call = assistant_call("child-list", "list_agents");
         let projected = project_inherited_messages(
             vec![parent_call, parent_result, task, child_call.clone()],

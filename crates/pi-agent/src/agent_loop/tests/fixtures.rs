@@ -88,7 +88,7 @@ pub fn decoded_edits(input: &Arc<RawValue>) -> Result<Vec<(String, String)>, Too
 }
 
 pub fn user(text: &str) -> Message {
-    Message::User(UserMessage::text(text, 1))
+    Message::user(UserMessage::text(text, 1))
 }
 
 pub fn custom(kind: &str, text: &str) -> Message {
@@ -193,7 +193,7 @@ pub fn calls(values: &[&str]) -> AssistantMessage {
 
 pub fn tool_response(calls: Vec<ToolCall>) -> AssistantMessage {
     AssistantMessage {
-        content: calls.into_iter().map(ContentBlock::ToolCall).collect(),
+        content: calls.into_iter().map(ContentBlock::tool_call).collect(),
         stop_reason: StopReason::ToolUse,
         ..text_response("")
     }
@@ -528,7 +528,7 @@ impl Tool for EchoTool {
             .push(format!("end:{}:{value}", self.name));
         let mut result = ToolResult::text(format!("echoed: {value}"));
         result.details = Some(input);
-        result.usage = self.usage.clone();
+        result.usage = self.usage.clone().map(Box::new);
         result.terminate = self.terminate_values.contains(&value.as_str());
         Ok(result)
     }

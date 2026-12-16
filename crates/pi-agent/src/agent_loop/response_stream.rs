@@ -88,7 +88,7 @@ impl ResponseStream {
             .and_then(|mut event| {
                 if let Some(cost) = &self.model_cost {
                     let usage = match &mut event {
-                        StreamEvent::Done { usage, .. } => Some(usage),
+                        StreamEvent::Done { usage, .. } => Some(usage.as_mut()),
                         StreamEvent::Metadata { patch } => patch.usage.as_mut(),
                         _ => None,
                     };
@@ -103,10 +103,10 @@ impl ResponseStream {
                 // Metadata is independently known as soon as the parser emits it.
                 let observed = match &event {
                     StreamEvent::Metadata { patch } => Some(patch.clone()),
-                    StreamEvent::Done { usage, .. } => Some(ResponseMetadataPatch {
-                        usage: Some(usage.clone()),
+                    StreamEvent::Done { usage, .. } => Some(Box::new(ResponseMetadataPatch {
+                        usage: Some((**usage).clone()),
                         ..Default::default()
-                    }),
+                    })),
                     _ => None,
                 };
                 if let Some(patch) = observed {

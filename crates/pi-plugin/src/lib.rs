@@ -107,6 +107,8 @@ pub use provider_error::{
     ProviderErrorClass, classify_provider_error_message, classify_provider_error_message_with,
 };
 pub use registry::{FrozenRegistries, RegisteredExtension, RegistriesBuilder};
+#[doc(hidden)]
+pub use tool::LazyToolCatalog;
 pub use tool::{
     NestedToolExecutor, NestedToolResult, PreparedToolLoadout, Tool, ToolContext, ToolDiscovery,
     ToolError, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges, ToolNamespace, ToolOrigin,

@@ -387,60 +387,81 @@ async fn execute_read(
             .unwrap_or(false);
     let signal = context.signal().clone();
 
+    let requested_owned = requested.to_owned();
+    let streamable_range = is_streamable_range(requested_offset, limit);
+    let start_line = (requested_offset - 1.0).max(0.0);
+    let start = start_line as usize;
+
+    // Fast path for regular files: perform open, sniff, and text streaming inside a single
+    // blocking task using `std::fs::File` (avoiding per-chunk Tokio blocking-pool hops).
+    // Non-regular files (FIFOs, pipes, procfs) fall back to the async streaming path so a
+    // slow producer never blocks a worker thread and remains instantaneously abortable.
+    let regular_fast_path = matches!(tokio::fs::metadata(&path).await, Ok(meta) if meta.is_file());
+    signal.check().map_err(|_| ToolError::Aborted)?;
+
+    if regular_fast_path {
+        let path_blocking = path.clone();
+        let signal_blocking = signal.clone();
+        let requested_blocking = requested_owned.clone();
+        let blocking_outcome = tokio::task::spawn_blocking(move || {
+            read_regular_file_blocking(
+                &path_blocking,
+                &requested_blocking,
+                start_line,
+                start,
+                limit,
+                streamable_range,
+                hashline,
+                &signal_blocking,
+            )
+        })
+        .await
+        .map_err(|error| execution(format!("read task failed: {error}")))??;
+
+        match blocking_outcome {
+            RegularReadOutcome::Image { mime, bytes } => {
+                return render_image_result(
+                    &context,
+                    &signal,
+                    auto_resize_images,
+                    fallback_resize_options,
+                    mime,
+                    bytes,
+                )
+                .await;
+            }
+            RegularReadOutcome::Text {
+                selected,
+                requested_end,
+            } => {
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                if start_line >= selected.total_file_lines as f64 {
+                    return Err(execution(format!(
+                        "Offset {requested_offset} is beyond end of file ({} lines total)",
+                        selected.total_file_lines
+                    )));
+                }
+                return render_text_result(requested, start_line, requested_end, selected);
+            }
+        }
+    }
+
     let (reader, mime) = open_snapshot_stream(&path, &signal, requested).await?;
 
     if let Some(mime) = mime {
         let bytes = read_all(reader, &signal, requested).await?;
-        let model = context.models.current().ok().flatten();
-        let resize_options = model
-            .as_ref()
-            .and_then(|model| model.input_limits)
-            .and_then(|limits| limits.images)
-            .and_then(|images| images.resize)
-            .or(fallback_resize_options)
-            .unwrap_or_default();
-        let policy = ImagePolicy {
-            auto_resize: auto_resize_images,
-            ..ImagePolicy::default()
-        }
-        .with_resize_options(resize_options);
-        let processed = tokio::task::spawn_blocking(move || process_image(&bytes, &policy))
-            .await
-            .map_err(|error| execution(format!("image processing task failed: {error}")))?;
-        signal.check().map_err(|_| ToolError::Aborted)?;
-        let processed = match processed {
-            Ok(processed) => processed,
-            Err(error) => {
-                let message = match error {
-                    pi_media::MediaError::InvalidImage => pi_media::MediaError::InvalidImage,
-                    _ => pi_media::MediaError::ImageSizeLimit,
-                };
-                let note = format!("Read image file [{mime}]\n{message}");
-                let mut result = ToolResult::text(note.clone());
-                result.structured_content = Some(raw_json(Value::String(note)));
-                return Ok(result);
-            }
-        };
-        let mut note = format!("Read image file [{}]", processed.content.mime_type);
-        if !processed.hints.is_empty() {
-            note.push('\n');
-            note.push_str(&processed.hints.join("\n"));
-        }
-        let mut result = ToolResult::text(note.clone());
-        result.structured_content = Some(raw_json(json!({
-            "type":"image", "data":processed.content.data,
-            "mimeType":processed.content.mime_type, "note":note,
-        })));
-        result.content.push(ContentBlock::Image(processed.content));
-        if let Some(model) = model.filter(|model| !model.input.contains(&ModelInput::Image)) {
-            result.details = Some(raw_json(json!({"imageUnsupportedByModel": model.id})));
-        }
-        return Ok(result);
+        return render_image_result(
+            &context,
+            &signal,
+            auto_resize_images,
+            fallback_resize_options,
+            mime,
+            bytes,
+        )
+        .await;
     }
 
-    let start_line = (requested_offset - 1.0).max(0.0);
-    let start = start_line as usize;
-    let (selected, requested_end) = if is_streamable_range(requested_offset, limit) {
+    let (selected, requested_end) = if streamable_range {
         let end = limit.map(|limit| start.saturating_add(limit as usize));
         let selected =
             select_lines_from_stream(reader, start, end, hashline, &signal, requested).await?;
@@ -461,6 +482,171 @@ async fn execute_read(
     }
 
     render_text_result(requested, start_line, requested_end, selected)
+}
+
+enum RegularReadOutcome {
+    Image {
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
+    Text {
+        selected: SelectedLines,
+        requested_end: Option<f64>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_regular_file_blocking(
+    path: &std::path::Path,
+    requested: &str,
+    start_line: f64,
+    start: usize,
+    limit: Option<f64>,
+    streamable_range: bool,
+    hashline: bool,
+    signal: &AbortSignal,
+) -> Result<RegularReadOutcome, ToolError> {
+    use std::io::Read as _;
+    signal.check().map_err(|_| ToolError::Aborted)?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| execution(format!("cannot read {requested}: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| execution(format!("cannot read {requested}: {error}")))?;
+    let snapshot_limit = if metadata.is_file() && metadata.len() > 0 {
+        metadata.len()
+    } else {
+        u64::MAX
+    };
+    let sniff_limit = snapshot_limit.min(IMAGE_TYPE_SNIFF_BYTES as u64) as usize;
+    let mut sniff = vec![0u8; sniff_limit];
+    let sniffed = if sniff.is_empty() {
+        0
+    } else {
+        file.read(&mut sniff)
+            .map_err(|error| execution(format!("cannot read {requested}: {error}")))?
+    };
+    sniff.truncate(sniffed);
+    let mime = detect_mime_type(&sniff);
+    let mut limited = file.take(snapshot_limit.saturating_sub(sniff.len() as u64));
+
+    if let Some(mime) = mime {
+        let mut bytes = sniff;
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        loop {
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            let read = limited
+                .read(&mut chunk)
+                .map_err(|error| execution(format!("cannot read {requested}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        return Ok(RegularReadOutcome::Image { mime, bytes });
+    }
+
+    if !streamable_range {
+        let mut bytes = sniff;
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        loop {
+            signal.check().map_err(|_| ToolError::Aborted)?;
+            let read = limited
+                .read(&mut chunk)
+                .map_err(|error| execution(format!("cannot read {requested}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let (selected, requested_end) =
+            select_lines_from_buffer(&bytes, start_line, limit, hashline);
+        return Ok(RegularReadOutcome::Text {
+            selected,
+            requested_end,
+        });
+    }
+
+    let end = limit.map(|limit| start.saturating_add(limit as usize));
+    let mut selector = StreamingSelector::new(start, end, hashline);
+    let mut decoder = LossyUtf8Decoder::default();
+    if !sniff.is_empty() {
+        selector.push_raw_bytes(&sniff, &mut decoder);
+    }
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    loop {
+        signal.check().map_err(|_| ToolError::Aborted)?;
+        let read = limited
+            .read(&mut chunk)
+            .map_err(|error| execution(format!("cannot read {requested}: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        selector.push_raw_bytes(&chunk[..read], &mut decoder);
+    }
+    selector.finish_decoder(&mut decoder);
+    let selected = selector.finish();
+    let requested_end =
+        limit.map(|limit| (start_line + limit).min(selected.total_file_lines as f64));
+    Ok(RegularReadOutcome::Text {
+        selected,
+        requested_end,
+    })
+}
+
+async fn render_image_result(
+    context: &ToolContext,
+    signal: &AbortSignal,
+    auto_resize_images: bool,
+    fallback_resize_options: Option<ModelImageResizeOptions>,
+    mime: &'static str,
+    bytes: Vec<u8>,
+) -> Result<ToolResult, ToolError> {
+    let model = context.models.current().ok().flatten();
+    let resize_options = model
+        .as_ref()
+        .and_then(|model| model.input_limits.as_deref())
+        .and_then(|limits| limits.images)
+        .and_then(|images| images.resize)
+        .or(fallback_resize_options)
+        .unwrap_or_default();
+    let policy = ImagePolicy {
+        auto_resize: auto_resize_images,
+        ..ImagePolicy::default()
+    }
+    .with_resize_options(resize_options);
+    let processed = tokio::task::spawn_blocking(move || process_image(&bytes, &policy))
+        .await
+        .map_err(|error| execution(format!("image processing task failed: {error}")))?;
+    signal.check().map_err(|_| ToolError::Aborted)?;
+    let processed = match processed {
+        Ok(processed) => processed,
+        Err(error) => {
+            let message = match error {
+                pi_media::MediaError::InvalidImage => pi_media::MediaError::InvalidImage,
+                _ => pi_media::MediaError::ImageSizeLimit,
+            };
+            let note = format!("Read image file [{mime}]\n{message}");
+            let mut result = ToolResult::text(note.clone());
+            result.structured_content = Some(raw_json(Value::String(note)));
+            return Ok(result);
+        }
+    };
+    let mut note = format!("Read image file [{}]", processed.content.mime_type);
+    if !processed.hints.is_empty() {
+        note.push('\n');
+        note.push_str(&processed.hints.join("\n"));
+    }
+    let mut result = ToolResult::text(note.clone());
+    result.structured_content = Some(raw_json(json!({
+        "type":"image", "data":processed.content.data,
+        "mimeType":processed.content.mime_type, "note":note,
+    })));
+    result.content.push(ContentBlock::Image(processed.content));
+    if let Some(model) = model.filter(|model| !model.input.contains(&ModelInput::Image)) {
+        result.details = Some(raw_json(json!({"imageUnsupportedByModel": model.id})));
+    }
+    Ok(result)
 }
 
 async fn abortable<T>(
@@ -719,6 +905,52 @@ impl StreamingSelector {
         self.line_index >= self.start_line && self.end_line.is_none_or(|end| self.line_index < end)
     }
 
+    /// Processes raw bytes with SIMD `memchr` fast paths when outside the output window
+    /// (past `end_line` or skipping lines `1..start_line` after line-0 BOM detection).
+    fn push_raw_bytes(&mut self, bytes: &[u8], decoder: &mut LossyUtf8Decoder) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Past the requested `end_line`: only total file line count matters, so count raw
+        // `\n` bytes with SIMD `memchr` and skip UTF-8 decoding entirely.
+        if self.end_line.is_some_and(|end| self.line_index >= end) {
+            decoder.buffer.clear();
+            let newlines = memchr::memchr_iter(b'\n', bytes).count();
+            self.line_index += newlines;
+            return;
+        }
+        // Before `start_line` and already past line 0 (so BOM state is finalized): scan raw
+        // `\n` bytes with `memchr` until reaching `start_line`.
+        if self.line_index > 0 && self.line_index < self.start_line {
+            decoder.buffer.clear();
+            for nl in memchr::memchr_iter(b'\n', bytes) {
+                self.line_index += 1;
+                if self.line_index == self.start_line {
+                    let pos = nl + 1;
+                    let capture = !self.stored_past_caps
+                        && self.end_line.is_none_or(|end| self.line_index < end);
+                    self.line = StreamLine::new(capture);
+                    if pos < bytes.len() {
+                        self.push_raw_bytes(&bytes[pos..], decoder);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        decoder.decode(bytes, &mut |text| self.push(text));
+    }
+
+    fn finish_decoder(&mut self, decoder: &mut LossyUtf8Decoder) {
+        if self.end_line.is_some_and(|end| self.line_index >= end)
+            || (self.line_index > 0 && self.line_index < self.start_line)
+        {
+            decoder.buffer.clear();
+            return;
+        }
+        decoder.finish(&mut |text| self.push(text));
+    }
+
     fn push(&mut self, text: &str) {
         let mut position = 0;
         loop {
@@ -889,9 +1121,9 @@ async fn select_lines_from_stream(
         if read == 0 {
             break;
         }
-        decoder.decode(&chunk[..read], &mut |text| selector.push(text));
+        selector.push_raw_bytes(&chunk[..read], &mut decoder);
     }
-    decoder.finish(&mut |text| selector.push(text));
+    selector.finish_decoder(&mut decoder);
     Ok(selector.finish())
 }
 

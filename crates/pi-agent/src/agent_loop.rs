@@ -299,7 +299,7 @@ pub async fn run_agent_loop(
         .as_ref()
         .and_then(|prompt| prompt.section_update(&context.messages, now_ms()))
     {
-        prompts.insert(0, Message::System(update));
+        prompts.insert(0, Message::system(update));
     }
     let tools = services
         .registries
@@ -479,6 +479,7 @@ async fn run_loop(
     let mut stop = AgentLoopStop::Completed;
     let mut last_batch_terminated = false;
     let mut last_completed_turn: Option<AgentTurnContext> = None;
+    let mut last_synced_active_tools: Option<Vec<String>> = None;
 
     'run: loop {
         let mut should_continue = true;
@@ -498,6 +499,7 @@ async fn run_loop(
                                 .map(|state| state.with_text(next_context.system_prompt.clone()));
                         }
                         context = Arc::new(next_context);
+                        last_synced_active_tools = None;
                     }
                     if let Some(provider_id) = update.provider_id {
                         config.provider_id = provider_id;
@@ -605,22 +607,30 @@ async fn run_loop(
                         .prepare_tool_loadout(&context.active_tools)
                         .map_err(|error| AgentLoopError::ProviderNotFound(error.to_string()))?,
                 };
-                if let Some(prompt) = &config.prompt_state {
-                    let prompt = prompt
-                        .with_active_tools(&context.active_tools)
-                        .map_err(AgentLoopError::Event)?;
-                    Arc::make_mut(&mut context).system_prompt = prompt.text().to_string();
-                    if let Some(update) = prompt.section_update(&context.messages, now_ms()) {
-                        pending.insert(0, Message::System(update));
+                let tools_unchanged = last_synced_active_tools.as_deref()
+                    == Some(context.active_tools.as_slice())
+                    && !pending
+                        .iter()
+                        .any(|message| matches!(message, Message::System(_)));
+                if !tools_unchanged {
+                    if let Some(prompt) = &config.prompt_state {
+                        let prompt = prompt
+                            .with_active_tools(&context.active_tools)
+                            .map_err(AgentLoopError::Event)?;
+                        Arc::make_mut(&mut context).system_prompt = prompt.text().to_string();
+                        if let Some(update) = prompt.section_update(&context.messages, now_ms()) {
+                            pending.insert(0, Message::system(update));
+                        }
+                        config.prompt_state = Some(prompt);
                     }
-                    config.prompt_state = Some(prompt);
+                    crate::tool_declarations::declare_tool_changes(
+                        &context.messages,
+                        &mut pending,
+                        &tools.declarations,
+                        now_ms(),
+                    );
+                    last_synced_active_tools = Some(context.active_tools.clone());
                 }
-                crate::tool_declarations::declare_tool_changes(
-                    &context.messages,
-                    &mut pending,
-                    &tools.declarations,
-                    now_ms(),
-                );
                 for message in std::mem::take(&mut pending) {
                     emit(
                         &events,
@@ -688,7 +698,7 @@ async fn run_loop(
                 .await?;
                 if assistant.stop_reason == StopReason::Deferred {
                     pop_trailing_deferred_assistant(Arc::make_mut(&mut context));
-                    let handle = assistant
+                    let handle = *assistant
                         .deferred
                         .clone()
                         .expect("validated DeferredHandle on StopReason::Deferred");
@@ -905,10 +915,14 @@ async fn stream_assistant_response(
     let provider_plugins = Arc::clone(&services.provider_plugins);
     let events = Arc::clone(&services.events);
 
-    let mut request_messages = plugins
-        .context(run_id, &signal, context.messages.clone())
-        .await
-        .map_err(|error| AgentLoopError::Event(error.to_string()))?;
+    let mut request_messages = if plugins.has_hooks(pi_plugin::AgentHook::Context) {
+        plugins
+            .context(run_id, &signal, context.messages.clone())
+            .await
+            .map_err(|error| AgentLoopError::Event(error.to_string()))?
+    } else {
+        context.messages.clone()
+    };
     if let Some(transform) = &config.transform_context {
         request_messages = transform.call(request_messages, signal.clone()).await;
     }
@@ -940,20 +954,24 @@ async fn stream_assistant_response(
                 timestamp_ms,
             };
             request_messages.retain(|message| !matches!(message, Message::System(_)));
-            request_messages.insert(0, Message::System(head));
+            request_messages.insert(0, Message::system(head));
         } else {
             request_messages.retain_mut(|message| match message {
                 Message::System(system) => {
-                    system.content.clear();
-                    system.sections.clear();
-                    system
+                    let keep = system
                         .tools_added
                         .as_ref()
                         .is_some_and(|tools| !tools.is_empty())
                         || system
                             .tools_removed
                             .as_ref()
-                            .is_some_and(|tools| !tools.is_empty())
+                            .is_some_and(|tools| !tools.is_empty());
+                    if keep && (!system.content.is_empty() || !system.sections.is_empty()) {
+                        let system = Arc::make_mut(system);
+                        system.content.clear();
+                        system.sections.clear();
+                    }
+                    keep
                 }
                 _ => true,
             });
@@ -1752,17 +1770,25 @@ fn filter_blocked_images(mut message: Message, block_images: bool) -> Message {
     if !block_images {
         return message;
     }
-    let content = match &mut message {
-        Message::User(message) => &mut message.content,
-        Message::ToolResult(message) => &mut Arc::make_mut(message).content,
+    let has_images = match &message {
+        Message::User(message) => message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image(_))),
+        Message::ToolResult(message) => message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image(_))),
         Message::System(_) | Message::Assistant(_) | Message::Custom(_) => return message,
     };
-    if !content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::Image(_)))
-    {
+    if !has_images {
         return message;
     }
+    let content = match &mut message {
+        Message::User(message) => &mut Arc::make_mut(message).content,
+        Message::ToolResult(message) => &mut Arc::make_mut(message).content,
+        Message::System(_) | Message::Assistant(_) | Message::Custom(_) => unreachable!(),
+    };
     let mut previous_was_placeholder = false;
     *content = std::mem::take(content)
         .into_iter()
@@ -2011,7 +2037,7 @@ where
             AgentEvent::ToolExecutionEnd {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
-                result: result.clone(),
+                result: Box::new(result.clone()),
                 is_error: true,
                 duration_ms: None,
             },

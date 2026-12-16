@@ -50,7 +50,8 @@ use super::state::{TurnOutcome, TurnStore};
 #[derive(Default)]
 struct TidyBlockRenderCache {
     epoch_hash: u64,
-    blocks: HashMap<u64, Option<RenderedBlock>>,
+    current: HashMap<u64, Option<RenderedBlock>>,
+    previous: HashMap<u64, Option<RenderedBlock>>,
 }
 
 const MAX_TIDY_RENDER_CACHE_ENTRIES: usize = 2_048;
@@ -70,7 +71,6 @@ impl TidyTranscriptMiddleware {
 
     fn compute_cache_epoch(
         &self,
-        cfg: &TidyConfig,
         env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
         copied_chip_id: Option<&str>,
@@ -92,9 +92,6 @@ impl TidyTranscriptMiddleware {
         env.active_provider.hash(&mut h);
         env.active_model.hash(&mut h);
         copied_chip_id.hash(&mut h);
-        if cfg.user_message_time || !cfg.message_time_format.is_empty() {
-            (env.now_ms / 60_000).hash(&mut h);
-        }
         theme.appearance().hash(&mut h);
         theme.ascii_only().hash(&mut h);
         theme.quantize_256().hash(&mut h);
@@ -122,16 +119,15 @@ impl TidyTranscriptMiddleware {
     fn sync_cache_epoch(&self, epoch_hash: u64) {
         if let Ok(guard) = self.render_cache.read()
             && guard.epoch_hash == epoch_hash
-            && guard.blocks.len() < MAX_TIDY_RENDER_CACHE_ENTRIES
         {
             return;
         }
         if let Ok(mut guard) = self.render_cache.write()
-            && (guard.epoch_hash != epoch_hash
-                || guard.blocks.len() >= MAX_TIDY_RENDER_CACHE_ENTRIES)
+            && guard.epoch_hash != epoch_hash
         {
             guard.epoch_hash = epoch_hash;
-            guard.blocks.clear();
+            guard.current.clear();
+            guard.previous.clear();
         }
     }
 
@@ -140,27 +136,101 @@ impl TidyTranscriptMiddleware {
         if guard.epoch_hash != epoch_hash {
             return None;
         }
-        guard.blocks.get(&block_key).cloned()
+        guard
+            .current
+            .get(&block_key)
+            .or_else(|| guard.previous.get(&block_key))
+            .cloned()
     }
 
     fn cache_store(&self, epoch_hash: u64, block_key: u64, value: &Option<RenderedBlock>) {
         if let Ok(mut guard) = self.render_cache.write()
             && guard.epoch_hash == epoch_hash
         {
-            if guard.blocks.len() >= MAX_TIDY_RENDER_CACHE_ENTRIES {
-                guard.blocks.clear();
+            if guard.current.len() >= MAX_TIDY_RENDER_CACHE_ENTRIES {
+                let promoted = std::mem::take(&mut guard.current);
+                guard.previous = promoted;
             }
-            guard.blocks.insert(block_key, value.clone());
+            guard.current.insert(block_key, value.clone());
         }
     }
 
     fn item_cache_key(
         &self,
+        cfg: &TidyConfig,
         entries: &[TranscriptEntry],
         index: usize,
         width: usize,
+        env: &TuiLayoutEnv<'_>,
     ) -> Option<u64> {
         let entry = entries.get(index)?;
+        let minute_bucket = (cfg.user_message_time || !cfg.message_time_format.is_empty())
+            .then_some(env.now_ms / 60_000);
+        // Fast O(1) version-based key for real host TranscriptStore entries (`item_version != 0`),
+        // avoiding hashing megabytes of historical message text on every frame.
+        if entry.item_version != 0 {
+            match &entry.kind {
+                TranscriptEntryKind::Shell {
+                    state: pi_plugin::ratatui::TranscriptShellState::Running,
+                    ..
+                }
+                | TranscriptEntryKind::Assistant {
+                    streaming: true, ..
+                } => return None,
+                TranscriptEntryKind::User { .. }
+                | TranscriptEntryKind::SkillInvocation { .. }
+                | TranscriptEntryKind::Shell { .. }
+                | TranscriptEntryKind::CompactionSummary { .. }
+                | TranscriptEntryKind::BranchSummary { .. }
+                | TranscriptEntryKind::Assistant { .. } => {}
+                _ => return None,
+            }
+            let mut h = DefaultHasher::new();
+            1u8.hash(&mut h);
+            index.hash(&mut h);
+            width.hash(&mut h);
+            entry.item_version.hash(&mut h);
+            entry.meta_version.hash(&mut h);
+            match &entry.kind {
+                TranscriptEntryKind::User { .. } => {
+                    1u8.hash(&mut h);
+                    minute_bucket.hash(&mut h);
+                }
+                TranscriptEntryKind::SkillInvocation { .. } => {
+                    2u8.hash(&mut h);
+                    minute_bucket.hash(&mut h);
+                    if entry.meta.skill_has_trailing_user
+                        && let Some(next) = entries.get(index + 1)
+                    {
+                        next.item_version.hash(&mut h);
+                        next.meta_version.hash(&mut h);
+                    }
+                }
+                TranscriptEntryKind::Assistant {
+                    thinking, segments, ..
+                } => {
+                    6u8.hash(&mut h);
+                    let mut thought_idx = 0usize;
+                    for seg in segments {
+                        if let TranscriptAssistantSegment::Thinking(t) = seg
+                            && !t.trim().is_empty()
+                        {
+                            self.ui_state
+                                .thought_expanded(index, thought_idx)
+                                .hash(&mut h);
+                            thought_idx += 1;
+                        }
+                    }
+                    if segments.is_empty() && !thinking.trim().is_empty() {
+                        self.ui_state.thought_expanded(index, 0).hash(&mut h);
+                    }
+                }
+                _ => {}
+            }
+            return Some(h.finish());
+        }
+
+        // Unversioned fallback (synthetic unit tests without TranscriptStore).
         let mut h = DefaultHasher::new();
         1u8.hash(&mut h);
         index.hash(&mut h);
@@ -169,10 +239,12 @@ impl TidyTranscriptMiddleware {
         match &entry.kind {
             TranscriptEntryKind::User { text } => {
                 1u8.hash(&mut h);
+                minute_bucket.hash(&mut h);
                 text.hash(&mut h);
             }
             TranscriptEntryKind::SkillInvocation { name, content } => {
                 2u8.hash(&mut h);
+                minute_bucket.hash(&mut h);
                 name.hash(&mut h);
                 content.hash(&mut h);
                 if entry.meta.skill_has_trailing_user
@@ -284,7 +356,7 @@ impl TidyTranscriptMiddleware {
         host: &dyn TuiHost,
     ) -> Option<RenderedBlock> {
         if let Some(epoch) = cache_epoch
-            && let Some(block_key) = self.item_cache_key(entries, index, width)
+            && let Some(block_key) = self.item_cache_key(cfg, entries, index, width, env)
         {
             if let Some(hit) = self.cache_lookup(epoch, block_key) {
                 return hit;
@@ -294,6 +366,191 @@ impl TidyTranscriptMiddleware {
             return rendered;
         }
         self.render_tidy_item(cfg, entries, index, width, env, host)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_turn_summary_cached(
+        &self,
+        cache_epoch: Option<u64>,
+        cfg: &TidyConfig,
+        entries: &[TranscriptEntry],
+        turn: &DerivedTurn,
+        folded: bool,
+        width: usize,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) -> RenderedBlock {
+        let has_fixed_duration = turn.started_at_ms.is_none() || turn.ended_at_ms.is_some();
+        let all_versioned = turn
+            .item_indices
+            .iter()
+            .all(|&idx| entries.get(idx).is_some_and(|e| e.item_version != 0));
+        if let Some(epoch) = cache_epoch
+            && turn.outcome != TurnOutcome::Running
+            && has_fixed_duration
+            && all_versioned
+        {
+            let mut h = DefaultHasher::new();
+            3u8.hash(&mut h);
+            turn.key.hash(&mut h);
+            turn.ordinal.hash(&mut h);
+            folded.hash(&mut h);
+            width.hash(&mut h);
+            (turn.outcome as u8).hash(&mut h);
+            turn.started_at_ms.hash(&mut h);
+            turn.ended_at_ms.hash(&mut h);
+            turn.tool_ms.hash(&mut h);
+            turn.llm_ms.hash(&mut h);
+            turn.llm_metrics.ttft_ms.map(f64::to_bits).hash(&mut h);
+            turn.llm_metrics.tps.map(f64::to_bits).hash(&mut h);
+            turn.delegates.completed.hash(&mut h);
+            turn.delegates.failed.hash(&mut h);
+            turn.delegates.other.hash(&mut h);
+            turn.final_reply_index.hash(&mut h);
+            turn.last_assistant_index.hash(&mut h);
+            env.active_provider.hash(&mut h);
+            turn.item_indices.len().hash(&mut h);
+            turn.tool_indices.len().hash(&mut h);
+            for &idx in &turn.item_indices {
+                if let Some(entry) = entries.get(idx) {
+                    idx.hash(&mut h);
+                    entry.item_version.hash(&mut h);
+                    entry.meta_version.hash(&mut h);
+                }
+            }
+            let block_key = h.finish();
+            if let Some(Some(hit)) = self.cache_lookup(epoch, block_key) {
+                return hit;
+            }
+            let rendered = render_turn_summary_block(cfg, entries, turn, folded, width, env, host);
+            self.cache_store(epoch, block_key, &Some(rendered.clone()));
+            return rendered;
+        }
+        render_turn_summary_block(cfg, entries, turn, folded, width, env, host)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tool_group_cached(
+        &self,
+        cache_epoch: Option<u64>,
+        cfg: &TidyConfig,
+        entries: &[TranscriptEntry],
+        group: &super::super::groups::ToolGroup,
+        anchored_by_tool: &HashMap<String, Vec<super::derive::AnchoredDelegateNotice>>,
+        width: usize,
+        rail: Option<(usize, pi_plugin::ratatui::style::Style, bool)>,
+        env: &TuiLayoutEnv<'_>,
+        host: &dyn TuiHost,
+    ) -> (RenderedBlock, Option<u64>) {
+        let is_settled = group.member_indices.iter().all(|&idx| {
+            entries.get(idx).is_some_and(|entry| {
+                entry.item_version != 0
+                    && match &entry.kind {
+                        TranscriptEntryKind::Tool { state, .. } => matches!(
+                            state,
+                            pi_plugin::ratatui::TranscriptToolState::Succeeded
+                                | pi_plugin::ratatui::TranscriptToolState::Failed(_)
+                        ),
+                        TranscriptEntryKind::Assistant { streaming, .. } => !*streaming,
+                        _ => true,
+                    }
+            })
+        });
+        if let Some(epoch) = cache_epoch
+            && is_settled
+        {
+            let mut h = DefaultHasher::new();
+            if rail.is_some() { 5u8 } else { 4u8 }.hash(&mut h);
+            group.key.hash(&mut h);
+            width.hash(&mut h);
+            self.ui_state
+                .group_is_open(&group.key, cfg.group_open)
+                .hash(&mut h);
+            self.ui_state.tool_widget_revision().hash(&mut h);
+            if let Some((pad, rail_style, ascii)) = rail {
+                pad.hash(&mut h);
+                rail_style.fg.hash(&mut h);
+                ascii.hash(&mut h);
+            }
+            for &idx in &group.member_indices {
+                if let Some(entry) = entries.get(idx) {
+                    idx.hash(&mut h);
+                    entry.item_version.hash(&mut h);
+                    entry.meta_version.hash(&mut h);
+                    match &entry.kind {
+                        TranscriptEntryKind::Tool { id, .. } => {
+                            self.ui_state.group_tool_expanded(idx).hash(&mut h);
+                            if let Some(notices) = anchored_by_tool.get(id.as_str()) {
+                                notices.len().hash(&mut h);
+                                if let Ok(rt) = self.ui_state.runtime.read() {
+                                    for notice in notices {
+                                        notice.key.hash(&mut h);
+                                        rt.turn_store
+                                            .open_notices
+                                            .contains(&notice.key)
+                                            .hash(&mut h);
+                                    }
+                                }
+                            }
+                        }
+                        TranscriptEntryKind::Assistant {
+                            thinking, segments, ..
+                        } => {
+                            let mut thought_idx = 0usize;
+                            for seg in segments {
+                                if let TranscriptAssistantSegment::Thinking(t) = seg
+                                    && !t.trim().is_empty()
+                                {
+                                    self.ui_state
+                                        .thought_expanded(idx, thought_idx)
+                                        .hash(&mut h);
+                                    thought_idx += 1;
+                                }
+                            }
+                            if segments.is_empty() && !thinking.trim().is_empty() {
+                                self.ui_state.thought_expanded(idx, 0).hash(&mut h);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let block_key = h.finish();
+            if let Some(Some(hit)) = self.cache_lookup(epoch, block_key) {
+                return (hit, None);
+            }
+            let (mut group_block, delay) = render_tool_group_block(
+                &self.ui_state,
+                cfg,
+                entries,
+                group,
+                anchored_by_tool,
+                width,
+                env,
+                host,
+            );
+            if let Some((pad, rail_style, ascii)) = rail {
+                group_block = apply_open_turn_rail(&group_block, pad, rail_style, ascii, host);
+            }
+            if delay.is_none() {
+                self.cache_store(epoch, block_key, &Some(group_block.clone()));
+            }
+            return (group_block, delay);
+        }
+        let (mut group_block, delay) = render_tool_group_block(
+            &self.ui_state,
+            cfg,
+            entries,
+            group,
+            anchored_by_tool,
+            width,
+            env,
+            host,
+        );
+        if let Some((pad, rail_style, ascii)) = rail {
+            group_block = apply_open_turn_rail(&group_block, pad, rail_style, ascii, host);
+        }
+        (group_block, delay)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -325,21 +582,26 @@ impl TidyTranscriptMiddleware {
             index.hash(&mut h);
             width.hash(&mut h);
             rail_open.hash(&mut h);
-            entry.meta.hash(&mut h);
-            text.hash(&mut h);
-            error.hash(&mut h);
-            segments.len().hash(&mut h);
-            for seg in segments {
-                match seg {
-                    TranscriptAssistantSegment::Thinking(_) => 0u8.hash(&mut h),
-                    TranscriptAssistantSegment::Text(t) => {
-                        1u8.hash(&mut h);
-                        t.hash(&mut h);
+            turn.llm_metrics.ttft_ms.map(f64::to_bits).hash(&mut h);
+            turn.llm_metrics.tps.map(f64::to_bits).hash(&mut h);
+            if entry.item_version != 0 {
+                entry.item_version.hash(&mut h);
+                entry.meta_version.hash(&mut h);
+            } else {
+                entry.meta.hash(&mut h);
+                text.hash(&mut h);
+                error.hash(&mut h);
+                segments.len().hash(&mut h);
+                for seg in segments {
+                    match seg {
+                        TranscriptAssistantSegment::Thinking(_) => 0u8.hash(&mut h),
+                        TranscriptAssistantSegment::Text(t) => {
+                            1u8.hash(&mut h);
+                            t.hash(&mut h);
+                        }
                     }
                 }
             }
-            turn.llm_metrics.ttft_ms.map(f64::to_bits).hash(&mut h);
-            turn.llm_metrics.tps.map(f64::to_bits).hash(&mut h);
             let block_key = h.finish();
             if let Some(hit) = self.cache_lookup(epoch, block_key) {
                 return hit;
@@ -428,6 +690,7 @@ impl TidyTranscriptMiddleware {
         let mut spots: Vec<TuiSpot> = Vec::new();
         let mut attachment_parts: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
         let mut thought_seg_idx = 0usize;
+        let mut text_seg_idx = 0usize;
 
         for segment in ordered {
             match segment {
@@ -471,6 +734,12 @@ impl TidyTranscriptMiddleware {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    let seg_prefix = if text_seg_idx == 0 {
+                        chip_prefix.clone()
+                    } else {
+                        format!("{chip_prefix}:t{text_seg_idx}")
+                    };
+                    text_seg_idx += 1;
                     if !lines.is_empty() {
                         lines.push(Line::default());
                     }
@@ -487,7 +756,7 @@ impl TidyTranscriptMiddleware {
                             streaming: *streaming,
                             allow_mermaid: true,
                             show_images: env.show_images,
-                            chip_prefix: Some(&chip_prefix),
+                            chip_prefix: Some(&seg_prefix),
                             run_middleware: true,
                         },
                     );
@@ -742,19 +1011,30 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
         let entry = entries.get(index)?;
         let mut hasher = DefaultHasher::new();
         match &entry.kind {
-            TranscriptEntryKind::User { .. } | TranscriptEntryKind::SkillInvocation { .. } => {
+            TranscriptEntryKind::User { .. } => {
+                if !user_message_time {
+                    return None;
+                }
+                (env.now_ms / 60_000).hash(&mut hasher);
+                Some(hasher.finish().max(1))
+            }
+            TranscriptEntryKind::SkillInvocation { .. } => {
+                let mut any = false;
                 if user_message_time {
                     (env.now_ms / 60_000).hash(&mut hasher);
+                    any = true;
                 }
-                if matches!(entry.kind, TranscriptEntryKind::SkillInvocation { .. })
-                    && let Some(TranscriptEntry {
-                        kind: TranscriptEntryKind::User { text },
-                        ..
-                    }) = entries.get(index + 1)
+                if let Some(next) = entries.get(index + 1)
+                    && let TranscriptEntryKind::User { text } = &next.kind
                 {
-                    text.hash(&mut hasher);
+                    if next.item_version != 0 {
+                        next.item_version.hash(&mut hasher);
+                    } else {
+                        text.hash(&mut hasher);
+                    }
+                    any = true;
                 }
-                Some(hasher.finish().max(1))
+                any.then(|| hasher.finish().max(1))
             }
             TranscriptEntryKind::Assistant {
                 streaming: true, ..
@@ -796,7 +1076,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
             id
         });
         let cache_epoch = Some({
-            let epoch = self.compute_cache_epoch(&cfg, env, host, copied_chip_id.as_deref());
+            let epoch = self.compute_cache_epoch(env, host, copied_chip_id.as_deref());
             self.sync_cache_epoch(epoch);
             epoch
         });
@@ -907,8 +1187,16 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                         .read()
                         .ok()
                         .is_some_and(|rt| is_turn_folded(&rt.turn_store, &cfg, turn));
-                    let mut summary_block =
-                        render_turn_summary_block(&cfg, entries, turn, folded, width, env, host);
+                    let mut summary_block = self.render_turn_summary_cached(
+                        cache_epoch,
+                        &cfg,
+                        entries,
+                        turn,
+                        folded,
+                        width,
+                        env,
+                        host,
+                    );
                     summary_block.gap_before =
                         Some(if turn.root_index.is_none() && !blocks.is_empty() {
                             GAP_RUN
@@ -992,13 +1280,14 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                     if !group.tool_indices.is_empty() {
                                         let is_open =
                                             self.ui_state.group_is_open(&group.key, cfg.group_open);
-                                        let (group_block, delay) = render_tool_group_block(
-                                            &self.ui_state,
+                                        let (group_block, delay) = self.render_tool_group_cached(
+                                            cache_epoch,
                                             &cfg,
                                             entries,
                                             &group,
                                             anchored_by_tool,
                                             rail_width,
+                                            Some((pad, rail_style, ascii)),
                                             env,
                                             host,
                                         );
@@ -1010,13 +1299,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                                 pad, rail_style, ascii,
                                             ));
                                         }
-                                        blocks.push(apply_open_turn_rail(
-                                            &group_block,
-                                            pad,
-                                            rail_style,
-                                            ascii,
-                                            host,
-                                        ));
+                                        blocks.push(group_block);
                                         step_emitted = true;
                                         turn_prev_open_group = is_open;
                                         while p < process_indices.len()
@@ -1196,13 +1479,14 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                 let (group, next_idx) = collect_tool_group(&cfg, entries, i);
                 if let Some(group) = group {
                     let is_open = self.ui_state.group_is_open(&group.key, cfg.group_open);
-                    let (mut group_block, delay) = render_tool_group_block(
-                        &self.ui_state,
+                    let (mut group_block, delay) = self.render_tool_group_cached(
+                        cache_epoch,
                         &cfg,
                         entries,
                         &group,
                         anchored_by_tool,
                         width,
+                        None,
                         env,
                         host,
                     );
@@ -1413,10 +1697,15 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                 self.ui_state.bump_revision();
             }
             TuiLifecycleEvent::EntryAppended { entry, .. } => {
-                if let Ok(mut rt) = self.ui_state.runtime.write() {
-                    rt.turn_store.restore_session_entry(entry);
+                let restored = self
+                    .ui_state
+                    .runtime
+                    .write()
+                    .ok()
+                    .is_some_and(|mut rt| rt.turn_store.restore_session_entry(entry));
+                if restored {
+                    self.ui_state.bump_revision();
                 }
-                self.ui_state.bump_revision();
             }
             TuiLifecycleEvent::SessionLoaded {
                 session_entries, ..

@@ -287,9 +287,20 @@ pub(crate) fn request_body_with_env(
         .iter()
         .map(|tool| tool_value(tool, &compat))
         .collect::<Result<Vec<_>, _>>()?;
+    if compat.cache_control_format == Some(CacheControlFormat::Anthropic)
+        && retention != CacheRetention::None
+    {
+        let cache_control =
+            if retention == CacheRetention::Long && compat.supports_long_cache_retention {
+                json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                json!({"type": "ephemeral"})
+            };
+        apply_anthropic_cache_control(&mut messages, &mut tools, &cache_control);
+    }
     let mut body = json!({
         "model": request.model.as_str(),
-        "messages": messages,
+        "messages": Value::Array(messages),
         "stream": true
     });
     if compat.supports_usage_in_streaming {
@@ -299,7 +310,7 @@ pub(crate) fn request_body_with_env(
         body["store"] = Value::Bool(false);
     }
     if !tools.is_empty() {
-        body["tools"] = Value::Array(tools.clone());
+        body["tools"] = Value::Array(tools);
         if compat.zai_tool_stream {
             body["tool_stream"] = Value::Bool(true);
         }
@@ -335,21 +346,6 @@ pub(crate) fn request_body_with_env(
         }
         if !gateway.is_empty() {
             body["providerOptions"] = json!({"gateway": gateway});
-        }
-    }
-    if compat.cache_control_format == Some(CacheControlFormat::Anthropic)
-        && retention != CacheRetention::None
-    {
-        let cache_control =
-            if retention == CacheRetention::Long && compat.supports_long_cache_retention {
-                json!({"type": "ephemeral", "ttl": "1h"})
-            } else {
-                json!({"type": "ephemeral"})
-            };
-        apply_anthropic_cache_control(&mut messages, &mut tools, &cache_control);
-        body["messages"] = Value::Array(messages);
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools);
         }
     }
     let is_openai_host = request
@@ -566,7 +562,7 @@ fn build_messages_and_tools(
     let system_messages: Vec<&SystemMessage> = transformed
         .iter()
         .filter_map(|message| match message {
-            Message::System(system) => Some(system),
+            Message::System(system) => Some(system.as_ref()),
             _ => None,
         })
         .collect();
@@ -632,6 +628,12 @@ fn build_messages_and_tools(
     if !leading_system_prompt.is_empty() {
         messages.push(json!({"role": instruction_role, "content": leading_system_prompt}));
     }
+
+    let grammar = pi_provider::grammar_tool_input_properties(
+        &request.tools,
+        compat.supports_open_ai_grammar_tools,
+    )
+    .map_err(pi_plugin::ProviderError::Protocol)?;
 
     let mut system_index = 0usize;
     for (position, message) in transformed.iter().enumerate() {
@@ -714,7 +716,7 @@ fn build_messages_and_tools(
                 last_was_tool_result = false;
             }
             Message::Assistant(message) => {
-                if let Some(message) = assistant_message(message, request, compat)? {
+                if let Some(message) = assistant_message(message, request, compat, &grammar)? {
                     messages.push(message);
                 }
                 last_was_tool_result = false;
@@ -767,12 +769,8 @@ fn assistant_message(
     message: &pi_core::AssistantMessage,
     request: &ProviderRequest,
     compat: &ResolvedOpenAiCompletionsCompat,
+    grammar: &BTreeMap<String, String>,
 ) -> Result<Option<Value>, pi_plugin::ProviderError> {
-    let grammar = pi_provider::grammar_tool_input_properties(
-        &request.tools,
-        compat.supports_open_ai_grammar_tools,
-    )
-    .map_err(pi_plugin::ProviderError::Protocol)?;
     let text = message
         .content
         .iter()
@@ -799,7 +797,7 @@ fn assistant_message(
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolCall(call) => Some(call),
+            ContentBlock::ToolCall(call) => Some(call.as_ref()),
             _ => None,
         })
         .collect();
@@ -810,7 +808,7 @@ fn assistant_message(
             let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
             Ok(json!({"id":call.id.as_str(),"type":"custom","custom":{"name":call.name,"input":input}}))
         } else {
-            Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}))
+            Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.get()}}))
         }
     }).collect::<Result<Vec<_>, pi_plugin::ProviderError>>()?;
     let mut value = json!({
@@ -1410,7 +1408,7 @@ mod tests {
                 raw(json!(0.4)),
             )]),
             session_id: None,
-            messages: vec![Message::User(pi_core::UserMessage {
+            messages: vec![Message::user(pi_core::UserMessage {
                 content: vec![
                     ContentBlock::Text(pi_core::TextContent::new("look")),
                     ContentBlock::Image(ImageContent {
@@ -1459,19 +1457,19 @@ mod tests {
                         mime_type: "image/png".to_string(),
                     })],
                     details: None,
-                    usage: Some(Usage::default()),
+                    usage: Some(Box::new(Usage::default())),
                     added_tool_names: None,
                     is_error: false,
                     timestamp_ms: 0,
                 })),
-                Message::System(pi_core::SystemMessage::text("", 0)),
+                Message::system(pi_core::SystemMessage::text("", 0)),
                 Message::ToolResult(Arc::new(ToolResultMessage {
                     duration_ms: None,
                     tool_call_id: ToolCallId::new("text"),
                     tool_name: "bash".to_string(),
                     content: vec![ContentBlock::Text(TextContent::new("passed"))],
                     details: None,
-                    usage: Some(Usage::default()),
+                    usage: Some(Box::new(Usage::default())),
                     added_tool_names: None,
                     is_error: false,
                     timestamp_ms: 0,
@@ -1534,7 +1532,7 @@ mod tests {
                     is_error: false,
                     timestamp_ms: 0,
                 })),
-                Message::User(UserMessage::text("continue", 0)),
+                Message::user(UserMessage::text("continue", 0)),
             ],
             tools: vec![ToolSpec {
                 output_schema: None,
@@ -1763,9 +1761,9 @@ mod tests {
             model_spec: Some(model),
             system_prompt: String::new(),
             messages: vec![
-                Message::User(UserMessage::text("go", 0)),
+                Message::user(UserMessage::text("go", 0)),
                 foreign,
-                Message::User(UserMessage::text("next", 2)),
+                Message::user(UserMessage::text("next", 2)),
                 same_details,
                 same_bad_sig,
             ],

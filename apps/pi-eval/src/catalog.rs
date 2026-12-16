@@ -588,7 +588,7 @@ impl Tool for NativeProviderProbeTool {
             .complete(
                 DirectCompletionRequest {
                     system_prompt: String::new(),
-                    messages: vec![Message::User(UserMessage::text(
+                    messages: vec![Message::user(UserMessage::text(
                         "Return the native provider fixture response.",
                         0,
                     ))],
@@ -616,7 +616,7 @@ impl Tool for NativeProviderProbeTool {
             .complete(
                 DirectCompletionRequest {
                     system_prompt: NATIVE_PROVIDER_ERROR_PROMPT.to_string(),
-                    messages: vec![Message::User(UserMessage::text(
+                    messages: vec![Message::user(UserMessage::text(
                         "Exercise the intentional provider error.",
                         0,
                     ))],
@@ -751,7 +751,7 @@ impl Tool for ProviderProbeTool {
             .complete(
                 DirectCompletionRequest {
                     system_prompt: String::new(),
-                    messages: vec![Message::User(UserMessage::text(ACME_PROBE_PROMPT, 0))],
+                    messages: vec![Message::user(UserMessage::text(ACME_PROBE_PROMPT, 0))],
                     model: Some(ModelSelection::new(ACME_PROVIDER_ID, ACME_MODEL_ID)),
                     thinking_level: Some(ThinkingLevel::Off),
                     max_output_tokens: Some(32),

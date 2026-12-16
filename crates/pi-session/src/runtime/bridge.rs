@@ -25,6 +25,13 @@ pub(super) fn attach(session: &Arc<Generation>) {
             let retry_settings = Arc::clone(&retry_settings);
             let classifier = classifier.clone();
             async move {
+                if matches!(event, AgentEvent::MessageUpdate { .. }) {
+                    if !events.publish_agent_message_update(event, || agent.state()) {
+                        return Ok(());
+                    }
+                    events.flush_observers(signal).await.map_err(EventError)?;
+                    return Ok(());
+                }
                 let Some(state) = agent.state() else {
                     return Ok(());
                 };
@@ -48,7 +55,10 @@ pub(super) fn attach(session: &Arc<Generation>) {
                 } else {
                     None
                 };
-                let configuration_state = state.clone();
+                let configuration_state = committed
+                    .as_ref()
+                    .and_then(|committed| committed.configuration.as_ref())
+                    .map(|_| state.clone());
                 match project_product_user_event(event, display.as_deref()) {
                     AgentEvent::AgentEnd { messages } => {
                         let settings = *retry_settings
@@ -72,7 +82,11 @@ pub(super) fn attach(session: &Arc<Generation>) {
                     }
                     events.publish_entry(committed.entry, crate::EntryAppendOrigin::Agent);
                     if let Some(configuration) = committed.configuration {
-                        events.publish_initialized_context(configuration, configuration_state, crate::EntryAppendOrigin::Configuration);
+                        events.publish_initialized_context(
+                            configuration,
+                            configuration_state.expect("cloned when configuration is present"),
+                            crate::EntryAppendOrigin::Configuration,
+                        );
                     }
                 }
                 events.flush_observers(signal).await.map_err(EventError)?;
@@ -95,7 +109,7 @@ fn project_product_user_event(event: AgentEvent, display_text: Option<&str>) -> 
                     .filter(|block| matches!(block, ContentBlock::Image(_)))
                     .cloned(),
             );
-            Message::User(displayed)
+            Message::user(displayed)
         }
         other => other,
     };

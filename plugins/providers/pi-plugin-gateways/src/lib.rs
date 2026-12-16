@@ -23,7 +23,7 @@ pub struct GatewayDefinition {
     pub id: String,
     pub name: String,
     pub environment: Vec<String>,
-    pub models: Vec<ModelSpec>,
+    pub models: Vec<Arc<ModelSpec>>,
     #[serde(default, rename = "modelHeaders")]
     pub model_headers: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -31,32 +31,38 @@ pub struct GatewayDefinition {
 pub fn gateway_definitions() -> &'static [GatewayDefinition] {
     static CATALOG: OnceLock<Vec<GatewayDefinition>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("data/catalog.json")).expect("checked-in gateway catalog")
+        use std::io::Read;
+        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.json.gz"));
+        let mut json = Vec::with_capacity(560 * 1024);
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut json)
+            .expect("decompress checked-in gateway catalog");
+        serde_json::from_slice(&json).expect("checked-in gateway catalog")
     })
 }
 
 pub struct GatewayPlugin {
     provider: Arc<GatewayProvider>,
-    models: Vec<ModelSpec>,
+    models: &'static [Arc<ModelSpec>],
 }
 
 impl GatewayPlugin {
     pub fn new(
-        definition: &GatewayDefinition,
+        definition: &'static GatewayDefinition,
         source: Arc<dyn CredentialSource>,
         available: bool,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         Self {
             provider: Arc::new(GatewayProvider {
-                id: definition.id.clone().into(),
-                name: definition.name.clone(),
+                id: definition.id.as_str().into(),
+                name: definition.name.as_str(),
                 source,
                 available,
                 transport,
-                model_headers: definition.model_headers.clone(),
+                model_headers: &definition.model_headers,
             }),
-            models: definition.models.clone(),
+            models: &definition.models,
         }
     }
 }
@@ -68,20 +74,18 @@ impl ProviderPlugin for GatewayPlugin {
     }
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in &self.models {
-            context.register_model(model.clone())?;
-        }
+        context.register_shared_models(self.models)?;
         Ok(())
     }
 }
 
 struct GatewayProvider {
     id: ProviderId,
-    name: String,
+    name: &'static str,
     source: Arc<dyn CredentialSource>,
     available: bool,
     transport: Arc<dyn HttpTransport>,
-    model_headers: BTreeMap<String, BTreeMap<String, String>>,
+    model_headers: &'static BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[async_trait]
@@ -90,7 +94,7 @@ impl Provider for GatewayProvider {
         self.id.clone()
     }
     fn name(&self) -> String {
-        self.name.clone()
+        self.name.to_owned()
     }
     fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
         // The registered gateway id (for example `cerebras`) is the message provider;
@@ -410,8 +414,7 @@ mod tests {
         let models = definition
             .models
             .iter()
-            .cloned()
-            .map(AnyModelSpec::Chat)
+            .map(|model| AnyModelSpec::Chat((**model).clone()))
             .collect::<Vec<_>>();
         let present = ProviderCredential {
             secret: "present".into(),
@@ -539,7 +542,7 @@ mod tests {
             let plugin = GatewayPlugin::new(definition, Arc::new(Key), true, capture.clone());
             let request = ProviderRequest {
                 model: model.id.clone(),
-                model_spec: Some(model.clone()),
+                model_spec: Some((**model).clone()),
                 system_prompt: String::new(),
                 messages: vec![],
                 tools: vec![],
@@ -630,7 +633,7 @@ mod tests {
             let plugin = GatewayPlugin::new(definition, Arc::new(Key), true, capture.clone());
             let request = ProviderRequest {
                 model: model.id.clone(),
-                model_spec: Some(model.clone()),
+                model_spec: Some((**model).clone()),
                 system_prompt: "test".into(),
                 messages: vec![],
                 tools: vec![],

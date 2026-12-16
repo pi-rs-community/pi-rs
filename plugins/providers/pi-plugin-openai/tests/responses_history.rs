@@ -42,7 +42,7 @@ impl HttpTransport for Transport {
             status: 200,
             headers: vec![],
             content_type: Some("text/event-stream".into()),
-            body: Box::pin(futures::stream::iter([Ok(bytes)])),
+            body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
         })
     }
 }
@@ -104,7 +104,7 @@ fn text_events() -> Vec<Value> {
     ]
 }
 fn user(text: &str) -> Message {
-    Message::User(UserMessage::text(text, 1))
+    Message::user(UserMessage::text(text, 1))
 }
 fn update(level: &str) -> Value {
     json!({"type":"configuration_update","reasoning":{"effort":level}})
@@ -136,7 +136,7 @@ fn failed_replies_and_their_tool_results_are_excluded_together() {
             tool_call("call_kept|fc_kept", pi_core::StopReason::ToolUse),
             tool_result("call_kept|fc_kept", "completed result"),
             tool_call("call_failed|fc_failed", stop),
-            Message::System(pi_core::SystemMessage::text("new instruction", 4)),
+            Message::system(pi_core::SystemMessage::text("new instruction", 4)),
             tool_result("call_failed|fc_failed", "interrupted result"),
             user("retry"),
         ];
@@ -207,7 +207,7 @@ fn replay_accepts_one_result_per_pending_call_after_id_normalization() {
 #[tokio::test]
 async fn system_inside_tool_batch_waits_for_results_and_failed_replies_are_not_replayed() {
     let call:Message=serde_json::from_value(json!({"role":"assistant","content":[{"type":"toolCall","id":"call|fc_1","name":"lookup","arguments":{}}],"provider":"openai","api":"openai-responses","model":"model","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2})).unwrap();
-    let system = Message::System(pi_core::SystemMessage::text("new instruction", 3));
+    let system = Message::system(pi_core::SystemMessage::text("new instruction", 3));
     let result:Message=serde_json::from_value(json!({"role":"toolResult","toolCallId":"call|fc_1","toolName":"lookup","content":[],"isError":false,"timestamp":4})).unwrap();
     for answered in [true, false] {
         let mut messages = vec![user("one"), call.clone(), system.clone()];
@@ -267,7 +267,7 @@ async fn incomplete_responses_preserve_terminal_metadata_before_reporting_failur
         "openai".into(),
         "model".into(),
         "openai-responses",
-        Box::pin(futures::stream::iter([Ok(bytes)])),
+        Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
         signal,
     )
     .collect::<Vec<_>>()
@@ -287,7 +287,7 @@ async fn truncated_response_streams_do_not_become_successful_tool_calls() {
         "openai".into(),
         "model".into(),
         "openai-responses",
-        Box::pin(futures::stream::iter([Ok(bytes)])),
+        Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
         signal,
     )
     .collect::<Vec<_>>()

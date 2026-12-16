@@ -379,7 +379,7 @@ impl Generation {
                 .complete_summary(
                     RuntimeCompletionRequest {
                         system_prompt: self.config.compaction_policy.system_prompt().to_string(),
-                        messages: vec![Message::User(UserMessage::text(
+                        messages: vec![Message::user(UserMessage::text(
                             format!(
                                 "<conversation>\n{conversation}\n</conversation>\n\n{instructions}"
                             ),

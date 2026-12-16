@@ -87,14 +87,16 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-eval-cli",
       "pi-js-package-manager",
       "pi-macros",
+      "pi-media",
+      "pi-napi",
       "pi-plugin-codemode",
       "pi-plugin-gateways",
       "pi-plugin-mcp",
       "pi-plugin-mcp-session",
-      "pi-media",
-      "pi-napi",
       "pi-plugin-memory",
       "pi-plugin-memory-hermes",
+      "pi-plugin-starline",
+      "pi-plugin-tidy",
       "pi-plugin-tool-images",
       "pi-plugin-tool-search",
       "pi-plugin-workspace",
@@ -102,6 +104,7 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-rpc",
       "pi-session-jsonl",
       "pi-settings",
+      "pi-tui-support",
     ]),
   );
 });
@@ -126,11 +129,11 @@ test("release matrix builds Linux artifacts in the glibc 2.36 container", () => 
     new Map([
       [
         "aarch64-unknown-linux-gnu",
-        { runner: "ubuntu-24.04-arm", container: "rust:1.98.0-bookworm" },
+        { runner: "ubuntu-24.04-arm", container: "rust:1.100.1-bookworm" },
       ],
       [
         "x86_64-unknown-linux-gnu",
-        { runner: "ubuntu-24.04", container: "rust:1.98.0-bookworm" },
+        { runner: "ubuntu-24.04", container: "rust:1.100.1-bookworm" },
       ],
     ]),
   );

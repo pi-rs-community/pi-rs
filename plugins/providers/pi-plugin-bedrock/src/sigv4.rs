@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use pi_provider::{insert_header, remove_header};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;

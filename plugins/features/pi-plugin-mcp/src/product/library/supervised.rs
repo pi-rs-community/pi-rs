@@ -89,6 +89,29 @@ impl McpLibrary {
         )
         .map_err(|error| error.to_string())?;
         let rows = entries.iter().map(Entry::row).collect();
+        let mut oauth_identities = Vec::new();
+        for entry in &entries {
+            if !entry.config.enabled() {
+                continue;
+            }
+            if let Some(McpTransport::Http { headers, .. }) = entry.config.transport()
+                && !headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("authorization"))
+                && entry.config.auth_provider().is_none()
+                && let Ok(identity) = self.resolve_identity(entry.clone())
+                && let McpTransport::Http { url, .. } = identity.transport
+            {
+                oauth_identities.push((identity.name, url));
+            }
+        }
+        let oauth_revisions = self
+            .context
+            .client_auth
+            .oauth_store
+            .credentials_revisions_batch(&oauth_identities)
+            .ok();
+
         let mut policies = BTreeMap::new();
         let mut inputs = Vec::new();
         let mut server_readiness = BTreeMap::new();
@@ -116,7 +139,12 @@ impl McpLibrary {
             {
                 direct.push(name.clone());
             }
-            match self.supervised_input(entry, &policy, &provider_revisions) {
+            match self.supervised_input(
+                entry,
+                &policy,
+                &provider_revisions,
+                oauth_revisions.as_ref(),
+            ) {
                 Ok(input) => inputs.push(input),
                 Err(error) => {
                     server_readiness
@@ -234,6 +262,7 @@ impl McpLibrary {
         entry: Entry,
         policy: &McpServerPolicy,
         provider_revisions: &BTreeMap<String, [u8; 32]>,
+        oauth_revisions: Option<&BTreeMap<(String, String), [u8; 32]>>,
     ) -> Result<ConnectionInput, crate::McpError> {
         let name = entry.config.name().to_owned();
         let failed = |message| crate::McpError::Start {
@@ -251,12 +280,19 @@ impl McpLibrary {
                     provider_revisions.get(provider).copied().unwrap_or([0; 32])
                 } else {
                     let identity = self.resolve_identity(entry.clone()).map_err(&failed)?;
-                    crate::McpCredentialWatch::new(
-                        self.context.client_auth.oauth_store.clone(),
-                        vec![identity],
-                    )
-                    .oauth_revision()
-                    .map_err(&failed)?
+                    if let Some(batch) = oauth_revisions
+                        && let McpTransport::Http { ref url, .. } = identity.transport
+                        && let Some(&rev) = batch.get(&(identity.name.clone(), url.clone()))
+                    {
+                        rev
+                    } else {
+                        crate::McpCredentialWatch::new(
+                            self.context.client_auth.oauth_store.clone(),
+                            vec![identity],
+                        )
+                        .oauth_revision()
+                        .map_err(&failed)?
+                    }
                 }
             }
             _ => [0; 32],

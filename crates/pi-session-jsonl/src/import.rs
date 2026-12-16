@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pi_session_core::{HistoryError, StagedJournal};
 
-use crate::journal::build_staged_journal;
+use crate::journal::{SyncPolicy, build_staged_journal_from_decoded};
 use crate::store::open_created_handle_preserving_bytes;
 
 #[derive(Debug)]
@@ -232,12 +232,21 @@ pub(crate) fn stage_session_import_sync(
     source: &Path,
     destination: &Path,
 ) -> Result<StagedJournal, HistoryError> {
-    stage_session_import_with(source, destination, || {})
+    stage_session_import_sync_with_policy(source, destination, SyncPolicy::Strict)
+}
+
+pub(crate) fn stage_session_import_sync_with_policy(
+    source: &Path,
+    destination: &Path,
+    sync_policy: SyncPolicy,
+) -> Result<StagedJournal, HistoryError> {
+    stage_session_import_with(source, destination, sync_policy, || {})
 }
 
 fn stage_session_import_with(
     source: &Path,
     destination: &Path,
+    sync_policy: SyncPolicy,
     after_bytes_written: impl FnOnce(),
 ) -> Result<StagedJournal, HistoryError> {
     if let Some(parent) = destination.parent()
@@ -248,10 +257,11 @@ fn stage_session_import_with(
     let (mut file, ownership) = OwnedDestination::create(destination)?;
     copy_v4(source, &mut file)?;
     after_bytes_written();
-    let (loaded, journal) =
-        open_created_handle_preserving_bytes(destination, file, ownership.identity())?;
-    Ok(build_staged_journal(
-        loaded,
+    let (decoded, modified_at, journal) =
+        open_created_handle_preserving_bytes(destination, file, ownership.identity(), sync_policy)?;
+    Ok(build_staged_journal_from_decoded(
+        decoded,
+        modified_at,
         journal,
         destination.to_path_buf(),
         ownership.disarm(),
@@ -292,7 +302,7 @@ mod tests {
         create_source(&replacement_source, directory.path(), "replacement");
         let replacement = fs::read(&replacement_source).unwrap();
 
-        let staged = stage_session_import_with(&source, &destination, || {
+        let staged = stage_session_import_with(&source, &destination, SyncPolicy::Strict, || {
             fs::remove_file(&destination).unwrap();
             fs::write(&destination, &replacement).unwrap();
         });
@@ -314,8 +324,12 @@ mod tests {
         let (mut actual_file, actual) = OwnedDestination::create(&actual_path).unwrap();
         copy_v4(&source, &mut actual_file).unwrap();
 
-        let opened =
-            open_created_handle_preserving_bytes(&actual_path, actual_file, expected.identity());
+        let opened = open_created_handle_preserving_bytes(
+            &actual_path,
+            actual_file,
+            expected.identity(),
+            SyncPolicy::Strict,
+        );
 
         assert!(opened.is_err());
         drop(actual);

@@ -813,8 +813,10 @@ pub(crate) fn stream_with_options(
     Box::pin(stream! {
         let mut metadata = ResponseMetadata::new(provider.clone(), model.clone(), api, now_ms());
         metadata.provider_thinking_level = options.provider_thinking_level;
-        yield Ok(StreamEvent::Start { metadata });
+        yield Ok(StreamEvent::start(metadata));
         let mut decoder = SseDecoder::new();
+        let mut sse_events = Vec::new();
+        let mut out_events = Vec::new();
         let mut state = StreamState::with_options(
             options.mode,
             &model,
@@ -833,32 +835,63 @@ pub(crate) fn stream_with_options(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    let events = match decoder.push(&bytes) {
-                        Ok(events) => events,
-                        Err(error) => { yield Err(map_transport_error(error)); return; }
-                    };
-                    for event in events {
-                        match state.consume_sse(Some(event.event.as_ref()), &event.data) {
-                            Ok(events) => {
-                                let done = events.iter().any(|event| matches!(event, StreamEvent::Done { .. }));
-                                for event in events { yield Ok(event); }
-                                if done { return; }
+                    sse_events.clear();
+                    if let Err(error) = decoder.push_into(&bytes, &mut sse_events) {
+                        yield Err(map_transport_error(error));
+                        return;
+                    }
+                    for event in sse_events.drain(..) {
+                        out_events.clear();
+                        match state.consume_sse_into(
+                            Some(event.event.as_ref()),
+                            &event.data,
+                            &mut out_events,
+                        ) {
+                            Ok(()) => {
+                                let done = out_events
+                                    .iter()
+                                    .any(|event| matches!(event, StreamEvent::Done { .. }));
+                                for event in out_events.drain(..) {
+                                    yield Ok(event);
+                                }
+                                if done {
+                                    return;
+                                }
                             }
-                            Err(error) => { yield Err(error); return; }
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
                         }
                     }
                 }
                 Some(Err(error)) => { yield Err(map_transport_error(error)); return; }
                 None => {
                     match decoder.finish() {
-                        Ok(Some(event)) => match state.consume_sse(Some(event.event.as_ref()), &event.data) {
-                            Ok(events) => {
-                                let done = events.iter().any(|event| matches!(event, StreamEvent::Done { .. }));
-                                for event in events { yield Ok(event); }
-                                if done { return; }
+                        Ok(Some(event)) => {
+                            out_events.clear();
+                            match state.consume_sse_into(
+                                Some(event.event.as_ref()),
+                                &event.data,
+                                &mut out_events,
+                            ) {
+                                Ok(()) => {
+                                    let done = out_events
+                                        .iter()
+                                        .any(|event| matches!(event, StreamEvent::Done { .. }));
+                                    for event in out_events.drain(..) {
+                                        yield Ok(event);
+                                    }
+                                    if done {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    yield Err(error);
+                                    return;
+                                }
                             }
-                            Err(error) => { yield Err(error); return; }
-                        },
+                        }
                         Ok(None) => {}
                         Err(error) => { yield Err(map_transport_error(error)); return; }
                     }
@@ -1281,6 +1314,27 @@ struct StreamState {
     thread_context: Option<crate::threads::ThreadContext>,
 }
 
+#[derive(Deserialize)]
+struct ContentBlockDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: Option<&'a str>,
+    #[serde(default)]
+    index: u64,
+    delta: Option<ContentBlockDeltaBody<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ContentBlockDeltaBody<'a> {
+    #[serde(borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    thinking: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    partial_json: Option<std::borrow::Cow<'a, str>>,
+}
+
 impl StreamState {
     #[cfg(test)]
     fn new(mode: AnthropicMode, model: &pi_core::ModelId) -> Self {
@@ -1334,11 +1388,23 @@ impl StreamState {
         }
     }
 
+    #[cfg(test)]
     fn consume_sse(
         &mut self,
         sse_event: Option<&str>,
         data: &str,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        self.consume_sse_into(sse_event, data, &mut events)?;
+        Ok(events)
+    }
+
+    fn consume_sse_into(
+        &mut self,
+        sse_event: Option<&str>,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
         if let Some(event_name) = sse_event {
             if event_name == "error" {
                 let message = serde_json::from_str::<Value>(data)
@@ -1351,6 +1417,11 @@ impl StreamState {
                     .unwrap_or_else(|| data.to_string());
                 return Err(ProviderError::Failure(message));
             }
+            if event_name == "content_block_delta"
+                && self.try_consume_content_block_delta(data, events)
+            {
+                return Ok(());
+            }
             if !matches!(
                 event_name,
                 "message"
@@ -1361,17 +1432,90 @@ impl StreamState {
                     | "content_block_delta"
                     | "content_block_stop"
             ) {
-                return Ok(Vec::new());
+                return Ok(());
             }
         }
-        self.consume(data)
+        self.consume_into(data, events)
     }
 
+    fn try_consume_content_block_delta(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> bool {
+        let Ok(parsed) = serde_json::from_str::<ContentBlockDeltaEvent<'_>>(data) else {
+            return false;
+        };
+        if parsed.event_type != Some("content_block_delta") {
+            return false;
+        }
+        if let Some(block) = self.blocks.get_mut(&parsed.index)
+            && let Some(delta) = parsed.delta
+        {
+            let record_thread = self.thread_context.is_some();
+            match block.kind {
+                BlockKind::Text => {
+                    if let Some(text) = delta.text {
+                        if record_thread {
+                            block.text.push_str(&text);
+                        }
+                        events.push(StreamEvent::TextDelta {
+                            content_index: block.content_index,
+                            delta: text.into_owned(),
+                        });
+                    }
+                }
+                BlockKind::Thinking => {
+                    if let Some(text) = delta.thinking {
+                        if record_thread {
+                            block.text.push_str(&text);
+                        }
+                        events.push(StreamEvent::ThinkingDelta {
+                            content_index: block.content_index,
+                            delta: text.into_owned(),
+                        });
+                    }
+                    if let Some(signature) = delta.signature {
+                        block.signature.push_str(&signature);
+                    }
+                }
+                BlockKind::Tool => {
+                    if let Some(json) = delta.partial_json {
+                        if record_thread {
+                            block.tool_args_json.push_str(&json);
+                        }
+                        events.push(StreamEvent::ToolCallDelta {
+                            content_index: block.content_index,
+                            arguments_delta: json.into_owned(),
+                        });
+                    }
+                }
+                BlockKind::Unknown => {}
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn consume(&mut self, data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        self.consume_into(data, &mut events)?;
+        Ok(events)
+    }
+
+    fn consume_into(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if data.contains("\"content_block_delta\"")
+            && self.try_consume_content_block_delta(data, events)
+        {
+            return Ok(());
+        }
         let value: Value = serde_json::from_str(data).map_err(|error| {
             ProviderError::Protocol(format!("invalid Anthropic SSE JSON: {error}"))
         })?;
-        let mut events = Vec::new();
         match value
             .get("type")
             .and_then(Value::as_str)
@@ -1411,7 +1555,7 @@ impl StreamState {
                     ..ResponseMetadataPatch::default()
                 };
                 if patch != ResponseMetadataPatch::default() {
-                    events.push(StreamEvent::Metadata { patch });
+                    events.push(StreamEvent::metadata(patch));
                 }
             }
             "content_block_start" => {
@@ -1428,7 +1572,7 @@ impl StreamState {
                                 .to_string(),
                         ));
                     }
-                    return Ok(events);
+                    return Ok(());
                 }
                 // Only allocate a content_index for recognized semantic block types so
                 // unknown blocks (e.g. server_tool_use) never leave gaps for StreamAssembler.
@@ -1436,7 +1580,7 @@ impl StreamState {
                     "text" => BlockKind::Text,
                     "thinking" | "redacted_thinking" => BlockKind::Thinking,
                     "tool_use" => BlockKind::Tool,
-                    _ => return Ok(events),
+                    _ => return Ok(()),
                 };
                 let index = self.next_index;
                 self.next_index += 1;
@@ -1513,20 +1657,25 @@ impl StreamState {
                         .unwrap_or_default()
                         .to_string()
                 };
-                let initial_text = match kind {
-                    BlockKind::Text => block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    BlockKind::Thinking if raw_kind != "redacted_thinking" => block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    _ => String::new(),
+                let record_thread = self.thread_context.is_some();
+                let initial_text = if record_thread {
+                    match kind {
+                        BlockKind::Text => block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        BlockKind::Thinking if raw_kind != "redacted_thinking" => block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
                 };
-                let tool_id = if kind == BlockKind::Tool {
+                let tool_id = if record_thread && kind == BlockKind::Tool {
                     block
                         .get("id")
                         .and_then(Value::as_str)
@@ -1535,7 +1684,7 @@ impl StreamState {
                 } else {
                     String::new()
                 };
-                let tool_name = if kind == BlockKind::Tool {
+                let tool_name = if record_thread && kind == BlockKind::Tool {
                     block
                         .get("name")
                         .and_then(Value::as_str)
@@ -1561,11 +1710,14 @@ impl StreamState {
             "content_block_delta" => {
                 let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
                 if let Some(block) = self.blocks.get_mut(&wire_index) {
+                    let record_thread = self.thread_context.is_some();
                     let delta = value.get("delta").unwrap_or(&Value::Null);
                     match block.kind {
                         BlockKind::Text => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                                block.text.push_str(text);
+                                if record_thread {
+                                    block.text.push_str(text);
+                                }
                                 events.push(StreamEvent::TextDelta {
                                     content_index: block.content_index,
                                     delta: text.to_string(),
@@ -1574,7 +1726,9 @@ impl StreamState {
                         }
                         BlockKind::Thinking => {
                             if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                                block.text.push_str(text);
+                                if record_thread {
+                                    block.text.push_str(text);
+                                }
                                 events.push(StreamEvent::ThinkingDelta {
                                     content_index: block.content_index,
                                     delta: text.to_string(),
@@ -1587,7 +1741,9 @@ impl StreamState {
                         }
                         BlockKind::Tool => {
                             if let Some(json) = delta.get("partial_json").and_then(Value::as_str) {
-                                block.tool_args_json.push_str(json);
+                                if record_thread {
+                                    block.tool_args_json.push_str(json);
+                                }
                                 events.push(StreamEvent::ToolCallDelta {
                                     content_index: block.content_index,
                                     arguments_delta: json.to_string(),
@@ -1648,18 +1804,16 @@ impl StreamState {
                     ..ResponseMetadataPatch::default()
                 };
                 if patch != ResponseMetadataPatch::default() {
-                    events.push(StreamEvent::Metadata { patch });
+                    events.push(StreamEvent::metadata(patch));
                 }
             }
             "message_stop" => {
                 self.closed = true;
                 if let Some(diagnostic) = self.take_input_transformations_diagnostic() {
-                    events.push(StreamEvent::Metadata {
-                        patch: ResponseMetadataPatch {
-                            diagnostics: Some(vec![diagnostic]),
-                            ..Default::default()
-                        },
-                    });
+                    events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                        diagnostics: Some(vec![diagnostic]),
+                        ..Default::default()
+                    }));
                 }
                 let Some(reason) = self.reason else {
                     return Err(ProviderError::Protocol(
@@ -1685,10 +1839,7 @@ impl StreamState {
                     });
                     thread_ctx.record_reply(reply_id, reply_msg);
                 }
-                events.push(StreamEvent::Done {
-                    reason,
-                    usage: self.usage.clone(),
-                });
+                events.push(StreamEvent::done(reason, self.usage.clone()));
             }
             "error" => {
                 let message = value
@@ -1699,7 +1850,7 @@ impl StreamState {
             }
             _ => {}
         }
-        Ok(events)
+        Ok(())
     }
 
     fn take_input_transformations_diagnostic(
@@ -1951,7 +2102,7 @@ mod tests {
             model: ModelId::new("claude-sonnet-4-6"),
             model_spec: Some(model),
             system_prompt: "system".to_string(),
-            messages: vec![Message::User(UserMessage::text("hello", 0))],
+            messages: vec![Message::user(UserMessage::text("hello", 0))],
             tools: vec![ToolSpec {
                 output_schema: None,
                 constrained_sampling: None,
@@ -1990,7 +2141,7 @@ mod tests {
             model: "claude".into(),
             model_spec: None,
             system_prompt: "summary".into(),
-            messages: vec![Message::User(UserMessage::text("history", 1))],
+            messages: vec![Message::user(UserMessage::text("history", 1))],
             tools: vec![],
             thinking_level: ThinkingLevel::Off,
             thinking_budgets: None,
@@ -2025,7 +2176,7 @@ mod tests {
             model: "claude-3-7-sonnet".into(),
             model_spec: None,
             system_prompt: "summary".into(),
-            messages: vec![Message::User(UserMessage::text("history", 1))],
+            messages: vec![Message::user(UserMessage::text("history", 1))],
             tools: vec![],
             thinking_level: ThinkingLevel::High,
             thinking_budgets: None,
@@ -2152,7 +2303,7 @@ mod tests {
             model_spec: Some(model),
             system_prompt: String::new(),
             messages: vec![
-                Message::User(UserMessage::text("go", 0)),
+                Message::user(UserMessage::text("go", 0)),
                 foreign_assistant,
                 ok_img_result,
                 err_img_result,
@@ -2213,7 +2364,7 @@ mod tests {
             model: model.id.clone(),
             model_spec: Some(model),
             system_prompt: String::new(),
-            messages: vec![Message::User(UserMessage::text("hi", 0))],
+            messages: vec![Message::user(UserMessage::text("hi", 0))],
             tools: vec![],
             thinking_level: ThinkingLevel::Minimal,
             thinking_budgets: None,
@@ -2350,7 +2501,7 @@ mod tests {
             model_spec: Some(model),
             system_prompt: "base prompt".into(),
             messages: vec![
-                Message::System(SystemMessage {
+                Message::system(SystemMessage {
                     content: vec![ContentBlock::Text(pi_core::TextContent::new(
                         "initial context",
                     ))],
@@ -2359,9 +2510,9 @@ mod tests {
                     tools_removed: None,
                     timestamp_ms: 0,
                 }),
-                Message::User(UserMessage::text("turn 1", 1)),
+                Message::user(UserMessage::text("turn 1", 1)),
                 assistant1,
-                Message::System(SystemMessage {
+                Message::system(SystemMessage {
                     content: vec![ContentBlock::Text(pi_core::TextContent::new(
                         "mid-convo notice",
                     ))],
@@ -2372,7 +2523,7 @@ mod tests {
                     }]),
                     timestamp_ms: 2,
                 }),
-                Message::User(UserMessage::text("turn 2", 3)),
+                Message::user(UserMessage::text("turn 2", 3)),
             ],
             tools: vec![tool_spec_from_declaration(&grep_decl)],
             thinking_level: ThinkingLevel::High,

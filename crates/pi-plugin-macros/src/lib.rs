@@ -127,7 +127,7 @@ fn expand_static_plugin(
             .into();
     }
     let mut implementation = parse_macro_input!(item as ItemImpl);
-    let Some((_, trait_path, _)) = &implementation.trait_ else {
+    let Some((trait_path, _)) = &implementation.trait_ else {
         return syn::Error::new_spanned(
             implementation,
             format!(
@@ -183,7 +183,7 @@ fn expand_export(
     implementation: &mut ItemImpl,
     kind: PluginKind,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let Some((_, trait_path, _)) = &implementation.trait_ else {
+    let Some((trait_path, _)) = &implementation.trait_ else {
         return Err(syn::Error::new_spanned(
             implementation,
             "pi plugin export macros must annotate a plugin trait impl",
@@ -279,28 +279,28 @@ fn expand_export(
             PluginKind::Plugin => (
                 quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
                 quote!(::pi_plugin::Plugin),
-                Ident::new("pi_plugin_create_v47", proc_macro2::Span::call_site()),
-                quote!(::pi_plugin::native::PluginCreateV47),
+                Ident::new("pi_plugin_create_v48", proc_macro2::Span::call_site()),
+                quote!(::pi_plugin::native::PluginCreateV48),
                 quote!(0),
             ),
             PluginKind::Provider => (
                 quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
                 quote!(::pi_plugin::ProviderPlugin),
                 Ident::new(
-                    "pi_provider_plugin_create_v47",
+                    "pi_provider_plugin_create_v48",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ProviderPluginCreateV47),
+                quote!(::pi_plugin::native::ProviderPluginCreateV48),
                 quote!(0),
             ),
             PluginKind::Channel => (
                 quote!(::pi_plugin::native::NativePluginKind::Channel as u32),
                 quote!(::pi_plugin::channel::ChannelPlugin),
                 Ident::new(
-                    "pi_channel_plugin_create_v47",
+                    "pi_channel_plugin_create_v48",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ChannelPluginCreateV47),
+                quote!(::pi_plugin::native::ChannelPluginCreateV48),
                 quote!(::pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION),
             ),
         };
@@ -336,7 +336,7 @@ fn expand_export(
             quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
             quote! {
                 #[unsafe(no_mangle)]
-                pub fn pi_plugin_create_tui_v47(
+                pub fn pi_plugin_create_tui_v48(
                     context: &::pi_plugin::PrepareContext,
                     options: &::pi_plugin::native::PluginOptionsValue,
                 ) -> ::core::result::Result<
@@ -366,7 +366,7 @@ fn expand_export(
                     }
                 }
 
-                const _: ::pi_plugin::native::PluginCreateTuiV47 = pi_plugin_create_tui_v47;
+                const _: ::pi_plugin::native::PluginCreateTuiV48 = pi_plugin_create_tui_v48;
             },
         )
     } else {
@@ -444,7 +444,7 @@ fn inject_agent_hook_interests(
     implementation: &mut ItemImpl,
     contract_root: proc_macro2::TokenStream,
 ) -> syn::Result<()> {
-    let Some((_, trait_path, _)) = &implementation.trait_ else {
+    let Some((trait_path, _)) = &implementation.trait_ else {
         return Err(syn::Error::new_spanned(
             implementation,
             "`plugin` must annotate an impl of Plugin",

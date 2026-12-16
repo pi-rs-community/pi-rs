@@ -64,7 +64,9 @@ in `domains/coding/tool-support` (`pi-tool-support`), and Coding-specific plugin
 workspaces, `<agent_dir>/workspaces.json` workspace arrays or `{"$schema", "workspaces"}` documents
 with inline per-preset `settings`, interactive `/workspace` switching, symlink-safe root confinement,
 and tiered SDK toolsets; local filesystem/shell tools
-`pi-plugin-{read,write,edit,hashline-edit,grep,find,ls,bash,powershell}`; `pi-plugin-codemode`;
+`pi-plugin-{read,write,edit,hashline-edit,grep,find,ls,bash,powershell}`, where `grep` skips `.git/`
+directories by default unless the search `path` explicitly targets `.git` — a deliberate Rust
+performance divergence from legacy Pi's unpruned traversal; `pi-plugin-codemode`;
 `pi-plugin-memory-hermes`; `pi-plugin-schedule`; and `pi-plugin-session-transfer`) live colocated
 under `domains/coding/plugins/`. CLI, Desktop and the Coding eval harness use this entry point.
 Rust embedders of the old product SDK migrate `pi_sdk::{Pi, Config}` to `pi_coding::{Pi, Config}`;
@@ -292,7 +294,8 @@ Session Runtime applies accepted recovery writes. It does not replay external to
 
 `SessionStore` decouples pure v4 `SessionState` / `ValidatedBatch` history and reducer state from
 external storage via the async `SessionJournal` trait (`location`, `is_materialized`,
-`modified_at_ms`, `materialize(&mut self, header, backlog)`, `append(&mut self, batch)`) and async
+`modified_at_ms`, `materialize(&mut self, header, backlog)`, `append(&mut self, batch, durability)`,
+`sync(&mut self)`) and async
 `SessionRepository` (`list`, `create`, `open`, `read_document`, `fork`, `create_child`,
 `open_child`, `validate_child_locator`, `import`, `normalize_locator`, `delete`). Commits validate
 under a brief read lock, execute write-ahead async journal I/O on the store's Tokio executor (so
@@ -336,8 +339,9 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 47** (`PluginCreateV47`, `PluginCreateTuiV47`,
-  `ProviderPluginCreateV47`, and `ChannelPluginCreateV47`).
+  (`env()`). Native plugins use **ABI 48** (`PluginCreateV48`, `PluginCreateTuiV48`,
+  `ProviderPluginCreateV48`, and `ChannelPluginCreateV48`), reflecting boxed cold `pi-core`
+  enum variants, `bytes::Bytes` streaming transport frames, and shared `Arc<ToolSpec>` registries.
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -1496,7 +1500,7 @@ capability. ABI 4 added
 hook-interest contract, and ABI 2 added the `AgentContext`/`added_tool_names` surface. The native
 agent export macro derives its contract from the callback methods in the annotated impl, so authors
 do not maintain a second hook list. The loader reads the stable C descriptor first and rejects older
-ABIs before resolving any versioned Rust constructor symbol (currently ABI 47), preventing a stale in-process plugin from
+ABIs before resolving any versioned Rust constructor symbol (currently ABI 48), preventing a stale in-process plugin from
 crossing the changed trait boundary.
 
 Callback metadata is read-only and exposed through accessors such as `plugin_id()`, `run_id()`,
@@ -2002,7 +2006,7 @@ Rust's configured HTTP retry policy, rather than Pi's classifier-specific retry 
 Decisions 504 exclusion. Classifier maps, including llama.cpp label assignment, preserve insertion
 order. The extended file format and shared transport policy remain intentional Rust differences.
 
-`pi-provider::pi_messages` implements the native `pi-messages` chat wire protocol (`POST <baseUrl>/messages`, normalized `TranscriptContext` serialization, rewrite-diagnostic propagation, `debug=1` query routing, and bounded `contentIndex` SSE event adaptation). `pi-plugin-gateways::radius` owns `RadiusPlugin`, its checked-in default-gateway baseline (`data/radius.json`), atomic `<agent-dir>/models-store.json` persistence, authenticated `/v1/config` catalog replacement/refresh, and Radius OAuth (discovered browser PKCE on `127.0.0.1:1456/oauth/callback`, RFC 8628 device code, and token refresh). Custom `models.json` providers setting `oauth: "radius"` require `baseUrl`, default their chat API to `pi-messages`, preserve per-model gateway `baseUrl` entries returned by `/v1/config`, and share the same `RadiusPlugin` catalog/OAuth lifecycle. `pi-plugin-gateways::meta_oauth` owns Meta Model API RFC 8628 device authorization (`auth.meta.com`) plus short-lived (~24h) Muse Code API key minting and refresh (`api.meta.ai/muse-code/key`).
+`pi-provider::pi_messages` implements the native `pi-messages` chat wire protocol (`POST <baseUrl>/messages`, normalized `TranscriptContext` serialization, rewrite-diagnostic propagation, `debug=1` query routing, and bounded `contentIndex` SSE event adaptation). `pi-plugin-gateways::radius` owns `RadiusPlugin`, its checked-in default-gateway baseline (`data/radius.json`), atomic `<agent-dir>/models-store.json` persistence, authenticated `/v1/config` catalog replacement/refresh, and Radius OAuth (discovered browser PKCE on `127.0.0.1:1456/oauth/callback`, RFC 8628 device code, and token refresh). Custom `models.json` providers setting `oauth: "radius"` require `baseUrl`, default their chat API to `pi-messages`, preserve per-model gateway `baseUrl` entries returned by `/v1/config`, and share the same `RadiusPlugin` catalog/OAuth lifecycle. At startup, Coding uses non-blocking stale-while-revalidate background refresh for OpenRouter and Radius whenever a checked-in baseline or cached `models-store.json` catalog is already available (blocking synchronously only for uncached custom Radius gateways whose initial catalog is empty), while explicit `/models refresh` remains awaited. `pi-plugin-gateways::meta_oauth` owns Meta Model API RFC 8628 device authorization (`auth.meta.com`) plus short-lived (~24h) Muse Code API key minting and refresh (`api.meta.ai/muse-code/key`).
 
 The independent `pi-plugin-anthropic` provider owns Anthropic Messages projection/SSE parsing, mid-conversation effort/tool deltas and Message Threads (`message-threads-2026-08-12` with automatic stateless fallback), credential precedence, standard configurable routing, Claude Code request mode, browser PKCE authorization-code exchange/refresh, and its Claude catalog as one deep vendor Module. `ModelsPlugin` reuses its standard route for Anthropic-compatible custom providers without importing built-in Anthropic credential or OAuth policy. Claude Code mode preserves thinking signatures and applies OAuth identity headers, the required system identity, and bidirectional canonical tool-name mapping. Explicit `ProviderRequest.metadata_user_id` forwards as `metadata.user_id`; deriving `metadata.user_id` from `session_id` is disabled by default (matching current Pi) and requires opt-in `compat.sendSessionMetadataUserId: true`, while `compat.sessionAffinityFormat: "openrouter"` emits `x-session-id`. `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and Pi-compatible `<agent-dir>/auth.json` credentials are supported; explicit CLI credentials win, followed by environment credentials and stored credentials. Coding owns the shared credential store used by `pi auth login/logout/status` and provider requests: writes use a sibling lock, atomic replacement, and Unix mode `0600`, while status never emits secrets.
 
@@ -3601,8 +3605,22 @@ materialization retain their append descriptor; read-only open does not acquire 
 the first later commit opens it once. `SessionStore` clones and generation reloads share that same
 `JsonlJournal`, and the last owner drops the descriptor. Non-Unix builds keep reopening on each
 append until an equivalent inexpensive file-identity check is available there.
-Each commit still writes the encoded batch and calls `sync_data` before applying live mutations.
-Path metadata is checked before the write and against descriptor metadata after synchronization:
+Each commit writes the encoded batch to the OS file descriptor before applying live mutations and
+calls `sync_data` according to `(SyncPolicy, CommitDurability)`: `SyncPolicy::Strict` (the default
+for low-level `JsonlJournal` / `JsonlSessionRepo`) calls
+`sync_data` on every append, while `SyncPolicy::Boundary` (the default for both interactive
+`pi-coding` / `pi-cli` sessions and `pi-daemon` hosts, which explicitly call `SessionStore::sync`
+on idle session eviction and graceful shutdown) writes `CommitDurability::Buffered` records
+(`OperationStarted`, `User`, `StepAttempt`, dynamic `System` updates, and `ToolReplay::Safe` tool
+start/result records) directly into the OS page cache — surviving process crashes (`panic`, `OOM`,
+`SIGKILL`) — and flushes them to physical storage on the next `CommitDurability::Durable` boundary
+(`Assistant`, side-effecting `ToolStarted`/`ToolResult`, `OperationFinished`, initial `materialize`,
+or graceful `Session::close` via `SessionStore::sync`). Concurrent top-level tool batches in
+`pi-agent::ToolScheduler` also batch their initial launch wave (capped at `max_parallel_tools`) into
+one `ToolIntentSink::record_tool_batch_started` commit, and batch parallel side-effecting
+`ToolResult` completions so only the final non-safe result in a wave triggers `Durable` (`fdatasync`),
+giving at most one journal write/sync per parallel launch and completion wave instead of one per tool.
+Path metadata is checked before the write and against descriptor metadata after the write/sync:
 identity, length, modification time, permissions and Unix ownership must remain consistent. These
 checks reject replaced, truncated or ordinarily edited files; they are not a cross-process lock.
 Unix ctime is excluded because restoring an unchanged file to its original path can change ctime.

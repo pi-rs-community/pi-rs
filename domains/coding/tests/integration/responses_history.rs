@@ -103,8 +103,8 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
     .unwrap();
     session
         .run_messages(vec![
-            Message::System(SystemMessage::text("base instruction", 1)),
-            Message::User(UserMessage::text("one", 2)),
+            Message::system(SystemMessage::text("base instruction", 1)),
+            Message::user(UserMessage::text("one", 2)),
         ])
         .await
         .unwrap();
@@ -150,8 +150,8 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
         .unwrap();
     session
         .run_messages(vec![
-            Message::System(SystemMessage::text("new instruction", 3)),
-            Message::User(UserMessage::text("two", 4)),
+            Message::system(SystemMessage::text("new instruction", 3)),
+            Message::user(UserMessage::text("two", 4)),
         ])
         .await
         .unwrap();
@@ -239,10 +239,10 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
         }))
         .unwrap();
         for message in [
-            Message::User(UserMessage::text("first lookup", 1)),
+            Message::user(UserMessage::text("first lookup", 1)),
             assistant("completed|fc_completed", StopReason::ToolUse, 2),
             completed_result,
-            Message::User(UserMessage::text("second lookup", 4)),
+            Message::user(UserMessage::text("second lookup", 4)),
             assistant("interrupted|fc_interrupted", stop_reason, 5),
         ] {
             log.append_message(message).await.unwrap();

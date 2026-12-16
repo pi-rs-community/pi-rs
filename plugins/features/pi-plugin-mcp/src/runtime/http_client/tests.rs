@@ -18,7 +18,7 @@ const SESSION_HEADER: &str = "mcp-session-id";
 fn install_test_crypto_provider() {
     // Set up each independently selected test without replacing an existing provider.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
     }
 }
 

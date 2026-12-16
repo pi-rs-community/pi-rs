@@ -72,7 +72,7 @@ impl Fixture {
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())?;
         let payload = "x".repeat(PAYLOAD_BYTES);
         log.append_batch((0..history_messages).map(|index| {
-            session_entry(Message::User(UserMessage::text(
+            session_entry(Message::user(UserMessage::text(
                 format!("history-{index}:{payload}"),
                 index as i64,
             )))
@@ -80,14 +80,12 @@ impl Fixture {
         .await?;
         drop(log);
         let mut events = vec![
-            StreamEvent::Start {
-                metadata: ResponseMetadata::new(
-                    ProviderId::new("scripted"),
-                    ModelId::new("test"),
-                    "scripted",
-                    1,
-                ),
-            },
+            StreamEvent::start(ResponseMetadata::new(
+                ProviderId::new("scripted"),
+                ModelId::new("test"),
+                "scripted",
+                1,
+            )),
             StreamEvent::TextStart { content_index: 0 },
         ];
         events.extend((0..delta_count).map(|_| StreamEvent::TextDelta {
@@ -99,10 +97,7 @@ impl Fixture {
                 content_index: 0,
                 text_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage::default(),
-            },
+            StreamEvent::done(StopReason::Stop, Usage::default()),
         ]);
         let runtime = PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Events(

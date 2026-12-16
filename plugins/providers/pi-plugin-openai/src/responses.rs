@@ -1044,7 +1044,7 @@ fn prepare_responses_prompt(
     let system_messages: Vec<&SystemMessage> = balanced
         .iter()
         .filter_map(|message| match message {
-            Message::System(system) => Some(system),
+            Message::System(system) => Some(system.as_ref()),
             _ => None,
         })
         .collect();
@@ -1524,10 +1524,15 @@ fn stream_with_options_inner(
 ) -> ProviderStream {
     let api = api.into();
     Box::pin(stream! {
-        yield Ok(StreamEvent::Start {
-            metadata: ResponseMetadata::new(provider, model.clone(), api, now_ms()),
-        });
+        yield Ok(StreamEvent::start(ResponseMetadata::new(
+            provider,
+            model.clone(),
+            api,
+            now_ms(),
+        )));
         let mut decoder = SseDecoder::new();
+        let mut sse_events = Vec::new();
+        let mut out_events = Vec::new();
         let mut state = StreamState::new(&model)
             .with_grammar(grammar)
             .with_service_tier_pricing(model_spec, service_tier, is_codex);
@@ -1541,21 +1546,23 @@ fn stream_with_options_inner(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    let events = match decoder.push(&bytes) {
-                        Ok(events) => events,
-                        Err(error) => { yield Err(map_transport_error(error)); return; }
-                    };
-                    for event in events {
+                    sse_events.clear();
+                    if let Err(error) = decoder.push_into(&bytes, &mut sse_events) {
+                        yield Err(map_transport_error(error));
+                        return;
+                    }
+                    for event in sse_events.drain(..) {
                         if event.data == "[DONE]" {
                             for event in state.finish() { yield Ok(event); }
                             if let Some(error) = state.take_pending_error() { yield Err(error); }
                             return;
                         }
-                        match state.consume(&event.data) {
-                            Ok(events) => {
-                                let done = events.iter().any(|event| matches!(event, StreamEvent::Done { .. }));
+                        out_events.clear();
+                        match state.consume_into(&event.data, &mut out_events) {
+                            Ok(()) => {
+                                let done = out_events.iter().any(|event| matches!(event, StreamEvent::Done { .. }));
                                 let pending_error = state.take_pending_error();
-                                for event in events { yield Ok(event); }
+                                for event in out_events.drain(..) { yield Ok(event); }
                                 if let Some(error) = pending_error { yield Err(error); return; }
                                 if done { return; }
                             }
@@ -1566,14 +1573,17 @@ fn stream_with_options_inner(
                 Some(Err(error)) => { yield Err(map_transport_error(error)); return; }
                 None => {
                     match decoder.finish() {
-                        Ok(Some(event)) if event.data != "[DONE]" => match state.consume(&event.data) {
-                            Ok(events) => {
-                                let pending_error = state.take_pending_error();
-                                for event in events { yield Ok(event); }
-                                if let Some(error) = pending_error { yield Err(error); return; }
-                            },
-                            Err(error) => { yield Err(error); return; }
-                        },
+                        Ok(Some(event)) if event.data != "[DONE]" => {
+                            out_events.clear();
+                            match state.consume_into(&event.data, &mut out_events) {
+                                Ok(()) => {
+                                    let pending_error = state.take_pending_error();
+                                    for event in out_events.drain(..) { yield Ok(event); }
+                                    if let Some(error) = pending_error { yield Err(error); return; }
+                                }
+                                Err(error) => { yield Err(error); return; }
+                            }
+                        }
                         Ok(_) => {}
                         Err(error) => { yield Err(map_transport_error(error)); return; }
                     }
@@ -1638,9 +1648,12 @@ fn project_response_json_stream(
     service_tier: Option<String>,
 ) -> ProviderStream {
     Box::pin(stream! {
-        yield Ok(StreamEvent::Start {
-            metadata: ResponseMetadata::new(provider.clone(), model.clone(), api, now_ms()),
-        });
+        yield Ok(StreamEvent::start(ResponseMetadata::new(
+            provider.clone(),
+            model.clone(),
+            api,
+            now_ms(),
+        )));
         let status = response["status"].as_str().unwrap_or_default();
         let resp_id = response["id"]
             .as_str()
@@ -1656,30 +1669,25 @@ fn project_response_json_stream(
                     ));
                     return;
                 };
-                yield Ok(StreamEvent::Metadata {
-                    patch: ResponseMetadataPatch {
-                        response_model: response["model"]
-                            .as_str()
-                            .filter(|m| *m != model.as_str())
-                            .map(str::to_owned),
-                        response_id: Some(resp_id.clone()),
-                        raw_stop_reason: Some(status.to_owned()),
-                        deferred: Some(DeferredHandle {
-                            provider,
-                            model_id: model,
-                            api: api.to_owned(),
-                            id: resp_id,
-                            expires_at: None,
-                            poll_after_ms: Some(2_000),
-                            data: deferred_data,
-                        }),
-                        ..Default::default()
-                    },
-                });
-                yield Ok(StreamEvent::Done {
-                    reason: StopReason::Deferred,
-                    usage: Usage::default(),
-                });
+                yield Ok(StreamEvent::metadata(ResponseMetadataPatch {
+                    response_model: response["model"]
+                        .as_str()
+                        .filter(|m| *m != model.as_str())
+                        .map(str::to_owned),
+                    response_id: Some(resp_id.clone()),
+                    raw_stop_reason: Some(status.to_owned()),
+                    deferred: Some(Box::new(DeferredHandle {
+                        provider,
+                        model_id: model,
+                        api: api.to_owned(),
+                        id: resp_id,
+                        expires_at: None,
+                        poll_after_ms: Some(2_000),
+                        data: deferred_data,
+                    })),
+                    ..Default::default()
+                }));
+                yield Ok(StreamEvent::done(StopReason::Deferred, Usage::default()));
             }
             "cancelled" => {
                 yield Err(ProviderError::Aborted);
@@ -1907,7 +1915,7 @@ mod tests {
 
     #[test]
     fn projects_messages_and_tools_through_the_public_interface() {
-        let input = input_items(&[Message::User(UserMessage::text("hello", 0))]);
+        let input = input_items(&[Message::user(UserMessage::text("hello", 0))]);
         assert_eq!(input[0]["content"][0]["type"], "input_text");
     }
 
@@ -1993,10 +2001,9 @@ mod tests {
 
     #[tokio::test]
     async fn adapts_completed_sse_into_semantic_events() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(
-            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
-                .to_vec(),
-        )]));
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
+        ))]));
         let (_, signal) = AbortHandle::new();
         let events = stream(
             ProviderId::new("test"),
@@ -2017,10 +2024,9 @@ mod tests {
 
     #[tokio::test]
     async fn response_failure_yields_observed_metadata_before_the_error() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(
-            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"response-1\"}}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"response-1\",\"status\":\"failed\",\"error\":{\"message\":\"upstream failed\"}}}\n\n"
-                .to_vec(),
-        )]));
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"response-1\"}}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"response-1\",\"status\":\"failed\",\"error\":{\"message\":\"upstream failed\"}}}\n\n",
+        ))]));
         let (_, signal) = AbortHandle::new();
         let events = stream(
             ProviderId::new("test"),
@@ -2186,9 +2192,9 @@ mod tests {
             model_spec: Some(model),
             system_prompt: String::new(),
             messages: vec![
-                Message::System(head),
-                Message::User(UserMessage::text("hi", 1)),
-                Message::System(update),
+                Message::system(head),
+                Message::user(UserMessage::text("hi", 1)),
+                Message::system(update),
             ],
             tools: Vec::new(),
             thinking_level: ThinkingLevel::Off,

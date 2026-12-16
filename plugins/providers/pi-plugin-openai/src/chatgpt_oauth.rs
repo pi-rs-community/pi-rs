@@ -1,6 +1,6 @@
 //! OpenAI direct Responses token sharing. Distinct from Codex device OAuth.
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ pub struct Login {
 }
 fn random() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 pub async fn start(device_id: &str) -> Result<Login, String> {

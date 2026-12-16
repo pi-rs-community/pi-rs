@@ -38,6 +38,18 @@ struct OpenDelimiter {
 
 /// Repair hanging inline markers. Returns `None` when nothing needs repair.
 pub fn close_hanging(text: &str) -> Option<String> {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'['))
+    {
+        if needs_setext_guard(text) {
+            let mut mended = String::with_capacity(text.len() + ZERO_WIDTH_SPACE.len_utf8());
+            mended.push_str(text);
+            mended.push(ZERO_WIDTH_SPACE);
+            return Some(mended);
+        }
+        return None;
+    }
     let chars = text.char_indices().collect::<Vec<_>>();
     let at = |index: usize| chars.get(index).map(|&(_, ch)| ch);
 

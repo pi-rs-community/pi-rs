@@ -1,9 +1,28 @@
+use std::sync::{Arc, OnceLock};
+
 use pi_core::ModelSpec;
+
+pub(crate) fn amazon_bedrock_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: OnceLock<Vec<Arc<ModelSpec>>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        use std::io::Read;
+        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/amazon-bedrock.json.gz"));
+        let mut json = Vec::with_capacity(96 * 1024);
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut json)
+            .expect("decompress checked-in amazon-bedrock chat catalog");
+        let models: Vec<ModelSpec> =
+            serde_json::from_slice(&json).expect("checked-in amazon-bedrock chat catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
 
 /// Generated from the current checked-in Pi catalog with scripts/sync-provider-catalogs.py.
 pub fn amazon_bedrock_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/amazon-bedrock.json"))
-        .expect("checked-in amazon-bedrock chat catalog")
+    amazon_bedrock_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 #[cfg(test)]

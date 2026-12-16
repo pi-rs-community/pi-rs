@@ -52,7 +52,7 @@ impl TidyToolWidgetRenderer {
 
 impl ToolWidgetRenderer for TidyToolWidgetRenderer {
     fn revision(&self) -> u64 {
-        self.ui_state.revision()
+        self.ui_state.tool_widget_revision()
     }
 
     fn matches(&self, _tool_name: &str) -> bool {

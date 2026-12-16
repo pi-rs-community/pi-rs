@@ -4,6 +4,7 @@ use crate::TransportError;
 
 const DEFAULT_MAX_SSE_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_SSE_EVENT_DATA_BYTES: usize = 100 * 1024 * 1024;
+const COMPACT_MIN_READ_POS: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -26,8 +27,11 @@ impl Default for SseEvent {
 
 #[derive(Debug)]
 pub struct SseDecoder {
-    text: String,
-    utf8_tail: Vec<u8>,
+    buf: Vec<u8>,
+    read_pos: usize,
+    /// End offset of the validated UTF-8 prefix in `buf` (`read_pos <= valid_pos <= buf.len()`).
+    /// Any bytes in `valid_pos..buf.len()` are an incomplete trailing UTF-8 sequence (at most 3 bytes).
+    valid_pos: usize,
     current: SseEvent,
     has_data: bool,
     bom_checked: bool,
@@ -38,8 +42,9 @@ pub struct SseDecoder {
 impl Default for SseDecoder {
     fn default() -> Self {
         Self {
-            text: String::new(),
-            utf8_tail: Vec::new(),
+            buf: Vec::new(),
+            read_pos: 0,
+            valid_pos: 0,
             current: SseEvent::default(),
             has_data: false,
             bom_checked: false,
@@ -63,38 +68,50 @@ impl SseDecoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, TransportError> {
-        self.utf8_tail.extend_from_slice(bytes);
-        let valid_len = match std::str::from_utf8(&self.utf8_tail) {
-            Ok(_) => self.utf8_tail.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        let mut events = Vec::new();
+        self.push_into(bytes, &mut events)?;
+        Ok(events)
+    }
+
+    pub fn push_into(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<SseEvent>,
+    ) -> Result<(), TransportError> {
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            self.valid_pos = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.buf[self.valid_pos..]) {
+            Ok(_) => self.valid_pos = self.buf.len(),
+            Err(error) if error.error_len().is_none() => {
+                self.valid_pos += error.valid_up_to();
+            }
             Err(_) => {
                 return Err(TransportError::InvalidSse(
                     "stream contains invalid UTF-8".to_string(),
                 ));
             }
-        };
-        if valid_len > 0 {
-            let valid = std::str::from_utf8(&self.utf8_tail[..valid_len])
-                .map_err(|error| TransportError::InvalidSse(error.to_string()))?;
-            self.text.push_str(valid);
-            self.utf8_tail.drain(..valid_len);
         }
-        if self.text.len() > self.max_buffer_bytes {
+        if self.valid_pos - self.read_pos > self.max_buffer_bytes {
             return Err(TransportError::InvalidSse(format!(
                 "buffer exceeds the {}-byte limit",
                 self.max_buffer_bytes
             )));
         }
-        self.process_lines(false)
+        self.process_lines_into(false, out)
     }
 
     pub fn finish(&mut self) -> Result<Option<SseEvent>, TransportError> {
-        if !self.utf8_tail.is_empty() {
+        if self.valid_pos < self.buf.len() {
             return Err(TransportError::InvalidSse(
                 "stream ended with an incomplete UTF-8 sequence".to_string(),
             ));
         }
-        let mut events = self.process_lines(true)?;
+        let mut events = Vec::new();
+        self.process_lines_into(true, &mut events)?;
         if events.len() > 1 {
             return Err(TransportError::InvalidSse(
                 "decoder finish produced multiple pending events".to_string(),
@@ -103,15 +120,22 @@ impl SseDecoder {
         Ok(events.pop())
     }
 
-    fn process_lines(&mut self, flush: bool) -> Result<Vec<SseEvent>, TransportError> {
-        let mut events = Vec::new();
-        while let Some((end, consumed)) = next_line(&self.text, flush) {
-            let mut line = self.text[..end].to_string();
-            self.text.drain(..consumed);
+    fn process_lines_into(
+        &mut self,
+        flush: bool,
+        events: &mut Vec<SseEvent>,
+    ) -> Result<(), TransportError> {
+        while let Some((end, consumed)) = next_line(&self.buf[self.read_pos..self.valid_pos], flush)
+        {
+            let start = self.read_pos;
+            let line_end = start + end;
+            self.read_pos += consumed;
+            let mut line = std::str::from_utf8(&self.buf[start..line_end])
+                .map_err(|error| TransportError::InvalidSse(error.to_string()))?;
             if !self.bom_checked {
                 self.bom_checked = true;
                 if let Some(stripped) = line.strip_prefix('\u{feff}') {
-                    line = stripped.to_string();
+                    line = stripped;
                 }
             }
             if line.is_empty() {
@@ -119,47 +143,44 @@ impl SseDecoder {
                     events.push(self.take_event());
                 }
             } else {
-                self.process_line(&line)?;
+                process_line_into(
+                    line,
+                    &mut self.current,
+                    &mut self.has_data,
+                    self.max_event_data_bytes,
+                )?;
             }
         }
-        if flush && !self.text.is_empty() {
-            let line = std::mem::take(&mut self.text);
-            self.process_line(line.trim_end_matches('\r'))?;
+        if flush && self.read_pos < self.valid_pos {
+            let start = self.read_pos;
+            let end = self.valid_pos;
+            self.read_pos = end;
+            let mut line = std::str::from_utf8(&self.buf[start..end])
+                .map_err(|error| TransportError::InvalidSse(error.to_string()))?;
+            if !self.bom_checked {
+                self.bom_checked = true;
+                if let Some(stripped) = line.strip_prefix('\u{feff}') {
+                    line = stripped;
+                }
+            }
+            process_line_into(
+                line.trim_end_matches('\r'),
+                &mut self.current,
+                &mut self.has_data,
+                self.max_event_data_bytes,
+            )?;
+        }
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            self.valid_pos = 0;
+        } else if self.read_pos >= COMPACT_MIN_READ_POS && self.read_pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.read_pos);
+            self.valid_pos -= self.read_pos;
+            self.read_pos = 0;
         }
         if flush && self.has_data {
             events.push(self.take_event());
-        }
-        Ok(events)
-    }
-
-    fn process_line(&mut self, line: &str) -> Result<(), TransportError> {
-        if line.starts_with(':') {
-            return Ok(());
-        }
-        let (field, value) = line.split_once(':').map_or((line, ""), |(field, value)| {
-            (field, value.strip_prefix(' ').unwrap_or(value))
-        });
-        match field {
-            "event" => self.current.event = intern_event(value),
-            "id" if !value.contains('\0') => self.current.id = Some(value.to_string()),
-            "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
-                self.current.retry = value.parse().ok();
-            }
-            "data" => {
-                let added = value.len() + usize::from(self.has_data);
-                if self.current.data.len().saturating_add(added) > self.max_event_data_bytes {
-                    return Err(TransportError::InvalidSse(format!(
-                        "event data exceeds the {}-byte limit",
-                        self.max_event_data_bytes
-                    )));
-                }
-                if self.has_data {
-                    self.current.data.push('\n');
-                }
-                self.current.data.push_str(value);
-                self.has_data = true;
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -175,20 +196,53 @@ impl SseDecoder {
     }
 }
 
-fn next_line(input: &str, flush: bool) -> Option<(usize, usize)> {
-    let bytes = input.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'\n' => return Some((index, index + 1)),
-            b'\r' if index + 1 < bytes.len() => {
-                return Some((index, index + 1 + usize::from(bytes[index + 1] == b'\n')));
-            }
-            b'\r' if flush => return Some((index, index + 1)),
-            b'\r' => return None,
-            _ => {}
-        }
+fn process_line_into(
+    line: &str,
+    current: &mut SseEvent,
+    has_data: &mut bool,
+    max_event_data_bytes: usize,
+) -> Result<(), TransportError> {
+    if line.starts_with(':') {
+        return Ok(());
     }
-    None
+    let (field, value) = line.split_once(':').map_or((line, ""), |(field, value)| {
+        (field, value.strip_prefix(' ').unwrap_or(value))
+    });
+    match field {
+        "event" => current.event = intern_event(value),
+        "id" if !value.contains('\0') => current.id = Some(value.to_string()),
+        "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+            current.retry = value.parse().ok();
+        }
+        "data" => {
+            let added = value.len() + usize::from(*has_data);
+            if current.data.len().saturating_add(added) > max_event_data_bytes {
+                return Err(TransportError::InvalidSse(format!(
+                    "event data exceeds the {max_event_data_bytes}-byte limit"
+                )));
+            }
+            if *has_data {
+                current.data.push('\n');
+            }
+            current.data.push_str(value);
+            *has_data = true;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn next_line(bytes: &[u8], flush: bool) -> Option<(usize, usize)> {
+    let index = memchr::memchr2(b'\n', b'\r', bytes)?;
+    match bytes[index] {
+        b'\n' => Some((index, index + 1)),
+        b'\r' if index + 1 < bytes.len() => {
+            Some((index, index + 1 + usize::from(bytes[index + 1] == b'\n')))
+        }
+        b'\r' if flush => Some((index, index + 1)),
+        b'\r' => None,
+        _ => unreachable!(),
+    }
 }
 
 fn intern_event(value: &str) -> Cow<'static, str> {

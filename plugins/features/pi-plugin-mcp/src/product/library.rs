@@ -1522,7 +1522,15 @@ fn read_document(path: &Path) -> Result<Option<String>, String> {
 fn revision(content: Option<&str>) -> String {
     content.map_or_else(
         || "missing".into(),
-        |content| format!("{:x}", Sha256::digest(content.as_bytes())),
+        |content| {
+            use std::fmt::Write as _;
+            let digest = Sha256::digest(content.as_bytes());
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        },
     )
 }
 fn io_error(error: std::io::Error) -> String {

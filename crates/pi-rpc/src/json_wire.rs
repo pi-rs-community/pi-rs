@@ -382,7 +382,7 @@ fn timestamp_string(timestamp_ms: i64) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-fn agent_event_json(event: AgentEvent) -> Result<Option<Value>, String> {
+pub fn agent_event_json(event: AgentEvent) -> Result<Option<Value>, String> {
     Ok(Some(match event {
         AgentEvent::AgentStart => json!({"type":"agent_start"}),
         AgentEvent::AgentEnd { messages } => {
@@ -454,74 +454,97 @@ fn message_update_json(
     stream: &AssistantStream,
     update: Arc<StreamEvent>,
 ) -> Result<Option<Value>, String> {
-    let mut usage = stream_snapshot(stream)?.usage;
+    if matches!(
+        update.as_ref(),
+        StreamEvent::Metadata { .. } | StreamEvent::ContentMetadata { .. }
+    ) {
+        return Ok(None);
+    }
+    let usage;
     let assistant_message_event = match update.as_ref() {
-        StreamEvent::Start { .. } => json!({"type":"start"}),
-        StreamEvent::Metadata { .. } | StreamEvent::ContentMetadata { .. } => return Ok(None),
+        StreamEvent::Start { .. } => {
+            usage = stream_usage(stream)?;
+            json!({"type":"start"})
+        }
+        StreamEvent::Metadata { .. } | StreamEvent::ContentMetadata { .. } => unreachable!(),
         StreamEvent::TextStart { content_index } => {
+            usage = stream_usage(stream)?;
             json!({"type":"text_start","contentIndex":content_index})
         }
         StreamEvent::TextDelta {
             content_index,
             delta,
-        } => json!({"type":"text_delta","contentIndex":content_index,"delta":delta}),
+        } => {
+            usage = stream_usage(stream)?;
+            json!({"type":"text_delta","contentIndex":content_index,"delta":delta})
+        }
         StreamEvent::TextEnd { content_index, .. } => {
-            let message = stream_snapshot(stream)?;
-            usage = message.usage.clone();
+            usage = stream_usage(stream)?;
+            let text = stream_text_at(stream, *content_index)?;
             json!({
                 "type":"text_end",
                 "contentIndex":content_index,
-                "content":text_at(&message, *content_index)?,
+                "content":text,
             })
         }
         StreamEvent::ThinkingStart { content_index } => {
+            usage = stream_usage(stream)?;
             json!({"type":"thinking_start","contentIndex":content_index})
         }
         StreamEvent::ThinkingDelta {
             content_index,
             delta,
-        } => json!({"type":"thinking_delta","contentIndex":content_index,"delta":delta}),
+        } => {
+            usage = stream_usage(stream)?;
+            json!({"type":"thinking_delta","contentIndex":content_index,"delta":delta})
+        }
         StreamEvent::ThinkingEnd { content_index, .. } => {
-            let message = stream_snapshot(stream)?;
-            usage = message.usage.clone();
+            usage = stream_usage(stream)?;
+            let thinking = stream_thinking_at(stream, *content_index)?;
             json!({
                 "type":"thinking_end",
                 "contentIndex":content_index,
-                "content":thinking_at(&message, *content_index)?,
+                "content":thinking,
             })
         }
         StreamEvent::ToolCallStart {
             content_index,
             id,
             name,
-        } => json!({
-            "type":"toolcall_start",
-            "contentIndex":content_index,
-            "id":id,
-            "toolName":name,
-        }),
+        } => {
+            usage = stream_usage(stream)?;
+            json!({
+                "type":"toolcall_start",
+                "contentIndex":content_index,
+                "id":id,
+                "toolName":name,
+            })
+        }
         StreamEvent::ToolCallDelta {
             content_index,
             arguments_delta,
-        } => json!({
-            "type":"toolcall_delta",
-            "contentIndex":content_index,
-            "delta":arguments_delta,
-        }),
+        } => {
+            usage = stream_usage(stream)?;
+            json!({
+                "type":"toolcall_delta",
+                "contentIndex":content_index,
+                "delta":arguments_delta,
+            })
+        }
         StreamEvent::ToolCallEnd { content_index, .. } => {
-            let message = stream_snapshot(stream)?;
-            usage = message.usage.clone();
+            usage = stream_usage(stream)?;
+            let tool_call = stream_tool_call_at(stream, *content_index)?;
             json!({
                 "type":"toolcall_end",
                 "contentIndex":content_index,
-                "toolCall":tool_call_at(&message, *content_index)?,
+                "toolCall":tool_call,
             })
         }
         StreamEvent::Done {
             reason,
             usage: final_usage,
         } => {
-            usage = final_usage.clone();
+            usage = final_usage.as_ref().clone();
             let message = stream_snapshot(stream)?;
             match *reason {
                 StopReason::Error | StopReason::Aborted => json!({
@@ -548,30 +571,36 @@ fn message_update_json(
     })))
 }
 
+fn stream_usage(stream: &AssistantStream) -> Result<pi_core::Usage, String> {
+    stream
+        .usage()
+        .ok_or_else(|| format!("assistant stream {} is no longer available", stream.id()))
+}
+
 fn stream_snapshot(stream: &AssistantStream) -> Result<AssistantMessage, String> {
     stream
         .snapshot()
         .ok_or_else(|| format!("assistant stream {} is no longer available", stream.id()))
 }
 
-fn text_at(message: &AssistantMessage, index: usize) -> Result<&str, String> {
-    match message.content.get(index) {
-        Some(ContentBlock::Text(text)) => Ok(&text.text),
+fn stream_text_at(stream: &AssistantStream, index: usize) -> Result<String, String> {
+    match stream.content_block(index) {
+        Some(ContentBlock::Text(text)) => Ok(text.text),
         _ => Err(format!("text event content at index {index} is not text")),
     }
 }
 
-fn thinking_at(message: &AssistantMessage, index: usize) -> Result<&str, String> {
-    match message.content.get(index) {
-        Some(ContentBlock::Thinking(thinking)) => Ok(&thinking.thinking),
+fn stream_thinking_at(stream: &AssistantStream, index: usize) -> Result<String, String> {
+    match stream.content_block(index) {
+        Some(ContentBlock::Thinking(thinking)) => Ok(thinking.thinking),
         _ => Err(format!(
             "thinking event content at index {index} is not thinking"
         )),
     }
 }
 
-fn tool_call_at(message: &AssistantMessage, index: usize) -> Result<&ContentBlock, String> {
-    match message.content.get(index) {
+fn stream_tool_call_at(stream: &AssistantStream, index: usize) -> Result<ContentBlock, String> {
+    match stream.content_block(index) {
         Some(block @ ContentBlock::ToolCall(_)) => Ok(block),
         _ => Err(format!(
             "toolcall event content at index {index} is not a tool call"
@@ -740,7 +769,7 @@ mod tests {
         );
 
         let tool = assistant(
-            vec![ContentBlock::ToolCall(ToolCall::new(
+            vec![ContentBlock::tool_call(ToolCall::new(
                 "call-1",
                 "read",
                 raw_fixture(&json!({"path":"README.md"})),
@@ -774,7 +803,7 @@ mod tests {
         call.thought_signature = Some("signature".to_string());
         let value = agent_event_json(AgentEvent::MessageUpdate {
             stream: stream(assistant(
-                vec![ContentBlock::ToolCall(call)],
+                vec![ContentBlock::tool_call(call)],
                 StopReason::ToolUse,
             )),
             update: Arc::new(StreamEvent::ToolCallEnd {
@@ -804,7 +833,7 @@ mod tests {
             tool_call_id: "call-1".into(),
             tool_name: "bash".to_string(),
             args: raw_fixture(&json!({"command":"pwd"})),
-            partial_result: ToolResult {
+            partial_result: Box::new(ToolResult {
                 structured_content: None,
                 content: vec![ContentBlock::Text(TextContent::new("/tmp"))],
                 details: Some(raw_fixture(&json!({"fullOutputPath":null}))),
@@ -812,7 +841,7 @@ mod tests {
                 added_tool_names: None,
                 is_error: false,
                 terminate: false,
-            },
+            }),
         })
         .unwrap()
         .unwrap();
@@ -852,5 +881,128 @@ mod tests {
         assert!(value["timestamp"].as_str().unwrap().contains('T'));
         assert!(value.get("seq").is_none());
         assert!(value.get("entry").is_none());
+    }
+
+    #[test]
+    fn message_update_skips_full_snapshot_until_done() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStream {
+            message: AssistantMessage,
+            snapshots: AtomicUsize,
+            usages: AtomicUsize,
+            blocks: AtomicUsize,
+        }
+
+        impl AssistantStreamView for CountingStream {
+            fn snapshot(&self) -> Option<AssistantMessage> {
+                self.snapshots.fetch_add(1, Ordering::Relaxed);
+                Some(self.message.clone())
+            }
+
+            fn usage(&self) -> Option<Usage> {
+                self.usages.fetch_add(1, Ordering::Relaxed);
+                Some(self.message.usage.clone())
+            }
+
+            fn content_block(&self, content_index: usize) -> Option<ContentBlock> {
+                self.blocks.fetch_add(1, Ordering::Relaxed);
+                self.message.content.get(content_index).cloned()
+            }
+        }
+
+        let view = Arc::new(CountingStream {
+            message: assistant(
+                vec![
+                    ContentBlock::Thinking(pi_core::ThinkingContent {
+                        thinking: "plan".to_string(),
+                        thinking_signature: None,
+                        redacted: None,
+                    }),
+                    ContentBlock::Text(TextContent::new("hello")),
+                    ContentBlock::tool_call(ToolCall::new(
+                        "call-1",
+                        "read",
+                        raw_fixture(&json!({"path":"a.rs"})),
+                    )),
+                ],
+                StopReason::ToolUse,
+            ),
+            snapshots: AtomicUsize::new(0),
+            usages: AtomicUsize::new(0),
+            blocks: AtomicUsize::new(0),
+        });
+        let s = AssistantStream::new(AssistantStreamId::new("counting"), view.clone());
+
+        let no_snapshot_events = vec![
+            StreamEvent::start(pi_core::ResponseMetadata::new(
+                "p".into(),
+                "m".into(),
+                "api",
+                1,
+            )),
+            StreamEvent::metadata(pi_core::ResponseMetadataPatch::default()),
+            StreamEvent::ContentMetadata {
+                content_index: 0,
+                metadata: pi_core::ContentMetadata::Thinking {
+                    redacted: Some(false),
+                },
+            },
+            StreamEvent::ThinkingStart { content_index: 0 },
+            StreamEvent::ThinkingDelta {
+                content_index: 0,
+                delta: "plan".to_string(),
+            },
+            StreamEvent::ThinkingEnd {
+                content_index: 0,
+                thinking_signature: None,
+            },
+            StreamEvent::TextStart { content_index: 1 },
+            StreamEvent::TextDelta {
+                content_index: 1,
+                delta: "hello".to_string(),
+            },
+            StreamEvent::TextEnd {
+                content_index: 1,
+                text_signature: None,
+            },
+            StreamEvent::ToolCallStart {
+                content_index: 2,
+                id: "call-1".into(),
+                name: "read".to_string(),
+            },
+            StreamEvent::ToolCallDelta {
+                content_index: 2,
+                arguments_delta: "{}".to_string(),
+            },
+            StreamEvent::ToolCallEnd {
+                content_index: 2,
+                thought_signature: None,
+            },
+        ];
+
+        for event in no_snapshot_events {
+            let _ = message_update_json(&s, Arc::new(event)).unwrap();
+        }
+        assert_eq!(
+            view.snapshots.load(Ordering::Relaxed),
+            0,
+            "streaming updates before Done must never materialize a full snapshot"
+        );
+        // 10 non-metadata events called usage() once each; 3 *End events called content_block() once each.
+        assert_eq!(view.usages.load(Ordering::Relaxed), 10);
+        assert_eq!(view.blocks.load(Ordering::Relaxed), 3);
+
+        let done = message_update_json(
+            &s,
+            Arc::new(StreamEvent::done(
+                StopReason::ToolUse,
+                view.message.usage.clone(),
+            )),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(done["assistantMessageEvent"]["type"], "done");
+        assert_eq!(view.snapshots.load(Ordering::Relaxed), 1);
     }
 }

@@ -8,15 +8,21 @@ use pi_agent::AgentOptions;
 use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
 };
-use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
-use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEndEvent};
+use pi_core::{
+    Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay,
+    ToolResult, ToolSpec, UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
+    ToolError, ToolUpdateSink, TurnEndEvent,
+};
 use pi_runtime::PiRuntime;
 use pi_session::{
     ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
     ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,
     SessionMutation, SessionOptions, SessionRecord, SessionStore, ThinkingLevelEntry,
 };
-use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
+use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo, SyncPolicy};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
 
@@ -76,7 +82,7 @@ fn main() -> BenchResult {
                 parameter_map(&[("history_messages", history), ("kept_messages", kept)]),
                 || seed.open(&executor),
                 |fixture| -> BenchResult<_> {
-                    let (fork_header, mutations, _) = fixture.log.prepare_fork(
+                    let prepared = fixture.log.prepare_fork(
                         SessionHeader::new("fork"),
                         &ForkOptions::Branch {
                             entry_id: Some(format!("message-{}", kept - 1)),
@@ -85,8 +91,7 @@ fn main() -> BenchResult {
                     )?;
                     let staged = executor.block_on(pi_session_jsonl::stage_jsonl_fork(
                         fixture.directory.path().join("fork.jsonl"),
-                        fork_header,
-                        &mutations,
+                        prepared,
                     ))?;
                     Ok(SessionStore::from_opened(
                         staged.commit(),
@@ -126,7 +131,12 @@ fn main() -> BenchResult {
         )?);
     }
 
-    for mode in ["first_writer", "next_turn", "open_and_prompt"] {
+    for (mode, sync_policy) in [
+        ("first_writer", SyncPolicy::Strict),
+        ("next_turn", SyncPolicy::Strict),
+        ("next_turn_boundary", SyncPolicy::Boundary),
+        ("open_and_prompt", SyncPolicy::Strict),
+    ] {
         report.push(measure_with_setup(
             format!("prompt_4096_hooks_4_{mode}"),
             config,
@@ -135,11 +145,23 @@ fn main() -> BenchResult {
                 ("history_messages", "4096"),
                 ("native_turn_end_hooks", "4"),
                 ("mode", mode),
+                (
+                    "sync_policy",
+                    match sync_policy {
+                        SyncPolicy::Strict => "strict",
+                        SyncPolicy::Boundary => "boundary",
+                    },
+                ),
                 ("provider", "scripted; no network"),
             ]),
             || {
-                let fixture = RuntimeFixture::new(&executor, &seed, mode != "open_and_prompt")?;
-                if mode == "next_turn" {
+                let fixture = RuntimeFixture::new_with_policy(
+                    &executor,
+                    &seed,
+                    mode != "open_and_prompt",
+                    sync_policy,
+                )?;
+                if mode == "next_turn" || mode == "next_turn_boundary" {
                     executor.block_on(fixture.session()?.prompt("warmup turn"))?;
                 }
                 Ok(fixture)
@@ -149,13 +171,75 @@ fn main() -> BenchResult {
                 Ok(executor.block_on(fixture.session()?.prompt("continue"))?)
             },
             |fixture, _| {
-                let messages = if mode == "next_turn" { 4_100 } else { 4_098 };
+                let messages = if mode == "next_turn" || mode == "next_turn_boundary" {
+                    4_100
+                } else {
+                    4_098
+                };
                 assert_eq!(fixture.session()?.snapshot().agent.messages.len(), messages);
                 assert_eq!(
                     pi_session_jsonl::read_jsonl(&fixture.storage.path)?
                         .stats
                         .message_count,
                     messages as u64
+                );
+                Ok(())
+            },
+        )?);
+    }
+
+    for (case_name, replay, sync_policy) in [
+        (
+            "parallel_readonly_tools_8_strict",
+            ToolReplay::Safe,
+            SyncPolicy::Strict,
+        ),
+        (
+            "parallel_readonly_tools_8_boundary",
+            ToolReplay::Safe,
+            SyncPolicy::Boundary,
+        ),
+        (
+            "parallel_side_effect_tools_8_strict",
+            ToolReplay::Never,
+            SyncPolicy::Strict,
+        ),
+    ] {
+        report.push(measure_with_setup(
+            case_name,
+            config,
+            identity(case_name, 4_096),
+            parameter_map(&[
+                ("history_messages", "4096"),
+                ("parallel_tools", "8"),
+                (
+                    "tool_replay",
+                    match replay {
+                        ToolReplay::Safe => "safe",
+                        ToolReplay::Never => "never",
+                    },
+                ),
+                (
+                    "sync_policy",
+                    match sync_policy {
+                        SyncPolicy::Strict => "strict",
+                        SyncPolicy::Boundary => "boundary",
+                    },
+                ),
+            ]),
+            || ToolRuntimeFixture::new(&executor, &seed, 8, replay, sync_policy),
+            |fixture| -> BenchResult<_> {
+                Ok(executor.block_on(fixture.session.prompt("run 8 parallel tools"))?)
+            },
+            |fixture, _| {
+                // 1 user + 1 assistant (8 tool calls) + 8 tool results + 1 final assistant = +11 messages.
+                let expected = fixture.initial_messages + 11;
+                assert_eq!(fixture.session.snapshot().agent.messages.len(), expected);
+                assert_eq!(
+                    pi_session_jsonl::read_jsonl(&fixture.storage.path)?
+                        .stats
+                        .message_count,
+                    expected as u64
                 );
                 Ok(())
             },
@@ -255,7 +339,7 @@ fn identity(operation: &str, history: usize) -> String {
 }
 
 fn message(index: usize) -> Message {
-    Message::User(UserMessage::text(
+    Message::user(UserMessage::text(
         format!("history-{index}:{}", "x".repeat(PAYLOAD_BYTES)),
         index as i64,
     ))
@@ -342,10 +426,20 @@ struct RuntimeFixture<'a> {
     session: Option<Session>,
     runtime: Option<PiRuntime>,
     storage: StoreFixture,
+    sync_policy: SyncPolicy,
 }
 
 impl<'a> RuntimeFixture<'a> {
     fn new(executor: &'a tokio::runtime::Runtime, seed: &Seed, opened: bool) -> BenchResult<Self> {
+        Self::new_with_policy(executor, seed, opened, SyncPolicy::Strict)
+    }
+
+    fn new_with_policy(
+        executor: &'a tokio::runtime::Runtime,
+        seed: &Seed,
+        opened: bool,
+        sync_policy: SyncPolicy,
+    ) -> BenchResult<Self> {
         let storage = seed.open(executor)?;
         let runtime = Some(runtime(storage.directory.path())?);
         let mut fixture = Self {
@@ -353,6 +447,7 @@ impl<'a> RuntimeFixture<'a> {
             storage,
             runtime,
             session: None,
+            sync_policy,
         };
         if opened {
             fixture.open()?;
@@ -362,9 +457,12 @@ impl<'a> RuntimeFixture<'a> {
 
     fn open(&mut self) -> BenchResult {
         if let Some(runtime) = self.runtime.take() {
-            let opened = self
-                .executor
-                .block_on(pi_session_jsonl::open_jsonl_journal(&self.storage.path))?;
+            let opened =
+                self.executor
+                    .block_on(pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+                        &self.storage.path,
+                        self.sync_policy,
+                    ))?;
             self.session = Some(self.executor.block_on(Session::open_standalone(
                 runtime,
                 opened,
@@ -429,5 +527,124 @@ impl Plugin for BoundaryHook {
                 .map(|boundary| boundary.context.context_entries.len()),
         );
         Ok(BoundaryResult::default())
+    }
+}
+
+struct BenchParallelTool {
+    replay: ToolReplay,
+}
+
+#[async_trait::async_trait]
+impl Tool for BenchParallelTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bench_tool".to_string(),
+            label: "bench_tool".to_string(),
+            description: "benchmark tool".to_string(),
+            parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+
+    fn replay_policy(&self) -> ToolReplay {
+        self.replay
+    }
+
+    async fn execute(
+        &self,
+        _context: ToolContext,
+        _tool_call_id: ToolCallId,
+        _input: Arc<serde_json::value::RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::text("ok"))
+    }
+}
+
+struct BenchToolsPlugin {
+    replay: ToolReplay,
+}
+
+#[pi_plugin::plugin]
+impl Plugin for BenchToolsPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("bench-tools")
+    }
+
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        registry.register_tool(Arc::new(BenchParallelTool {
+            replay: self.replay,
+        }))?;
+        Ok(())
+    }
+}
+
+struct ToolRuntimeFixture<'a> {
+    executor: &'a tokio::runtime::Runtime,
+    session: Session,
+    storage: StoreFixture,
+    initial_messages: usize,
+}
+
+impl<'a> ToolRuntimeFixture<'a> {
+    fn new(
+        executor: &'a tokio::runtime::Runtime,
+        seed: &Seed,
+        tool_count: usize,
+        replay: ToolReplay,
+        sync_policy: SyncPolicy,
+    ) -> BenchResult<Self> {
+        let storage = seed.open(executor)?;
+        let calls = (0..tool_count)
+            .map(|i| {
+                ToolCall::new(
+                    format!("call-{i}"),
+                    "bench_tool",
+                    pi_core::json::parse_raw_value(b"{}").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let runtime = PiRuntime::builder()
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .plugin(BenchToolsPlugin { replay })
+            .provider(ScriptedProviderPlugin::scripted([
+                ScriptedTurn::Text("warmup".into()),
+                ScriptedTurn::ToolCalls(calls),
+                ScriptedTurn::Text("done".into()),
+            ]))
+            .build()?;
+        let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+            &storage.path,
+            sync_policy,
+        ))?;
+        let session = executor.block_on(Session::open_standalone(runtime, opened, options()))?;
+        // Ensure the tool is selected and the append writer is retained before timing.
+        executor.block_on(
+            session
+                .config()
+                .set_active_tools(vec!["bench_tool".to_string()]),
+        )?;
+        executor.block_on(session.prompt("warmup"))?;
+        let initial_messages = session.snapshot().agent.messages.len();
+        Ok(Self {
+            executor,
+            session,
+            storage,
+            initial_messages,
+        })
+    }
+}
+
+impl Drop for ToolRuntimeFixture<'_> {
+    fn drop(&mut self) {
+        let _ = self.executor.block_on(self.session.close());
     }
 }

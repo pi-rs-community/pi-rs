@@ -138,14 +138,12 @@ impl Harness {
 
 fn response(reason: StopReason, usage: Usage) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: pi_core::ResponseMetadata::new(
-                pi_core::ProviderId::new("scripted"),
-                pi_core::ModelId::new("test"),
-                "scripted",
-                i64::MAX,
-            ),
-        },
+        StreamEvent::start(pi_core::ResponseMetadata::new(
+            pi_core::ProviderId::new("scripted"),
+            pi_core::ModelId::new("test"),
+            "scripted",
+            i64::MAX,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -155,7 +153,7 @@ fn response(reason: StopReason, usage: Usage) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done { reason, usage },
+        StreamEvent::done(reason, usage),
     ])
 }
 
@@ -693,7 +691,7 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
     let log =
         pi_session::SessionStore::deferred(header, journal, tokio::runtime::Handle::current())
             .unwrap();
-    log.append_message(Message::User(pi_core::UserMessage::text(
+    log.append_message(Message::user(pi_core::UserMessage::text(
         "unfinished work",
         1,
     )))

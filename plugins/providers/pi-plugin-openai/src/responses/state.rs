@@ -4,8 +4,20 @@ use pi_core::{
 };
 use pi_plugin::ProviderError;
 use pi_utils::time::unix_timestamp_ms as now_ms;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+
+#[derive(Deserialize)]
+struct FastResponsesDelta<'a> {
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    output_index: Option<u64>,
+    #[serde(borrow)]
+    item_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<std::borrow::Cow<'a, str>>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -258,12 +270,115 @@ impl StreamState {
             },
         });
     }
+    fn try_consume_fast_delta(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<bool, ProviderError> {
+        let Ok(parsed) = serde_json::from_str::<FastResponsesDelta<'_>>(data) else {
+            return Ok(false);
+        };
+        let Some(kind) = parsed.kind else {
+            return Ok(false);
+        };
+        let id = parsed.item_id.as_deref().unwrap_or_default();
+        match kind {
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta" => {
+                let slot_kind = if kind.contains("reasoning") {
+                    Kind::Thinking
+                } else {
+                    Kind::Text
+                };
+                let found = parsed
+                    .output_index
+                    .and_then(|i| self.outputs.get(&i).copied())
+                    .or_else(|| {
+                        (!id.is_empty())
+                            .then(|| self.ids.get(id).copied())
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (parsed.output_index.is_none() && id.is_empty())
+                            .then(|| {
+                                self.slots
+                                    .iter()
+                                    .rposition(|s| s.kind == slot_kind && !s.done)
+                            })
+                            .flatten()
+                    });
+                let Some(index) = found else {
+                    return Ok(false);
+                };
+                if self.slots[index].kind != slot_kind {
+                    return Err(ProviderError::Protocol(
+                        "Responses output index changed item type".into(),
+                    ));
+                }
+                if let Some(output) = parsed.output_index {
+                    self.outputs.insert(output, index);
+                }
+                if !id.is_empty() && !self.ids.contains_key(id) {
+                    self.ids.insert(id.to_owned(), index);
+                }
+                let delta = parsed.delta.as_deref().unwrap_or_default();
+                if !delta.is_empty() && slot_kind == Kind::Thinking {
+                    let separators =
+                        std::mem::take(&mut self.slots[index].pending_summary_separators);
+                    if separators > 0 {
+                        self.append(index, &"\n\n".repeat(separators), events);
+                    }
+                }
+                self.append(index, delta, events);
+                Ok(true)
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                let found = parsed
+                    .output_index
+                    .and_then(|i| self.outputs.get(&i).copied())
+                    .or_else(|| {
+                        (!id.is_empty())
+                            .then(|| self.ids.get(id).copied())
+                            .flatten()
+                    });
+                if let Some(index) = found {
+                    if self.slots[index].kind != Kind::Tool {
+                        return Err(ProviderError::Protocol(
+                            "Responses tool delta references a non-tool item".into(),
+                        ));
+                    }
+                    if kind == "response.custom_tool_call_input.delta" {
+                        self.grammar_input(index, parsed.delta.as_deref(), false, events)?;
+                    } else {
+                        self.append(index, parsed.delta.as_deref().unwrap_or_default(), events);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(super) fn consume(&mut self, data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        self.consume_into(data, &mut events)?;
+        Ok(events)
+    }
+
+    pub(super) fn consume_into(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if data.contains(".delta\"") && self.try_consume_fast_delta(data, events)? {
+            return Ok(());
+        }
         let value: Value = serde_json::from_str(data).map_err(|e| {
             ProviderError::Protocol(format!("invalid OpenAI Responses SSE JSON: {e}"))
         })?;
         let kind = value["type"].as_str().unwrap_or_default();
-        let mut events = Vec::new();
         if let Some((provider, model_id, api, data)) = &self.background_deferred
             && matches!(
                 kind,
@@ -276,31 +391,26 @@ impl StreamState {
                 && let Some(resp_id) = response["id"].as_str().filter(|id| !id.is_empty())
             {
                 self.terminal = true;
-                events.push(StreamEvent::Metadata {
-                    patch: ResponseMetadataPatch {
-                        response_model: response["model"]
-                            .as_str()
-                            .filter(|m| *m != self.requested_model)
-                            .map(str::to_owned),
-                        response_id: Some(resp_id.to_owned()),
-                        raw_stop_reason: status.map(str::to_owned),
-                        deferred: Some(DeferredHandle {
-                            provider: provider.clone(),
-                            model_id: model_id.clone(),
-                            api: api.clone(),
-                            id: resp_id.to_owned(),
-                            expires_at: None,
-                            poll_after_ms: Some(2_000),
-                            data: data.clone(),
-                        }),
-                        ..Default::default()
-                    },
-                });
-                events.push(StreamEvent::Done {
-                    reason: StopReason::Deferred,
-                    usage: Usage::default(),
-                });
-                return Ok(events);
+                events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                    response_model: response["model"]
+                        .as_str()
+                        .filter(|m| *m != self.requested_model)
+                        .map(str::to_owned),
+                    response_id: Some(resp_id.to_owned()),
+                    raw_stop_reason: status.map(str::to_owned),
+                    deferred: Some(Box::new(DeferredHandle {
+                        provider: provider.clone(),
+                        model_id: model_id.clone(),
+                        api: api.clone(),
+                        id: resp_id.to_owned(),
+                        expires_at: None,
+                        poll_after_ms: Some(2_000),
+                        data: data.clone(),
+                    })),
+                    ..Default::default()
+                }));
+                events.push(StreamEvent::done(StopReason::Deferred, Usage::default()));
+                return Ok(());
             }
         }
         if matches!(
@@ -334,7 +444,7 @@ impl StreamState {
                 ..Default::default()
             };
             if patch != ResponseMetadataPatch::default() {
-                events.push(StreamEvent::Metadata { patch });
+                events.push(StreamEvent::metadata(patch));
             }
         }
         match kind {
@@ -344,9 +454,9 @@ impl StreamState {
                     Some("message") => Kind::Text,
                     Some("reasoning") => Kind::Thinking,
                     Some("function_call" | "custom_tool_call") => Kind::Tool,
-                    _ => return Ok(events),
+                    _ => return Ok(()),
                 };
-                let index = self.slot(&value, kind, &mut events)?;
+                let index = self.slot(&value, kind, events)?;
                 if kind == Kind::Tool {
                     if let Some(namespace) = item["namespace"].as_str() {
                         events.push(StreamEvent::ContentMetadata {
@@ -361,10 +471,10 @@ impl StreamState {
                             index,
                             item["input"].as_str(),
                             value["type"] == "response.output_item.done",
-                            &mut events,
+                            events,
                         )?;
                     } else if let Some(args) = item["arguments"].as_str() {
-                        self.final_text(index, args, &mut events)?;
+                        self.final_text(index, args, events)?;
                     }
                 }
                 if value["type"] == "response.output_item.done" {
@@ -377,7 +487,7 @@ impl StreamState {
                             } else {
                                 text
                             };
-                            self.final_text(index, &text, &mut events)?;
+                            self.final_text(index, &text, events)?;
                             self.slots[index].signature = Some(item.clone());
                         }
                         Kind::Text => {
@@ -389,7 +499,7 @@ impl StreamState {
                                     c["text"].as_str().or_else(|| c["refusal"].as_str())
                                 })
                                 .collect::<String>();
-                            self.final_text(index, &text, &mut events)?;
+                            self.final_text(index, &text, events)?;
                             if let Some(id) = item["id"].as_str() {
                                 let mut signature = json!({"v":1,"id":id});
                                 if let Some(phase) = item["phase"]
@@ -406,7 +516,7 @@ impl StreamState {
                     self.slots[index].done = true;
                     // Keep reasoning open until the terminal response can backfill encrypted_content.
                     if kind != Kind::Thinking {
-                        self.end(index, &mut events);
+                        self.end(index, events);
                     }
                 }
             }
@@ -419,17 +529,17 @@ impl StreamState {
                 } else {
                     Kind::Text
                 };
-                let index = self.slot(&value, slot_kind, &mut events)?;
+                let index = self.slot(&value, slot_kind, events)?;
                 let delta = value["delta"].as_str().unwrap_or_default();
                 if !delta.is_empty() && slot_kind == Kind::Thinking {
                     let separators =
                         std::mem::take(&mut self.slots[index].pending_summary_separators);
-                    self.append(index, &"\n\n".repeat(separators), &mut events);
+                    self.append(index, &"\n\n".repeat(separators), events);
                 }
-                self.append(index, delta, &mut events);
+                self.append(index, delta, events);
             }
             "response.reasoning_summary_part.done" => {
-                let index = self.slot(&value, Kind::Thinking, &mut events)?;
+                let index = self.slot(&value, Kind::Thinking, events)?;
                 // Final summaries join parts without a trailing separator. Unlike Pi's
                 // mutable partial message, semantic deltas cannot retract that suffix.
                 // Defer separators until more reasoning arrives; final_text can also
@@ -464,20 +574,16 @@ impl StreamState {
                             }]
                             .as_str(),
                             kind.ends_with(".done"),
-                            &mut events,
+                            events,
                         )?;
                     } else if kind.ends_with(".done") {
                         self.final_text(
                             index,
                             value["arguments"].as_str().unwrap_or_default(),
-                            &mut events,
+                            events,
                         )?;
                     } else {
-                        self.append(
-                            index,
-                            value["delta"].as_str().unwrap_or_default(),
-                            &mut events,
-                        );
+                        self.append(index, value["delta"].as_str().unwrap_or_default(), events);
                     }
                 }
             }
@@ -496,12 +602,10 @@ impl StreamState {
                     }
                 }
                 if let Some(diagnostic) = reasoning_removal_diagnostic(response) {
-                    events.push(StreamEvent::Metadata {
-                        patch: ResponseMetadataPatch {
-                            diagnostics: Some(vec![diagnostic]),
-                            ..Default::default()
-                        },
-                    });
+                    events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                        diagnostics: Some(vec![diagnostic]),
+                        ..Default::default()
+                    }));
                 }
                 let status = response["status"].as_str();
                 let incomplete_reason = response["incomplete_details"]["reason"].as_str();
@@ -514,7 +618,7 @@ impl StreamState {
                             format!("OpenAI Responses request {}", status.unwrap_or("failed"))
                         });
                     self.pending_error = Some(ProviderError::Failure(message));
-                    return Ok(events);
+                    return Ok(());
                 } else if status == Some("incomplete") || kind == "response.incomplete" {
                     if incomplete_reason == Some("max_output_tokens") {
                         StopReason::Length
@@ -525,7 +629,7 @@ impl StreamState {
                                 "Response incomplete without a provider reason".to_string()
                             });
                         self.pending_error = Some(ProviderError::Failure(message));
-                        return Ok(events);
+                        return Ok(());
                     }
                 } else if self.slots.iter().any(|s| s.kind == Kind::Tool) {
                     StopReason::ToolUse
@@ -541,10 +645,10 @@ impl StreamState {
                     self.pending_error = Some(ProviderError::Protocol(
                         "Responses stream completed with an unfinished tool call".into(),
                     ));
-                    return Ok(events);
+                    return Ok(());
                 }
                 for index in 0..self.slots.len() {
-                    self.end(index, &mut events);
+                    self.end(index, events);
                 }
                 let mut usage = super::response_usage(response);
                 if let Some(model_spec) = &self.model_spec {
@@ -561,7 +665,7 @@ impl StreamState {
                         self.is_codex,
                     );
                 }
-                events.push(StreamEvent::Done { reason, usage });
+                events.push(StreamEvent::done(reason, usage));
             }
             "response.failed" | "error" => {
                 self.terminal = true;
@@ -574,7 +678,7 @@ impl StreamState {
             }
             _ => {}
         }
-        Ok(events)
+        Ok(())
     }
     pub(super) fn finish(&mut self) -> Vec<StreamEvent> {
         if !self.terminal {

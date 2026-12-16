@@ -266,12 +266,27 @@ impl Plugin for SubagentsPlugin {
         event: pi_plugin::ContextEvent,
     ) -> Result<pi_plugin::ContextPatch, PluginError> {
         let session_id = context.session.id()?;
+        let assignment = self.runtime.assignment_for_session(&session_id);
+        if assignment.is_none() {
+            // Fast path: ordinary sessions with no subagent wait results or collaboration
+            // projections skip cloning the entire message history on every turn.
+            let consumed = collaboration::consumed_event_ids_from_messages(&event.messages);
+            self.runtime.clear_observed_messages(&session_id);
+            if consumed.is_empty()
+                || !collaboration::has_consumed_projections(&event.messages, &consumed)
+            {
+                return Ok(pi_plugin::ContextPatch::default());
+            }
+            let messages = Arc::unwrap_or_clone(event.messages);
+            return Ok(pi_plugin::ContextPatch {
+                messages: Some(collaboration::remove_consumed_projections(
+                    messages, &consumed,
+                )),
+            });
+        }
+        let (run_id, _) = assignment.expect("checked Some above");
         let messages = Arc::unwrap_or_clone(event.messages);
-        let messages = if let Some((run_id, _)) = self.runtime.assignment_for_session(&session_id) {
-            fork_context::project_inherited_messages(messages, &run_id)
-        } else {
-            messages
-        };
+        let messages = fork_context::project_inherited_messages(messages, &run_id);
         Ok(pi_plugin::ContextPatch {
             messages: Some(
                 self.runtime
@@ -338,7 +353,7 @@ mod tests {
 
     #[test]
     fn marker_discovery_ignores_ordinary_parent_messages() {
-        let messages = [Message::User(UserMessage {
+        let messages = [Message::user(UserMessage {
             content: vec![ContentBlock::Text(TextContent::new("ordinary task"))],
             timestamp_ms: 0,
         })];

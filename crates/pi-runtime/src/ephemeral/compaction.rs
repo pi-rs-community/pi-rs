@@ -162,7 +162,7 @@ impl DetachedCompactor {
             &self.model,
             &RuntimeCompletionRequest {
                 system_prompt: summary_instructions.into(),
-                messages: vec![Message::User(UserMessage::text(prompt, 0))],
+                messages: vec![Message::user(UserMessage::text(prompt, 0))],
                 model: Some(self.model.clone()),
                 thinking_level: ThinkingLevel::Off,
                 thinking_budgets: None,
@@ -227,7 +227,7 @@ impl DetachedCompactor {
             });
         }
         let mut compacted = messages[..head_end].to_vec();
-        compacted.push(Message::User(UserMessage::text(
+        compacted.push(Message::user(UserMessage::text(
             format!("{SUMMARY_PREFIX}\n{}", summary_text.trim()),
             0,
         )));

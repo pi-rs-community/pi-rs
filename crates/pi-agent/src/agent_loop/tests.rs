@@ -239,7 +239,7 @@ mod agent_loop_with_agent_message {
             &probe.executions.lock().unwrap(),
             &[value_arguments("hello")]
         ));
-        assert_eq!(*observed.lock().unwrap(), Some(usage));
+        assert_eq!(observed.lock().unwrap().as_deref(), Some(&usage));
         let events = harness.events.snapshot();
         assert!(events.iter().any(|event| matches!(event,
             AgentEvent::ToolExecutionStart { tool_call_id, tool_name, args }
@@ -249,7 +249,7 @@ mod agent_loop_with_agent_message {
         )));
         assert!(events.iter().any(|event| matches!(event,
             AgentEvent::ToolExecutionEnd { is_error: false, result, .. }
-                if result.usage.as_ref() == Some(&patched_usage)
+                if result.usage.as_deref() == Some(&patched_usage)
         )));
         let results = tool_results(&outcome.new_messages);
         assert_eq!(results.len(), 1);
@@ -260,7 +260,7 @@ mod agent_loop_with_agent_message {
                 .as_ref()
                 .is_some_and(|details| details.wire_eq(&value_arguments("hello")))
         );
-        assert_eq!(results[0].usage, Some(patched_usage));
+        assert_eq!(results[0].usage.as_deref(), Some(&patched_usage));
         assert!(!results[0].is_error);
         assert_eq!(
             tool_results(&harness.provider.requests()[1].messages),

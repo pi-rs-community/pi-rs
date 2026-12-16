@@ -37,7 +37,7 @@ pub use management::{
 pub use runtime::compaction::{
     ContextUsageEstimate, GenericCompactionPolicy, SUMMARIZATION_SYSTEM_PROMPT,
     SessionCompactionPolicy, calculate_context_tokens, current_session_context_tokens,
-    estimate_context_tokens,
+    estimate_context_tokens, estimate_message_context_tokens,
 };
 pub(crate) use runtime::compaction::{compact, estimate_session_context_tokens, estimate_tokens};
 pub use runtime::{

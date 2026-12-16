@@ -62,7 +62,7 @@ mod tests {
         spec.base_url = Some("https://api.openai.com/v1".to_string());
         spec.reasoning = true;
         spec.sampling_params = base;
-        spec.sampling_params_by_thinking_level = Some(by_level);
+        spec.sampling_params_by_thinking_level = Some(Box::new(by_level));
 
         let mut req = BTreeMap::new();
         req.insert("seed".to_string(), raw("7"));

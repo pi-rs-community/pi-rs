@@ -207,9 +207,7 @@ impl ProviderPlugin for AnthropicPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in anthropic_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(anthropic_shared_models())?;
         Ok(())
     }
 }
@@ -507,8 +505,20 @@ impl Provider for AnthropicCompatibleProvider {
     }
 }
 
+fn anthropic_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/anthropic.json"))
+            .expect("checked-in anthropic catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
+
 pub fn anthropic_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/anthropic.json")).expect("checked-in anthropic catalog")
+    anthropic_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 fn env(name: &str) -> Option<String> {
@@ -584,16 +594,23 @@ async fn stream_messages(
                         .any(|entry| entry["name"] == name && entry["strict"] == true)
                 })
             });
-        let full_payload = messages::raw_payload_adapter::build_request(
+        let original_payload = messages::raw_payload_adapter::build_request(
             serde_json::to_vec(&built.body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Anthropic request: {error}"))
             })?,
         )?;
         let full_payload = context
-            .before_provider_request(&signal, full_payload)
+            .before_provider_request(&signal, Arc::clone(&original_payload))
             .await?;
-        let full_params: serde_json::Value =
-            serde_json::from_str(full_payload.get()).unwrap_or_else(|_| built.body.clone());
+        let full_params = if thread_session_id.is_some() {
+            Some(if Arc::ptr_eq(&full_payload, &original_payload) {
+                built.body
+            } else {
+                serde_json::from_str(full_payload.get()).unwrap_or(built.body)
+            })
+        } else {
+            None
+        };
 
         let prepared_thread = thread_session_id.as_deref().and_then(|session_id| {
             threads::prepare_thread_request(
@@ -601,7 +618,9 @@ async fn stream_messages(
                 provider_id.as_str(),
                 base_url,
                 &betas,
-                &full_params,
+                full_params
+                    .as_ref()
+                    .expect("full_params materialized when thread_session_id is present"),
             )
         });
         let wire_payload = if let Some(ref prepared) = prepared_thread {
@@ -639,8 +658,12 @@ async fn stream_messages(
             if let Some(action) = threads::classify_thread_error(status, &message) {
                 let (reason, retry_payload, disable_after_ok) = match action {
                     threads::ThreadErrorAction::StartNewThread { reason } => {
-                        let created =
-                            threads::create_thread_request(&prepared.session_id, &full_params);
+                        let created = threads::create_thread_request(
+                            &prepared.session_id,
+                            full_params.as_ref().expect(
+                                "full_params materialized when thread_session_id is present",
+                            ),
+                        );
                         let payload = messages::raw_payload_adapter::build_request(
                             serde_json::to_vec(&created.body).map_err(|error| {
                                 ProviderError::Failure(format!(
@@ -735,7 +758,8 @@ async fn stream_messages(
             let thread_ctx = if used_thread {
                 thread_session_id
                     .as_ref()
-                    .map(|session_id| threads::ThreadContext {
+                    .zip(full_params)
+                    .map(|(session_id, full_params)| threads::ThreadContext {
                         session_id: session_id.clone(),
                         provider: provider_id.as_str().to_string(),
                         base_url: base_url.to_string(),
@@ -1027,7 +1051,7 @@ mod tests {
                     }
                     .into(),
                 ),
-                body: Box::pin(futures::stream::iter([Ok(body)])),
+                body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(body))])),
             })
         }
     }
@@ -1399,7 +1423,7 @@ mod tests {
                 status,
                 content_type: Some(content_type),
                 headers: Vec::new(),
-                body: Box::pin(futures::stream::iter([Ok(bytes)])),
+                body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
             })
         }
     }
@@ -1539,14 +1563,14 @@ mod tests {
         };
 
         // Turn 1
-        let m1 = Message::User(UserMessage::text("turn 1", 1));
+        let m1 = Message::user(UserMessage::text("turn 1", 1));
         let meta1 = run_turn(make_req(vec![m1.clone()])).await;
         assert_eq!(meta1.provider_thinking_level.as_deref(), Some("high"));
         assert!(meta1.diagnostics.is_none());
 
         // Turn 2 (continue msg_1 -> thread_not_found -> retry create)
         let a1 = make_assistant("hello", 2);
-        let m2 = Message::User(UserMessage::text("turn 2", 3));
+        let m2 = Message::user(UserMessage::text("turn 2", 3));
         let meta2 = run_turn(make_req(vec![m1.clone(), a1.clone(), m2.clone()])).await;
         let diags2 = meta2.diagnostics.expect("thread_not_found diagnostic");
         assert!(diags2[0].get().contains("anthropic_thread_fallback"));
@@ -1554,7 +1578,7 @@ mod tests {
 
         // Turn 3 (continue msg_2 -> thread_unsupported_request -> retry plain + mark off)
         let a2 = make_assistant("world", 4);
-        let m3 = Message::User(UserMessage::text("turn 3", 5));
+        let m3 = Message::user(UserMessage::text("turn 3", 5));
         let history3 = vec![m1, a1, m2, a2, m3];
         let meta3 = run_turn(make_req(history3.clone())).await;
         let diags3 = meta3.diagnostics.expect("unsupported diagnostic");
@@ -1563,7 +1587,7 @@ mod tests {
         // Turn 4 (threads disabled -> sends plain request)
         let mut history4 = history3;
         history4.push(make_assistant("plain", 6));
-        history4.push(Message::User(UserMessage::text("turn 4", 7)));
+        history4.push(Message::user(UserMessage::text("turn 4", 7)));
         let meta4 = run_turn(make_req(history4)).await;
         assert!(meta4.diagnostics.is_none());
 

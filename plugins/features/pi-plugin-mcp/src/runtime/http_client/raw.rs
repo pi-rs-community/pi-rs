@@ -74,7 +74,7 @@ mod tests {
     async fn invalid_utf8_and_bom_are_validated_by_the_raw_codec() {
         static CRYPTO: std::sync::Once = std::sync::Once::new();
         CRYPTO.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            crate::install_default_tls_provider();
         });
         for raw in [
             vec![0xef, 0xbb, 0xbf, b'{', b'}'],

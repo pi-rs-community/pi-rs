@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    OnceLock, RwLock,
+    Arc, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -40,9 +40,11 @@ pub(crate) struct TidyRuntimeState {
 
 /// Generation-local shared UI state for tidy rendering, commands, and live-preview settings.
 pub(crate) struct TidyUiState {
-    config: RwLock<TidyConfig>,
+    config: RwLock<Arc<TidyConfig>>,
     revision: AtomicU64,
     config_revision: AtomicU64,
+    section_revision: AtomicU64,
+    copied_chip_revision: AtomicU64,
     tui_active: AtomicBool,
     launcher: OnceLock<TuiOverlayLauncher>,
     pub(crate) runtime: RwLock<TidyRuntimeState>,
@@ -51,20 +53,22 @@ pub(crate) struct TidyUiState {
 impl TidyUiState {
     pub(crate) fn new(config: TidyConfig) -> Self {
         Self {
-            config: RwLock::new(config),
+            config: RwLock::new(Arc::new(config)),
             revision: AtomicU64::new(1),
             config_revision: AtomicU64::new(1),
+            section_revision: AtomicU64::new(1),
+            copied_chip_revision: AtomicU64::new(1),
             tui_active: AtomicBool::new(false),
             launcher: OnceLock::new(),
             runtime: RwLock::new(TidyRuntimeState::default()),
         }
     }
 
-    pub(crate) fn config(&self) -> TidyConfig {
+    pub(crate) fn config(&self) -> Arc<TidyConfig> {
         self.config
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|_| Arc::new(TidyConfig::default()))
     }
 
     /// Lightweight lock-only check for per-item dynamic stamps without cloning [`TidyConfig`].
@@ -79,9 +83,37 @@ impl TidyUiState {
         self.config_revision.load(Ordering::Acquire)
     }
 
+    /// Revision for [`super::tools::TidyToolWidgetRenderer`] — changes only on config edits
+    /// or folded section toggles, not on turn/group folding or unrelated entry appends.
+    pub(crate) fn tool_widget_revision(&self) -> u64 {
+        self.config_revision
+            .load(Ordering::Acquire)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ self.section_revision.load(Ordering::Acquire)
+    }
+
+    /// Revision for [`super::tools::TidyMessageWidgetRenderer`] — changes only on config edits.
+    pub(crate) fn message_widget_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Acquire)
+    }
+
+    /// Revision for [`super::markdown::TidyMarkdownMiddleware`] — changes on config edits
+    /// and while a copied-chip flash transitions active/expired.
+    pub(crate) fn markdown_revision(&self) -> u64 {
+        let chip_token = if self.active_copied_chip(Instant::now()).is_some() {
+            self.copied_chip_revision.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        self.config_revision
+            .load(Ordering::Acquire)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ chip_token
+    }
+
     pub(crate) fn set_config(&self, config: TidyConfig) {
         if let Ok(mut guard) = self.config.write() {
-            *guard = config;
+            *guard = Arc::new(config);
         }
         self.config_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
@@ -89,7 +121,7 @@ impl TidyUiState {
 
     pub(crate) fn with_config_mut<R>(&self, f: impl FnOnce(&mut TidyConfig) -> R) -> Option<R> {
         let mut guard = self.config.write().ok()?;
-        let out = f(&mut guard);
+        let out = f(Arc::make_mut(&mut *guard));
         drop(guard);
         self.config_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
@@ -198,6 +230,7 @@ impl TidyUiState {
             let next = !rt.folded_sections.get(&key).copied().unwrap_or(false);
             rt.folded_sections.insert(key, next);
         }
+        self.section_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
     }
 
@@ -208,6 +241,7 @@ impl TidyUiState {
                 Instant::now() + Duration::from_millis(COPIED_FLASH_MS),
             ));
         }
+        self.copied_chip_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
     }
 
@@ -272,6 +306,8 @@ impl TidyUiState {
             }
         }
         self.config_revision.fetch_add(1, Ordering::AcqRel);
+        self.section_revision.fetch_add(1, Ordering::AcqRel);
+        self.copied_chip_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
     }
 
@@ -286,6 +322,7 @@ impl TidyUiState {
             }
         }
         self.config_revision.fetch_add(1, Ordering::AcqRel);
+        self.section_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
     }
 

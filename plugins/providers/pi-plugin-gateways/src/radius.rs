@@ -59,7 +59,13 @@ pub fn radius_gateway_url() -> String {
 fn baseline_catalog() -> &'static [ModelSpec] {
     static BASELINE: OnceLock<Vec<ModelSpec>> = OnceLock::new();
     BASELINE.get_or_init(|| {
-        serde_json::from_str(include_str!("data/radius.json")).expect("checked-in Radius catalog")
+        use std::io::Read;
+        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/radius.json.gz"));
+        let mut json = Vec::with_capacity(20 * 1024);
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut json)
+            .expect("decompress checked-in Radius catalog");
+        serde_json::from_slice(&json).expect("checked-in Radius catalog")
     })
 }
 
@@ -127,7 +133,7 @@ fn parse_gateway_chat_model(provider_id: &str, base_url: &str, raw: &Value) -> O
     if let Some(limits) = object.get("inputLimits")
         && let Ok(parsed) = serde_json::from_value(limits.clone())
     {
-        spec.input_limits = Some(parsed);
+        spec.input_limits = Some(Box::new(parsed));
     }
     if let Some(cache) = object.get("promptCache")
         && let Ok(parsed) = serde_json::from_value(cache.clone())
@@ -171,7 +177,7 @@ fn parse_gateway_classifier_model(
     if let Some(limits) = object.get("inputLimits")
         && let Ok(parsed) = serde_json::from_value(limits.clone())
     {
-        spec.input_limits = Some(parsed);
+        spec.input_limits = Some(Box::new(parsed));
     }
     Some(spec)
 }
@@ -203,7 +209,7 @@ fn parse_gateway_image_model(
     if let Some(limits) = object.get("inputLimits")
         && let Ok(parsed) = serde_json::from_value(limits.clone())
     {
-        spec.input_limits = Some(parsed);
+        spec.input_limits = Some(Box::new(parsed));
     }
     Some(spec)
 }
@@ -244,6 +250,31 @@ pub fn parse_radius_all_models_from_config(
             .map(AnyModelSpec::Image),
     );
     all
+}
+
+/// Reads every valid provider entry from `<agent_dir>/models-store.json` in a single file read
+/// and JSON parse.
+pub fn read_all_models_store_all_models(agent_dir: &Path) -> BTreeMap<String, Vec<AnyModelSpec>> {
+    let path = agent_dir.join("models-store.json");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let Ok(store) = serde_json::from_str::<BTreeMap<String, ModelsStoreEntry>>(content) else {
+        return BTreeMap::new();
+    };
+    store
+        .into_iter()
+        .map(|(provider_id, entry)| {
+            let models = entry
+                .models
+                .into_iter()
+                .filter_map(|raw| serde_json::from_value::<AnyModelSpec>(raw).ok())
+                .filter(|model| model.provider().as_str() == provider_id)
+                .collect::<Vec<_>>();
+            (provider_id, models)
+        })
+        .collect()
 }
 
 pub fn read_models_store_all_models(
@@ -425,14 +456,10 @@ pub async fn fetch_radius_catalog_all_models(
         return Ok((fallback, false));
     }
 
-    pi_provider::ensure_default_tls_provider();
-    let mut builder = Client::builder().timeout(Duration::from_secs(15));
-    if let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
-    }
-    let client = builder.build().map_err(|error| error.to_string())?;
+    let client = pi_provider::shared_reqwest_client(proxy)?;
     let mut request = client
         .get(format!("{gateway}/v1/config"))
+        .timeout(Duration::from_secs(15))
         .header("accept", "application/json")
         .bearer_auth(api_key);
     for (name, value) in headers {
@@ -716,11 +743,7 @@ pub mod oauth {
     }
 
     fn client() -> Client {
-        pi_provider::ensure_default_tls_provider();
-        Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .expect("TLS HTTP client")
+        pi_provider::shared_reqwest_client(None).expect("TLS HTTP client")
     }
 
     fn trusted_url(value: &str) -> Option<String> {
@@ -765,6 +788,7 @@ pub mod oauth {
         trusted_url(&gateway).ok_or_else(|| format!("Untrusted Radius gateway URL: {gateway}"))?;
         let response = client()
             .get(format!("{gateway}/v1/oauth"))
+            .timeout(REQUEST_TIMEOUT)
             .header("accept", "application/json")
             .send()
             .await
@@ -817,6 +841,7 @@ pub mod oauth {
         let gateway = normalize_radius_gateway_url(gateway);
         let response = client()
             .post(format!("{gateway}/v1/oauth/token"))
+            .timeout(REQUEST_TIMEOUT)
             .header("accept", "application/json")
             .form(fields)
             .send()
@@ -873,6 +898,7 @@ pub mod oauth {
         trusted_url(&gateway).ok_or_else(|| format!("Untrusted Radius gateway URL: {gateway}"))?;
         let response = client()
             .post(format!("{gateway}/v1/oauth/device"))
+            .timeout(REQUEST_TIMEOUT)
             .header("accept", "application/json")
             .form(&[("client_id", OAUTH_CLIENT_ID), ("scope", OAUTH_SCOPE)])
             .send()

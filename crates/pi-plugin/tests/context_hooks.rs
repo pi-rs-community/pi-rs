@@ -30,7 +30,7 @@ impl Plugin for ContextProbe {
                 message: "failed transform".into(),
             }),
             2 => Ok(ContextPatch {
-                messages: Some(vec![Message::User(UserMessage::text("replacement", 2))]),
+                messages: Some(vec![Message::user(UserMessage::text("replacement", 2))]),
             }),
             _ => Ok(ContextPatch::default()),
         }
@@ -52,7 +52,7 @@ async fn context_shares_read_snapshots_and_only_replaces_after_a_successful_patc
     )
     .unwrap();
     let (_, signal) = AbortHandle::new();
-    let original = Message::User(UserMessage::text("original", 1));
+    let original = Message::user(UserMessage::text("original", 1));
     let output = driver
         .context(&RunId::new("run"), &signal, vec![original.clone()])
         .await
@@ -66,7 +66,7 @@ async fn context_shares_read_snapshots_and_only_replaces_after_a_successful_patc
     assert_eq!(events[3].messages.as_slice(), output);
     assert_eq!(
         output,
-        vec![Message::User(UserMessage::text("replacement", 2))]
+        vec![Message::user(UserMessage::text("replacement", 2))]
     );
     assert_eq!(driver.diagnostics().len(), 1);
     assert_eq!(driver.diagnostics()[0].plugin_id.as_str(), "context-1");

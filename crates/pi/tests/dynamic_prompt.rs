@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use pi::{
     AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment,
     InMemorySessionRepository, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput,
-    SessionRepository, SessionState, SessionStore, SystemPrompt,
+    SessionRepository, SessionStore, SystemPrompt,
 };
 use pi_test_support::{
     ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
@@ -139,10 +139,8 @@ async fn create_materialized_log(
 
 async fn encode_repo_session(repo: &InMemorySessionRepository, id: &str) -> String {
     let opened = repo.open(id).await.unwrap();
-    SessionState::from_loaded(&opened.loaded)
-        .unwrap()
-        .encode_jsonl(&opened.loaded.header)
-        .unwrap()
+    let (header, state) = opened.into_state().unwrap();
+    state.encode_jsonl(&header).unwrap()
 }
 
 fn legacy_header(id: &str, policy_dir: &Path) -> pi_session::SessionHeader {
@@ -547,8 +545,12 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
     );
     assert_eq!(encode_repo_session(&repo, "interrupted-tools").await, saved);
     assert!(harness.sessions().sessions().is_empty());
-    let unchanged =
-        SessionState::from_loaded(&repo.open("interrupted-tools").await.unwrap().loaded).unwrap();
+    let (_, unchanged) = repo
+        .open("interrupted-tools")
+        .await
+        .unwrap()
+        .into_state()
+        .unwrap();
     assert!(unchanged.get_entry("recovered-selection").is_none());
     assert_eq!(
         unchanged

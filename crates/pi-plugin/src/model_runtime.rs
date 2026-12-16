@@ -14,12 +14,17 @@ pub struct ProviderStatus {
     pub availability: ProviderAvailability,
 }
 
+type ProviderModelsMap = HashMap<ProviderId, HashMap<ModelId, (PluginId, Arc<ModelSpec>)>>;
+type TypedProviderModelsMap =
+    HashMap<ProviderId, HashMap<ModelId, (PluginId, Arc<crate::AnyModelSpec>)>>;
+type TypedModelsMap = HashMap<crate::ModelType, TypedProviderModelsMap>;
+
 /// Read-only provider and model snapshot for one runtime generation.
 #[derive(Clone)]
 pub struct ModelRuntime {
     providers: HashMap<ProviderId, (PluginId, Arc<dyn Provider>)>,
-    models: HashMap<ModelKey, (PluginId, ModelSpec)>,
-    typed_models: HashMap<(crate::ModelType, ProviderId, ModelId), (PluginId, crate::AnyModelSpec)>,
+    models: ProviderModelsMap,
+    typed_models: TypedModelsMap,
     provider_order: Vec<ProviderId>,
     model_order: Vec<ModelKey>,
     typed_model_order: Vec<(crate::ModelType, ProviderId, ModelId)>,
@@ -28,19 +33,35 @@ pub struct ModelRuntime {
 impl ModelRuntime {
     pub(crate) fn new(
         providers: HashMap<ProviderId, (PluginId, Arc<dyn Provider>)>,
-        models: HashMap<ModelKey, (PluginId, ModelSpec)>,
+        models: HashMap<ModelKey, (PluginId, Arc<ModelSpec>)>,
         typed_models: HashMap<
             (crate::ModelType, ProviderId, ModelId),
-            (PluginId, crate::AnyModelSpec),
+            (PluginId, Arc<crate::AnyModelSpec>),
         >,
         provider_order: Vec<ProviderId>,
         model_order: Vec<ModelKey>,
         typed_model_order: Vec<(crate::ModelType, ProviderId, ModelId)>,
     ) -> Self {
+        let mut models_by_provider: ProviderModelsMap = HashMap::with_capacity(providers.len());
+        for ((provider, id), entry) in models {
+            models_by_provider
+                .entry(provider)
+                .or_default()
+                .insert(id, entry);
+        }
+        let mut typed_by_kind: TypedModelsMap = HashMap::new();
+        for ((kind, provider, id), entry) in typed_models {
+            typed_by_kind
+                .entry(kind)
+                .or_default()
+                .entry(provider)
+                .or_default()
+                .insert(id, entry);
+        }
         Self {
             providers,
-            models,
-            typed_models,
+            models: models_by_provider,
+            typed_models: typed_by_kind,
             provider_order,
             model_order,
             typed_model_order,
@@ -67,21 +88,21 @@ impl ModelRuntime {
 
     pub fn model(&self, provider: &ProviderId, id: &ModelId) -> Option<&ModelSpec> {
         self.models
-            .get(&(provider.clone(), id.clone()))
-            .map(|(_, model)| model)
+            .get(provider)?
+            .get(id)
+            .map(|(_, model)| model.as_ref())
     }
 
     pub fn model_owner(&self, provider: &ProviderId, id: &ModelId) -> Option<&PluginId> {
-        self.models
-            .get(&(provider.clone(), id.clone()))
-            .map(|(owner, _)| owner)
+        self.models.get(provider)?.get(id).map(|(owner, _)| owner)
     }
 
     pub fn models(&self) -> Vec<ModelSpec> {
         let mut models = self
             .models
             .values()
-            .map(|(_, model)| model.clone())
+            .flat_map(|by_id| by_id.values())
+            .map(|(_, model)| (**model).clone())
             .collect::<Vec<_>>();
         models.sort_by(|left, right| {
             left.provider
@@ -91,11 +112,31 @@ impl ModelRuntime {
         models
     }
 
+    pub fn available_model_refs(&self) -> Vec<&ModelSpec> {
+        let mut models = Vec::new();
+        for (provider_id, by_id) in &self.models {
+            let Some((_, provider)) = self.providers.get(provider_id) else {
+                continue;
+            };
+            if !provider.availability().is_available() {
+                continue;
+            }
+            for (_, model) in by_id.values() {
+                if provider.chat_model_availability(model).is_available() {
+                    models.push(model.as_ref());
+                }
+            }
+        }
+        models.sort_by(|left, right| {
+            left.provider
+                .cmp(&right.provider)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        models
+    }
+
     pub fn available_models(&self) -> Vec<ModelSpec> {
-        self.models()
-            .into_iter()
-            .filter(|model| self.model_is_available(model))
-            .collect()
+        self.available_model_refs().into_iter().cloned().collect()
     }
 
     pub fn model_of_type(
@@ -111,8 +152,10 @@ impl ModelRuntime {
                 .map(crate::AnyModelSpec::Chat);
         }
         self.typed_models
-            .get(&(model_type, provider.clone(), id.clone()))
-            .map(|(_, model)| model.clone())
+            .get(&model_type)?
+            .get(provider)?
+            .get(id)
+            .map(|(_, model)| (**model).clone())
     }
 
     pub fn models_of_type(
@@ -125,22 +168,30 @@ impl ModelRuntime {
             .filter(|candidate| provider.is_none_or(|provider| *candidate == provider))
             .flat_map(|provider| {
                 if model_type == crate::ModelType::Chat {
+                    let Some(by_id) = self.models.get(provider) else {
+                        return Vec::new();
+                    };
                     self.model_order
                         .iter()
                         .filter(|(candidate, _)| candidate == provider)
-                        .filter_map(|key| {
-                            self.models
-                                .get(key)
-                                .map(|(_, model)| crate::AnyModelSpec::Chat(model.clone()))
+                        .filter_map(|(_, id)| {
+                            by_id
+                                .get(id)
+                                .map(|(_, model)| crate::AnyModelSpec::Chat((**model).clone()))
                         })
                         .collect::<Vec<_>>()
                 } else {
+                    let Some(by_id) = self
+                        .typed_models
+                        .get(&model_type)
+                        .and_then(|by_provider| by_provider.get(provider))
+                    else {
+                        return Vec::new();
+                    };
                     self.typed_model_order
                         .iter()
                         .filter(|(kind, candidate, _)| *kind == model_type && candidate == provider)
-                        .filter_map(|key| {
-                            self.typed_models.get(key).map(|(_, model)| model.clone())
-                        })
+                        .filter_map(|(_, _, id)| by_id.get(id).map(|(_, model)| (**model).clone()))
                         .collect()
                 }
             })
@@ -152,14 +203,50 @@ impl ModelRuntime {
         model_type: crate::ModelType,
         provider: Option<&ProviderId>,
     ) -> Vec<crate::AnyModelSpec> {
-        self.models_of_type(model_type, provider)
-            .into_iter()
-            .filter(|model| {
-                self.providers
-                    .get(model.provider())
-                    .is_some_and(|(_, provider)| provider.model_availability(model).is_available())
-            })
-            .collect()
+        let mut results = Vec::new();
+        for candidate in self
+            .provider_order
+            .iter()
+            .filter(|candidate| provider.is_none_or(|provider| *candidate == provider))
+        {
+            let Some((_, implementation)) = self.providers.get(candidate) else {
+                continue;
+            };
+            if model_type == crate::ModelType::Chat {
+                let Some(by_id) = self.models.get(candidate) else {
+                    continue;
+                };
+                for (provider_key, id) in &self.model_order {
+                    if provider_key != candidate {
+                        continue;
+                    }
+                    if let Some((_, model)) = by_id.get(id)
+                        && implementation.chat_model_availability(model).is_available()
+                    {
+                        results.push(crate::AnyModelSpec::Chat((**model).clone()));
+                    }
+                }
+            } else {
+                let Some(by_id) = self
+                    .typed_models
+                    .get(&model_type)
+                    .and_then(|by_provider| by_provider.get(candidate))
+                else {
+                    continue;
+                };
+                for (kind, provider_key, id) in &self.typed_model_order {
+                    if *kind != model_type || provider_key != candidate {
+                        continue;
+                    }
+                    if let Some((_, model)) = by_id.get(id)
+                        && implementation.model_availability(model).is_available()
+                    {
+                        results.push((**model).clone());
+                    }
+                }
+            }
+        }
+        results
     }
 
     /// Authenticates providers once per query, then applies their filters to the
@@ -248,9 +335,8 @@ impl ModelRuntime {
         self.providers
             .get(&model.provider)
             .is_some_and(|(_, provider)| {
-                provider
-                    .model_availability(&crate::AnyModelSpec::Chat(model.clone()))
-                    .is_available()
+                provider.availability().is_available()
+                    && provider.chat_model_availability(model).is_available()
             })
     }
 
@@ -289,7 +375,8 @@ impl ModelRuntime {
         let mut matches = self
             .models
             .values()
-            .map(|(_, model)| model)
+            .flat_map(|by_id| by_id.values())
+            .map(|(_, model)| model.as_ref())
             .filter(|model| model.id.as_str() == reference || model.name == reference);
         let first = matches.next()?.clone();
         matches.next().is_none().then_some(first)

@@ -265,7 +265,7 @@ impl Plugin for SideEffectBoundary {
             session
                 .queue()
                 .enqueue_message(
-                    Message::User(pi_core::UserMessage::text("queued by hook", 2)),
+                    Message::user(pi_core::UserMessage::text("queued by hook", 2)),
                     pi_session::QueueKind::Steer,
                 )
                 .await
@@ -476,7 +476,7 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
                 session
                     .queue()
                     .enqueue_message(
-                        Message::User(pi_core::UserMessage::text("before settle steering", 99)),
+                        Message::user(pi_core::UserMessage::text("before settle steering", 99)),
                         pi_session::QueueKind::Steer,
                     )
                     .await
@@ -855,7 +855,7 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
             session
                 .queue()
                 .enqueue_message(
-                    Message::User(pi_core::UserMessage::text("steering input", 10)),
+                    Message::user(pi_core::UserMessage::text("steering input", 10)),
                     pi_session::QueueKind::Steer,
                 )
                 .await
@@ -863,7 +863,7 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
             session
                 .queue()
                 .enqueue_message(
-                    Message::User(pi_core::UserMessage::text("follow-up input", 11)),
+                    Message::user(pi_core::UserMessage::text("follow-up input", 11)),
                     pi_session::QueueKind::FollowUp,
                 )
                 .await
@@ -931,7 +931,7 @@ async fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() 
                 custom_type: "no-partial-write".into(),
                 data: None
             }),
-            SessionEntry::ContextEdit(edit)
+            SessionEntry::context_edit(edit)
         ])
         .await
         .is_err()
@@ -1085,14 +1085,12 @@ impl Plugin for BoundaryCompactionProbe {
 fn large_usage_turn() -> ScriptedTurn {
     use pi_core::{ResponseMetadata, StopReason, StreamEvent, Usage};
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                i64::MAX,
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            i64::MAX,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -1102,14 +1100,14 @@ fn large_usage_turn() -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: 10_000,
                 total_tokens: 10_000,
                 ..Default::default()
             },
-        },
+        ),
     ])
 }
 #[tokio::test]

@@ -6,11 +6,12 @@ use pi_provider::HttpBodyStream;
 use serde_json::{Value, json};
 
 async fn replay(events: Vec<Value>) -> Result<AssistantMessage, ProviderError> {
-    let bytes = events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect::<String>()
-        .into_bytes();
+    let bytes = pi_provider::Bytes::from(
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>(),
+    );
     let body: HttpBodyStream = Box::pin(futures::stream::iter([Ok(bytes)]));
     let (_, signal) = AbortHandle::new();
     let mut stream = responses::stream(

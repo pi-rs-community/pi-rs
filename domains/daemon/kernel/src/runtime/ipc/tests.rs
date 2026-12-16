@@ -986,7 +986,7 @@ fn snapshot_and_message_added_roundtrip_messages_with_tool_calls_over_ndjson() {
         provider_thinking_level: None,
         content: vec![
             ContentBlock::Text(TextContent::new("running git status")),
-            ContentBlock::ToolCall(ToolCall {
+            ContentBlock::tool_call(ToolCall {
                 id: ToolCallId::from("call-1"),
                 name: "bash".to_owned(),
                 arguments: Arc::from(
@@ -1023,7 +1023,7 @@ fn snapshot_and_message_added_roundtrip_messages_with_tool_calls_over_ndjson() {
             is_running: true,
             in_memory: true,
             messages: vec![
-                Message::User(UserMessage::text("check status", 90)),
+                Message::user(UserMessage::text("check status", 90)),
                 assistant.clone(),
             ],
             pending_approvals: Vec::new(),

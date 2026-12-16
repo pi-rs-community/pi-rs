@@ -5,6 +5,8 @@
 //! byte-compatible `cwd`, `workspace`, `sessionCwd`, and `isProjectTrusted` fields
 //! for `packages/pi`.
 
+use std::sync::{Arc, LazyLock, Mutex};
+
 use pi_core::Environment;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -15,34 +17,93 @@ pub const WORKSPACE_METADATA_KEY: &str = "pi-rs.workspace";
 /// Runtime-only environment metadata key storing the Coding host's project trust flag.
 pub const PROJECT_TRUSTED_ENV_KEY: &str = "pi-rs.project-trusted";
 
+/// Cached JS wire projection of [`WORKSPACE_METADATA_KEY`] containing both the
+/// projected `executionDir` string (`cwd`) and the stripped `WorkspaceSpec` JSON value.
+#[derive(Clone)]
+pub(crate) struct ProjectedEnvWorkspace {
+    pub(crate) cwd: Arc<str>,
+    pub(crate) workspace: Value,
+}
+
+const WORKSPACE_PROJECTION_CACHE_CAP: usize = 8;
+
+static EMPTY_WORKSPACE_PROJECTION: LazyLock<ProjectedEnvWorkspace> =
+    LazyLock::new(|| ProjectedEnvWorkspace {
+        cwd: Arc::from(""),
+        workspace: json!({
+            "roots": [],
+            "primaryRootId": "",
+            "executionDir": "",
+        }),
+    });
+
+type WorkspaceProjectionCacheEntry = (Arc<RawValue>, ProjectedEnvWorkspace);
+
+static WORKSPACE_PROJECTION_CACHE: LazyLock<Mutex<Vec<WorkspaceProjectionCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::with_capacity(WORKSPACE_PROJECTION_CACHE_CAP)));
+
+fn parse_workspace_projection(raw: &RawValue) -> ProjectedEnvWorkspace {
+    if let Ok(mut value) = serde_json::from_str::<Value>(raw.get()) {
+        let cwd = value
+            .get("executionDir")
+            .and_then(Value::as_str)
+            .map(Arc::<str>::from)
+            .unwrap_or_else(|| Arc::from(""));
+        if let Some(object) = value.as_object_mut() {
+            object.remove("schemaVersion");
+        }
+        return ProjectedEnvWorkspace {
+            cwd,
+            workspace: value,
+        };
+    }
+    EMPTY_WORKSPACE_PROJECTION.clone()
+}
+
+/// Projects `env`'s workspace metadata into both `cwd` and the JS `WorkspaceSpec`
+/// JSON shape in a single cached lookup.
+pub(crate) fn env_workspace_projection(env: &Environment) -> ProjectedEnvWorkspace {
+    let Some(raw) = env.metadata_raw(WORKSPACE_METADATA_KEY) else {
+        return EMPTY_WORKSPACE_PROJECTION.clone();
+    };
+    {
+        let cache = WORKSPACE_PROJECTION_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, projected)) = cache
+            .iter()
+            .rev()
+            .find(|(cached, _)| Arc::ptr_eq(cached, raw) || cached.get() == raw.get())
+        {
+            return projected.clone();
+        }
+    }
+    let projected = parse_workspace_projection(raw.as_ref());
+    let mut cache = WORKSPACE_PROJECTION_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache
+        .iter()
+        .any(|(cached, _)| Arc::ptr_eq(cached, raw) || cached.get() == raw.get())
+    {
+        if cache.len() >= WORKSPACE_PROJECTION_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((Arc::clone(raw), projected.clone()));
+    }
+    projected
+}
+
 /// Projects `env`'s workspace metadata into the JS `WorkspaceSpec` JSON shape
 /// (`{ roots, primaryRootId, executionDir }`), falling back to an empty virtual shape
 /// when no Coding workspace metadata is attached.
 pub(crate) fn env_workspace_value(env: &Environment) -> Value {
-    if let Some(raw) = env.metadata_raw(WORKSPACE_METADATA_KEY)
-        && let Ok(mut value) = serde_json::from_str::<Value>(raw.get())
-    {
-        if let Some(object) = value.as_object_mut() {
-            object.remove("schemaVersion");
-        }
-        return value;
-    }
-    json!({
-        "roots": [],
-        "primaryRootId": "",
-        "executionDir": "",
-    })
+    env_workspace_projection(env).workspace
 }
 
 /// Projects `env`'s execution directory (`executionDir`) string for JS callbacks.
 pub(crate) fn env_cwd_string(env: &Environment) -> String {
-    if let Some(raw) = env.metadata_raw(WORKSPACE_METADATA_KEY)
-        && let Ok(value) = serde_json::from_str::<Value>(raw.get())
-        && let Some(dir) = value.get("executionDir").and_then(Value::as_str)
-    {
-        return dir.to_string();
-    }
-    String::new()
+    env_workspace_projection(env).cwd.to_string()
 }
 
 /// Projects `env`'s runtime project-trust flag (`false` when absent).

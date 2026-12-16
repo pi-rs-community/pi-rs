@@ -304,7 +304,7 @@ async fn typed_context_calls_the_plugin_contract_without_json_round_trips() {
         .complete(
             DirectCompletionRequest {
                 system_prompt: "review".to_string(),
-                messages: vec![Message::User(UserMessage::text("history", 1))],
+                messages: vec![Message::user(UserMessage::text("history", 1))],
                 model: None,
                 thinking_level: None,
                 max_output_tokens: Some(256),

@@ -1895,8 +1895,8 @@ async fn sync_jsonl_header_cwd(jsonl_path: &Path, effective_cwd: &Path) -> Resul
     let opened = pi_session_jsonl::open_jsonl_journal(jsonl_path)
         .await
         .map_err(|e| e.to_string())?;
-    let mut header = opened.loaded.header;
-    drop(opened.journal);
+    let mut header = opened.header().clone();
+    drop(opened);
 
     let current_cwd = header.cwd().map_err(|e| e.to_string())?;
     let current_ws = header.workspace().map_err(|e| e.to_string())?;
@@ -2293,7 +2293,7 @@ mod tests {
                 ContentBlock::Text(TextContent::new(
                     "Checked repository status in the isolated worktree.",
                 )),
-                ContentBlock::ToolCall(ToolCall {
+                ContentBlock::tool_call(ToolCall {
                     id: ToolCallId::from("call-1"),
                     name: "bash".to_owned(),
                     arguments: Arc::from(
@@ -2381,7 +2381,7 @@ mod tests {
                                 is_running: true,
                                 in_memory: true,
                                 messages: vec![
-                                    Message::User(UserMessage::text(
+                                    Message::user(UserMessage::text(
                                         "Investigate payment webhook retry",
                                         1_700_000_000_000,
                                     )),
@@ -2641,7 +2641,7 @@ mod tests {
             .unwrap();
         let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap();
-        log.append_message(Message::User(UserMessage::text(
+        log.append_message(Message::user(UserMessage::text(
             "Fix retry jitter in isolated worktree",
             1_700_000_000_100,
         )))
@@ -2715,7 +2715,7 @@ mod tests {
             .unwrap();
         assert_eq!(config.cwd, worktree_dir);
         let resumed = launch.resumed_journal.expect("resumed JSONL journal");
-        assert_eq!(resumed.loaded.header.cwd().unwrap(), Some(worktree_dir));
+        assert_eq!(resumed.header().cwd().unwrap(), Some(worktree_dir));
         let log = pi_session::SessionStore::from_opened(resumed, tokio::runtime::Handle::current())
             .unwrap();
         let messages = log.load().unwrap().context().unwrap().runtime_messages();
@@ -2997,7 +2997,7 @@ mod tests {
     #[test]
     fn attach_renders_thinking_deltas_and_caches_historical_entries_across_streaming() {
         let history = vec![
-            Message::User(UserMessage::text("Summarize the diff", 1_700_000_000_000)),
+            Message::user(UserMessage::text("Summarize the diff", 1_700_000_000_000)),
             sample_assistant_with_bash(),
         ];
         let mut app = AttachApp::from_snapshot(minimal_snapshot(history, true));

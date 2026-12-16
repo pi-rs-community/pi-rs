@@ -81,7 +81,7 @@ async fn context_transforms_preserve_current_system_sections_without_exposing_th
         ..old.clone()
     };
     let original = vec![
-        Message::System(pi_core::SystemMessage {
+        Message::system(pi_core::SystemMessage {
             content: Vec::new(),
             sections: vec![
                 ("preamble".into(), Some("base".into())),
@@ -91,8 +91,8 @@ async fn context_transforms_preserve_current_system_sections_without_exposing_th
             tools_removed: None,
             timestamp_ms: 1,
         }),
-        Message::User(UserMessage::text("original", 2)),
-        Message::System(pi_core::SystemMessage {
+        Message::user(UserMessage::text("original", 2)),
+        Message::system(pi_core::SystemMessage {
             content: Vec::new(),
             sections: vec![
                 ("preamble".into(), Some("updated".into())),
@@ -134,7 +134,7 @@ async fn context_transforms_preserve_current_system_sections_without_exposing_th
             assert_eq!(pi_core::SystemMessage::fold("", &output), "updated");
             assert_eq!(
                 output[1],
-                Message::User(UserMessage::text("replacement", 2))
+                Message::user(UserMessage::text("replacement", 2))
             );
         }
     }
@@ -184,7 +184,7 @@ impl Plugin for NativeContext {
         event: ContextEvent,
     ) -> Result<ContextPatch, PluginError> {
         let mut messages = Arc::unwrap_or_clone(event.messages);
-        messages.push(Message::User(UserMessage::text("native", 2)));
+        messages.push(Message::user(UserMessage::text("native", 2)));
         Ok(ContextPatch {
             messages: Some(messages),
         })
@@ -197,7 +197,7 @@ async fn dispatch(driver: &PluginDriver) -> Vec<Message> {
         .context(
             &RunId::new("run"),
             &signal,
-            vec![Message::User(UserMessage::text("original", 1))],
+            vec![Message::user(UserMessage::text("original", 1))],
         )
         .await
         .unwrap()
@@ -266,7 +266,7 @@ async fn replacements_are_validated_before_later_callbacks_and_errors_keep_the_c
     assert_eq!(batches[2].messages.as_ref(), &output);
     assert_eq!(
         output,
-        vec![Message::User(UserMessage::text("replacement", 2))]
+        vec![Message::user(UserMessage::text("replacement", 2))]
     );
     let errors = driver.diagnostics();
     assert_eq!(errors.len(), 2);

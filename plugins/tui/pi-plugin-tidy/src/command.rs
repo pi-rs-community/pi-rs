@@ -310,7 +310,7 @@ impl TidyCommand {
     fn current_config(&self) -> TidyConfig {
         #[cfg(feature = "ratatui")]
         {
-            self.ui_state.config()
+            (*self.ui_state.config()).clone()
         }
         #[cfg(not(feature = "ratatui"))]
         {

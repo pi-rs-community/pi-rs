@@ -17,7 +17,7 @@ async fn settled_open_restores_the_selected_context() {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: state.active_tools,
         }),
-        message_entry(Message::User(UserMessage::text("remember me", 1))),
+        message_entry(Message::user(UserMessage::text("remember me", 1))),
     ])
     .await
     .unwrap();
@@ -270,7 +270,7 @@ async fn new_session_is_saved_only_after_the_first_conversation_message() {
     // survives in persistence even if the first turn never finishes.
     session
         .activity
-        .message_ended(&Message::User(UserMessage::text("user first", 1)), None)
+        .message_ended(&Message::user(UserMessage::text("user first", 1)), None)
         .await
         .unwrap();
     assert!(session.history().is_materialized());
@@ -557,7 +557,7 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
         .unwrap();
     let leaf = session
         .store()
-        .append_message(Message::User(UserMessage::text("branch", 1)))
+        .append_message(Message::user(UserMessage::text("branch", 1)))
         .await
         .unwrap();
 

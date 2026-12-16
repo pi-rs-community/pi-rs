@@ -782,7 +782,7 @@ fn derive_tool_batch(
             });
             ToolBatchCallState {
                 tool_index,
-                tool_call,
+                tool_call: *tool_call,
                 started: started.cloned(),
                 result_exists: result.is_some(),
                 terminate,
@@ -1016,7 +1016,7 @@ pub fn reduce_lane_operation(
                 Some(Message::Assistant(message))
                     if message.stop_reason == StopReason::Deferred =>
                 {
-                    message.deferred.as_ref()
+                    message.deferred.as_deref()
                 }
                 _ => None,
             }
@@ -1158,7 +1158,7 @@ mod tests {
     fn user_target(id: &str, text: &str) -> ProvisionedEntry {
         ProvisionedEntry {
             id: id.to_string(),
-            entry: Arc::new(SessionEntry::message(agent_message(Message::User(
+            entry: Arc::new(SessionEntry::message(agent_message(Message::user(
                 UserMessage::text(text, 1),
             )))),
         }
@@ -1183,14 +1183,16 @@ mod tests {
             usage: Usage::default(),
             stop_reason,
             error_message: (stop_reason == StopReason::Error).then(|| "failed".to_string()),
-            deferred: with_deferred_handle.then(|| DeferredHandle {
-                provider: ProviderId::new("openai"),
-                model_id: ModelId::new("test-model"),
-                api: "openai-responses".to_string(),
-                id: "deferred-1".to_string(),
-                expires_at: None,
-                poll_after_ms: None,
-                data: None,
+            deferred: with_deferred_handle.then(|| {
+                Box::new(DeferredHandle {
+                    provider: ProviderId::new("openai"),
+                    model_id: ModelId::new("test-model"),
+                    api: "openai-responses".to_string(),
+                    id: "deferred-1".to_string(),
+                    expires_at: None,
+                    poll_after_ms: None,
+                    data: None,
+                })
             }),
             raw_stop_reason: None,
             end_turn: None,
@@ -1509,7 +1511,7 @@ mod tests {
 
         let assistant_tools = assistant_target(
             "assistant-tools",
-            vec![ContentBlock::ToolCall(ToolCall::new(
+            vec![ContentBlock::tool_call(ToolCall::new(
                 "call-1",
                 "tool-1",
                 crate::test_raw_json(json!({})),
@@ -1610,7 +1612,7 @@ mod tests {
 
         let assistant_tools = assistant_target(
             "assistant-tools",
-            vec![ContentBlock::ToolCall(ToolCall::new(
+            vec![ContentBlock::tool_call(ToolCall::new(
                 "call-1",
                 "tool-1",
                 crate::test_raw_json(nested_json(valid_depth)),
@@ -1757,7 +1759,7 @@ mod tests {
     fn reduces_tool_batch_deferred_handle_and_terminal_failure() {
         let assistant_tools = assistant_target(
             "assistant-tools",
-            vec![ContentBlock::ToolCall(ToolCall::new(
+            vec![ContentBlock::tool_call(ToolCall::new(
                 "call-1",
                 "tool-1",
                 crate::test_raw_json(json!({})),

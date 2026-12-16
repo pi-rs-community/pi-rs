@@ -173,588 +173,619 @@ const DEFAULT_SPEC: LangSpec = LangSpec {
     call_functions: true,
 };
 
-fn spec(lang: Lang) -> LangSpec {
+const RUST_SPEC: LangSpec = LangSpec {
+    keywords: &[
+        "Self",
+        "as",
+        "async",
+        "await",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "dyn",
+        "else",
+        "enum",
+        "extern",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "macro_rules",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while",
+        "yield",
+    ],
+    literals: &["Err", "None", "Ok", "Some", "false", "true"],
+    types: &[
+        "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize", "str", "u128",
+        "u16", "u32", "u64", "u8", "usize",
+    ],
+    meta_sigils: &['\''],
+    ..DEFAULT_SPEC
+};
+
+const SCRIPT_SPEC: LangSpec = LangSpec {
+    strings: &[DOUBLE, SINGLE, BACKTICK],
+    keywords: &[
+        "as",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "declare",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "finally",
+        "for",
+        "from",
+        "function",
+        "get",
+        "if",
+        "implements",
+        "import",
+        "in",
+        "infer",
+        "instanceof",
+        "interface",
+        "keyof",
+        "let",
+        "namespace",
+        "new",
+        "of",
+        "private",
+        "protected",
+        "public",
+        "readonly",
+        "return",
+        "satisfies",
+        "set",
+        "static",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "try",
+        "type",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "yield",
+    ],
+    literals: &["Infinity", "NaN", "false", "null", "true", "undefined"],
+    extra_identifier: &['_', '$'],
+    ..DEFAULT_SPEC
+};
+
+const PYTHON_SPEC: LangSpec = LangSpec {
+    line_comments: &["#"],
+    block_comment: None,
+    strings: &[TRIPLE_DOUBLE, TRIPLE_SINGLE, DOUBLE, SINGLE],
+    keywords: &[
+        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "match", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+        "with", "yield",
+    ],
+    literals: &["False", "None", "True", "cls", "self"],
+    meta_sigils: &['@'],
+    ..DEFAULT_SPEC
+};
+
+const GO_SPEC: LangSpec = LangSpec {
+    strings: &[DOUBLE, BACKTICK, SINGLE],
+    keywords: &[
+        "break",
+        "case",
+        "chan",
+        "const",
+        "continue",
+        "default",
+        "defer",
+        "else",
+        "fallthrough",
+        "for",
+        "func",
+        "go",
+        "goto",
+        "if",
+        "import",
+        "interface",
+        "map",
+        "package",
+        "range",
+        "return",
+        "select",
+        "struct",
+        "switch",
+        "type",
+        "var",
+    ],
+    literals: &[
+        "bool", "byte", "error", "false", "float32", "float64", "int", "int16", "int32", "int64",
+        "int8", "iota", "nil", "rune", "string", "true", "uint", "uint16", "uint32", "uint64",
+        "uint8",
+    ],
+    ..DEFAULT_SPEC
+};
+
+const C_SPEC: LangSpec = LangSpec {
+    keywords: &[
+        "auto",
+        "break",
+        "case",
+        "class",
+        "const",
+        "constexpr",
+        "continue",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "explicit",
+        "extern",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "inline",
+        "namespace",
+        "new",
+        "operator",
+        "override",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "return",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "throw",
+        "try",
+        "typedef",
+        "typename",
+        "union",
+        "using",
+        "virtual",
+        "volatile",
+        "while",
+    ],
+    literals: &[
+        "NULL", "bool", "char", "double", "false", "float", "int", "long", "nullptr", "short",
+        "signed", "size_t", "true", "uint32_t", "uint64_t", "uint8_t", "unsigned", "void",
+    ],
+    meta_sigils: &['#'],
+    ..DEFAULT_SPEC
+};
+
+const JAVA_SPEC: LangSpec = LangSpec {
+    keywords: &[
+        "abstract",
+        "as",
+        "assert",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "companion",
+        "const",
+        "continue",
+        "data",
+        "def",
+        "default",
+        "do",
+        "else",
+        "enum",
+        "extends",
+        "final",
+        "finally",
+        "for",
+        "fun",
+        "if",
+        "implements",
+        "import",
+        "instanceof",
+        "interface",
+        "internal",
+        "is",
+        "lateinit",
+        "native",
+        "new",
+        "object",
+        "open",
+        "operator",
+        "override",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "sealed",
+        "static",
+        "super",
+        "suspend",
+        "switch",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "trait",
+        "transient",
+        "try",
+        "val",
+        "var",
+        "volatile",
+        "when",
+        "while",
+        "yield",
+    ],
+    literals: &[
+        "String", "Unit", "boolean", "byte", "char", "double", "false", "float", "int", "long",
+        "null", "short", "true", "void",
+    ],
+    meta_sigils: &['@'],
+    ..DEFAULT_SPEC
+};
+
+const RUBY_SPEC: LangSpec = LangSpec {
+    line_comments: &["#"],
+    block_comment: None,
+    keywords: &[
+        "alias",
+        "and",
+        "attr_accessor",
+        "attr_reader",
+        "attr_writer",
+        "begin",
+        "break",
+        "case",
+        "class",
+        "def",
+        "defined?",
+        "do",
+        "else",
+        "elsif",
+        "end",
+        "ensure",
+        "for",
+        "if",
+        "in",
+        "module",
+        "next",
+        "not",
+        "or",
+        "redo",
+        "require",
+        "require_relative",
+        "rescue",
+        "retry",
+        "return",
+        "then",
+        "undef",
+        "unless",
+        "until",
+        "when",
+        "while",
+        "yield",
+    ],
+    literals: &["__FILE__", "__dir__", "false", "nil", "self", "true"],
+    extra_identifier: &['_', '?', '!'],
+    meta_sigils: &['@', '$', ':'],
+    ..DEFAULT_SPEC
+};
+
+const SWIFT_SPEC: LangSpec = LangSpec {
+    strings: &[TRIPLE_DOUBLE, DOUBLE],
+    keywords: &[
+        "actor",
+        "as",
+        "associatedtype",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "continue",
+        "default",
+        "defer",
+        "deinit",
+        "do",
+        "else",
+        "enum",
+        "extension",
+        "fallthrough",
+        "fileprivate",
+        "final",
+        "for",
+        "func",
+        "guard",
+        "if",
+        "import",
+        "in",
+        "indirect",
+        "init",
+        "inout",
+        "internal",
+        "is",
+        "lazy",
+        "let",
+        "mutating",
+        "nonisolated",
+        "open",
+        "operator",
+        "private",
+        "protocol",
+        "public",
+        "repeat",
+        "rethrows",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "subscript",
+        "super",
+        "switch",
+        "throw",
+        "throws",
+        "try",
+        "typealias",
+        "var",
+        "where",
+        "while",
+    ],
+    literals: &[
+        "Any", "Bool", "Double", "Int", "String", "Void", "false", "nil", "some", "true",
+    ],
+    meta_sigils: &['@', '#'],
+    ..DEFAULT_SPEC
+};
+
+const JSON_SPEC: LangSpec = LangSpec {
+    line_comments: &["//"],
+    strings: &[DOUBLE],
+    keywords: &[],
+    literals: &["false", "null", "true"],
+    capitalized_types: false,
+    call_functions: false,
+    ..DEFAULT_SPEC
+};
+
+const YAML_SPEC: LangSpec = LangSpec {
+    line_comments: &["#"],
+    block_comment: None,
+    strings: &[DOUBLE, SINGLE],
+    keywords: &[],
+    literals: &["false", "no", "null", "off", "on", "true", "yes", "~"],
+    capitalized_types: false,
+    call_functions: false,
+    ..DEFAULT_SPEC
+};
+
+const TOML_SPEC: LangSpec = LangSpec {
+    line_comments: &["#"],
+    block_comment: None,
+    strings: &[TRIPLE_DOUBLE, DOUBLE, SINGLE],
+    keywords: &[],
+    literals: &["false", "true"],
+    capitalized_types: false,
+    call_functions: false,
+    ..DEFAULT_SPEC
+};
+
+const SHELL_SPEC: LangSpec = LangSpec {
+    line_comments: &["#"],
+    block_comment: None,
+    strings: &[DOUBLE, SINGLE],
+    keywords: &[
+        "ARG",
+        "CMD",
+        "COPY",
+        "ENTRYPOINT",
+        "ENV",
+        "EXPOSE",
+        "FROM",
+        "RUN",
+        "WORKDIR",
+        "case",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "esac",
+        "export",
+        "fi",
+        "for",
+        "function",
+        "if",
+        "in",
+        "local",
+        "return",
+        "select",
+        "then",
+        "until",
+        "while",
+    ],
+    literals: &["false", "true"],
+    extra_identifier: &['_', '-'],
+    meta_sigils: &['$'],
+    capitalized_types: false,
+    ..DEFAULT_SPEC
+};
+
+const CSS_SPEC: LangSpec = LangSpec {
+    line_comments: &[],
+    strings: &[DOUBLE, SINGLE],
+    keywords: &[
+        "and",
+        "font-face",
+        "from",
+        "import",
+        "important",
+        "keyframes",
+        "media",
+        "not",
+        "only",
+        "supports",
+        "to",
+    ],
+    literals: &["auto", "inherit", "initial", "none", "transparent", "unset"],
+    extra_identifier: &['_', '-'],
+    meta_sigils: &['@', '$', '#', '.', '&'],
+    capitalized_types: false,
+    ..DEFAULT_SPEC
+};
+
+const HTML_SPEC: LangSpec = LangSpec {
+    line_comments: &[],
+    block_comment: Some(("<!--", "-->")),
+    strings: &[DOUBLE, SINGLE],
+    keywords: &[],
+    literals: &[],
+    extra_identifier: &['_', '-', ':'],
+    capitalized_types: false,
+    call_functions: false,
+    ..DEFAULT_SPEC
+};
+
+const SQL_SPEC: LangSpec = LangSpec {
+    line_comments: &["--", "#"],
+    strings: &[SINGLE, DOUBLE],
+    keywords: &[
+        "add",
+        "all",
+        "alter",
+        "and",
+        "as",
+        "asc",
+        "begin",
+        "between",
+        "by",
+        "case",
+        "cast",
+        "column",
+        "commit",
+        "constraint",
+        "create",
+        "cross",
+        "default",
+        "delete",
+        "desc",
+        "distinct",
+        "drop",
+        "else",
+        "end",
+        "exists",
+        "foreign",
+        "from",
+        "full",
+        "group",
+        "having",
+        "if",
+        "in",
+        "index",
+        "inner",
+        "insert",
+        "into",
+        "is",
+        "join",
+        "key",
+        "left",
+        "like",
+        "limit",
+        "not",
+        "offset",
+        "on",
+        "or",
+        "order",
+        "outer",
+        "primary",
+        "references",
+        "returning",
+        "right",
+        "rollback",
+        "select",
+        "set",
+        "table",
+        "then",
+        "transaction",
+        "union",
+        "unique",
+        "update",
+        "values",
+        "view",
+        "when",
+        "where",
+        "with",
+    ],
+    literals: &["false", "null", "true"],
+    capitalized_types: false,
+    ..DEFAULT_SPEC
+};
+
+const SPECIAL_SPEC: LangSpec = LangSpec {
+    line_comments: &[],
+    block_comment: None,
+    strings: &[],
+    keywords: &[],
+    literals: &[],
+    capitalized_types: false,
+    call_functions: false,
+    ..DEFAULT_SPEC
+};
+
+fn spec(lang: Lang) -> &'static LangSpec {
     match lang {
-        Lang::Rust => LangSpec {
-            keywords: &[
-                "as",
-                "async",
-                "await",
-                "break",
-                "const",
-                "continue",
-                "crate",
-                "dyn",
-                "else",
-                "enum",
-                "extern",
-                "fn",
-                "for",
-                "if",
-                "impl",
-                "in",
-                "let",
-                "loop",
-                "match",
-                "mod",
-                "move",
-                "mut",
-                "pub",
-                "ref",
-                "return",
-                "self",
-                "Self",
-                "static",
-                "struct",
-                "super",
-                "trait",
-                "type",
-                "unsafe",
-                "use",
-                "where",
-                "while",
-                "yield",
-                "macro_rules",
-            ],
-            literals: &["true", "false", "None", "Some", "Ok", "Err"],
-            types: &[
-                "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "str",
-                "u8", "u16", "u32", "u64", "u128", "usize",
-            ],
-            meta_sigils: &['\''],
-            ..DEFAULT_SPEC
-        },
-        Lang::Script => LangSpec {
-            strings: &[DOUBLE, SINGLE, BACKTICK],
-            keywords: &[
-                "as",
-                "async",
-                "await",
-                "break",
-                "case",
-                "catch",
-                "class",
-                "const",
-                "continue",
-                "debugger",
-                "declare",
-                "default",
-                "delete",
-                "do",
-                "else",
-                "enum",
-                "export",
-                "extends",
-                "finally",
-                "for",
-                "from",
-                "function",
-                "get",
-                "if",
-                "implements",
-                "import",
-                "in",
-                "infer",
-                "instanceof",
-                "interface",
-                "keyof",
-                "let",
-                "namespace",
-                "new",
-                "of",
-                "private",
-                "protected",
-                "public",
-                "readonly",
-                "return",
-                "satisfies",
-                "set",
-                "static",
-                "super",
-                "switch",
-                "this",
-                "throw",
-                "try",
-                "type",
-                "typeof",
-                "var",
-                "void",
-                "while",
-                "yield",
-            ],
-            literals: &["true", "false", "null", "undefined", "NaN", "Infinity"],
-            extra_identifier: &['_', '$'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Python => LangSpec {
-            line_comments: &["#"],
-            block_comment: None,
-            strings: &[TRIPLE_DOUBLE, TRIPLE_SINGLE, DOUBLE, SINGLE],
-            keywords: &[
-                "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
-                "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
-                "import", "in", "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise",
-                "return", "try", "while", "with", "yield",
-            ],
-            literals: &["True", "False", "None", "self", "cls"],
-            meta_sigils: &['@'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Go => LangSpec {
-            strings: &[DOUBLE, BACKTICK, SINGLE],
-            keywords: &[
-                "break",
-                "case",
-                "chan",
-                "const",
-                "continue",
-                "default",
-                "defer",
-                "else",
-                "fallthrough",
-                "for",
-                "func",
-                "go",
-                "goto",
-                "if",
-                "import",
-                "interface",
-                "map",
-                "package",
-                "range",
-                "return",
-                "select",
-                "struct",
-                "switch",
-                "type",
-                "var",
-            ],
-            literals: &[
-                "true", "false", "nil", "iota", "bool", "byte", "error", "float32", "float64",
-                "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8",
-                "uint16", "uint32", "uint64",
-            ],
-            ..DEFAULT_SPEC
-        },
-        Lang::C => LangSpec {
-            keywords: &[
-                "auto",
-                "break",
-                "case",
-                "class",
-                "const",
-                "constexpr",
-                "continue",
-                "default",
-                "delete",
-                "do",
-                "else",
-                "enum",
-                "explicit",
-                "extern",
-                "for",
-                "friend",
-                "goto",
-                "if",
-                "inline",
-                "namespace",
-                "new",
-                "operator",
-                "override",
-                "private",
-                "protected",
-                "public",
-                "register",
-                "return",
-                "sizeof",
-                "static",
-                "struct",
-                "switch",
-                "template",
-                "this",
-                "throw",
-                "try",
-                "typedef",
-                "typename",
-                "union",
-                "using",
-                "virtual",
-                "volatile",
-                "while",
-            ],
-            literals: &[
-                "true", "false", "NULL", "nullptr", "bool", "char", "double", "float", "int",
-                "long", "short", "signed", "unsigned", "void", "size_t", "uint8_t", "uint32_t",
-                "uint64_t",
-            ],
-            meta_sigils: &['#'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Java => LangSpec {
-            keywords: &[
-                "abstract",
-                "as",
-                "assert",
-                "break",
-                "case",
-                "catch",
-                "class",
-                "companion",
-                "const",
-                "continue",
-                "data",
-                "def",
-                "default",
-                "do",
-                "else",
-                "enum",
-                "extends",
-                "final",
-                "finally",
-                "for",
-                "fun",
-                "if",
-                "implements",
-                "import",
-                "instanceof",
-                "interface",
-                "internal",
-                "is",
-                "lateinit",
-                "native",
-                "new",
-                "object",
-                "open",
-                "operator",
-                "override",
-                "package",
-                "private",
-                "protected",
-                "public",
-                "return",
-                "sealed",
-                "static",
-                "super",
-                "suspend",
-                "switch",
-                "synchronized",
-                "this",
-                "throw",
-                "throws",
-                "trait",
-                "transient",
-                "try",
-                "val",
-                "var",
-                "volatile",
-                "when",
-                "while",
-                "yield",
-            ],
-            literals: &[
-                "true", "false", "null", "boolean", "byte", "char", "double", "float", "int",
-                "long", "short", "void", "String", "Unit",
-            ],
-            meta_sigils: &['@'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Ruby => LangSpec {
-            line_comments: &["#"],
-            block_comment: None,
-            keywords: &[
-                "alias",
-                "and",
-                "begin",
-                "break",
-                "case",
-                "class",
-                "def",
-                "defined?",
-                "do",
-                "else",
-                "elsif",
-                "end",
-                "ensure",
-                "for",
-                "if",
-                "in",
-                "module",
-                "next",
-                "not",
-                "or",
-                "redo",
-                "rescue",
-                "retry",
-                "return",
-                "then",
-                "undef",
-                "unless",
-                "until",
-                "when",
-                "while",
-                "yield",
-                "require",
-                "require_relative",
-                "attr_accessor",
-                "attr_reader",
-                "attr_writer",
-            ],
-            literals: &["true", "false", "nil", "self", "__FILE__", "__dir__"],
-            extra_identifier: &['_', '?', '!'],
-            meta_sigils: &['@', '$', ':'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Swift => LangSpec {
-            strings: &[TRIPLE_DOUBLE, DOUBLE],
-            keywords: &[
-                "actor",
-                "as",
-                "associatedtype",
-                "async",
-                "await",
-                "break",
-                "case",
-                "catch",
-                "class",
-                "continue",
-                "default",
-                "defer",
-                "deinit",
-                "do",
-                "else",
-                "enum",
-                "extension",
-                "fallthrough",
-                "fileprivate",
-                "final",
-                "for",
-                "func",
-                "guard",
-                "if",
-                "import",
-                "in",
-                "indirect",
-                "init",
-                "inout",
-                "internal",
-                "is",
-                "lazy",
-                "let",
-                "mutating",
-                "nonisolated",
-                "open",
-                "operator",
-                "private",
-                "protocol",
-                "public",
-                "repeat",
-                "rethrows",
-                "return",
-                "self",
-                "static",
-                "struct",
-                "subscript",
-                "super",
-                "switch",
-                "throw",
-                "throws",
-                "try",
-                "typealias",
-                "var",
-                "where",
-                "while",
-            ],
-            literals: &[
-                "true", "false", "nil", "Any", "Bool", "Double", "Int", "String", "Void", "some",
-            ],
-            meta_sigils: &['@', '#'],
-            ..DEFAULT_SPEC
-        },
-        Lang::Json => LangSpec {
-            line_comments: &["//"],
-            strings: &[DOUBLE],
-            keywords: &[],
-            literals: &["true", "false", "null"],
-            capitalized_types: false,
-            call_functions: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Yaml => LangSpec {
-            line_comments: &["#"],
-            block_comment: None,
-            strings: &[DOUBLE, SINGLE],
-            keywords: &[],
-            literals: &["true", "false", "null", "yes", "no", "on", "off", "~"],
-            capitalized_types: false,
-            call_functions: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Toml => LangSpec {
-            line_comments: &["#"],
-            block_comment: None,
-            strings: &[TRIPLE_DOUBLE, DOUBLE, SINGLE],
-            keywords: &[],
-            literals: &["true", "false"],
-            capitalized_types: false,
-            call_functions: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Shell => LangSpec {
-            line_comments: &["#"],
-            block_comment: None,
-            strings: &[DOUBLE, SINGLE],
-            keywords: &[
-                "case",
-                "do",
-                "done",
-                "elif",
-                "else",
-                "esac",
-                "export",
-                "fi",
-                "for",
-                "function",
-                "if",
-                "in",
-                "local",
-                "return",
-                "select",
-                "then",
-                "until",
-                "while",
-                "ARG",
-                "COPY",
-                "CMD",
-                "ENV",
-                "EXPOSE",
-                "FROM",
-                "RUN",
-                "WORKDIR",
-                "ENTRYPOINT",
-            ],
-            literals: &["true", "false"],
-            extra_identifier: &['_', '-'],
-            meta_sigils: &['$'],
-            capitalized_types: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Css => LangSpec {
-            line_comments: &[],
-            strings: &[DOUBLE, SINGLE],
-            keywords: &[
-                "important",
-                "media",
-                "keyframes",
-                "import",
-                "supports",
-                "font-face",
-                "from",
-                "to",
-                "and",
-                "not",
-                "only",
-            ],
-            literals: &["auto", "none", "inherit", "initial", "unset", "transparent"],
-            extra_identifier: &['_', '-'],
-            meta_sigils: &['@', '$', '#', '.', '&'],
-            capitalized_types: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Html => LangSpec {
-            line_comments: &[],
-            block_comment: Some(("<!--", "-->")),
-            strings: &[DOUBLE, SINGLE],
-            keywords: &[],
-            literals: &[],
-            extra_identifier: &['_', '-', ':'],
-            capitalized_types: false,
-            call_functions: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Sql => LangSpec {
-            line_comments: &["--", "#"],
-            strings: &[SINGLE, DOUBLE],
-            keywords: &[
-                "add",
-                "all",
-                "alter",
-                "and",
-                "as",
-                "asc",
-                "begin",
-                "between",
-                "by",
-                "case",
-                "cast",
-                "column",
-                "commit",
-                "constraint",
-                "create",
-                "cross",
-                "default",
-                "delete",
-                "desc",
-                "distinct",
-                "drop",
-                "else",
-                "end",
-                "exists",
-                "foreign",
-                "from",
-                "full",
-                "group",
-                "having",
-                "if",
-                "in",
-                "index",
-                "inner",
-                "insert",
-                "into",
-                "is",
-                "join",
-                "key",
-                "left",
-                "like",
-                "limit",
-                "not",
-                "offset",
-                "on",
-                "or",
-                "order",
-                "outer",
-                "primary",
-                "references",
-                "returning",
-                "right",
-                "rollback",
-                "select",
-                "set",
-                "table",
-                "then",
-                "transaction",
-                "union",
-                "unique",
-                "update",
-                "values",
-                "view",
-                "when",
-                "where",
-                "with",
-            ],
-            literals: &["null", "true", "false"],
-            capitalized_types: false,
-            ..DEFAULT_SPEC
-        },
-        Lang::Diff | Lang::Markdown | Lang::Latex => LangSpec {
-            line_comments: &[],
-            block_comment: None,
-            strings: &[],
-            keywords: &[],
-            literals: &[],
-            capitalized_types: false,
-            call_functions: false,
-            ..DEFAULT_SPEC
-        },
+        Lang::Rust => &RUST_SPEC,
+        Lang::Script => &SCRIPT_SPEC,
+        Lang::Python => &PYTHON_SPEC,
+        Lang::Go => &GO_SPEC,
+        Lang::C => &C_SPEC,
+        Lang::Java => &JAVA_SPEC,
+        Lang::Ruby => &RUBY_SPEC,
+        Lang::Swift => &SWIFT_SPEC,
+        Lang::Json => &JSON_SPEC,
+        Lang::Yaml => &YAML_SPEC,
+        Lang::Toml => &TOML_SPEC,
+        Lang::Shell => &SHELL_SPEC,
+        Lang::Css => &CSS_SPEC,
+        Lang::Html => &HTML_SPEC,
+        Lang::Sql => &SQL_SPEC,
+        Lang::Diff | Lang::Markdown | Lang::Latex => &SPECIAL_SPEC,
     }
 }
 
@@ -977,19 +1008,33 @@ fn markdown_line(line: &str) -> Vec<Token> {
 
 /// Tokenize one line. Returns its spans plus the carry for the next line.
 pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry) {
-    let spec = spec(lang);
+    let mut tokens = Vec::new();
+    let next = tokenize_line_into(lang, spec(lang), line, carry, &mut tokens);
+    (tokens, next)
+}
+
+fn tokenize_line_into(
+    lang: Lang,
+    spec: &LangSpec,
+    line: &str,
+    carry: Carry,
+    tokens: &mut Vec<Token>,
+) -> Carry {
+    tokens.clear();
     if lang == Lang::Diff {
-        return (diff_line(line), Carry::None);
+        *tokens = diff_line(line);
+        return Carry::None;
     }
     if lang == Lang::Latex {
-        return (latex_line(line), Carry::None);
+        *tokens = latex_line(line);
+        return Carry::None;
     }
     if lang == Lang::Markdown {
-        return (markdown_line(line), Carry::None);
+        *tokens = markdown_line(line);
+        return Carry::None;
     }
 
     let bytes = line.as_bytes();
-    let mut tokens: Vec<Token> = Vec::new();
     let mut index = 0usize;
     let mut carry = carry;
 
@@ -997,35 +1042,34 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
     match carry {
         Carry::BlockComment => {
             let Some((_, close)) = spec.block_comment else {
-                return (tokens, Carry::None);
+                return Carry::None;
             };
             match line.find(close) {
                 Some(end) => {
                     let end = end + close.len();
-                    push(&mut tokens, 0..end, TokenClass::Comment);
+                    push(tokens, 0..end, TokenClass::Comment);
                     index = end;
                     carry = Carry::None;
                 }
                 None => {
-                    push(&mut tokens, 0..line.len(), TokenClass::Comment);
-                    return (tokens, Carry::BlockComment);
+                    push(tokens, 0..line.len(), TokenClass::Comment);
+                    return Carry::BlockComment;
                 }
             }
         }
         Carry::String(slot) => {
             let Some(string) = spec.strings.get(slot as usize) else {
-                carry = Carry::None;
-                return (tokens, carry);
+                return Carry::None;
             };
             match find_close(line, 0, string) {
                 Some(end) => {
-                    push(&mut tokens, 0..end, TokenClass::String);
+                    push(tokens, 0..end, TokenClass::String);
                     index = end;
                     carry = Carry::None;
                 }
                 None => {
-                    push(&mut tokens, 0..line.len(), TokenClass::String);
-                    return (tokens, Carry::String(slot));
+                    push(tokens, 0..line.len(), TokenClass::String);
+                    return Carry::String(slot);
                 }
             }
         }
@@ -1039,8 +1083,8 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
         && line.trim_start().starts_with('#')
         && !spec.line_comments.contains(&"#")
     {
-        push(&mut tokens, 0..line.len(), TokenClass::Meta);
-        return (tokens, Carry::None);
+        push(tokens, 0..line.len(), TokenClass::Meta);
+        return Carry::None;
     }
 
     while index < bytes.len() {
@@ -1051,7 +1095,7 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
             .iter()
             .any(|marker| rest.starts_with(*marker))
         {
-            push(&mut tokens, index..line.len(), TokenClass::Comment);
+            push(tokens, index..line.len(), TokenClass::Comment);
             break;
         }
 
@@ -1061,12 +1105,12 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
             match line[index + open.len()..].find(close) {
                 Some(offset) => {
                     let end = index + open.len() + offset + close.len();
-                    push(&mut tokens, index..end, TokenClass::Comment);
+                    push(tokens, index..end, TokenClass::Comment);
                     index = end;
                 }
                 None => {
-                    push(&mut tokens, index..line.len(), TokenClass::Comment);
-                    return (tokens, Carry::BlockComment);
+                    push(tokens, index..line.len(), TokenClass::Comment);
+                    return Carry::BlockComment;
                 }
             }
             continue;
@@ -1081,17 +1125,17 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
             let content_start = index + string.delimiter.len();
             match find_close(line, content_start, string) {
                 Some(end) => {
-                    push(&mut tokens, index..end, TokenClass::String);
+                    push(tokens, index..end, TokenClass::String);
                     index = end;
                 }
                 None if string.multiline => {
-                    push(&mut tokens, index..line.len(), TokenClass::String);
-                    return (tokens, Carry::String(slot as u8));
+                    push(tokens, index..line.len(), TokenClass::String);
+                    return Carry::String(slot as u8);
                 }
                 None => {
                     // An unterminated single-line string still colors to the
                     // end of the line — the common case while streaming.
-                    push(&mut tokens, index..line.len(), TokenClass::String);
+                    push(tokens, index..line.len(), TokenClass::String);
                     break;
                 }
             }
@@ -1102,29 +1146,29 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
 
         if ch.is_ascii_digit() {
             let end = index + number_length(rest);
-            push(&mut tokens, index..end, TokenClass::Number);
+            push(tokens, index..end, TokenClass::Number);
             index = end;
             continue;
         }
 
         if spec.meta_sigils.contains(&ch) {
-            let length = ch.len_utf8() + identifier_length(&rest[ch.len_utf8()..], &spec);
+            let length = ch.len_utf8() + identifier_length(&rest[ch.len_utf8()..], spec);
             if length > ch.len_utf8() {
-                push(&mut tokens, index..index + length, TokenClass::Meta);
+                push(tokens, index..index + length, TokenClass::Meta);
                 index += length;
                 continue;
             }
         }
 
-        if is_identifier_start(ch, &spec) {
-            let length = identifier_length(rest, &spec);
+        if is_identifier_start(ch, spec) {
+            let length = identifier_length(rest, spec);
             let word = &rest[..length];
             let end = index + length;
-            let class = if spec.keywords.contains(&word) {
+            let class = if spec.keywords.binary_search(&word).is_ok() {
                 Some(TokenClass::Keyword)
-            } else if spec.literals.contains(&word) {
+            } else if spec.literals.binary_search(&word).is_ok() {
                 Some(TokenClass::Literal)
-            } else if spec.types.contains(&word) {
+            } else if spec.types.binary_search(&word).is_ok() {
                 Some(TokenClass::Type)
             } else if spec.call_functions && next_non_space(&rest[length..]) == Some('(') {
                 Some(TokenClass::Function)
@@ -1134,7 +1178,7 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
                 None
             };
             if let Some(class) = class {
-                push(&mut tokens, index..end, class);
+                push(tokens, index..end, class);
             }
             index = end;
             continue;
@@ -1143,16 +1187,17 @@ pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry
         index += ch.len_utf8();
     }
 
-    (tokens, carry)
+    carry
 }
 
 /// Tokenize a whole block, one entry per line, threading the carry.
 pub fn tokenize(lang: Lang, code: &str) -> Vec<Vec<Token>> {
+    let lang_spec = spec(lang);
     let mut carry = Carry::None;
     code.split('\n')
         .map(|line| {
-            let (tokens, next) = tokenize_line(lang, line, carry);
-            carry = next;
+            let mut tokens = Vec::new();
+            carry = tokenize_line_into(lang, lang_spec, line, carry, &mut tokens);
             tokens
         })
         .collect()
@@ -1269,8 +1314,113 @@ fn diff_line(line: &str) -> Vec<Token> {
     }]
 }
 
+const HIGHLIGHT_PREFIX_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HighlightStylePalette {
+    highlighted_base: ratatui::style::Style,
+    plain_base: ratatui::style::Style,
+    token_styles: [ratatui::style::Style; 10],
+}
+
+impl HighlightStylePalette {
+    fn from_fn(
+        highlighted_base: ratatui::style::Style,
+        plain_base: ratatui::style::Style,
+        style_for: &impl Fn(TokenClass) -> ratatui::style::Style,
+    ) -> Self {
+        Self {
+            highlighted_base,
+            plain_base,
+            token_styles: [
+                style_for(TokenClass::Keyword),
+                style_for(TokenClass::Literal),
+                style_for(TokenClass::String),
+                style_for(TokenClass::Comment),
+                style_for(TokenClass::Number),
+                style_for(TokenClass::Type),
+                style_for(TokenClass::Function),
+                style_for(TokenClass::Meta),
+                style_for(TokenClass::Added),
+                style_for(TokenClass::Removed),
+            ],
+        }
+    }
+
+    #[inline]
+    fn style_for(&self, class: TokenClass) -> ratatui::style::Style {
+        self.token_styles[class as usize]
+    }
+}
+
+struct CachedHighlightedPrefix {
+    lang: Option<Lang>,
+    indent: String,
+    styles: HighlightStylePalette,
+    /// Exact settled prefix before the final `\n` (all lines `0..k-1`, without the trailing `\n`).
+    settled_text: String,
+    settled_lines: Vec<ratatui::text::Line<'static>>,
+    ending_carry: Carry,
+}
+
+thread_local! {
+    static HIGHLIGHT_PREFIX_CACHE: std::cell::RefCell<Vec<CachedHighlightedPrefix>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn render_single_line(
+    parsed_lang: Option<Lang>,
+    lang_spec: Option<&LangSpec>,
+    text: &str,
+    indent: &str,
+    styles: &HighlightStylePalette,
+    carry: Carry,
+    tokens_buf: &mut Vec<Token>,
+) -> (ratatui::text::Line<'static>, Carry) {
+    use ratatui::text::{Line, Span};
+
+    let mut spans = Vec::new();
+    if !indent.is_empty() {
+        spans.push(Span::raw(indent.to_string()));
+    }
+    let next_carry = if let (Some(resolved), Some(spec)) = (parsed_lang, lang_spec) {
+        let next = tokenize_line_into(resolved, spec, text, carry, tokens_buf);
+        let mut cursor = 0usize;
+        for token in tokens_buf.iter() {
+            if token.range.start > cursor && token.range.start <= text.len() {
+                spans.push(Span::styled(
+                    text[cursor..token.range.start].to_owned(),
+                    styles.highlighted_base,
+                ));
+            }
+            if token.range.end <= text.len() && token.range.start <= token.range.end {
+                spans.push(Span::styled(
+                    text[token.range.clone()].to_owned(),
+                    styles.style_for(token.class),
+                ));
+                cursor = token.range.end;
+            }
+        }
+        if cursor < text.len() || spans.len() <= usize::from(!indent.is_empty()) {
+            spans.push(Span::styled(
+                text[cursor..].to_owned(),
+                styles.highlighted_base,
+            ));
+        }
+        next
+    } else {
+        spans.push(Span::styled(text.to_owned(), styles.plain_base));
+        Carry::None
+    };
+    (Line::from(spans), next_carry)
+}
+
 /// Renders syntax-highlighted Ratatui lines for `source` using `lang`, shared by both the
 /// Markdown code-block renderer and `CliTuiHost::highlight_code`.
+///
+/// Maintains a small thread-local settled-line prefix cache keyed by `(lang, indent, styles)` so
+/// streaming open code blocks highlight only newly completed lines plus the volatile tail (`O(1)`
+/// lexing per delta instead of re-tokenizing every preceding line on every token).
 pub(crate) fn render_highlighted_lines(
     lang: Option<&str>,
     source: &str,
@@ -1279,45 +1429,152 @@ pub(crate) fn render_highlighted_lines(
     plain_base: ratatui::style::Style,
     style_for: impl Fn(TokenClass) -> ratatui::style::Style,
 ) -> Vec<ratatui::text::Line<'static>> {
-    use ratatui::text::{Line, Span};
-
     let parsed_lang = lang.and_then(lang_for_tag);
-    let token_rows = parsed_lang.map(|resolved| tokenize(resolved, source));
-    source
-        .split('\n')
-        .enumerate()
-        .map(|(line_index, text)| {
-            let mut spans = Vec::new();
-            if !indent.is_empty() {
-                spans.push(Span::raw(indent.to_string()));
+    let lang_spec = parsed_lang.map(spec);
+    let styles = HighlightStylePalette::from_fn(highlighted_base, plain_base, &style_for);
+    let mut tokens_buf = Vec::new();
+
+    let Some(last_nl) = source.rfind('\n') else {
+        let (line, _) = render_single_line(
+            parsed_lang,
+            lang_spec,
+            source,
+            indent,
+            &styles,
+            Carry::None,
+            &mut tokens_buf,
+        );
+        return vec![line];
+    };
+
+    let settled = &source[..last_nl];
+    let volatile_tail = &source[last_nl + 1..];
+
+    HIGHLIGHT_PREFIX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+
+        // 1. Exact settled-prefix hit (most streaming deltas append to the last line only).
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.lang == parsed_lang
+                && entry.styles == styles
+                && entry.indent == indent
+                && entry.settled_text == settled
+        }) {
+            let last_idx = cache.len() - 1;
+            if pos != last_idx {
+                let entry = cache.remove(pos);
+                cache.push(entry);
             }
-            if let Some(rows) = token_rows.as_ref() {
-                let tokens = rows.get(line_index).map(Vec::as_slice).unwrap_or_default();
-                let mut cursor = 0usize;
-                for token in tokens {
-                    if token.range.start > cursor && token.range.start <= text.len() {
-                        spans.push(Span::styled(
-                            text[cursor..token.range.start].to_owned(),
-                            highlighted_base,
-                        ));
-                    }
-                    if token.range.end <= text.len() && token.range.start <= token.range.end {
-                        spans.push(Span::styled(
-                            text[token.range.clone()].to_owned(),
-                            style_for(token.class),
-                        ));
-                        cursor = token.range.end;
-                    }
-                }
-                if cursor < text.len() || spans.len() <= usize::from(!indent.is_empty()) {
-                    spans.push(Span::styled(text[cursor..].to_owned(), highlighted_base));
-                }
-            } else {
-                spans.push(Span::styled(text.to_owned(), plain_base));
+            let entry = cache.last().expect("non-empty cache");
+            let mut out = Vec::with_capacity(entry.settled_lines.len() + 1);
+            out.extend(entry.settled_lines.iter().cloned());
+            let (tail_line, _) = render_single_line(
+                parsed_lang,
+                lang_spec,
+                volatile_tail,
+                indent,
+                &styles,
+                entry.ending_carry,
+                &mut tokens_buf,
+            );
+            out.push(tail_line);
+            return out;
+        }
+
+        // 2. Append-only extension hit: reuse the longest matching settled prefix ending at `\n`.
+        let best_prefix = cache
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.lang == parsed_lang
+                    && entry.styles == styles
+                    && entry.indent == indent
+                    && settled.len() > entry.settled_text.len()
+                    && settled.as_bytes()[entry.settled_text.len()] == b'\n'
+                    && settled.starts_with(&entry.settled_text)
+            })
+            .max_by_key(|(_, entry)| entry.settled_text.len())
+            .map(|(idx, _)| idx);
+
+        if let Some(pos) = best_prefix {
+            let mut entry = cache.remove(pos);
+            let new_part = &settled[entry.settled_text.len() + 1..];
+            let mut carry = entry.ending_carry;
+            for line_text in new_part.split('\n') {
+                let (rendered, next_carry) = render_single_line(
+                    parsed_lang,
+                    lang_spec,
+                    line_text,
+                    indent,
+                    &styles,
+                    carry,
+                    &mut tokens_buf,
+                );
+                entry.settled_lines.push(rendered);
+                carry = next_carry;
             }
-            Line::from(spans)
-        })
-        .collect()
+            entry.settled_text.push('\n');
+            entry.settled_text.push_str(new_part);
+            entry.ending_carry = carry;
+
+            let mut out = Vec::with_capacity(entry.settled_lines.len() + 1);
+            out.extend(entry.settled_lines.iter().cloned());
+            let (tail_line, _) = render_single_line(
+                parsed_lang,
+                lang_spec,
+                volatile_tail,
+                indent,
+                &styles,
+                entry.ending_carry,
+                &mut tokens_buf,
+            );
+            out.push(tail_line);
+            cache.push(entry);
+            return out;
+        }
+
+        // 3. Cold miss: highlight all settled lines once and store the prefix.
+        let mut settled_lines = Vec::new();
+        let mut carry = Carry::None;
+        for line_text in settled.split('\n') {
+            let (rendered, next_carry) = render_single_line(
+                parsed_lang,
+                lang_spec,
+                line_text,
+                indent,
+                &styles,
+                carry,
+                &mut tokens_buf,
+            );
+            settled_lines.push(rendered);
+            carry = next_carry;
+        }
+        let mut out = Vec::with_capacity(settled_lines.len() + 1);
+        out.extend(settled_lines.iter().cloned());
+        let (tail_line, _) = render_single_line(
+            parsed_lang,
+            lang_spec,
+            volatile_tail,
+            indent,
+            &styles,
+            carry,
+            &mut tokens_buf,
+        );
+        out.push(tail_line);
+
+        if cache.len() >= HIGHLIGHT_PREFIX_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(CachedHighlightedPrefix {
+            lang: parsed_lang,
+            indent: indent.to_string(),
+            styles,
+            settled_text: settled.to_string(),
+            settled_lines,
+            ending_carry: carry,
+        });
+        out
+    })
 }
 
 #[cfg(test)]
@@ -1525,6 +1782,111 @@ mod tests {
                     assert!(line.is_char_boundary(token.range.start));
                     assert!(line.is_char_boundary(token.range.end));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lang_specs_are_sorted_for_binary_search() {
+        let all = [
+            Lang::Rust,
+            Lang::Script,
+            Lang::Python,
+            Lang::Go,
+            Lang::C,
+            Lang::Java,
+            Lang::Ruby,
+            Lang::Swift,
+            Lang::Json,
+            Lang::Yaml,
+            Lang::Toml,
+            Lang::Shell,
+            Lang::Css,
+            Lang::Html,
+            Lang::Sql,
+            Lang::Diff,
+            Lang::Markdown,
+            Lang::Latex,
+        ];
+        for lang in all {
+            let s = spec(lang);
+            assert!(
+                s.keywords.is_sorted(),
+                "{lang:?} keywords are not sorted: {:?}",
+                s.keywords
+            );
+            assert!(
+                s.literals.is_sorted(),
+                "{lang:?} literals are not sorted: {:?}",
+                s.literals
+            );
+            assert!(
+                s.types.is_sorted(),
+                "{lang:?} types are not sorted: {:?}",
+                s.types
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_highlighted_lines_match_fresh_render_for_every_prefix() {
+        use ratatui::style::{Color, Style};
+
+        let samples = [
+            (
+                Some("rust"),
+                "fn main() {\n    /* multi\n       line */\n    let s = \"héllo\";\n\n    println!(\"{s}\");\n}",
+            ),
+            (Some("python"), "\nx = \"\"\"one\ntwo\"\"\"\ny = 2\n"),
+            (None, "plain line 1\n\nplain line 3\n"),
+        ];
+        let base = Style::default().fg(Color::White);
+        let plain = Style::default().fg(Color::Gray);
+        let style_for = |class: TokenClass| match class {
+            TokenClass::Keyword => Style::default().fg(Color::Magenta),
+            TokenClass::Literal => Style::default().fg(Color::Cyan),
+            TokenClass::String => Style::default().fg(Color::Green),
+            TokenClass::Comment => Style::default().fg(Color::DarkGray),
+            TokenClass::Number => Style::default().fg(Color::Yellow),
+            TokenClass::Type => Style::default().fg(Color::Blue),
+            TokenClass::Function => Style::default().fg(Color::LightBlue),
+            TokenClass::Meta => Style::default().fg(Color::LightRed),
+            TokenClass::Added => Style::default().fg(Color::LightGreen),
+            TokenClass::Removed => Style::default().fg(Color::Red),
+        };
+        for (lang, code) in samples {
+            HIGHLIGHT_PREFIX_CACHE.with(|c| c.borrow_mut().clear());
+            for end in 0..=code.len() {
+                if !code.is_char_boundary(end) {
+                    continue;
+                }
+                let prefix = &code[..end];
+                let cached = render_highlighted_lines(lang, prefix, "  ", base, plain, style_for);
+                let mut fresh_tokens = Vec::new();
+                let parsed = lang.and_then(lang_for_tag);
+                let lspec = parsed.map(spec);
+                let palette = HighlightStylePalette::from_fn(base, plain, &style_for);
+                let mut carry = Carry::None;
+                let fresh: Vec<_> = prefix
+                    .split('\n')
+                    .map(|line| {
+                        let (l, next) = render_single_line(
+                            parsed,
+                            lspec,
+                            line,
+                            "  ",
+                            &palette,
+                            carry,
+                            &mut fresh_tokens,
+                        );
+                        carry = next;
+                        l
+                    })
+                    .collect();
+                assert_eq!(
+                    cached, fresh,
+                    "mismatch for lang={lang:?} prefix={prefix:?}"
+                );
             }
         }
     }

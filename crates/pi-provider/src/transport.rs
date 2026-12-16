@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_stream::stream;
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, StreamExt};
 use pi_core::AbortSignal;
@@ -24,7 +25,7 @@ pub const CONNECT_TIMEOUT_ENV: &str = "PI_HTTP_CONNECT_TIMEOUT_SECS";
 pub const STREAM_IDLE_TIMEOUT_ENV: &str = "PI_HTTP_STREAM_IDLE_TIMEOUT_SECS";
 
 pub type HttpBodyStream =
-    Pin<Box<dyn Stream<Item = Result<Vec<u8>, TransportError>> + Send + 'static>>;
+    Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> + Send + 'static>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -275,7 +276,42 @@ fn parse_env_duration(lookup: &crate::EnvLookup, name: &str) -> Option<Duration>
 }
 
 pub fn ensure_default_tls_provider() {
+    // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Returns a process-wide cached `reqwest::Client` (sharing TLS root certificates and HTTP/2
+/// connection pools) keyed by optional proxy URL. Callers should set per-request timeouts on
+/// their `RequestBuilder` rather than building a fresh `Client` per request.
+pub fn shared_reqwest_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
+    let key = proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+    ensure_default_tls_provider();
+    let mut builder = reqwest::Client::builder();
+    if let Some(proxy_url) = key.as_deref() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|error| error.to_string())?);
+    }
+    let built = builder.build().map_err(|error| error.to_string())?;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    Ok(guard.entry(key).or_insert(built).clone())
 }
 
 #[derive(Clone)]
@@ -291,7 +327,7 @@ impl ReqwestTransport {
     }
 
     pub fn with_config(config: ReqwestTransportConfig) -> Result<Self, TransportError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        ensure_default_tls_provider();
         let mut builder = reqwest::Client::builder();
         if let Some(user_agent) = &config.user_agent {
             let user_agent = HeaderValue::from_str(user_agent).map_err(|error| {
@@ -360,7 +396,7 @@ impl ReqwestTransport {
         method: reqwest::Method,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         retry_override: TransportRetryOverride<'_>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
@@ -495,7 +531,7 @@ impl ReqwestTransport {
                     },
                 };
                 match next {
-                    Some(Ok(chunk)) => yield Ok(chunk.to_vec()),
+                    Some(Ok(chunk)) => yield Ok(chunk),
                     Some(Err(error)) => {
                         yield Err(reqwest_request_error(error));
                         return;
@@ -557,7 +593,7 @@ impl HttpTransport for ReqwestTransport {
             reqwest::Method::POST,
             url,
             headers,
-            Some(body.get().as_bytes().to_vec()),
+            Some(Bytes::copy_from_slice(body.get().as_bytes())),
             retry_override,
             signal,
         )
@@ -1271,7 +1307,9 @@ mod tests {
                 ("x-request-id".to_string(), "req_123".to_string()),
                 ("retry-after".to_string(), "15".to_string()),
             ],
-            body: Box::pin(futures::stream::iter(vec![Ok(body.as_bytes().to_vec())])),
+            body: Box::pin(futures::stream::iter(vec![Ok(
+                bytes::Bytes::copy_from_slice(body.as_bytes()),
+            )])),
         };
 
         let message = read_error_response(response).await.unwrap();
@@ -1370,7 +1408,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 200);
         let first = response.body.next().await.unwrap().unwrap();
-        assert_eq!(first, b"data:1");
+        assert_eq!(first.as_ref(), b"data:1");
         let second = response.body.next().await.unwrap();
         let Err(error) = second else {
             panic!("expected stalled stream to time out");

@@ -1,4 +1,6 @@
 //! Declare executable loadout changes in the real transcript before publishing it.
+use std::sync::Arc;
+
 use pi_core::{Message, SystemMessage, ToolDeclaration, ToolReference, ToolSpec};
 
 pub(crate) fn declare_tool_changes(
@@ -15,7 +17,12 @@ pub(crate) fn declare_tool_changes(
         let Message::System(message) = &mut pending[index] else {
             unreachable!()
         };
-        (message.tools_added.take(), message.tools_removed.take())
+        if message.tools_added.is_some() || message.tools_removed.is_some() {
+            let message = Arc::make_mut(message);
+            (message.tools_added.take(), message.tools_removed.take())
+        } else {
+            (None, None)
+        }
     });
     let previous = SystemMessage::current_tools(committed.iter().chain(pending.iter()));
     let desired: Vec<_> = tools.iter().map(ToolDeclaration::from).collect();
@@ -55,9 +62,13 @@ pub(crate) fn declare_tool_changes(
             && original_added.as_ref().is_none_or(Vec::is_empty)
             && original_removed.as_ref().is_none_or(Vec::is_empty)
         {
-            message.tools_added = original_added;
-            message.tools_removed = original_removed;
+            if original_added.is_some() || original_removed.is_some() {
+                let message = Arc::make_mut(message);
+                message.tools_added = original_added;
+                message.tools_removed = original_removed;
+            }
         } else {
+            let message = Arc::make_mut(message);
             message.tools_added = (!added.is_empty()).then_some(added);
             message.tools_removed = (!removed.is_empty()).then_some(removed);
         }
@@ -69,7 +80,7 @@ pub(crate) fn declare_tool_changes(
             .iter()
             .position(|message| !matches!(message, Message::System(_)))
             .unwrap_or(pending.len());
-        pending.insert(index, Message::System(message));
+        pending.insert(index, Message::system(message));
     }
 }
 
@@ -83,6 +94,18 @@ pub(crate) fn hide_request_declarations(messages: &mut [Message], hidden: &[Stri
         let Message::System(message) = message else {
             continue;
         };
+        let touches_added = message
+            .tools_added
+            .as_ref()
+            .is_some_and(|added| added.iter().any(|tool| hidden.contains(&tool.name)));
+        let touches_removed = message
+            .tools_removed
+            .as_ref()
+            .is_some_and(|removed| removed.iter().any(|tool| hidden.contains(&tool.name)));
+        if !touches_added && !touches_removed {
+            continue;
+        }
+        let message = Arc::make_mut(message);
         if let Some(added) = &mut message.tools_added {
             added.retain(|tool| !hidden.contains(&tool.name));
             if added.is_empty() {

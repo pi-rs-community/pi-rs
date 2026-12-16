@@ -513,7 +513,7 @@ mod tests {
             "parent preamble\n\n<z_extra>\nfirst\n</z_extra>\n\n<a_extra>\nsecond\n</a_extra>\n\n<mcp_servers>\nserver list\n</mcp_servers>"
         );
         let delta = added
-            .section_update(&[Message::System(initial.clone())], 2)
+            .section_update(&[Message::system(initial.clone())], 2)
             .expect("mcp_servers added");
         assert_eq!(
             delta.sections,
@@ -528,7 +528,7 @@ mod tests {
             .unwrap()
             .expect("sections supported");
         let remove_delta = removed
-            .section_update(&[Message::System(initial), Message::System(delta)], 3)
+            .section_update(&[Message::system(initial), Message::system(delta)], 3)
             .expect("mcp_servers removed");
         assert_eq!(remove_delta.sections, vec![("mcp_servers".into(), None)]);
     }

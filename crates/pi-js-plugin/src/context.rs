@@ -327,28 +327,82 @@ pub fn execute_context_query(
     }
 }
 
+/// Executes a synchronous extension-context notification directly on the caller
+/// thread without entering an async runtime.
+///
+/// Returns `Ok(None)` when the notification was handled synchronously, or
+/// `Ok(Some(notification))` when the variant requires async execution via
+/// [`execute_context_notification`].
+pub fn try_execute_sync_context_notification(
+    context: &PluginContextHandle,
+    notification: ExtensionContextNotification,
+) -> Result<Option<ExtensionContextNotification>, PluginContextError> {
+    let access = context.access_for_adapter()?;
+    match notification {
+        ExtensionContextNotification::UiNotification { notification } => {
+            access.ui_notification(notification)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::UiCommand { owner, command } => {
+            access.ui_command(owner, command)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::Abort => {
+            access.abort()?;
+            Ok(None)
+        }
+        ExtensionContextNotification::Compact {
+            custom_instructions,
+        } => {
+            access.compact(CompactOptions {
+                custom_instructions,
+            })?;
+            Ok(None)
+        }
+        ExtensionContextNotification::Shutdown => {
+            access.shutdown()?;
+            Ok(None)
+        }
+        ExtensionContextNotification::UiNotify { message, level } => {
+            access.ui_notify(level, message)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::RegisterProvider { name, config } => {
+            access.register_provider(name, value_raw(&config)?)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::UnregisterProvider { name } => {
+            access.unregister_provider(name)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::RegisterMcpServer {
+            extension_path,
+            name,
+            config,
+        } => {
+            access.register_mcp_server(extension_path, name, value_raw(&config)?)?;
+            Ok(None)
+        }
+        ExtensionContextNotification::UnregisterMcpServer {
+            extension_path,
+            name,
+        } => {
+            access.unregister_mcp_server(extension_path, name)?;
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
+}
+
 pub async fn execute_context_notification(
     context: &PluginContextHandle,
     notification: ExtensionContextNotification,
 ) -> Result<(), PluginContextError> {
+    let Some(notification) = try_execute_sync_context_notification(context, notification)? else {
+        return Ok(());
+    };
     let access = context.access_for_adapter()?;
     match notification {
-        ExtensionContextNotification::UiNotification { notification } => {
-            access.ui_notification(notification)
-        }
-        ExtensionContextNotification::UiCommand { owner, command } => {
-            access.ui_command(owner, command)
-        }
-        ExtensionContextNotification::Abort => access.abort(),
-        ExtensionContextNotification::Compact {
-            custom_instructions,
-        } => access.compact(CompactOptions {
-            custom_instructions,
-        }),
-        ExtensionContextNotification::Shutdown => access.shutdown(),
-        ExtensionContextNotification::UiNotify { message, level } => {
-            access.ui_notify(level, message)
-        }
         ExtensionContextNotification::SendMessage { message, options } => {
             access.send_message(message, options).await
         }
@@ -378,21 +432,18 @@ pub async fn execute_context_notification(
                 )
                 .await
         }
-        ExtensionContextNotification::RegisterProvider { name, config } => {
-            access.register_provider(name, value_raw(&config)?)
+        ExtensionContextNotification::UiNotification { .. }
+        | ExtensionContextNotification::UiCommand { .. }
+        | ExtensionContextNotification::Abort
+        | ExtensionContextNotification::Compact { .. }
+        | ExtensionContextNotification::Shutdown
+        | ExtensionContextNotification::UiNotify { .. }
+        | ExtensionContextNotification::RegisterProvider { .. }
+        | ExtensionContextNotification::UnregisterProvider { .. }
+        | ExtensionContextNotification::RegisterMcpServer { .. }
+        | ExtensionContextNotification::UnregisterMcpServer { .. } => {
+            unreachable!("synchronous notifications are handled above")
         }
-        ExtensionContextNotification::UnregisterProvider { name } => {
-            access.unregister_provider(name)
-        }
-        ExtensionContextNotification::RegisterMcpServer {
-            extension_path,
-            name,
-            config,
-        } => access.register_mcp_server(extension_path, name, value_raw(&config)?),
-        ExtensionContextNotification::UnregisterMcpServer {
-            extension_path,
-            name,
-        } => access.unregister_mcp_server(extension_path, name),
     }
 }
 

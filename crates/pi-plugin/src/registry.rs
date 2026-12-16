@@ -48,10 +48,11 @@ pub struct RegistriesBuilder {
     command_order: Vec<(crate::CommandSource, String)>,
     providers: HashMap<ProviderId, (PluginId, Arc<dyn Provider>)>,
     provider_overrides: HashSet<ProviderId>,
-    models: HashMap<(ProviderId, ModelId), (PluginId, ModelSpec)>,
+    models: HashMap<(ProviderId, ModelId), (PluginId, Arc<ModelSpec>)>,
     model_overrides: HashSet<(ProviderId, ModelId)>,
     model_catalog_replacements: HashSet<ProviderId>,
-    typed_models: HashMap<(crate::ModelType, ProviderId, ModelId), (PluginId, crate::AnyModelSpec)>,
+    typed_models:
+        HashMap<(crate::ModelType, ProviderId, ModelId), (PluginId, Arc<crate::AnyModelSpec>)>,
     typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
     tool_presenters: Vec<(PluginId, Arc<dyn crate::ToolPresenter>)>,
     message_presenters: Vec<(PluginId, Arc<dyn crate::MessagePresenter>)>,
@@ -207,6 +208,14 @@ impl RegistriesBuilder {
     }
 
     pub(crate) fn register_model(&mut self, owner: PluginId, model: ModelSpec) -> Result<()> {
+        self.register_shared_model(owner, Arc::new(model))
+    }
+
+    pub(crate) fn register_shared_model(
+        &mut self,
+        owner: PluginId,
+        model: Arc<ModelSpec>,
+    ) -> Result<()> {
         if !self.providers.contains_key(&model.provider) {
             return Err(CoreError::ModelProviderNotFound {
                 provider: model.provider.to_string(),
@@ -225,11 +234,24 @@ impl RegistriesBuilder {
         Ok(())
     }
 
+    pub(crate) fn register_shared_models(
+        &mut self,
+        owner: &PluginId,
+        models: &[Arc<ModelSpec>],
+    ) -> Result<()> {
+        self.models.reserve(models.len());
+        self.model_order.reserve(models.len());
+        for model in models {
+            self.register_shared_model(owner.clone(), Arc::clone(model))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn models_for_provider(&self, provider: &ProviderId) -> Vec<ModelSpec> {
         self.model_order
             .iter()
             .filter(|(candidate, _)| candidate == provider)
-            .filter_map(|key| self.models.get(key).map(|(_, model)| model.clone()))
+            .filter_map(|key| self.models.get(key).map(|(_, model)| (**model).clone()))
             .collect()
     }
 
@@ -246,7 +268,7 @@ impl RegistriesBuilder {
         if !self.model_overrides.insert(key.clone()) {
             return Err(CoreError::DuplicateModelOverride(display));
         }
-        self.models.insert(key, (owner, model));
+        self.models.insert(key, (owner, Arc::new(model)));
         Ok(())
     }
 
@@ -285,10 +307,12 @@ impl RegistriesBuilder {
             .retain(|(candidate, _)| candidate != &provider);
         self.model_overrides
             .retain(|(candidate, _)| candidate != &provider);
+        self.models.reserve(models.len());
+        self.model_order.reserve(models.len());
         for model in models {
             let key = (provider.clone(), model.id.clone());
             self.model_order.push(key.clone());
-            self.models.insert(key, (owner.clone(), model));
+            self.models.insert(key, (owner.clone(), Arc::new(model)));
         }
         Ok(())
     }
@@ -328,11 +352,39 @@ impl RegistriesBuilder {
         Ok((plugin_driver, provider_plugin_driver, self.freeze()))
     }
 
-    pub fn freeze(self) -> FrozenRegistries {
+    pub fn freeze(mut self) -> FrozenRegistries {
+        let mut tools = HashMap::with_capacity(self.tools.len());
+        let mut has_deferred_tools = false;
+        for (name, (owner, tool)) in self.tools {
+            let spec = Arc::new(tool.spec());
+            let discovery = self.tool_discovery.remove(&name).map(Arc::new);
+            if discovery
+                .as_deref()
+                .is_some_and(|d| d.exposure == crate::ToolExposure::Deferred)
+            {
+                has_deferred_tools = true;
+            }
+            let replay = tool.replay_policy();
+            let model_only = tool.model_only();
+            tools.insert(
+                name,
+                FrozenToolEntry {
+                    owner,
+                    tool,
+                    spec,
+                    discovery,
+                    replay,
+                    model_only,
+                },
+            );
+        }
+        let mut sorted_tool_names: Vec<String> = tools.keys().cloned().collect();
+        sorted_tool_names.sort_by(|left, right| tools[left].spec.name.cmp(&tools[right].spec.name));
         FrozenRegistries {
-            tools: self.tools,
+            tools,
             tool_order: self.tool_order,
-            tool_discovery: self.tool_discovery,
+            sorted_tool_names,
+            has_deferred_tools,
             commands: self.commands,
             command_order: self.command_order,
             models: ModelRuntime::new(
@@ -352,10 +404,21 @@ impl RegistriesBuilder {
     }
 }
 
+#[derive(Clone)]
+struct FrozenToolEntry {
+    owner: PluginId,
+    tool: Arc<dyn Tool>,
+    spec: Arc<crate::ToolSpec>,
+    discovery: Option<Arc<crate::ToolDiscovery>>,
+    replay: crate::ToolReplay,
+    model_only: bool,
+}
+
 pub struct FrozenRegistries {
-    tools: HashMap<String, (PluginId, Arc<dyn Tool>)>,
+    tools: HashMap<String, FrozenToolEntry>,
     tool_order: Vec<String>,
-    tool_discovery: HashMap<String, crate::ToolDiscovery>,
+    sorted_tool_names: Vec<String>,
+    has_deferred_tools: bool,
     commands: HashMap<(crate::CommandSource, String), RegisteredCommand>,
     command_order: Vec<(crate::CommandSource, String)>,
     models: ModelRuntime,
@@ -367,23 +430,33 @@ impl FrozenRegistries {
     /// Derives a new immutable view with only the selected tools and no
     /// commands. Provider instances and their model/routing snapshot are kept.
     pub fn restrict_tools(&self, names: &[String]) -> Result<Self> {
-        let mut tools = HashMap::new();
+        let mut tools = HashMap::with_capacity(names.len());
+        let mut has_deferred_tools = false;
         for name in names {
             let entry = self
                 .tools
                 .get(name)
                 .ok_or_else(|| CoreError::ToolNotFound(name.clone()))?;
+            if entry
+                .discovery
+                .as_deref()
+                .is_some_and(|d| d.exposure == crate::ToolExposure::Deferred)
+            {
+                has_deferred_tools = true;
+            }
             tools.insert(name.clone(), entry.clone());
         }
+        let sorted_tool_names = self
+            .sorted_tool_names
+            .iter()
+            .filter(|name| tools.contains_key(*name))
+            .cloned()
+            .collect();
         Ok(Self {
             tools,
             tool_order: self.tool_order.clone(),
-            tool_discovery: self
-                .tool_discovery
-                .iter()
-                .filter(|(name, _)| names.contains(name))
-                .map(|(name, discovery)| (name.clone(), discovery.clone()))
-                .collect(),
+            sorted_tool_names,
+            has_deferred_tools,
             commands: HashMap::new(),
             command_order: Vec::new(),
             models: self.models.clone(),
@@ -393,27 +466,53 @@ impl FrozenRegistries {
     }
 
     pub fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).map(|(_, tool)| Arc::clone(tool))
+        self.tools.get(name).map(|entry| Arc::clone(&entry.tool))
+    }
+
+    /// Returns the frozen [`crate::ToolSpec`] captured once at generation freeze time.
+    pub fn tool_spec(&self, name: &str) -> Option<&crate::ToolSpec> {
+        self.tools.get(name).map(|entry| entry.spec.as_ref())
+    }
+
+    /// Returns the frozen execution mode for `name` in O(1) without allocating a [`crate::ToolSpec`].
+    pub fn tool_execution_mode(&self, name: &str) -> Option<crate::ToolExecutionMode> {
+        self.tools.get(name).map(|entry| entry.spec.execution_mode)
+    }
+
+    /// Returns true if any registered tool in this scope uses deferred exposure.
+    pub fn has_deferred_tools(&self) -> bool {
+        self.has_deferred_tools
     }
 
     /// Narrows a generation's tool catalog while preserving commands and providers.
     /// Missing names are ignored so a reload can withdraw formerly allowed tools.
     pub fn with_allowed_tools(&self, names: &[String]) -> Self {
         let allowed = names.iter().collect::<HashSet<_>>();
+        let mut tools = HashMap::with_capacity(allowed.len().min(self.tools.len()));
+        let mut has_deferred_tools = false;
+        for (name, entry) in &self.tools {
+            if allowed.contains(name) {
+                if entry
+                    .discovery
+                    .as_deref()
+                    .is_some_and(|d| d.exposure == crate::ToolExposure::Deferred)
+                {
+                    has_deferred_tools = true;
+                }
+                tools.insert(name.clone(), entry.clone());
+            }
+        }
+        let sorted_tool_names = self
+            .sorted_tool_names
+            .iter()
+            .filter(|name| tools.contains_key(*name))
+            .cloned()
+            .collect();
         Self {
             tool_order: self.tool_order.clone(),
-            tools: self
-                .tools
-                .iter()
-                .filter(|(name, _)| allowed.contains(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
-            tool_discovery: self
-                .tool_discovery
-                .iter()
-                .filter(|(name, _)| allowed.contains(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
+            tools,
+            sorted_tool_names,
+            has_deferred_tools,
             commands: self.commands.clone(),
             command_order: self.command_order.clone(),
             models: self.models.clone(),
@@ -425,28 +524,50 @@ impl FrozenRegistries {
     /// A new immutable registry with identical schemas and run-local dispatch guards.
     pub fn scope_tool_execution(&self, allowed: &[String], origin: &str) -> Self {
         let origin: Arc<str> = Arc::from(origin);
+        let allowed_set = allowed.iter().collect::<HashSet<_>>();
+        let mut has_deferred_tools = false;
+        let tools = self
+            .tools
+            .iter()
+            .map(|(name, entry)| {
+                let is_allowed = allowed_set.contains(name);
+                let scoped: Arc<dyn Tool> = Arc::new(crate::tool::ScopedTool {
+                    inner: Arc::clone(&entry.tool),
+                    allowed: is_allowed,
+                    origin: Arc::clone(&origin),
+                });
+                // Denied tools retain their schema and execution guard, but cannot
+                // be discovered or activated from this scoped run.
+                let discovery = if is_allowed {
+                    if entry
+                        .discovery
+                        .as_deref()
+                        .is_some_and(|d| d.exposure == crate::ToolExposure::Deferred)
+                    {
+                        has_deferred_tools = true;
+                    }
+                    entry.discovery.clone()
+                } else {
+                    None
+                };
+                (
+                    name.clone(),
+                    FrozenToolEntry {
+                        owner: entry.owner.clone(),
+                        tool: scoped,
+                        spec: Arc::clone(&entry.spec),
+                        discovery,
+                        replay: entry.replay,
+                        model_only: entry.model_only,
+                    },
+                )
+            })
+            .collect();
         Self {
             tool_order: self.tool_order.clone(),
-            tools: self
-                .tools
-                .iter()
-                .map(|(name, (owner, tool))| {
-                    let scoped: Arc<dyn Tool> = Arc::new(crate::tool::ScopedTool {
-                        inner: Arc::clone(tool),
-                        allowed: allowed.contains(name),
-                        origin: Arc::clone(&origin),
-                    });
-                    (name.clone(), (owner.clone(), scoped))
-                })
-                .collect(),
-            // Denied tools retain their schema and execution guard, but cannot
-            // be discovered or activated from this scoped run.
-            tool_discovery: self
-                .tool_discovery
-                .iter()
-                .filter(|(name, _)| allowed.contains(name))
-                .map(|(name, discovery)| (name.clone(), discovery.clone()))
-                .collect(),
+            tools,
+            sorted_tool_names: self.sorted_tool_names.clone(),
+            has_deferred_tools,
             commands: HashMap::new(),
             command_order: Vec::new(),
             models: self.models.clone(),
@@ -561,83 +682,90 @@ impl FrozenRegistries {
 
     /// Source metadata without cloning schema bodies.
     pub fn tool_discoveries(&self) -> impl Iterator<Item = (&str, &crate::ToolDiscovery)> {
-        self.tool_discovery
-            .iter()
-            .map(|(name, info)| (name.as_str(), info))
+        self.tools.iter().filter_map(|(name, entry)| {
+            entry.discovery.as_deref().map(|info| (name.as_str(), info))
+        })
     }
 
     pub fn all_tool_specs(&self) -> Vec<crate::ToolSpec> {
-        let mut specs = self
-            .tools
-            .values()
-            .map(|(_, tool)| tool.spec())
-            .collect::<Vec<_>>();
-        specs.sort_by(|left, right| left.name.cmp(&right.name));
-        specs
+        self.sorted_tool_names
+            .iter()
+            .filter_map(|name| self.tools.get(name).map(|entry| (*entry.spec).clone()))
+            .collect()
     }
 
     pub fn default_tool_specs(&self) -> Vec<crate::ToolSpec> {
-        self.all_tool_specs()
-            .into_iter()
-            .filter(|tool| {
-                self.tool_discovery
-                    .get(&tool.name)
-                    .is_some_and(|discovery| discovery.exposure == crate::ToolExposure::Direct)
+        self.sorted_tool_names
+            .iter()
+            .filter_map(|name| {
+                let entry = self.tools.get(name)?;
+                entry
+                    .discovery
+                    .as_deref()
+                    .is_some_and(|d| d.exposure == crate::ToolExposure::Direct)
+                    .then(|| (*entry.spec).clone())
             })
             .collect()
     }
 
     /// The immutable generation catalog, including discovery metadata.
     pub fn tool_infos(&self) -> Vec<crate::ToolInfo> {
-        self.all_tool_specs()
-            .into_iter()
-            .filter_map(|spec| {
-                let discovery = self.tool_discovery.get(&spec.name)?.clone();
-                let replay = self.tool(&spec.name)?.replay_policy();
+        self.sorted_tool_names
+            .iter()
+            .filter_map(|name| {
+                let entry = self.tools.get(name)?;
+                let discovery = (**entry.discovery.as_ref()?).clone();
                 Some(crate::ToolInfo {
-                    spec,
+                    spec: (*entry.spec).clone(),
                     discovery,
-                    replay,
+                    replay: entry.replay,
                 })
             })
             .collect()
     }
 
     pub fn discoverable_tools(&self, active: &[String]) -> Vec<crate::ToolInfo> {
-        let mut tools = self
-            .tool_discovery
+        if !self.has_deferred_tools {
+            return Vec::new();
+        }
+        let active_set = active.iter().map(String::as_str).collect::<HashSet<_>>();
+        self.sorted_tool_names
             .iter()
-            .filter(|(name, discovery)| {
-                discovery.exposure == crate::ToolExposure::Deferred && !active.contains(name)
-            })
-            .filter_map(|(name, discovery)| {
-                let tool = self.tool(name)?;
+            .filter_map(|name| {
+                let entry = self.tools.get(name)?;
+                let discovery = entry.discovery.as_deref()?;
+                if discovery.exposure != crate::ToolExposure::Deferred
+                    || active_set.contains(name.as_str())
+                {
+                    return None;
+                }
                 Some(crate::ToolInfo {
-                    spec: tool.spec(),
+                    spec: (*entry.spec).clone(),
                     discovery: discovery.clone(),
-                    replay: tool.replay_policy(),
+                    replay: entry.replay,
                 })
             })
-            .collect::<Vec<_>>();
-        tools.sort_by(|left, right| left.spec.name.cmp(&right.spec.name));
-        tools
+            .collect()
     }
 
     /// Callable inventory for nested execution; denied metadata is absent in
     /// scoped registries, so discovery cannot widen an execution ceiling.
     pub fn nested_tools(&self, active: &[String]) -> Vec<crate::ToolInfo> {
+        let active_set = active.iter().map(String::as_str).collect::<HashSet<_>>();
         self.tool_order
             .iter()
             .filter_map(|name| {
-                let discovery = self.tool_discovery.get(name)?;
-                if discovery.exposure != crate::ToolExposure::Deferred && !active.contains(name) {
+                let entry = self.tools.get(name)?;
+                let discovery = entry.discovery.as_deref()?;
+                if discovery.exposure != crate::ToolExposure::Deferred
+                    && !active_set.contains(name.as_str())
+                {
                     return None;
                 }
-                let tool = self.tool(name)?;
-                (!tool.model_only()).then(|| crate::ToolInfo {
-                    spec: tool.spec(),
+                (!entry.model_only).then(|| crate::ToolInfo {
+                    spec: (*entry.spec).clone(),
                     discovery: discovery.clone(),
-                    replay: tool.replay_policy(),
+                    replay: entry.replay,
                 })
             })
             .collect()
@@ -645,17 +773,21 @@ impl FrozenRegistries {
 
     /// Registration metadata visible within this immutable execution scope.
     pub fn tool_discovery(&self, name: &str) -> Option<&crate::ToolDiscovery> {
-        self.tool_discovery.get(name)
+        self.tools
+            .get(name)
+            .and_then(|entry| entry.discovery.as_deref())
     }
 
     /// Keep only deferred identities this immutable execution scope can load.
     pub fn tool_additions(&self, names: &[String], active: &[String]) -> Vec<String> {
+        if !self.has_deferred_tools || names.is_empty() {
+            return Vec::new();
+        }
         let mut seen: HashSet<_> = active.iter().cloned().collect();
         names
             .iter()
             .filter(|name| {
-                self.tool_discovery
-                    .get(*name)
+                self.tool_discovery(name.as_str())
                     .is_some_and(|discovery| discovery.exposure == crate::ToolExposure::Deferred)
                     && seen.insert((*name).clone())
             })
@@ -691,8 +823,9 @@ impl FrozenRegistries {
         active
             .iter()
             .map(|name| {
-                self.tool(name)
-                    .map(|tool| tool.spec())
+                self.tools
+                    .get(name)
+                    .map(|entry| (*entry.spec).clone())
                     .ok_or_else(|| CoreError::ToolNotFound(name.clone()))
             })
             .collect()
@@ -702,14 +835,18 @@ impl FrozenRegistries {
     pub fn prepare_tool_loadout(&self, active: &[String]) -> Result<crate::PreparedToolLoadout> {
         let specs = self.tool_specs(active)?;
         let loadout = crate::ToolLoadout {
-            declared: specs
+            declared: active
                 .iter()
-                .map(|spec| crate::ToolInfo {
-                    spec: spec.clone(),
-                    discovery: self.tool_discovery(&spec.name).cloned().unwrap_or_default(),
-                    replay: self
-                        .tool(&spec.name)
-                        .map_or(crate::ToolReplay::Never, |tool| tool.replay_policy()),
+                .zip(specs.iter())
+                .map(|(name, spec)| {
+                    let entry = self.tools.get(name);
+                    crate::ToolInfo {
+                        spec: spec.clone(),
+                        discovery: entry
+                            .and_then(|e| e.discovery.as_deref().cloned())
+                            .unwrap_or_default(),
+                        replay: entry.map_or(crate::ToolReplay::Never, |e| e.replay),
+                    }
                 })
                 .collect(),
             callable: self.nested_tools(active),
@@ -718,8 +855,10 @@ impl FrozenRegistries {
         let mut hidden_tools = Vec::new();
         for name in active {
             let changes = self
-                .tool(name)
+                .tools
+                .get(name)
                 .ok_or_else(|| CoreError::ToolNotFound(name.clone()))?
+                .tool
                 .prepare_loadout(&loadout);
             descriptions.extend(changes.descriptions);
             for name in changes.hidden_declarations {
@@ -750,7 +889,7 @@ impl FrozenRegistries {
     }
 
     pub fn tool_owner(&self, name: &str) -> Option<&PluginId> {
-        self.tools.get(name).map(|(owner, _)| owner)
+        self.tools.get(name).map(|entry| &entry.owner)
     }
 
     pub fn command_owner(&self, name: &str) -> Option<&PluginId> {

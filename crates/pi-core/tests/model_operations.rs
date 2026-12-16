@@ -121,6 +121,7 @@ fn specialized_model_metadata_round_trips_without_erasing_typed_base_fields() {
     assert_eq!(
         classifier
             .input_limits
+            .as_ref()
             .unwrap()
             .images
             .unwrap()
@@ -142,6 +143,7 @@ fn specialized_model_metadata_round_trips_without_erasing_typed_base_fields() {
     assert_eq!(
         image
             .input_limits
+            .as_ref()
             .unwrap()
             .images
             .unwrap()

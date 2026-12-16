@@ -30,7 +30,7 @@ pub struct ClassifierModelSpec {
     pub base_url: Option<String>,
     pub input: Vec<ModelInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limits: Option<ModelInputLimits>,
+    pub input_limits: Option<Box<ModelInputLimits>>,
     pub cost: ModelCost,
     pub context_window: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -88,7 +88,7 @@ pub struct ImageModelSpec {
     pub base_url: Option<String>,
     pub input: Vec<ModelInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limits: Option<ModelInputLimits>,
+    pub input_limits: Option<Box<ModelInputLimits>>,
     pub output: Vec<ModelInput>,
     pub cost: ModelCost,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -39,7 +39,7 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
     }))
     .unwrap();
     session
-        .run_messages(vec![intent, Message::User(UserMessage::text("run", 2))])
+        .run_messages(vec![intent, Message::user(UserMessage::text("run", 2))])
         .await
         .unwrap();
     let history = session.history().load().unwrap();

@@ -362,10 +362,14 @@ impl Generation {
             generation: runtime.generation(),
         };
         let config = SessionConfigState {
-            scoped_models: crate::resolve_model_scope(
-                &options.model_switch.scope_patterns,
-                &runtime.available_models(),
-            ),
+            scoped_models: if options.model_switch.scope_patterns.is_empty() {
+                Vec::new()
+            } else {
+                crate::resolve_model_scope(
+                    &options.model_switch.scope_patterns,
+                    &runtime.available_models(),
+                )
+            },
             model_switch: options.model_switch,
             settings_writer: options.settings_writer,
             compaction_settings: Arc::new(RwLock::new(options.compaction)),
@@ -482,6 +486,8 @@ impl Generation {
         self.plugin_driver()
             .session_shutdown(self.session_dispatch_context(), &event)
             .await;
+        // Flush any buffered journal writes before retiring capabilities and closing.
+        let _ = self.log.sync().await;
         // Hooks have finished their authorized checkpoint writes. Retire their
         // capabilities, freeze further observer publications, and project the
         // accepted tail before the Drop guard closes leases. This is not an I/O

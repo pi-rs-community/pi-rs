@@ -55,7 +55,7 @@ fn build_runtime_with_codex_credentials(
     dynamic_providers: Option<&DynamicProviderCandidate>,
     codex_credentials: Option<pi_plugin_openai::CodexCredentials>,
 ) -> Result<PiRuntime, RuntimeError> {
-    let catalog_config = load_provider_catalog_config(config, &settings.values);
+    let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     GenerationComponents {
         features: FeaturesPlugin::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
@@ -100,7 +100,7 @@ async fn build_runtime_with_first_party_memory(
 ) -> Result<PiRuntime, RuntimeError> {
     let memory =
         prepare_memory(config, settings, false, None, false).map_err(RuntimeError::Build)?;
-    let catalog_config = load_provider_catalog_config(config, &settings.values);
+    let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     GenerationComponents {
         features: FeaturesPlugin::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
@@ -174,7 +174,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 budget_service: None,
                 budget_origin_override: None,
             };
-            let catalog_config = load_provider_catalog_config(&config, &settings.values);
+            let catalog_config = load_provider_catalog_config(&config, &settings.values, None);
             let runtime = components
                 .build_runtime(RuntimeBuildInput {
                     config: &config,
@@ -1313,7 +1313,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
     let directory = tempfile::tempdir().unwrap();
     let overlay = SessionGenerationOverlay::new().with_plugin(|| Arc::new(OverlayToolPlugin));
     let build_with_overlay = |config: &Config, settings: &GenerationSettings| {
-        let catalog_config = load_provider_catalog_config(config, &settings.values);
+        let catalog_config = load_provider_catalog_config(config, &settings.values, None);
         GenerationComponents {
             features: FeaturesPlugin::new(
                 pi_settings::SettingsManager::new(&config.agent_dir),

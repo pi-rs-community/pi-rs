@@ -15,7 +15,7 @@ impl LiveRuntimeScopeId {
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .expect("live runtime scope identities exhausted"),

@@ -297,7 +297,7 @@ async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
     let user = session
         .current()
         .store()
-        .append_message(Message::User(UserMessage::text("branch", 1)))
+        .append_message(Message::user(UserMessage::text("branch", 1)))
         .await
         .unwrap();
     session.current().store().materialize().await.unwrap();
@@ -330,7 +330,7 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
     let user = session
         .current()
         .store()
-        .append_message(Message::User(UserMessage::text("branch", 1)))
+        .append_message(Message::user(UserMessage::text("branch", 1)))
         .await
         .unwrap();
     session.current().store().materialize().await.unwrap();

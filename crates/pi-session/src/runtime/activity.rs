@@ -50,13 +50,24 @@ impl PendingSessionMessage {
 }
 
 #[derive(Debug)]
+struct ProvisionedToolResult {
+    tool_call_id: String,
+    entry_id: String,
+    replay: pi_core::ToolReplay,
+}
+
+#[derive(Debug)]
 struct ActiveSessionRun {
     id: String,
     generation: u64,
     pending: Vec<PendingSessionMessage>,
     provisioned_assistant_entry_id: Option<String>,
     last_assistant_entry_id: Option<String>,
-    provisioned_tool_results: Vec<(String, String)>,
+    provisioned_tool_results: Vec<ProvisionedToolResult>,
+    /// Tracks whether an intermediate non-safe tool result in the current parallel
+    /// wave was buffered so the final result in the wave (or next turn boundary)
+    /// commits with a single durable sync.
+    pending_durable_tool_flush: bool,
 }
 
 #[derive(Debug, Default)]
@@ -185,7 +196,7 @@ impl SessionActivity {
         text: &str,
         user_message: UserMessage,
     ) -> Result<String, SessionError> {
-        let message = Message::User(user_message);
+        let message = Message::user(user_message);
         let wire = if display == text {
             agent_message(clone_message(&message)?)?
         } else {
@@ -249,19 +260,25 @@ impl SessionActivity {
             })
             .collect::<Vec<_>>();
         self.log
-            .append_record(NewLaneRecord {
-                id: run_id.clone(),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::OperationStarted {
-                    source_leaf_id: self.log.leaf_id(),
-                    intent: OperationIntent::Run {
-                        original_prompt,
-                        initial_messages: pending.iter().map(|item| item.target.clone()).collect(),
-                        system_prompt_override: None,
-                        resume_data: None,
-                    },
-                }),
-            })
+            .append_record_with_durability(
+                NewLaneRecord {
+                    id: run_id.clone(),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::OperationStarted {
+                        source_leaf_id: self.log.leaf_id(),
+                        intent: OperationIntent::Run {
+                            original_prompt,
+                            initial_messages: pending
+                                .iter()
+                                .map(|item| item.target.clone())
+                                .collect(),
+                            system_prompt_override: None,
+                            resume_data: None,
+                        },
+                    }),
+                },
+                crate::CommitDurability::Buffered,
+            )
             .await?;
         {
             let mut state = self.lock();
@@ -272,6 +289,7 @@ impl SessionActivity {
                 provisioned_assistant_entry_id: None,
                 last_assistant_entry_id: None,
                 provisioned_tool_results: Vec::new(),
+                pending_durable_tool_flush: false,
             });
             self.phase.send_replace(ActivityPhase::Running);
         }
@@ -321,7 +339,7 @@ impl SessionActivity {
         {
             return Err(SessionError::Busy);
         }
-        let message = Message::User(input_user_message(&text, &images, now_ms()));
+        let message = Message::user(input_user_message(&text, &images, now_ms()));
         let wire = if display_text == text {
             agent_message(clone_message(&message)?)?
         } else {
@@ -592,11 +610,11 @@ impl SessionActivity {
                 let previous = self.log.selected_active_tools()?;
                 let desired = self.tool_selection.capture(previous.as_deref(), tools);
                 let unchanged = previous.as_ref() == Some(&desired);
-                Ok::<_, SessionError>((!unchanged).then(|| {
-                    SessionEntry::ActiveToolsChange(crate::ActiveToolsEntry {
+                Ok::<_, SessionError>((!unchanged).then_some(SessionEntry::ActiveToolsChange(
+                    crate::ActiveToolsEntry {
                         active_tool_names: desired,
-                    })
-                }))
+                    },
+                )))
             })
             .transpose()?
             .flatten();
@@ -610,6 +628,9 @@ impl SessionActivity {
             },
             Unmatched {
                 entry_id: String,
+                durability: crate::CommitDurability,
+                defer_durable_tool_flush: bool,
+                clear_pending_durable_tool_flush: bool,
             },
         }
 
@@ -644,74 +665,155 @@ impl SessionActivity {
                     replacement_needed,
                 }
             } else {
-                let entry_id = match message {
-                    Message::Assistant(_) => state
-                        .active_run
-                        .as_ref()
-                        .and_then(|run| run.provisioned_assistant_entry_id.clone())
-                        .unwrap_or_else(|| next_unique_id("entry")),
-                    Message::ToolResult(tool_result) => state
-                        .active_run
-                        .as_ref()
-                        .and_then(|run| {
+                let (
+                    entry_id,
+                    durability,
+                    defer_durable_tool_flush,
+                    clear_pending_durable_tool_flush,
+                ) = match message {
+                    Message::Assistant(_) => (
+                        state
+                            .active_run
+                            .as_ref()
+                            .and_then(|run| run.provisioned_assistant_entry_id.clone())
+                            .unwrap_or_else(|| next_unique_id("entry")),
+                        crate::CommitDurability::Durable,
+                        false,
+                        false,
+                    ),
+                    Message::ToolResult(tool_result) => {
+                        let matched = state.active_run.as_ref().and_then(|run| {
                             run.provisioned_tool_results
                                 .iter()
-                                .find(|(call_id, _)| call_id == tool_result.tool_call_id.as_str())
-                                .map(|(_, id)| id.clone())
-                        })
-                        .unwrap_or_else(|| next_unique_id("entry")),
-                    _ => next_unique_id("entry"),
+                                .find(|entry| {
+                                    entry.tool_call_id == tool_result.tool_call_id.as_str()
+                                })
+                                .map(|entry| {
+                                    (
+                                        entry,
+                                        run.provisioned_tool_results.len().saturating_sub(1),
+                                        run.pending_durable_tool_flush,
+                                    )
+                                })
+                        });
+                        match matched {
+                            Some((entry, remaining_after, had_pending_durable)) => {
+                                let needs_durable = entry.replay != pi_core::ToolReplay::Safe
+                                    || had_pending_durable;
+                                if !needs_durable {
+                                    (
+                                        entry.entry_id.clone(),
+                                        crate::CommitDurability::Buffered,
+                                        false,
+                                        false,
+                                    )
+                                } else if remaining_after > 0 && selection.is_none() {
+                                    (
+                                        entry.entry_id.clone(),
+                                        crate::CommitDurability::Buffered,
+                                        true,
+                                        false,
+                                    )
+                                } else {
+                                    (
+                                        entry.entry_id.clone(),
+                                        crate::CommitDurability::Durable,
+                                        false,
+                                        true,
+                                    )
+                                }
+                            }
+                            None => (
+                                next_unique_id("entry"),
+                                crate::CommitDurability::Durable,
+                                false,
+                                true,
+                            ),
+                        }
+                    }
+                    Message::System(_) => (
+                        next_unique_id("entry"),
+                        crate::CommitDurability::Buffered,
+                        false,
+                        false,
+                    ),
+                    _ => (
+                        next_unique_id("entry"),
+                        crate::CommitDurability::Durable,
+                        false,
+                        false,
+                    ),
                 };
-                MessagePlan::Unmatched { entry_id }
+                MessagePlan::Unmatched {
+                    entry_id,
+                    durability,
+                    defer_durable_tool_flush,
+                    clear_pending_durable_tool_flush,
+                }
             }
         };
 
-        let (entry, queue) =
-            match plan {
-                MessagePlan::Matched {
-                    run_id,
-                    target,
-                    replacement_needed,
-                } => {
-                    if replacement_needed {
-                        self.log
-                            .append_record(NewLaneRecord {
+        let (entry, queue) = match plan {
+            MessagePlan::Matched {
+                run_id,
+                target,
+                replacement_needed,
+            } => {
+                if replacement_needed {
+                    self.log
+                        .append_record_with_durability(
+                            NewLaneRecord {
                                 id: next_unique_id("message-replacement"),
                                 lane: MAIN_LANE.to_string(),
                                 record: Arc::new(LaneRecordEntry::WriteDeferred {
                                     run_id,
                                     target: target.clone(),
                                 }),
-                            })
-                            .await?;
-                    }
-                    let target_id = target.id.clone();
-                    let record = self.log.append_entry(target, MAIN_LANE).await?;
-                    let queue = {
-                        let mut state = self.lock();
-                        let run = state
-                            .active_run
-                            .as_mut()
-                            .expect("matched input has an active run");
-                        let pos = run
-                            .pending
-                            .iter()
-                            .position(|item| item.target.id == target_id)
-                            .expect("queue_gate preserves matched pending item");
-                        let pending = run.pending.remove(pos);
-                        (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot())
-                    };
-                    (record, queue)
+                            },
+                            crate::CommitDurability::Buffered,
+                        )
+                        .await?;
                 }
-                MessagePlan::Unmatched { entry_id } => {
-                    let entry = shared_entry_for_message(message)?;
-                    let record = if let Some(selection) = selection {
-                        // The tool result and loadout share the normal journal batch.
-                        // A resumed or branched session restores the selection record,
-                        // never an inferred union of historical tool-result metadata.
-                        let mut records = self
-                            .log
-                            .append_provisioned_batch_records([
+                let target_id = target.id.clone();
+                let record = self
+                    .log
+                    .append_entry_with_durability(
+                        target,
+                        MAIN_LANE,
+                        crate::CommitDurability::Buffered,
+                    )
+                    .await?;
+                let queue = {
+                    let mut state = self.lock();
+                    let run = state
+                        .active_run
+                        .as_mut()
+                        .expect("matched input has an active run");
+                    let pos = run
+                        .pending
+                        .iter()
+                        .position(|item| item.target.id == target_id)
+                        .expect("queue_gate preserves matched pending item");
+                    let pending = run.pending.remove(pos);
+                    (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot())
+                };
+                (record, queue)
+            }
+            MessagePlan::Unmatched {
+                entry_id,
+                durability,
+                defer_durable_tool_flush,
+                clear_pending_durable_tool_flush,
+            } => {
+                let entry = shared_entry_for_message(message)?;
+                let record = if let Some(selection) = selection {
+                    // The tool result and loadout share the normal journal batch.
+                    // A resumed or branched session restores the selection record,
+                    // never an inferred union of historical tool-result metadata.
+                    let mut records = self
+                        .log
+                        .append_provisioned_batch_records_with_durability(
+                            [
                                 ProvisionedEntry {
                                     id: entry_id.clone(),
                                     entry,
@@ -720,47 +822,57 @@ impl SessionActivity {
                                     id: next_unique_id("entry"),
                                     entry: Arc::new(selection),
                                 },
-                            ])
-                            .await?;
-                        configuration = records.pop();
-                        records.pop().expect("message batch has a result")
-                    } else {
-                        self.log
-                            .append_entry(
-                                ProvisionedEntry {
-                                    id: entry_id.clone(),
-                                    entry,
-                                },
-                                MAIN_LANE,
-                            )
-                            .await?
-                    };
-                    {
-                        let mut state = self.lock();
-                        if let Some(run) = state.active_run.as_mut() {
-                            match message {
-                                Message::Assistant(_) => {
-                                    if run.provisioned_assistant_entry_id.as_deref()
-                                        == Some(entry_id.as_str())
-                                    {
-                                        run.provisioned_assistant_entry_id = None;
-                                    }
-                                    run.last_assistant_entry_id = Some(record.id.clone());
+                            ],
+                            durability,
+                        )
+                        .await?;
+                    configuration = records.pop();
+                    records.pop().expect("message batch has a result")
+                } else {
+                    self.log
+                        .append_entry_with_durability(
+                            ProvisionedEntry {
+                                id: entry_id.clone(),
+                                entry,
+                            },
+                            MAIN_LANE,
+                            durability,
+                        )
+                        .await?
+                };
+                {
+                    let mut state = self.lock();
+                    if let Some(run) = state.active_run.as_mut() {
+                        match message {
+                            Message::Assistant(_) => {
+                                if run.provisioned_assistant_entry_id.as_deref()
+                                    == Some(entry_id.as_str())
+                                {
+                                    run.provisioned_assistant_entry_id = None;
                                 }
-                                Message::ToolResult(tool_result) => {
-                                    if let Some(pos) = run.provisioned_tool_results.iter().position(
-                                        |(call_id, _)| call_id == tool_result.tool_call_id.as_str(),
-                                    ) {
-                                        run.provisioned_tool_results.remove(pos);
-                                    }
-                                }
-                                _ => {}
+                                run.last_assistant_entry_id = Some(record.id.clone());
                             }
+                            Message::ToolResult(tool_result) => {
+                                if let Some(pos) =
+                                    run.provisioned_tool_results.iter().position(|entry| {
+                                        entry.tool_call_id == tool_result.tool_call_id.as_str()
+                                    })
+                                {
+                                    run.provisioned_tool_results.remove(pos);
+                                }
+                                if defer_durable_tool_flush {
+                                    run.pending_durable_tool_flush = true;
+                                } else if clear_pending_durable_tool_flush {
+                                    run.pending_durable_tool_flush = false;
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    (record, None)
                 }
-            };
+                (record, None)
+            }
+        };
         if matches!(message, Message::User(_) | Message::Assistant(_))
             && !self.log.is_materialized()
         {
@@ -1076,13 +1188,16 @@ impl SessionActivity {
                 if !call.result_exists
                     && let Some(started) = &call.started
                     && let LaneRecordEntry::ToolStarted {
-                        result_entry_id, ..
+                        result_entry_id,
+                        replay,
+                        ..
                     } = started.record.as_ref()
                 {
-                    provisioned_tool_results.push((
-                        call.tool_call.id.as_str().to_owned(),
-                        result_entry_id.clone(),
-                    ));
+                    provisioned_tool_results.push(ProvisionedToolResult {
+                        tool_call_id: call.tool_call.id.as_str().to_owned(),
+                        entry_id: result_entry_id.clone(),
+                        replay: *replay,
+                    });
                 }
             }
             batch.assistant_entry_id.clone()
@@ -1095,6 +1210,7 @@ impl SessionActivity {
             provisioned_assistant_entry_id: None,
             last_assistant_entry_id,
             provisioned_tool_results,
+            pending_durable_tool_flush: false,
         });
         self.phase.send_replace(ActivityPhase::Running);
         self.events.publish_queue(state.queue_snapshot());
@@ -1134,17 +1250,20 @@ impl SessionActivity {
             _ => (1, next_unique_id("entry")),
         };
         self.log
-            .append_record(NewLaneRecord {
-                id: next_unique_id("step"),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::StepAttempt {
-                    run_id: run_id.to_string(),
-                    step,
-                    attempt,
-                    result_entry_id: result_entry_id.clone(),
-                    compaction_reason,
-                }),
-            })
+            .append_record_with_durability(
+                NewLaneRecord {
+                    id: next_unique_id("step"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::StepAttempt {
+                        run_id: run_id.to_string(),
+                        step,
+                        attempt,
+                        result_entry_id: result_entry_id.clone(),
+                        compaction_reason,
+                    }),
+                },
+                crate::CommitDurability::Buffered,
+            )
             .await?;
         Ok(result_entry_id)
     }
@@ -1709,6 +1828,16 @@ impl pi_agent::ToolIntentSink for SessionActivity {
         let Some(run_id) = run_id else {
             return Ok(None);
         };
+        let needs_tool_flush = {
+            let state = self.lock();
+            state
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.id == run_id && run.pending_durable_tool_flush)
+        };
+        if needs_tool_flush {
+            self.log.sync().await.map_err(|err| err.to_string())?;
+        }
         let result_entry_id = self
             .record_step_attempt_for_run(&run_id, crate::StepKind::Assistant, None)
             .await
@@ -1720,6 +1849,7 @@ impl pi_agent::ToolIntentSink for SessionActivity {
             {
                 run.provisioned_assistant_entry_id = Some(result_entry_id.clone());
                 run.provisioned_tool_results.clear();
+                run.pending_durable_tool_flush = false;
             }
         }
         Ok(Some(result_entry_id))
@@ -1729,6 +1859,17 @@ impl pi_agent::ToolIntentSink for SessionActivity {
         &self,
         intent: pi_agent::ToolExecutionIntent,
     ) -> Result<String, String> {
+        let mut ids = self.record_tool_batch_started(vec![intent]).await?;
+        Ok(ids.pop().unwrap_or_else(|| next_unique_id("entry")))
+    }
+
+    async fn record_tool_batch_started(
+        &self,
+        intents: Vec<pi_agent::ToolExecutionIntent>,
+    ) -> Result<Vec<String>, String> {
+        if intents.is_empty() {
+            return Ok(Vec::new());
+        }
         let _queue = self.queue_gate.lock().await;
         let active_info = {
             let state = self.lock();
@@ -1738,9 +1879,9 @@ impl pi_agent::ToolIntentSink for SessionActivity {
             })
         };
         let Some((run_id, assistant_entry_id)) = active_info else {
-            return Ok(next_unique_id("entry"));
+            return Ok(intents.iter().map(|_| next_unique_id("entry")).collect());
         };
-        let existing = self
+        let existing_records = self
             .log
             .find_records(&crate::RecordQuery {
                 lane: Some(MAIN_LANE.to_string()),
@@ -1749,39 +1890,50 @@ impl pi_agent::ToolIntentSink for SessionActivity {
                 order: crate::EntryOrder::OldestFirst,
                 ..Default::default()
             })
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .find_map(|record| match record.record.as_ref() {
-                LaneRecordEntry::ToolStarted {
-                    assistant_entry_id: existing_assistant,
-                    tool_index,
-                    result_entry_id,
-                    ..
-                } if existing_assistant == &assistant_entry_id
-                    && *tool_index == intent.tool_index =>
-                {
-                    Some(result_entry_id.clone())
-                }
-                _ => None,
-            });
-        let result_entry_id = if let Some(existing_id) = existing {
-            existing_id
-        } else {
-            let id = next_unique_id("entry");
-            let effective_args = if pi_core::json::raw_value_kind(&intent.effective_args)
-                == pi_core::json::JsonKind::Object
-            {
-                intent.effective_args
+            .map_err(|err| err.to_string())?;
+
+        let mut result_ids = Vec::with_capacity(intents.len());
+        let mut new_records = Vec::new();
+        let mut batch_durability = crate::CommitDurability::Buffered;
+        let mut registrations = Vec::with_capacity(intents.len());
+
+        for intent in intents {
+            let existing =
+                existing_records
+                    .iter()
+                    .find_map(|record| match record.record.as_ref() {
+                        LaneRecordEntry::ToolStarted {
+                            assistant_entry_id: existing_assistant,
+                            tool_index,
+                            result_entry_id,
+                            ..
+                        } if existing_assistant == &assistant_entry_id
+                            && *tool_index == intent.tool_index =>
+                        {
+                            Some(result_entry_id.clone())
+                        }
+                        _ => None,
+                    });
+            let result_entry_id = if let Some(existing_id) = existing {
+                existing_id
             } else {
-                pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
-            };
-            self.log
-                .append_record(NewLaneRecord {
+                let id = next_unique_id("entry");
+                if intent.replay != pi_core::ToolReplay::Safe {
+                    batch_durability = crate::CommitDurability::Durable;
+                }
+                let effective_args = if pi_core::json::raw_value_kind(&intent.effective_args)
+                    == pi_core::json::JsonKind::Object
+                {
+                    intent.effective_args
+                } else {
+                    pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
+                };
+                new_records.push(NewLaneRecord {
                     id: next_unique_id("tool-start"),
                     lane: MAIN_LANE.to_string(),
                     record: Arc::new(LaneRecordEntry::ToolStarted {
                         run_id: run_id.clone(),
-                        assistant_entry_id,
+                        assistant_entry_id: assistant_entry_id.clone(),
                         tool_index: intent.tool_index,
                         tool_call_id: intent.tool_call_id.as_str().to_owned(),
                         tool_name: intent.tool_name,
@@ -1789,28 +1941,39 @@ impl pi_agent::ToolIntentSink for SessionActivity {
                         result_entry_id: id.clone(),
                         replay: intent.replay,
                     }),
-                })
+                });
+                id
+            };
+            registrations.push(ProvisionedToolResult {
+                tool_call_id: intent.tool_call_id.as_str().to_owned(),
+                entry_id: result_entry_id.clone(),
+                replay: intent.replay,
+            });
+            result_ids.push(result_entry_id);
+        }
+
+        if !new_records.is_empty() {
+            self.log
+                .append_records_batch_with_durability(new_records, batch_durability)
                 .await
                 .map_err(|err| err.to_string())?;
-            id
-        };
+        }
+
         {
             let mut state = self.lock();
             if let Some(active_run) = state.active_run.as_mut()
                 && active_run.id == run_id
-                && !active_run
-                    .provisioned_tool_results
-                    .iter()
-                    .any(|(id, entry)| {
-                        id == intent.tool_call_id.as_str() && entry == &result_entry_id
-                    })
             {
-                active_run.provisioned_tool_results.push((
-                    intent.tool_call_id.as_str().to_owned(),
-                    result_entry_id.clone(),
-                ));
+                for reg in registrations {
+                    if !active_run.provisioned_tool_results.iter().any(|existing| {
+                        existing.tool_call_id == reg.tool_call_id
+                            && existing.entry_id == reg.entry_id
+                    }) {
+                        active_run.provisioned_tool_results.push(reg);
+                    }
+                }
             }
         }
-        Ok(result_entry_id)
+        Ok(result_ids)
     }
 }

@@ -148,9 +148,7 @@ impl ProviderPlugin for GoogleVertexPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in google_vertex_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(google_vertex_shared_models())?;
         Ok(())
     }
 }
@@ -501,9 +499,20 @@ enum VertexCredentials {
     Bearer(String),
 }
 
+fn google_vertex_shared_models() -> &'static [Arc<ModelSpec>] {
+    static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/google-vertex.json"))
+            .expect("checked-in Vertex catalog");
+        models.into_iter().map(Arc::new).collect()
+    })
+}
+
 pub fn google_vertex_models() -> Vec<ModelSpec> {
-    serde_json::from_str(include_str!("data/google-vertex.json"))
-        .expect("checked-in Vertex catalog")
+    google_vertex_shared_models()
+        .iter()
+        .map(|model| (**model).clone())
+        .collect()
 }
 
 fn vertex_express_endpoint(base: &str, model: &str) -> Result<String, ProviderError> {
@@ -884,10 +893,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(
-                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1,\"totalTokenCount\":2}}\n\n"
-                        .to_vec(),
-                )])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1,\"totalTokenCount\":2}}\n\n",
+                ))])),
             })
         }
     }

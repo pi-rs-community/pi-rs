@@ -180,7 +180,7 @@ impl Tool for FindTool {
         let mut entries = tokio::task::spawn_blocking(move || {
             let threads = std::thread::available_parallelism()
                 .map_or(1, usize::from)
-                .clamp(1, 8);
+                .clamp(1, 16);
             let mut builder = WalkBuilder::new(&root);
             builder
                 .threads(threads)

@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
     io,
+    sync::{Arc, OnceLock},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -35,36 +36,46 @@ enum ImageProtocol {
 
 impl ImageProtocol {
     fn detect() -> Option<Self> {
-        let requested = std::env::var("PI_IMAGE_PROTOCOL").unwrap_or_default();
-        match requested.as_str() {
-            "kitty" => return Some(Self::Kitty),
-            "iterm2" | "iterm" => return Some(Self::Iterm),
-            "none" => return None,
-            _ => {}
-        }
-        let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-        let term = std::env::var("TERM").unwrap_or_default();
-        if term.contains("kitty") || matches!(program.as_str(), "kitty" | "ghostty") {
-            Some(Self::Kitty)
-        } else if matches!(program.as_str(), "iTerm.app" | "WezTerm") {
-            Some(Self::Iterm)
-        } else {
-            None
-        }
+        static PROTOCOL: OnceLock<Option<ImageProtocol>> = OnceLock::new();
+        *PROTOCOL.get_or_init(|| {
+            let requested = std::env::var("PI_IMAGE_PROTOCOL").unwrap_or_default();
+            match requested.as_str() {
+                "kitty" => return Some(Self::Kitty),
+                "iterm2" | "iterm" => return Some(Self::Iterm),
+                "none" => return None,
+                _ => {}
+            }
+            let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+            let term = std::env::var("TERM").unwrap_or_default();
+            if term.contains("kitty") || matches!(program.as_str(), "kitty" | "ghostty") {
+                Some(Self::Kitty)
+            } else if matches!(program.as_str(), "iTerm.app" | "WezTerm") {
+                Some(Self::Iterm)
+            } else {
+                None
+            }
+        })
     }
+}
+
+#[inline]
+fn cell_fingerprint(cell: &Cell) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    cell.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Default)]
 pub(super) struct Graphics {
     disabled: bool,
-    links: BTreeMap<(u16, u16), String>,
+    links: BTreeMap<(u16, u16), Arc<str>>,
     images: Vec<Image>,
-    previous_links: BTreeMap<(u16, u16), String>,
+    previous_links: BTreeMap<(u16, u16), (u64, Arc<str>)>,
     previous_images: Vec<Image>,
 }
 
 pub(in crate::tui) struct Paint {
-    cells: Vec<(u16, u16, Cell, Option<String>)>,
+    cells: Vec<(u16, u16, Cell, Option<Arc<str>>)>,
     images: Vec<Image>,
     removed_image_ids: BTreeSet<u32>,
 }
@@ -94,9 +105,10 @@ impl Graphics {
         if url.chars().any(char::is_control) {
             return;
         }
+        let shared: Arc<str> = Arc::from(url);
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
-                self.links.insert((x, y), url.to_owned());
+                self.links.insert((x, y), Arc::clone(&shared));
             }
         }
     }
@@ -200,12 +212,16 @@ impl Graphics {
     }
     pub(super) fn prepare(&mut self, buffer: &Buffer) -> Paint {
         let images_changed = self.images != self.previous_images;
-        let mut positions: BTreeSet<_> = self
-            .links
-            .keys()
-            .chain(self.previous_links.keys())
-            .copied()
-            .collect();
+        if !images_changed && self.links.is_empty() && self.previous_links.is_empty() {
+            return Paint {
+                cells: Vec::new(),
+                images: Vec::new(),
+                removed_image_ids: BTreeSet::new(),
+            };
+        }
+
+        let mut dirty_positions: BTreeSet<(u16, u16)> = BTreeSet::new();
+        let mut dirty_link_rows: BTreeSet<(u16, Arc<str>)> = BTreeSet::new();
         let mut removed_image_ids = BTreeSet::new();
         if images_changed {
             for image in &self.previous_images {
@@ -215,16 +231,46 @@ impl Graphics {
                 let area = image.area.intersection(buffer.area);
                 for y in area.y..area.bottom() {
                     for x in area.x..area.right() {
-                        positions.insert((x, y));
+                        dirty_positions.insert((y, x));
                     }
                 }
             }
         }
-        let mut cells = Vec::new();
+
+        let mut next_links: BTreeMap<(u16, u16), (u64, Arc<str>)> = BTreeMap::new();
+        for (&(x, y), url) in &self.links {
+            if !buffer.area.contains((x, y).into()) {
+                continue;
+            }
+            let fp = cell_fingerprint(&buffer[(x, y)]);
+            let unchanged = self
+                .previous_links
+                .get(&(x, y))
+                .is_some_and(|(prev_fp, prev_url)| *prev_fp == fp && prev_url == url);
+            if !unchanged || dirty_positions.contains(&(y, x)) {
+                dirty_positions.insert((y, x));
+                dirty_link_rows.insert((y, Arc::clone(url)));
+            }
+            next_links.insert((x, y), (fp, Arc::clone(url)));
+        }
+        for &(x, y) in self.previous_links.keys() {
+            if !next_links.contains_key(&(x, y)) && buffer.area.contains((x, y).into()) {
+                dirty_positions.insert((y, x));
+            }
+        }
+        // Keep contiguous OSC 8 spans unbroken when any cell in that `(row, url)` changed.
+        if !dirty_link_rows.is_empty() {
+            for (&(x, y), (_, url)) in &next_links {
+                if dirty_link_rows.contains(&(y, Arc::clone(url))) {
+                    dirty_positions.insert((y, x));
+                }
+            }
+        }
+
+        let mut cells = Vec::with_capacity(dirty_positions.len());
         let mut covered = None;
         // Row-major order is needed to skip the continuation cells of wide graphemes.
-        let positions: BTreeSet<_> = positions.into_iter().map(|(x, y)| (y, x)).collect();
-        for (y, x) in positions {
+        for (y, x) in dirty_positions {
             if !buffer.area.contains((x, y).into())
                 || covered.is_some_and(|(row, end)| row == y && x < end)
             {
@@ -232,9 +278,10 @@ impl Graphics {
             }
             let cell = buffer[(x, y)].clone();
             covered = Some((y, x.saturating_add(cell.symbol().width().max(1) as u16)));
-            cells.push((x, y, cell, self.links.get(&(x, y)).cloned()));
+            let link = next_links.get(&(x, y)).map(|(_, url)| Arc::clone(url));
+            cells.push((x, y, cell, link));
         }
-        self.previous_links.clone_from(&self.links);
+        self.previous_links = next_links;
         self.previous_images.clone_from(&self.images);
         Paint {
             cells,
@@ -253,12 +300,20 @@ impl Paint {
         self,
         backend: &mut crate::tui::terminal::TuiTerminal,
     ) -> io::Result<()> {
-        self.emit_to_backend(backend.backend_mut())
+        self.emit_to_backend(backend.backend_mut(), true)
+    }
+
+    pub(in crate::tui) fn emit_queued(
+        self,
+        backend: &mut crate::tui::terminal::TuiTerminal,
+    ) -> io::Result<()> {
+        self.emit_to_backend(backend.backend_mut(), false)
     }
 
     fn emit_to_backend<B: Backend<Error = io::Error> + io::Write>(
         self,
         output: &mut B,
+        flush: bool,
     ) -> io::Result<()> {
         if self.cells.is_empty() && self.images.is_empty() && self.removed_image_ids.is_empty() {
             return Ok(());
@@ -304,7 +359,11 @@ impl Paint {
             queue!(output, MoveTo(image.x, image.y), Print(image.data))?;
         }
         queue!(output, RestorePosition)?;
-        io::Write::flush(output)
+        if flush {
+            io::Write::flush(output)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -372,7 +431,9 @@ mod tests {
         let paint = graphics.prepare(&buffer);
         let mut out = Vec::new();
         let mut backend = ratatui::backend::CrosstermBackend::new(&mut out);
-        paint.emit_to_backend(&mut backend).expect("emit paint");
+        paint
+            .emit_to_backend(&mut backend, true)
+            .expect("emit paint");
         let ansi = String::from_utf8(out).expect("valid utf8");
 
         assert_eq!(
@@ -408,5 +469,31 @@ mod tests {
             second_span.contains('查') && second_span.contains('看') && second_span.contains(" #2"),
             "second OSC 8 span missing label chars: {second_span:?}"
         );
+    }
+
+    #[test]
+    fn unchanged_links_emit_nothing_on_subsequent_frames_and_reemit_on_cell_change() {
+        let mut graphics = Graphics::default();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 16, 2));
+        buffer.set_string(1, 0, "docs", ratatui::style::Style::default());
+        graphics.record_link("https://example.com", Rect::new(1, 0, 4, 1));
+        assert_eq!(graphics.prepare(&buffer).cells.len(), 4);
+
+        // Identical second frame emits zero link cells.
+        graphics.begin();
+        graphics.record_link("https://example.com", Rect::new(1, 0, 4, 1));
+        assert!(graphics.prepare(&buffer).cells.is_empty());
+
+        // Changing a cell's style within the link re-emits the link span cleanly.
+        buffer[(2, 0)].set_style(ratatui::style::Style::default().fg(ratatui::style::Color::Cyan));
+        graphics.begin();
+        graphics.record_link("https://example.com", Rect::new(1, 0, 4, 1));
+        assert_eq!(graphics.prepare(&buffer).cells.len(), 4);
+
+        // Resetting graphics (e.g. on force_clear) forces re-emission on the next frame.
+        graphics.reset();
+        graphics.begin();
+        graphics.record_link("https://example.com", Rect::new(1, 0, 4, 1));
+        assert_eq!(graphics.prepare(&buffer).cells.len(), 4);
     }
 }

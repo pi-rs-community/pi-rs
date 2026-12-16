@@ -180,7 +180,13 @@ pub trait CodemodeReplayStore: Send + Sync + std::fmt::Debug {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn encode_filename_component(component: &str) -> String {
@@ -303,9 +309,15 @@ impl FileCodemodeReplayStore {
     }
 }
 
+enum ReplayWriterMsg {
+    Append(Vec<u8>),
+    Reset(PathBuf, std::sync::mpsc::SyncSender<Result<(), String>>),
+}
+
 struct FileReplayLog {
     path: PathBuf,
-    file: File,
+    writer_tx: Option<std::sync::mpsc::Sender<ReplayWriterMsg>>,
+    writer_handle: Option<std::thread::JoinHandle<()>>,
     records: Vec<ReplayRecord>,
     corrupted: bool,
 }
@@ -341,6 +353,82 @@ impl FileReplayLog {
         }
         Ok(file)
     }
+
+    fn spawn(path: PathBuf, mut file: File, records: Vec<ReplayRecord>, corrupted: bool) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<ReplayWriterMsg>();
+        let handle = std::thread::Builder::new()
+            .name("pi-codemode-replay".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        ReplayWriterMsg::Append(first_bytes) => {
+                            let mut pending_reset: Option<(
+                                PathBuf,
+                                std::sync::mpsc::SyncSender<Result<(), String>>,
+                            )> = None;
+                            let mut write_ok = file.write_all(&first_bytes).is_ok();
+                            // Coalesce burst appends into a single flush + sync_data.
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    ReplayWriterMsg::Append(bytes) => {
+                                        if write_ok {
+                                            write_ok = file.write_all(&bytes).is_ok();
+                                        }
+                                    }
+                                    ReplayWriterMsg::Reset(reset_path, ack) => {
+                                        pending_reset = Some((reset_path, ack));
+                                        break;
+                                    }
+                                }
+                            }
+                            if write_ok {
+                                let _ = file.flush();
+                                let _ = file.sync_data();
+                            }
+                            if let Some((reset_path, ack)) = pending_reset {
+                                let res = FileReplayLog::open_append_file(&reset_path, true)
+                                    .and_then(|_| {
+                                        FileReplayLog::open_append_file(&reset_path, false)
+                                    })
+                                    .map(|reopened| {
+                                        file = reopened;
+                                    })
+                                    .map_err(|e| e.to_string());
+                                let _ = ack.send(res);
+                            }
+                        }
+                        ReplayWriterMsg::Reset(reset_path, ack) => {
+                            let res = FileReplayLog::open_append_file(&reset_path, true)
+                                .and_then(|_| FileReplayLog::open_append_file(&reset_path, false))
+                                .map(|reopened| {
+                                    file = reopened;
+                                })
+                                .map_err(|e| e.to_string());
+                            let _ = ack.send(res);
+                        }
+                    }
+                }
+                let _ = file.flush();
+                let _ = file.sync_data();
+            })
+            .ok();
+        Self {
+            path,
+            writer_tx: Some(tx),
+            writer_handle: handle,
+            records,
+            corrupted,
+        }
+    }
+}
+
+impl Drop for FileReplayLog {
+    fn drop(&mut self) {
+        self.writer_tx.take();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl CodemodeReplayLog for FileReplayLog {
@@ -355,8 +443,15 @@ impl CodemodeReplayLog for FileReplayLog {
     fn reset(&mut self) -> Result<(), ToolError> {
         self.records.clear();
         self.corrupted = false;
-        self.file = Self::open_append_file(&self.path, true)?;
-        self.file = Self::open_append_file(&self.path, false)?;
+        if let Some(tx) = &self.writer_tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(ReplayWriterMsg::Reset(self.path.clone(), ack_tx))
+                .map_err(|_| ToolError::Execution("codemode replay writer stopped".into()))?;
+            ack_rx
+                .recv()
+                .map_err(|_| ToolError::Execution("codemode replay writer stopped".into()))?
+                .map_err(ToolError::Execution)?;
+        }
         Ok(())
     }
 
@@ -364,11 +459,10 @@ impl CodemodeReplayLog for FileReplayLog {
         let mut bytes =
             serde_json::to_vec(record).map_err(|e| ToolError::Execution(e.to_string()))?;
         bytes.push(b'\n');
-        self.file
-            .write_all(&bytes)
-            .and_then(|()| self.file.flush())
-            .and_then(|()| self.file.sync_data())
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        if let Some(tx) = &self.writer_tx {
+            tx.send(ReplayWriterMsg::Append(bytes))
+                .map_err(|_| ToolError::Execution("codemode replay writer stopped".into()))?;
+        }
         self.records.push(record.clone());
         Ok(())
     }
@@ -424,12 +518,9 @@ impl CodemodeReplayStore for FileCodemodeReplayStore {
         }
 
         let file = FileReplayLog::open_append_file(&path, false)?;
-        Ok(Box::new(FileReplayLog {
-            path,
-            file,
-            records,
-            corrupted,
-        }))
+        Ok(Box::new(FileReplayLog::spawn(
+            path, file, records, corrupted,
+        )))
     }
 
     fn remove(&self, key: &CodemodeReplayKey) -> Result<(), ToolError> {

@@ -166,6 +166,7 @@ async fn catalog_router_and_custom_session_journal_operate_purely_in_memory() {
         async fn append(
             &mut self,
             batch: &[pi::session::SessionMutation],
+            _durability: pi::CommitDurability,
         ) -> Result<(), HistoryError> {
             let encoded = pi::session::encode_mutations_jsonl(batch)?;
             let text = std::str::from_utf8(&encoded).unwrap();

@@ -1,6 +1,6 @@
 use base64::Engine;
 use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
-use rand::RngCore;
+use rand::Rng;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ struct TokenResponse {
 
 pub fn start_oauth() -> Result<OAuthStart, String> {
     let mut random = [0_u8; 32];
-    rand::thread_rng().fill_bytes(&mut random);
+    rand::rng().fill_bytes(&mut random);
     let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));

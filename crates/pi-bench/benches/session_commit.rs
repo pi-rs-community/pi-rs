@@ -3,7 +3,6 @@ use std::hint::black_box;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{Message, UserMessage};
 use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionStore};
-use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
     let config = BenchConfig::from_env(5, 50)?;
@@ -11,11 +10,11 @@ fn main() -> BenchResult<()> {
     let mut report = BenchmarkReport::new("session_commit");
 
     for initial_entries in [64, 1_024, 4_096, 16_384] {
-        let mut fixture = DeferredCommitFixture::create(&executor, initial_entries, 128)?;
+        let mut fixture = EphemeralCommitFixture::create(&executor, initial_entries, 128)?;
         let parameters = parameter_map(&[
             ("initial_entries", initial_entries.to_string()),
             ("payload_bytes", fixture.payload_bytes.to_string()),
-            ("persistence", "deferred".to_string()),
+            ("persistence", "ephemeral".to_string()),
         ]);
         report.push(measure(
             format!("append_after_{initial_entries}_entries"),
@@ -38,7 +37,7 @@ fn main() -> BenchResult<()> {
             parameter_map(&[
                 ("initial_entries", initial_entries.to_string()),
                 ("payload_bytes", fixture.payload_bytes.to_string()),
-                ("persistence", "deferred".to_string()),
+                ("persistence", "ephemeral".to_string()),
             ]),
             || fixture.snapshot(),
         )?);
@@ -56,7 +55,7 @@ fn main() -> BenchResult<()> {
             ]),
             || fixture.shared_snapshot(),
         )?);
-        let mut refresh_fixture = DeferredCommitFixture::create(&executor, initial_entries, 128)?;
+        let mut refresh_fixture = EphemeralCommitFixture::create(&executor, initial_entries, 128)?;
         report.push(measure(
             format!("refresh_shared_snapshot_after_{initial_entries}_entries"),
             config,
@@ -76,41 +75,35 @@ fn main() -> BenchResult<()> {
     report.finish()
 }
 
-struct DeferredCommitFixture<'a> {
+struct EphemeralCommitFixture<'a> {
     executor: &'a tokio::runtime::Runtime,
-    _directory: TempDir,
-    log: SessionStore,
+    store: SessionStore,
     initial_entries: usize,
     appended_entries: usize,
     payload: String,
     payload_bytes: usize,
 }
 
-impl<'a> DeferredCommitFixture<'a> {
+impl<'a> EphemeralCommitFixture<'a> {
     fn create(
         executor: &'a tokio::runtime::Runtime,
         initial_entries: usize,
         payload_bytes: usize,
     ) -> BenchResult<Self> {
-        let directory = tempfile::tempdir()?;
-        let journal =
-            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))?;
-        let log = SessionStore::deferred(
+        let store = SessionStore::ephemeral(
             SessionHeader::new("bench-commit"),
-            Box::new(journal),
             executor.handle().clone(),
         )?;
         let payload = "x".repeat(payload_bytes);
-        executor.block_on(log.append_batch((0..initial_entries).map(|index| {
-            session_entry(Message::User(UserMessage::text(
+        executor.block_on(store.append_batch((0..initial_entries).map(|index| {
+            session_entry(Message::user(UserMessage::text(
                 format!("seed-{index}:{payload}"),
                 i64::try_from(index).unwrap_or(i64::MAX),
             )))
         })))?;
         Ok(Self {
             executor,
-            _directory: directory,
-            log,
+            store,
             initial_entries,
             appended_entries: 0,
             payload,
@@ -122,7 +115,7 @@ impl<'a> DeferredCommitFixture<'a> {
         let index = self.appended_entries;
         let id = self
             .executor
-            .block_on(self.log.append_message(Message::User(UserMessage::text(
+            .block_on(self.store.append_message(Message::user(UserMessage::text(
                 format!("append-{index}:{}", self.payload),
                 i64::try_from(self.initial_entries + index).unwrap_or(i64::MAX),
             ))))
@@ -141,7 +134,7 @@ impl<'a> DeferredCommitFixture<'a> {
         }
         let expected_messages = u64::try_from(self.initial_entries + expected_appends)
             .map_err(|error| error.to_string())?;
-        let actual_messages = self.log.stats().message_count;
+        let actual_messages = self.store.stats().message_count;
         if actual_messages != expected_messages {
             return Err(format!(
                 "session contains {actual_messages} messages, expected {expected_messages}"
@@ -151,13 +144,13 @@ impl<'a> DeferredCommitFixture<'a> {
     }
 
     fn snapshot(&self) -> Result<(), String> {
-        black_box(self.log.load().map_err(|error| error.to_string())?);
+        black_box(self.store.load().map_err(|error| error.to_string())?);
         Ok(())
     }
 
     fn shared_snapshot(&self) -> Result<(), String> {
         black_box(
-            self.log
+            self.store
                 .shared_document()
                 .map_err(|error| error.to_string())?,
         );

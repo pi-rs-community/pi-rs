@@ -7,7 +7,7 @@ use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, RunId, ToolCall,
     ToolCallId, ToolExecutionMode, ToolResult, Usage,
 };
-use pi_plugin::{NestedToolExecutor, NestedToolResult, ToolError, ToolInfo};
+use pi_plugin::{LazyToolCatalog, NestedToolExecutor, NestedToolResult, ToolError};
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -95,7 +95,7 @@ pub(super) struct InvocationNestedExecutor {
     run_signal: AbortSignal,
     lifetime: AbortSignal,
     events: Arc<dyn AgentEventSink>,
-    allowed: Arc<Vec<ToolInfo>>,
+    allowed: LazyToolCatalog,
     next_id: Arc<AtomicU64>,
     tasks: Arc<Mutex<InvocationTasks>>,
 }
@@ -111,7 +111,7 @@ impl InvocationNestedExecutor {
         run_signal: AbortSignal,
         lifetime: &InvocationLifetime,
         events: Arc<dyn AgentEventSink>,
-        allowed: Arc<Vec<ToolInfo>>,
+        allowed: LazyToolCatalog,
     ) -> Self {
         Self {
             scheduler,
@@ -139,7 +139,12 @@ impl InvocationNestedExecutor {
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
-        if !self.allowed.iter().any(|allowed| allowed.spec.name == name) {
+        if !self
+            .allowed
+            .as_slice()
+            .iter()
+            .any(|allowed| allowed.spec.name == name)
+        {
             return Err(ToolError::Execution(format!(
                 "Tool {name} is not available for nested execution"
             )));
@@ -271,6 +276,7 @@ impl NestedToolExecutor for InvocationNestedExecutor {
         }
         let tool = self
             .allowed
+            .as_slice()
             .iter()
             .find(|tool| tool.spec.name == name)
             .ok_or_else(|| {
@@ -316,7 +322,7 @@ impl NestedToolExecutor for InvocationNestedExecutor {
                 if let Ok(result) = &outcome {
                     add_usage(
                         &mut executor.tasks.lock().unwrap().usage,
-                        result.result.usage.as_ref(),
+                        result.result.usage.as_deref(),
                     );
                 }
                 let _ = reply.send(outcome);
@@ -412,7 +418,7 @@ impl AgentEventSink for NestedEvents {
                     tool_call_id: self.parent.id.clone(),
                     tool_name: self.parent.name.clone(),
                     args: self.parent.arguments.clone(),
-                    partial_result: ToolResult {
+                    partial_result: Box::new(ToolResult {
                         structured_content: None,
                         content: Vec::new(),
                         details: Some(details),
@@ -420,7 +426,7 @@ impl AgentEventSink for NestedEvents {
                         added_tool_names: None,
                         is_error: false,
                         terminate: false,
-                    },
+                    }),
                 },
                 signal,
             )

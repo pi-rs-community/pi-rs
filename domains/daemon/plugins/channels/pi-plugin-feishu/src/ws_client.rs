@@ -263,6 +263,8 @@ where
     H: Fn(WsDataFrame) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = WsDataDispatchOutcome> + Send + 'static,
 {
+    // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let handler = Arc::new(handler);
 

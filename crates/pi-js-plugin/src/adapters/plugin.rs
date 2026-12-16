@@ -134,6 +134,9 @@ impl ContextHookBatch for JsContextHooks {
         let mut messages = event.messages;
         let mut changed = false;
         let mut remaining = hooks.as_slice();
+        let projected_workspace = remaining
+            .first()
+            .map(|(context, _)| crate::projection::env_workspace_projection(context.env()));
         while let Some((context, _)) = remaining.first() {
             if context.signal().is_aborted() {
                 break;
@@ -142,7 +145,10 @@ impl ContextHookBatch for JsContextHooks {
                 .iter()
                 .map(|(context, hook)| JsHookBatchCallback {
                     callback_id: hook.callback_id.clone(),
-                    context: agent_plugin_context_value(context),
+                    context: match &projected_workspace {
+                        Some(projected) => agent_plugin_context_value_with(context, projected),
+                        None => agent_plugin_context_value(context),
+                    },
                 })
                 .collect();
             let visible_messages: Arc<Vec<Message>> = Arc::new(
@@ -251,7 +257,7 @@ fn restore_system_messages(current: &[Message], mut returned: Vec<Message>) -> V
             head.content =
                 pi_core::SystemMessage::text(content.join("\n\n"), head.timestamp_ms).content;
         }
-        returned.insert(0, Message::System(head));
+        returned.insert(0, Message::system(head));
     }
     returned
 }
@@ -325,6 +331,7 @@ impl JsPlugin {
         if hooks.is_empty() {
             return Ok(());
         }
+        let projected_workspace = crate::projection::env_workspace_projection(context.env());
         let callbacks = hooks
             .iter()
             .map(|hook| {
@@ -333,7 +340,10 @@ impl JsPlugin {
                     .with_diagnostic_source(hook.source_path.clone());
                 JsHookBatchCallback {
                     callback_id: hook.callback_id.clone(),
-                    context: agent_plugin_context_value(&callback_context),
+                    context: agent_plugin_context_value_with(
+                        &callback_context,
+                        &projected_workspace,
+                    ),
                 }
             })
             .collect();
@@ -411,6 +421,7 @@ impl JsPlugin {
                 event.stream.snapshot()
             }
         };
+        let projected_workspace = crate::projection::env_workspace_projection(context.env());
         let callbacks = hooks
             .iter()
             .map(|hook| {
@@ -419,7 +430,10 @@ impl JsPlugin {
                     .with_diagnostic_source(hook.source_path.clone());
                 JsHookBatchCallback {
                     callback_id: hook.callback_id.clone(),
-                    context: agent_plugin_context_value(&callback_context),
+                    context: agent_plugin_context_value_with(
+                        &callback_context,
+                        &projected_workspace,
+                    ),
                 }
             })
             .collect::<Vec<_>>()
@@ -493,11 +507,19 @@ fn report_agent_hook_error(
 }
 
 fn agent_plugin_context_value(context: &AgentPluginContext) -> Value {
+    let projected = crate::projection::env_workspace_projection(context.env());
+    agent_plugin_context_value_with(context, &projected)
+}
+
+fn agent_plugin_context_value_with(
+    context: &AgentPluginContext,
+    projected: &crate::projection::ProjectedEnvWorkspace,
+) -> Value {
     json!({
         "pluginId": context.plugin_id().as_str(),
         "runId": context.run_id().as_str(),
-        "cwd": crate::projection::env_cwd_string(context.env()),
-        "workspace": crate::projection::env_workspace_value(context.env()),
+        "cwd": projected.cwd.as_ref(),
+        "workspace": &projected.workspace,
     })
 }
 
@@ -716,14 +738,19 @@ impl Plugin for JsPlugin {
         let mut text = event.text;
         let mut images = event.images;
         let hooks = self.hook_snapshot("input").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
                 .with_diagnostic_source(hook.source_path.clone());
+            let projected = projected_workspace
+                .as_ref()
+                .expect("non-empty input hooks projected workspace");
             let context_value = json!({
                 "pluginId": callback_context.plugin_id().as_str(),
-                "cwd": crate::projection::env_cwd_string(callback_context.env()),
-                "workspace": crate::projection::env_workspace_value(callback_context.env()),
+                "cwd": projected.cwd.as_ref(),
+                "workspace": &projected.workspace,
             });
             let mut event_value = json!({
                 "type": "input",
@@ -823,6 +850,8 @@ impl Plugin for JsPlugin {
                     })
             });
         let hooks = self.hook_snapshot("before_agent_start").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -849,7 +878,12 @@ impl Plugin for JsPlugin {
                     "before_agent_start",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value(&callback_context),
+                    agent_plugin_context_value_with(
+                        &callback_context,
+                        projected_workspace
+                            .as_ref()
+                            .expect("non-empty before_agent_start hooks"),
+                    ),
                     event_value,
                     callback_context.signal(),
                 )
@@ -1127,6 +1161,8 @@ impl Plugin for JsPlugin {
         let original = event.message;
         let mut message = original.clone();
         let hooks = self.hook_snapshot("message_end").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -1136,7 +1172,12 @@ impl Plugin for JsPlugin {
                     "message_end",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value(&callback_context),
+                    agent_plugin_context_value_with(
+                        &callback_context,
+                        projected_workspace
+                            .as_ref()
+                            .expect("non-empty message_end hooks"),
+                    ),
                     json!({ "type": "message_end", "message": message }),
                     callback_context.signal(),
                 )
@@ -1248,6 +1289,8 @@ impl Plugin for JsPlugin {
         let original_arguments = event.validated_args;
         let mut arguments = original_arguments.clone();
         let hooks = self.hook_snapshot("tool_call").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -1257,7 +1300,12 @@ impl Plugin for JsPlugin {
                     "tool_call",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value(&callback_context),
+                    agent_plugin_context_value_with(
+                        &callback_context,
+                        projected_workspace
+                            .as_ref()
+                            .expect("non-empty tool_call hooks"),
+                    ),
                     json!({
                         "type": "tool_call",
                         "toolCallId": event.tool_call.id.as_str(),
@@ -1302,6 +1350,8 @@ impl Plugin for JsPlugin {
         let mut result = event.result;
         let mut aggregate = JsToolResultPatch::default();
         let hooks = self.hook_snapshot("tool_result").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -1311,7 +1361,12 @@ impl Plugin for JsPlugin {
                     "tool_result",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value(&callback_context),
+                    agent_plugin_context_value_with(
+                        &callback_context,
+                        projected_workspace
+                            .as_ref()
+                            .expect("non-empty tool_result hooks"),
+                    ),
                     {
                         let mut payload = json!({
                             "type": "tool_result",
@@ -1416,17 +1471,23 @@ impl Plugin for JsPlugin {
         context: &SessionPluginContext,
         event: &pi_plugin::UserBashEvent,
     ) -> Result<Option<pi_plugin::UserBashOverride>, PluginError> {
-        for hook in self.session_hook_snapshot("user_bash").await? {
+        let hooks = self.session_hook_snapshot("user_bash").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
+        for hook in hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
                 .with_diagnostic_source(hook.source_path.clone());
+            let projected = projected_workspace
+                .as_ref()
+                .expect("non-empty user_bash hooks");
             let result = self.lease.invoke(
                 &hook.callback_id,
                 JsInvocationKind::SessionHook,
-                json!({"hook":"user_bash", "context":session_context_value(&callback_context), "event": {
+                json!({"hook":"user_bash", "context":session_context_value_with(&callback_context, projected), "event": {
                     "type":"user_bash", "command":event.command,
                     "excludeFromContext": event.exclude_from_context,
-                    "cwd": event.cwd.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| crate::projection::env_cwd_string(callback_context.env())),
+                    "cwd": event.cwd.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| projected.cwd.to_string()),
                 }}),
                 callback_context.plugin_context_handle(),
                 Some(&event.signal),
@@ -1849,6 +1910,8 @@ impl JsPlugin {
     ) -> Result<Value, PluginError> {
         let mut last = Value::Null;
         let hooks = self.session_hook_snapshot(name).await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         let mut event = Some(event);
         for (index, hook) in hooks.iter().enumerate() {
             let callback_context = context
@@ -1869,7 +1932,12 @@ impl JsPlugin {
                     JsInvocationKind::SessionHook,
                     hook_invocation_payload(
                         name,
-                        session_context_value(&callback_context),
+                        session_context_value_with(
+                            &callback_context,
+                            projected_workspace
+                                .as_ref()
+                                .expect("non-empty session hooks"),
+                        ),
                         callback_event,
                     ),
                     callback_context.plugin_context_handle(),
@@ -1914,7 +1982,10 @@ impl JsPlugin {
     }
 }
 
-fn session_context_value(context: &SessionPluginContext) -> Value {
+fn session_context_value_with(
+    context: &SessionPluginContext,
+    projected: &crate::projection::ProjectedEnvWorkspace,
+) -> Value {
     let identity = context.identity();
     json!({
         "pluginId": context.plugin_id().as_str(),
@@ -1922,8 +1993,8 @@ fn session_context_value(context: &SessionPluginContext) -> Value {
         "session": {
             "id": identity.id,
             "path": identity.path,
-            "cwd": crate::projection::env_cwd_string(context.env()),
-            "workspace": crate::projection::env_workspace_value(context.env()),
+            "cwd": projected.cwd.as_ref(),
+            "workspace": &projected.workspace,
             "parentSessionId": identity.parent_session_id,
         },
     })

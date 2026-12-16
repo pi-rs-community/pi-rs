@@ -65,7 +65,7 @@ impl TidyToolPresenter {
                 return None;
             }
             let cfg = state.config();
-            return cfg.enabled.then_some(cfg);
+            return cfg.enabled.then(|| (*cfg).clone());
         }
         self.config.enabled.then(|| self.config.clone())
     }
@@ -171,7 +171,7 @@ impl TidyMessagePresenter {
                 return None;
             }
             let cfg = state.config();
-            return (cfg.enabled && cfg.frame_messages).then_some(cfg);
+            return (cfg.enabled && cfg.frame_messages).then(|| (*cfg).clone());
         }
         (self.config.enabled && self.config.frame_messages).then(|| self.config.clone())
     }

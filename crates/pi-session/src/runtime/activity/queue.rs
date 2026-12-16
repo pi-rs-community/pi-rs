@@ -36,19 +36,22 @@ impl SessionActivity {
         let run_id = next_unique_id("run");
         let original_prompt = vec![agent_message(clone_message(&item.message)?)?];
         self.log
-            .append_record(NewLaneRecord {
-                id: run_id.clone(),
-                lane: MAIN_LANE.into(),
-                record: Arc::new(LaneRecordEntry::OperationStarted {
-                    source_leaf_id: self.log.leaf_id(),
-                    intent: OperationIntent::Run {
-                        original_prompt,
-                        initial_messages: vec![item.target.clone()],
-                        system_prompt_override: None,
-                        resume_data: None,
-                    },
-                }),
-            })
+            .append_record_with_durability(
+                NewLaneRecord {
+                    id: run_id.clone(),
+                    lane: MAIN_LANE.into(),
+                    record: Arc::new(LaneRecordEntry::OperationStarted {
+                        source_leaf_id: self.log.leaf_id(),
+                        intent: OperationIntent::Run {
+                            original_prompt,
+                            initial_messages: vec![item.target.clone()],
+                            system_prompt_override: None,
+                            resume_data: None,
+                        },
+                    }),
+                },
+                crate::CommitDurability::Buffered,
+            )
             .await?;
         {
             let _dispatch = self.events.defer_observers();
@@ -71,6 +74,7 @@ impl SessionActivity {
                 provisioned_assistant_entry_id: None,
                 last_assistant_entry_id: None,
                 provisioned_tool_results: Vec::new(),
+                pending_durable_tool_flush: false,
             });
             self.phase.send_replace(ActivityPhase::Running);
             self.events.publish_queue(state.queue_snapshot());

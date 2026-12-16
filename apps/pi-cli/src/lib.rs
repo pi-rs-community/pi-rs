@@ -81,6 +81,8 @@ async fn run_with_exit_code(
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
+    // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
@@ -249,20 +251,21 @@ async fn run(
     };
 
     let cli_mode = CliMode::resolve(&cli, input, stdin_is_terminal)?;
-    if matches!(cli_mode, CliMode::Acp)
-        && javascript_host_required(&config, trust.trusted(), &settings)
-    {
-        return Err(
-            "ACP sessions currently support native Rust plugins and client-provided MCP servers, but not JavaScript/TypeScript extensions. Pass --no-extensions and remove explicit -e/--extension sources for this run."
-                .to_string(),
-        );
+    if matches!(cli_mode, CliMode::Acp) {
+        if javascript_host_required(&config, trust.trusted(), &settings) {
+            return Err(
+                "ACP sessions currently support native Rust plugins and client-provided MCP servers, but not JavaScript/TypeScript extensions. Pass --no-extensions and remove explicit -e/--extension sources for this run."
+                    .to_string(),
+            );
+        }
+    } else {
+        ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
     }
-    ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
 
     let cwd = config.cwd.clone();
     let agent_dir = config.agent_dir.clone();
     if !cli.no_session || agent_dir.exists() {
-        let _ = pi_coding::sync_agent_schemas(&agent_dir);
+        pi_coding::spawn_sync_agent_schemas(agent_dir.clone());
     }
     let session_path = config.session_path.clone();
     let plugin_context_binding = PluginContextBinding::new();
@@ -293,6 +296,7 @@ async fn run(
         None
     };
 
+    let sync_policy = config.session_sync_policy;
     let (tui_overlay_launcher, tui_overlays, tui_repaint) =
         tui::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
@@ -353,10 +357,12 @@ async fn run(
                 pi_session::CreateSessionOptions::ephemeral()
             } else {
                 let session_path = session_path.clone();
-                tokio::task::spawn_blocking(move || pi_coding::jsonl_session_options(&session_path))
-                    .await
-                    .map_err(|error| format!("session setup task failed: {error}"))?
-                    .map_err(|error| error.to_string())?
+                tokio::task::spawn_blocking(move || {
+                    pi_coding::jsonl_session_options_with_sync_policy(&session_path, sync_policy)
+                })
+                .await
+                .map_err(|error| format!("session setup task failed: {error}"))?
+                .map_err(|error| error.to_string())?
             }
             .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {
