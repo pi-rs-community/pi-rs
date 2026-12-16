@@ -5,7 +5,7 @@ use pi_agent::AgentOptions;
 use pi_core::{ModelId, ProviderId, ToolCall};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PreparedSessionGeneration, SessionGenerationRequest,
+    PreparedSessionGeneration, SessionGenerationRequest, SessionManager, SessionOptions,
 };
 use pi_test_support::{
     ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value as raw_fixture,
@@ -38,8 +38,8 @@ impl Plugin for PatchArguments {
     }
 }
 
-fn manager(tools: TestToolsPlugin) -> MultiSessionManager {
-    MultiSessionManager::new(move |request: SessionGenerationRequest| {
+fn manager(tools: TestToolsPlugin) -> SessionManager {
+    SessionManager::new(move |request: SessionGenerationRequest| {
         let tools = tools.clone();
         async move {
             let builder = PiRuntime::builder()
@@ -61,7 +61,7 @@ fn manager(tools: TestToolsPlugin) -> MultiSessionManager {
                 });
             Ok(PreparedSessionGeneration::new(
                 request.generation_overlay.apply_to(builder).build()?,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     })

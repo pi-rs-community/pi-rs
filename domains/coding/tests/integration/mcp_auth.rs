@@ -83,14 +83,14 @@ async fn external_login(provider_auth: bool) {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 &project,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let before = session.current();
+    let before = session.current_generation();
     assert!(
         !before
             .catalog()
@@ -149,16 +149,15 @@ async fn external_login(provider_auth: bool) {
     let config_path = agent.join("mcp.json");
     let valid_config = std::fs::read(&config_path).unwrap();
     std::fs::write(&config_path, "invalid global MCP configuration").unwrap();
-    assert!(before.prompt("must not submit").await.is_err());
-    assert!(Arc::ptr_eq(&before, &session.current()));
+    assert!(session.prompt("must not submit").await.is_err());
+    assert!(before.ptr_eq(&session.current_generation()));
     assert!(requests.lock().unwrap().is_empty());
     assert!(!path.exists());
     std::fs::write(&config_path, valid_config).unwrap();
-    before.prompt("use signed-in tools").await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &session.current()));
+    session.prompt("use signed-in tools").await.unwrap();
+    assert!(!before.ptr_eq(&session.current_generation()));
     assert!(
         session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -175,7 +174,7 @@ async fn external_login(provider_auth: bool) {
                 .any(|tool| tool["function"]["name"] == "mcp__account__whoami")
         );
     }
-    let ready = session.current();
+    let ready = session.current_generation();
     let store = McpOAuthCredentialStore::new(agent.join("mcp-auth.json"));
     store
         .save_tokens(
@@ -198,11 +197,11 @@ async fn external_login(provider_auth: bool) {
         );
     })
     .unwrap();
-    ready
+    session
         .prompt("unrelated login does not replace my generation")
         .await
         .unwrap();
-    assert!(Arc::ptr_eq(&ready, &session.current()));
+    assert!(ready.ptr_eq(&session.current_generation()));
     if provider_auth {
         pi_coding::modify_credentials(&agent, |credentials| {
             credentials.remove("fixture-provider");
@@ -211,11 +210,10 @@ async fn external_login(provider_auth: bool) {
     } else {
         store.sign_out("account", &format!("{base}/mcp")).unwrap();
     }
-    ready.prompt("after external logout").await.unwrap();
-    assert!(!Arc::ptr_eq(&ready, &session.current()));
+    session.prompt("after external logout").await.unwrap();
+    assert!(!ready.ptr_eq(&session.current_generation()));
     assert!(
         session
-            .current()
             .catalog()
             .tool_specs()
             .iter()

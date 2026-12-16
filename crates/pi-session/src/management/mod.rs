@@ -1,5 +1,7 @@
 //! Managed session ownership, replacement and child lifetime.
 mod generation;
+mod handles;
+mod latch;
 mod observation;
 mod options;
 mod replacement;
@@ -11,15 +13,19 @@ pub use generation::{
     SessionGenerationOverlay, SessionGenerationRequest, SessionPersistenceSnapshot,
     default_allocate_new_session,
 };
+pub use handles::{
+    IsolatedSessions, SessionCompaction, SessionConfig, SessionNavigation, SessionQueue,
+};
+pub(crate) use latch::{ManagedOwnerLatch, OwnerLatchGuard};
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use options::{
-    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, SessionBackendFactory,
-    SessionBackendSpec, SessionPersistenceConfig, SessionSource,
+    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, SessionPersistenceConfig,
+    SessionSource,
 };
 pub use runtime_scope::LiveRuntimeScopeId;
 mod isolated;
 pub use isolated::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
-pub use replacement::AgentSessionReplacement;
+pub use replacement::SessionReplacement;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -29,23 +35,26 @@ use std::task::{Context, Poll};
 
 use crate::SessionHeader;
 
-use crate::{AgentSessionInitialState, ForkPosition, SessionError, SessionStore};
+use crate::{ForkPosition, SessionError, SessionInitialState, SessionLog};
 use isolated::IsolatedSessionRegistry;
 use pi_core::{AbortHandle, AbortSignal};
-use replacement::{ReplacementCancellation, ResolvedSessionTransition, SessionSlot, SessionTarget};
+use replacement::{
+    ReplacementCancellation, ResolvedSessionTransition, SessionSlot, SessionSlotInner,
+    SessionTarget,
+};
 
 /// Owns and coordinates multiple active Pi sessions.
 ///
 /// The active-session table is intentionally private. Frontends keep the
-/// returned [`PiSession`] handles and do not coordinate a separate registry.
+/// returned [`Session`] handles and do not coordinate a separate registry.
 #[derive(Clone)]
-pub struct MultiSessionManager {
-    inner: Arc<MultiSessionManagerInner>,
+pub struct SessionManager {
+    inner: Arc<SessionManagerInner>,
 }
 
-struct MultiSessionManagerInner {
+struct SessionManagerInner {
     factory: Arc<dyn SessionGenerationFactory>,
-    sessions: Mutex<HashMap<String, PiSession>>,
+    sessions: Mutex<HashMap<String, Session>>,
     isolated_sessions: IsolatedSessionRegistry,
     operation_gate: Arc<tokio::sync::RwLock<()>>,
     closed: AtomicBool,
@@ -55,32 +64,41 @@ struct MultiSessionManagerInner {
 
 /// A cloneable handle to one frontend-owned Pi session.
 ///
-/// New, resume, fork, and reload replace the handle's current
-/// [`AgentSession`] atomically while preserving the handle itself.
+/// New, resume, fork, and reload replace the handle's current generation
+/// atomically while preserving the handle itself.
 #[derive(Clone)]
-pub struct PiSession {
+pub struct Session {
     registration_id: Arc<str>,
     slot: SessionSlot,
-    manager: Weak<MultiSessionManagerInner>,
+    manager: Option<Weak<SessionManagerInner>>,
 }
 
-/// A non-owning handle to a managed [`PiSession`].
+/// A non-owning handle to a [`Session`].
 ///
-/// Upgrading succeeds while the owning [`MultiSessionManager`] still has the
-/// session registered.
+/// For managed sessions, upgrading succeeds while the owning [`SessionManager`]
+/// still has the session registered. For standalone sessions, upgrading succeeds
+/// while the session remains open and alive.
 #[derive(Clone)]
-pub struct WeakPiSession {
+pub struct WeakSession {
     registration_id: Arc<str>,
-    manager: Weak<MultiSessionManagerInner>,
+    inner: WeakSessionInner,
+}
+
+#[derive(Clone)]
+enum WeakSessionInner {
+    Managed(Weak<SessionManagerInner>),
+    Standalone(Weak<SessionSlotInner>),
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum MultiSessionManagerError {
+pub enum SessionManagerError {
     #[error(transparent)]
     Session(#[from] SessionError),
-    #[error("multi-session manager is closed")]
+    #[error("session manager is closed")]
     Closed,
-    #[error("session is not managed by this multi-session manager")]
+    #[error("operation requires a managed session")]
+    Standalone,
+    #[error("session is not managed by this session manager")]
     UnknownSession,
     #[error("session is already active: {0}")]
     SessionAlreadyActive(String),
@@ -97,7 +115,7 @@ enum SessionReplacementRequest {
     },
     Resume {
         locator: String,
-        store: Option<SessionStore>,
+        log: Option<SessionLog>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
@@ -111,59 +129,70 @@ enum SessionReplacementRequest {
 impl SessionReplacementRequest {
     async fn resolve(
         self,
-        owner: &PiSession,
-        manager: &MultiSessionManagerInner,
-    ) -> Result<ResolvedSessionTransition, MultiSessionManagerError> {
+        owner: &Session,
+        manager: &SessionManagerInner,
+    ) -> Result<ResolvedSessionTransition, SessionManagerError> {
         match self {
             Self::New { options } => {
                 let current = owner.current();
-                let header = current.store().header();
+                let header = current.log().header();
                 let allocated = manager
                     .factory
                     .allocate_new_session(NewSessionAllocationRequest {
-                        current_store: current.store(),
+                        current_log: current.log(),
                         current_header: &header,
                         current_env: current.runtime().env(),
                         current_persistence: owner.slot.persistence_snapshot(),
                         requested_metadata: options.metadata.as_ref(),
+                        has_repository: manager.factory.session_repository().is_some(),
                     })
                     .await?;
-                if let Some(key) = allocated.storage_key() {
+                let (persistence, session_id, created_at) = manager
+                    .resolve_create_persistence(
+                        allocated.persistence,
+                        allocated.session_id,
+                        &allocated.metadata,
+                        &allocated.wire_fields,
+                    )
+                    .await?;
+                if let Some(key) = persistence.storage_key() {
                     manager.ensure_storage_key_available(owner, key)?;
                 }
-                let parent_session_id = options
-                    .parent_session
-                    .as_deref()
-                    .map(|locator| manager.resolve_parent_session_id(locator))
-                    .transpose()?;
+                let parent_session_id = match options.parent_session.as_deref() {
+                    Some(locator) => Some(manager.resolve_parent_session_id(locator).await?),
+                    None => None,
+                };
                 Ok(ResolvedSessionTransition::New {
                     target: SessionTarget::Create {
-                        persistence: allocated.persistence,
+                        persistence,
                         metadata: allocated.metadata,
                         wire_fields: allocated.wire_fields,
                         parent_session_id,
-                        session_id: allocated.session_id,
+                        session_id,
+                        created_at,
                     },
                 })
             }
             Self::Replace { options } => {
-                let target = manager.create_target_from_options(Some(owner), *options)?;
+                let target = manager
+                    .create_target_from_options(Some(owner), *options)
+                    .await?;
                 Ok(ResolvedSessionTransition::New { target })
             }
             Self::Resume {
                 locator,
-                store,
+                log,
                 publication,
             } => {
-                let storage_key = store
+                let storage_key = log
                     .as_ref()
-                    .and_then(|store| store.storage_key().map(str::to_owned))
+                    .and_then(|log| log.storage_key().map(str::to_owned))
                     .unwrap_or_else(|| manager.factory.normalize_storage_key(&locator));
                 manager.ensure_storage_key_available(owner, &storage_key)?;
                 Ok(ResolvedSessionTransition::Resume {
                     locator,
                     storage_key,
-                    store,
+                    log,
                     publication,
                 })
             }
@@ -179,8 +208,8 @@ impl SessionReplacementRequest {
 /// Owns every manager-level capability for one session replacement until the
 /// nested runtime transaction either commits or returns an error.
 struct ManagedSessionReplacement {
-    owner: PiSession,
-    manager: Arc<MultiSessionManagerInner>,
+    owner: Session,
+    manager: Arc<SessionManagerInner>,
     _operation: tokio::sync::OwnedRwLockWriteGuard<()>,
     cancellation: ReplacementCancellation,
 }
@@ -203,21 +232,21 @@ struct SessionAcquisition {
     target: SessionTarget,
     existing: ExistingSessionPolicy,
     generation_overlay: SessionGenerationOverlay,
-    initial_state: Option<AgentSessionInitialState>,
+    initial_state: Option<SessionInitialState>,
     initial_context: Option<crate::history::IsolatedContextSeed>,
     unclaimed: UnclaimedSessionPolicy,
 }
 
 struct AcquiredSession<G: Send + 'static> {
-    session: Option<PiSession>,
+    session: Option<Session>,
     operation: Option<G>,
-    manager: Arc<MultiSessionManagerInner>,
+    manager: Arc<SessionManagerInner>,
     policy: UnclaimedSessionPolicy,
     runtime: tokio::runtime::Handle,
 }
 
 impl<G: Send + 'static> AcquiredSession<G> {
-    fn claim(mut self) -> (PiSession, G) {
+    fn claim(mut self) -> (Session, G) {
         (
             self.session
                 .take()
@@ -296,14 +325,14 @@ where
     }
 }
 
-impl MultiSessionManager {
+impl SessionManager {
     pub fn new<F>(factory: F) -> Self
     where
         F: SessionGenerationFactory + 'static,
     {
         let (shutdown, shutdown_signal) = AbortHandle::new();
         Self {
-            inner: Arc::new(MultiSessionManagerInner {
+            inner: Arc::new(SessionManagerInner {
                 factory: Arc::new(factory),
                 sessions: Mutex::new(HashMap::new()),
                 isolated_sessions: IsolatedSessionRegistry::default(),
@@ -315,30 +344,35 @@ impl MultiSessionManager {
         }
     }
 
-    /// Creates and activates a new session, rejecting already-active file paths.
+    /// Creates and activates a new session, rejecting already-active storage keys.
     pub async fn create_session(
         &self,
         options: CreateSessionOptions,
-    ) -> Result<PiSession, MultiSessionManagerError> {
+    ) -> Result<Session, SessionManagerError> {
         let overlay = options.generation_overlay.clone();
-        let target = self.inner.create_target_from_options(None, options)?;
+        let target = self.inner.create_target_from_options(None, options).await?;
         self.acquire(target, ExistingSessionPolicy::Reject, overlay)
             .await
     }
 
-    /// Opens a storage locator or preloaded store, reusing its handle if it is already active.
-    /// Options apply only when constructing a new handle.
+    /// Opens a storage locator, opened journal, or preloaded log, reusing its handle
+    /// if it is already active. Options apply only when constructing a new handle.
     pub async fn open_session(
         &self,
         source: impl Into<SessionSource>,
         options: OpenSessionOptions,
-    ) -> Result<PiSession, MultiSessionManagerError> {
+    ) -> Result<Session, SessionManagerError> {
         let target = match source.into() {
             SessionSource::Locator(locator) => {
                 let storage_key = self.inner.factory.normalize_storage_key(&locator);
                 SessionTarget::open(locator, storage_key)
             }
-            SessionSource::Store(store) => SessionTarget::Reuse { store },
+            SessionSource::Log(log) => SessionTarget::Reuse { log },
+            SessionSource::Opened(opened) => {
+                let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                    .map_err(SessionError::from)?;
+                SessionTarget::Reuse { log }
+            }
         };
         self.acquire(
             target,
@@ -349,7 +383,7 @@ impl MultiSessionManager {
     }
 
     /// Returns the currently managed handles. Ordering is unspecified.
-    pub fn sessions(&self) -> Vec<PiSession> {
+    pub fn sessions(&self) -> Vec<Session> {
         self.inner
             .sessions
             .lock()
@@ -359,7 +393,7 @@ impl MultiSessionManager {
             .collect()
     }
 
-    pub async fn close_session(&self, session: &PiSession) -> Result<(), MultiSessionManagerError> {
+    pub async fn close_session(&self, session: &Session) -> Result<(), SessionManagerError> {
         self.inner.ensure_open()?;
         self.inner.ensure_managed(session)?;
         // A descendant may be inside replacement while holding the manager-wide lifecycle gate.
@@ -376,7 +410,7 @@ impl MultiSessionManager {
         .await
     }
 
-    pub async fn shutdown(&self) -> Result<(), MultiSessionManagerError> {
+    pub async fn shutdown(&self) -> Result<(), SessionManagerError> {
         // Signal before waiting for the lifecycle gate. A replacement may be inside a new
         // generation's session_start callback while holding that gate; cancellation drops the
         // unpublished candidate and lets shutdown acquire the gate instead of deadlocking.
@@ -410,7 +444,7 @@ impl MultiSessionManager {
         target: SessionTarget,
         existing: ExistingSessionPolicy,
         generation_overlay: SessionGenerationOverlay,
-    ) -> Result<PiSession, MultiSessionManagerError> {
+    ) -> Result<Session, SessionManagerError> {
         let manager = Arc::clone(&self.inner);
         let operation = Arc::clone(&manager.operation_gate).write_owned().await;
         manager.ensure_open()?;
@@ -432,7 +466,7 @@ impl MultiSessionManager {
     }
 }
 
-impl MultiSessionManagerInner {
+impl SessionManagerInner {
     /// Once the lifecycle guard has been acquired, construction, activation,
     /// and registration finish together even if the requesting future is
     /// dropped. The returned guard lets isolated-session callers retain their
@@ -441,7 +475,7 @@ impl MultiSessionManagerInner {
         self: Arc<Self>,
         operation: G,
         acquisition: SessionAcquisition,
-    ) -> Result<AcquiredSession<G>, MultiSessionManagerError>
+    ) -> Result<AcquiredSession<G>, SessionManagerError>
     where
         G: Send + 'static,
     {
@@ -480,43 +514,45 @@ impl MultiSessionManagerInner {
         target: SessionTarget,
         existing: ExistingSessionPolicy,
         generation_overlay: SessionGenerationOverlay,
-        initial_state: Option<AgentSessionInitialState>,
+        initial_state: Option<SessionInitialState>,
         initial_context: Option<crate::history::IsolatedContextSeed>,
-    ) -> Result<PiSession, MultiSessionManagerError> {
+    ) -> Result<Session, SessionManagerError> {
         if let Some(target_key) = target.storage_key()
             && let Some(active) = self.session_by_storage_key(target_key)
         {
             return match existing {
                 ExistingSessionPolicy::Reuse => Ok(active),
-                ExistingSessionPolicy::Reject => Err(
-                    MultiSessionManagerError::SessionAlreadyActive(target_key.to_string()),
-                ),
+                ExistingSessionPolicy::Reject => Err(SessionManagerError::SessionAlreadyActive(
+                    target_key.to_string(),
+                )),
             };
         }
+        let (owner_latch, owner_latch_guard) = OwnerLatchGuard::new();
         let runtime = SessionSlot::create_with_overlay_and_initial_state(
             Arc::clone(&self.factory),
             target,
             generation_overlay,
             initial_state,
             initial_context,
+            owner_latch,
         )
         .await?;
         let registration_id: Arc<str> = Arc::from(uuid::Uuid::now_v7().to_string());
-        let session = PiSession {
+        let session = Session {
             registration_id: Arc::clone(&registration_id),
             slot: runtime,
-            manager: Arc::downgrade(self),
+            manager: Some(Arc::downgrade(self)),
         };
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(registration_id.to_string(), session.clone());
-        session.current().bind_generation_owner(session.downgrade());
+        owner_latch_guard.publish(session.downgrade());
         self.factory.session_registered(&session);
         Ok(session)
     }
 
-    fn request_close_session_tree(&self, root: &PiSession) {
+    fn request_close_session_tree(&self, root: &Session) {
         let mut pending = vec![root.clone()];
         let mut seen = HashSet::new();
         while let Some(session) = pending.pop() {
@@ -531,17 +567,14 @@ impl MultiSessionManagerInner {
         }
     }
 
-    async fn close_session_tree_locked(
-        &self,
-        root: &PiSession,
-    ) -> Result<(), MultiSessionManagerError> {
+    async fn close_session_tree_locked(&self, root: &Session) -> Result<(), SessionManagerError> {
         if !self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(root.registration_id())
         {
-            return Err(MultiSessionManagerError::UnknownSession);
+            return Err(SessionManagerError::UnknownSession);
         }
         let mut pending = vec![root.clone()];
         let mut sessions = Vec::new();
@@ -574,7 +607,7 @@ impl MultiSessionManagerInner {
 }
 
 impl ManagedSessionReplacement {
-    async fn begin(owner: PiSession) -> Result<Self, MultiSessionManagerError> {
+    async fn begin(owner: Session) -> Result<Self, SessionManagerError> {
         let manager = owner.manager()?;
         let operation = Arc::clone(&manager.operation_gate).write_owned().await;
         manager.ensure_open()?;
@@ -593,57 +626,89 @@ impl ManagedSessionReplacement {
     async fn run(
         self,
         request: SessionReplacementRequest,
-    ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
+    ) -> Result<SessionReplacement, SessionManagerError> {
         complete_on_drop(self.execute(request)).await
     }
 
     async fn execute(
         self,
         request: SessionReplacementRequest,
-    ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
+    ) -> Result<SessionReplacement, SessionManagerError> {
         let transition = request.resolve(&self.owner, &self.manager).await?;
         let replacement = tokio::select! {
             result = self.owner.slot.transition(transition) => result?,
             () = self.manager.shutdown_signal.wait() => {
-                return Err(MultiSessionManagerError::Closed);
+                return Err(SessionManagerError::Closed);
             }
             () = self.cancellation.signal().wait() => {
                 return Err(SessionError::Closed.into());
             }
         };
-        if replacement == AgentSessionReplacement::Replaced {
-            self.owner
-                .current()
-                .bind_generation_owner(self.owner.downgrade());
+        if replacement == SessionReplacement::Replaced {
             self.manager.factory.session_registered(&self.owner);
         }
         Ok(replacement)
     }
 }
 
-impl MultiSessionManagerInner {
-    fn ensure_open(&self) -> Result<(), MultiSessionManagerError> {
+impl SessionManagerInner {
+    fn ensure_open(&self) -> Result<(), SessionManagerError> {
         if self.closed.load(Ordering::Acquire) {
-            Err(MultiSessionManagerError::Closed)
+            Err(SessionManagerError::Closed)
         } else {
             Ok(())
         }
     }
 
-    fn session_by_storage_key(&self, key: &str) -> Option<PiSession> {
+    fn session_by_storage_key(&self, key: &str) -> Option<Session> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .find(|session| session.storage_key().as_deref() == Some(key))
+            .find(|session| session.location().storage_key() == Some(key))
             .cloned()
     }
 
-    fn create_target_from_options(
+    async fn resolve_create_persistence(
         &self,
-        owner: Option<&PiSession>,
+        persistence: SessionPersistenceConfig,
+        session_id: Option<String>,
+        metadata: &Option<Arc<serde_json::value::RawValue>>,
+        wire_fields: &std::collections::BTreeMap<String, Arc<serde_json::value::RawValue>>,
+    ) -> Result<(SessionPersistenceConfig, Option<String>, Option<i64>), SessionManagerError> {
+        if !matches!(persistence, SessionPersistenceConfig::Repository) {
+            return Ok((persistence, session_id, None));
+        }
+        let Some(repo) = self.factory.session_repository() else {
+            return Err(SessionError::Storage(
+                "no session repository configured for persistent session creation".to_string(),
+            )
+            .into());
+        };
+        if let Some(id) = &session_id {
+            crate::history::validate_session_id(id).map_err(SessionError::from)?;
+        }
+        let resolved_id = session_id.unwrap_or_else(|| crate::next_unique_id("session"));
+        let mut header = SessionHeader::new(resolved_id.clone());
+        header.metadata = metadata.clone();
+        for (key, value) in wire_fields {
+            header
+                .set_wire_field(key.clone(), Some(Arc::clone(value)))
+                .map_err(SessionError::from)?;
+        }
+        let journal = repo.create(&header).await.map_err(SessionError::from)?;
+        Ok((
+            SessionPersistenceConfig::Journal(journal),
+            Some(resolved_id),
+            Some(header.created_at),
+        ))
+    }
+
+    async fn create_target_from_options(
+        &self,
+        owner: Option<&Session>,
         options: CreateSessionOptions,
-    ) -> Result<SessionTarget, MultiSessionManagerError> {
+    ) -> Result<SessionTarget, SessionManagerError> {
         let mut metadata =
             SessionHeader::metadata_from_map(options.metadata).map_err(SessionError::from)?;
         if let Some(parent_reference) = options.parent_reference.as_ref() {
@@ -656,15 +721,24 @@ impl MultiSessionManagerInner {
         }
         let parent_session_id = match (options.parent_session_id, options.parent_locator) {
             (Some(id), _) => Some(id),
-            (None, Some(locator)) => Some(self.resolve_parent_session_id(&locator)?),
+            (None, Some(locator)) => Some(self.resolve_parent_session_id(&locator).await?),
             (None, None) => None,
         };
+        let (persistence, session_id, created_at) = self
+            .resolve_create_persistence(
+                options.persistence,
+                options.session_id,
+                &metadata,
+                &options.wire_fields,
+            )
+            .await?;
         let target = SessionTarget::Create {
-            persistence: options.persistence,
+            persistence,
             metadata,
             wire_fields: options.wire_fields,
             parent_session_id,
-            session_id: options.session_id,
+            session_id,
+            created_at,
         };
         if let Some(owner) = owner
             && let Some(key) = target.storage_key()
@@ -674,28 +748,31 @@ impl MultiSessionManagerInner {
         Ok(target)
     }
 
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, MultiSessionManagerError> {
+    async fn resolve_parent_session_id(
+        &self,
+        locator: &str,
+    ) -> Result<String, SessionManagerError> {
         let normalized = self.factory.normalize_storage_key(locator);
         if let Some(session) = self.session_by_storage_key(&normalized) {
             return Ok(session.id());
         }
-        Ok(self.factory.resolve_parent_session_id(locator)?)
+        Ok(self.factory.resolve_parent_session_id(locator).await?)
     }
 
-    fn ensure_managed(&self, session: &PiSession) -> Result<(), MultiSessionManagerError> {
+    fn ensure_managed(&self, session: &Session) -> Result<(), SessionManagerError> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(session.registration_id())
             .then_some(())
-            .ok_or(MultiSessionManagerError::UnknownSession)
+            .ok_or(SessionManagerError::UnknownSession)
     }
 
     fn ensure_storage_key_available(
         &self,
-        owner: &PiSession,
+        owner: &Session,
         key: &str,
-    ) -> Result<(), MultiSessionManagerError> {
+    ) -> Result<(), SessionManagerError> {
         let occupied = self
             .sessions
             .lock()
@@ -703,12 +780,10 @@ impl MultiSessionManagerInner {
             .values()
             .any(|session| {
                 session.registration_id != owner.registration_id
-                    && session.storage_key().as_deref() == Some(key)
+                    && session.location().storage_key() == Some(key)
             });
         if occupied {
-            Err(MultiSessionManagerError::SessionAlreadyActive(
-                key.to_string(),
-            ))
+            Err(SessionManagerError::SessionAlreadyActive(key.to_string()))
         } else {
             Ok(())
         }

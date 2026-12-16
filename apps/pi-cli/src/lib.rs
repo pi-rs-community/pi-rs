@@ -23,7 +23,7 @@ use modes::{
 use pi_coding::ProductSessionFactory;
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
-use pi_session::{MultiSessionManager, PluginContextBinding};
+use pi_session::{PluginContextBinding, SessionManager};
 use pi_settings::SettingsManager;
 
 /// Runs the product using the process argument vector and only native Rust plugins.
@@ -208,7 +208,7 @@ async fn run(
         .session_dir
         .as_deref()
         .or(configured_session_dir_str.as_deref());
-    let launch = prepare_session_launch(&cli, &mut config, session_dir_override)?;
+    let launch = prepare_session_launch(&cli, &mut config, session_dir_override).await?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
         CliMode::requested_presentation(&cli, stdin_is_terminal) == PresentationMode::Tui;
@@ -276,6 +276,8 @@ async fn run(
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
     let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(pi_rpc::ui::RpcConnection::stdio);
+    let json_events =
+        matches!(cli_mode, CliMode::Json { .. }).then(modes::json::JsonEventStream::new);
     let rpc_ui = rpc_connection
         .as_ref()
         .map(|connection| connection.ui_bridge());
@@ -284,7 +286,8 @@ async fn run(
         None => Arc::new(plugin_ui),
     };
 
-    let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_store.is_none() {
+    let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_journal.is_none()
+    {
         Some(pi_coding::load_coding_workspace(&config)?)
     } else {
         None
@@ -301,18 +304,27 @@ async fn run(
             .with_tui_overlay_launcher(tui_overlay_launcher);
     }
     if let Some(bridge) = rpc_ui.clone() {
-        factory = factory.with_session_binding(move |session| {
+        factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the RPC
             // frontend's user session publishes directly on this connection.
-            if session.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
-                bridge.bind_session(session);
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+                bridge.bind_generation(generation);
+            }
+        });
+    }
+    if let Some(stream) = json_events.clone() {
+        factory = factory.with_generation_binding(move |generation| {
+            // Managed child generations have their own observers; only the JSON
+            // frontend's user session emits NDJSON on stdout.
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+                stream.bind_generation(generation);
             }
         });
     }
     if let Some(js_host) = js_host {
         factory = factory.with_js_plugin_host(js_host);
     }
-    let sessions = MultiSessionManager::new(factory);
+    let sessions = SessionManager::new(factory);
 
     if matches!(cli_mode, CliMode::Acp) {
         return modes::acp::run_acp_stdio(
@@ -327,16 +339,24 @@ async fn run(
     }
 
     let startup = async {
-        if let Some(store) = launch.resumed_store {
+        if let Some(opened) = launch.resumed_journal {
             sessions
-                .open_session(pi_session::SessionSource::Store(store), Default::default())
+                .open_session(
+                    pi_session::SessionSource::Opened(opened),
+                    Default::default(),
+                )
                 .await
+                .map_err(|error| error.to_string())
         } else {
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let mut options = if cli.no_session {
                 pi_session::CreateSessionOptions::ephemeral()
             } else {
-                pi_coding::jsonl_session_options(&session_path)
+                let session_path = session_path.clone();
+                tokio::task::spawn_blocking(move || pi_coding::jsonl_session_options(&session_path))
+                    .await
+                    .map_err(|error| format!("session setup task failed: {error}"))?
+                    .map_err(|error| error.to_string())?
             }
             .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {
@@ -349,9 +369,11 @@ async fn run(
             } else {
                 options = options.with_cwd(&cwd).map_err(|error| error.to_string())?;
             }
-            sessions.create_session(options).await
+            sessions
+                .create_session(options)
+                .await
+                .map_err(|error| error.to_string())
         }
-        .map_err(|error| error.to_string())
     };
     let session = if matches!(cli_mode.presentation_mode(), PresentationMode::Tui) {
         tui::extensions::during_startup(
@@ -373,7 +395,6 @@ async fn run(
     let result = async {
         if curator_command.is_some()
             && !session
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
@@ -385,7 +406,7 @@ async fn run(
         }
         if let Some(name) = launch.startup_name {
             session
-                .current()
+                .config()
                 .set_name(Some(name))
                 .await
                 .map_err(|error| error.to_string())?;
@@ -401,6 +422,7 @@ async fn run(
                 tui_overlays,
                 tui_repaint,
                 rpc_connection,
+                json_events,
             },
             agent_dir,
             CliShutdown {

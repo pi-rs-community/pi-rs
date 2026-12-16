@@ -194,7 +194,7 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
             "done".to_string(),
         )]));
         let provider = plugin.provider();
-        let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+        let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
             let plugin = plugin.clone();
             async move {
                 let runtime = pi_runtime::PiRuntime::builder()
@@ -208,33 +208,32 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         });
         let path = directory.path().join("session.jsonl");
-        let handle = sessions
+        let session = sessions
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(&path),
+                    pi_coding::jsonl_session_options(&path).unwrap(),
                     directory.path(),
                 )
                 .unwrap(),
             )
             .await
             .unwrap();
-        let session = handle.current();
         assert!(!path.exists());
         match mode {
             "tui" => {
-                run_effect(&handle, &session, input, EffectMode::Submit)
+                run_effect(&session, input, EffectMode::Submit)
                     .await
                     .unwrap();
             }
-            "print" => crate::modes::print::run_print(handle.clone(), Some(input), false)
+            "print" => crate::modes::print::run_print(session.clone(), Some(input), false)
                 .await
                 .unwrap(),
-            "json" => crate::modes::json::run_json(handle.clone(), Some(input), false)
+            "json" => crate::modes::json::run_json(session.clone(), Some(input), false, None)
                 .await
                 .unwrap(),
             _ => unreachable!(),
@@ -276,7 +275,7 @@ fn image_path_paste_edits_at_cursor_and_respects_focused_views() {
 #[tokio::test]
 async fn name_and_session_commands_use_the_active_session_log() {
     let directory = tempfile::tempdir().unwrap();
-    let sessions = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
+    let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
         let pi_runtime = pi_runtime::PiRuntime::builder()
             .provider(
                 pi_plugin_openai::OpenAiCompatiblePlugin::new(
@@ -294,37 +293,30 @@ async fn name_and_session_commands_use_the_active_session_log() {
             .build()?;
         Ok(PreparedSessionGeneration::new(
             pi_runtime,
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         ))
     });
-    let runtime = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = runtime.current();
 
     let named = run_effect(
-        &runtime,
         &session,
         "/name release polish".to_string(),
         EffectMode::Submit,
     )
     .await
     .unwrap();
-    let info = run_effect(
-        &runtime,
-        &session,
-        "/session".to_string(),
-        EffectMode::Submit,
-    )
-    .await
-    .unwrap();
+    let info = run_effect(&session, "/session".to_string(), EffectMode::Submit)
+        .await
+        .unwrap();
 
     assert_eq!(named, "Session name set: release polish");
     assert_eq!(session.history().name().as_deref(), Some("release polish"));
@@ -403,7 +395,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         (0..5).map(|_| pi_test_support::ScriptedTurn::Text("done".into())),
     ));
     let provider = plugin.provider();
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
@@ -418,21 +410,20 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     });
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let (trust, _) = ProjectTrustService::new(
         &directory.path().join("agent"),
         Some(false),
@@ -452,14 +443,13 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
             ("hello", true),
         ] {
             let mut app = App::new(&session, &session.snapshot());
-            let mut events = session.subscribe().events;
+            let mut events = session.subscribe_run().events;
             let requests_before = provider.requests().len();
             if from_editor {
                 app.composer.input.set_text(input);
                 submit_editor(
                     &mut app,
                     &session,
-                    &handle,
                     &trust,
                     &sender,
                     &mut clipboard,
@@ -469,7 +459,6 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
                 spawn_effect(
                     &mut app,
                     session.clone(),
-                    handle.clone(),
                     input,
                     EffectMode::Submit,
                     sender.clone(),
@@ -528,7 +517,6 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
     submit_editor(
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
@@ -550,7 +538,6 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
     spawn_effect(
         &mut app,
         session.clone(),
-        handle.clone(),
         prompt,
         EffectMode::Submit,
         sender.clone(),
@@ -854,11 +841,12 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            directory.path().join("session.jsonl"),
-        ),
+        pi_session::SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
+        )),
         Default::default(),
     )
     .await
@@ -870,7 +858,7 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].invocation, "/skill:runtime-skill");
     assert_eq!(suggestions[0].description, "Loaded by the active runtime");
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[test]
@@ -1207,15 +1195,19 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let log = pi_session_jsonl::create_jsonl(
+    let opened = pi_session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("usage-resume"),
             directory.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let assistant = Message::assistant(pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -1236,8 +1228,9 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         timestamp_ms: 2,
     });
     log.append_message(Message::User(pi_core::UserMessage::text("hello", 1)))
+        .await
         .unwrap();
-    log.append_message(assistant.clone()).unwrap();
+    log.append_message(assistant.clone()).await.unwrap();
     log.append_message(Message::tool_result(pi_core::ToolResultMessage {
         duration_ms: None,
         tool_call_id: ToolCallId::new("metered-call"),
@@ -1249,6 +1242,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         is_error: false,
         timestamp_ms: 3,
     }))
+    .await
     .unwrap();
     log.append(SessionEntry::Compaction(CompactionEntry {
         first_kept_entry_id: None,
@@ -1261,6 +1255,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         details: None,
         usage: Some(billed_usage(30, 8, 9, 10)),
     }))
+    .await
     .unwrap();
     drop(log);
 
@@ -1280,9 +1275,9 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         runtime,
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         Default::default(),
     )
     .await
@@ -1296,7 +1291,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     stale_snapshot.agent.messages = Arc::new(vec![assistant]);
     app.sync_snapshot(&stale_snapshot);
     assert_eq!(app.session.context_tokens, None);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1335,11 +1330,12 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-            directory.path().join("session.jsonl"),
-        ),
+        pi_session::SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+                .unwrap(),
+        )),
         Default::default(),
     )
     .await
@@ -1358,11 +1354,11 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     assert!(screen.contains("Model Name:"));
     assert!(screen.contains("enter"));
     assert!(screen.contains("esc"));
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
-#[test]
-fn resume_catalog_discovers_session_information_for_the_current_cwd() {
+#[tokio::test]
+async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     let directory = tempfile::tempdir().unwrap();
     let sessions = directory.path().join("sessions");
     let cwd = directory.path().join("workspace");
@@ -1372,50 +1368,65 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     std::fs::create_dir_all(&other_cwd).unwrap();
 
     let current_path = sessions.join("current.jsonl");
-    let current = pi_session_jsonl::create_jsonl(
+    let current_opened = pi_session_jsonl::create_jsonl_journal(
         &current_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("current"),
             &cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let current =
+        pi_session::SessionLog::from_opened(current_opened, tokio::runtime::Handle::current())
+            .unwrap();
     current
         .append_message(Message::User(pi_core::UserMessage::text(
             "Current conversation",
             0,
         )))
+        .await
         .unwrap();
 
     let previous_path = sessions.join("previous.jsonl");
-    let previous = pi_session_jsonl::create_jsonl(
+    let previous_opened = pi_session_jsonl::create_jsonl_journal(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
             &cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
+    let previous =
+        pi_session::SessionLog::from_opened(previous_opened, tokio::runtime::Handle::current())
+            .unwrap();
     previous
         .append_message(Message::User(pi_core::UserMessage::text(
             "Fix the resume selector",
             0,
         )))
+        .await
         .unwrap();
     previous
         .set_name(Some("Resume polish".to_string()))
+        .await
         .unwrap();
 
-    pi_session_jsonl::create_jsonl(
+    pi_session_jsonl::create_jsonl_journal(
         sessions.join("other.jsonl"),
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("other"),
             &other_cwd,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
 
     let choices = discover_session_choices(&current_path, &cwd);
@@ -1432,8 +1443,8 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     assert_eq!(previous.path, previous_path);
 }
 
-#[test]
-fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_toggle() {
+#[tokio::test]
+async fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_toggle() {
     use crate::tui::session_catalog::discover_session_choices_for_workspace;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1451,25 +1462,32 @@ fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_t
     let impl_path = impl_dir.join("impl.jsonl");
     let plain_path = cwd_dir.join("plain.jsonl");
 
-    let write_session = |path: &PathBuf, id: &str, preset: Option<&str>| {
-        let mut header = pi_coding::SessionHeaderWorkspaceExt::with_cwd(
-            pi_session::SessionHeader::new(id),
-            &cwd,
-        )
-        .unwrap();
-        if let Some(preset) = preset {
-            let encoded = std::sync::Arc::from(
-                serde_json::value::to_raw_value(&serde_json::json!(preset)).unwrap(),
+    let write_session = |path: PathBuf, id: String, preset: Option<&'static str>| {
+        let cwd = cwd.clone();
+        async move {
+            let mut header = pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+                pi_session::SessionHeader::new(id),
+                &cwd,
+            )
+            .unwrap();
+            if let Some(preset) = preset {
+                let encoded = std::sync::Arc::from(
+                    serde_json::value::to_raw_value(&serde_json::json!(preset)).unwrap(),
+                );
+                header
+                    .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
+                    .unwrap();
+            }
+            drop(
+                pi_session_jsonl::create_jsonl_journal(path, header, &[])
+                    .await
+                    .unwrap(),
             );
-            header
-                .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
-                .unwrap();
         }
-        drop(pi_session_jsonl::create_jsonl(path, header).unwrap());
     };
-    write_session(&review_path, "s-review", Some("review"));
-    write_session(&impl_path, "s-impl", Some("impl"));
-    write_session(&plain_path, "s-plain", None);
+    write_session(review_path.clone(), "s-review".into(), Some("review")).await;
+    write_session(impl_path.clone(), "s-impl".into(), Some("impl")).await;
+    write_session(plain_path.clone(), "s-plain".into(), None).await;
 
     let review_only =
         discover_session_choices_for_workspace(&review_path, &cwd, Some("review"), false);
@@ -1644,7 +1662,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
 
-    let sessions = pi_session::MultiSessionManager::new(
+    let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
             let runtime = pi_runtime::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
@@ -1659,21 +1677,20 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,
-                pi_session::AgentSessionOptions::default(),
+                pi_session::SessionOptions::default(),
             ))
         },
     );
-    let session_handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(cwd.join("session.jsonl")),
+                pi_coding::jsonl_session_options(cwd.join("session.jsonl")).unwrap(),
                 &cwd,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = session_handle.current();
     let (project_trust, _) = ProjectTrustService::new(
         &agent_dir,
         Some(false),
@@ -1710,11 +1727,11 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
             KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
             &mut app,
             &session,
-            &session_handle,
             &project_trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert!(app.transcript.hide_thinking_block);
     let hidden_screen = render_app(&app, 90, 14);
@@ -1731,21 +1748,21 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut app,
         &session,
-        &session_handle,
         &project_trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     assert_ne!(app.host.ui_settings.theme_name, original_theme);
     handle_bottom_pane_view_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut app,
         &session,
-        &session_handle,
         &project_trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     assert_eq!(app.active_bottom_view(), None);
     assert_eq!(app.host.ui_settings.theme_name, original_theme);
 
@@ -1758,21 +1775,21 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
             &mut app,
             &session,
-            &session_handle,
             &project_trust,
             &sender,
             &mut clipboard,
-        );
+        )
+        .await;
     }
     handle_bottom_pane_view_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
         &session,
-        &session_handle,
         &project_trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     assert!(!app.transcript.hide_thinking_block);
     let saved_after = std::fs::read_to_string(agent_dir.join("settings.json")).unwrap();
     assert!(
@@ -1781,8 +1798,8 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     );
 }
 
-#[test]
-fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
+#[tokio::test]
+async fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = std::fs::canonicalize(directory.path()).unwrap();
     let sessions = cwd.join("sessions");
@@ -1792,27 +1809,31 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     // both the `message_start + 128` slice boundary and the `256` head slice boundary.
     for pad in 0..80 {
         let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
-        let store = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &candidate_path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 pi_session::SessionHeader::new(format!("cjk-{pad}")),
                 &cwd,
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let prefix = "a".repeat(pad);
         let cjk_prompt = format!("{prefix}tui 这部分的功能OK吗？diff信息为啥不在tui中展示呢？");
-        store
-            .append_message(Message::System(pi_core::SystemMessage::text(
-                format!("{prefix}系统提示词检查吗？"),
-                1,
-            )))
+        log.append_message(Message::System(pi_core::SystemMessage::text(
+            format!("{prefix}系统提示词检查吗？"),
+            1,
+        )))
+        .await
+        .unwrap();
+        log.append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
+            .await
             .unwrap();
-        store
-            .append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
-            .unwrap();
-        drop(store);
+        drop(log);
         use std::io::Write as _;
         let mut raw = std::fs::OpenOptions::new()
             .append(true)
@@ -1948,7 +1969,7 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted([
         pi_test_support::ScriptedTurn::Text("ok".into()),
     ]));
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
@@ -1962,21 +1983,20 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     });
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let (trust, _) = ProjectTrustService::new(
         &directory.path().join("agent"),
         Some(false),
@@ -1989,39 +2009,45 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let mut app = App::new(&session, &session.snapshot());
 
     assert!(!app.transcript.tools_expanded);
-    assert!(controller::execute_app_action(
-        keybindings::AppAction::ToolsExpand,
-        &mut app,
-        &session,
-        &handle,
-        &trust,
-        &sender,
-        &mut clipboard,
-    ));
+    assert!(
+        controller::execute_app_action(
+            keybindings::AppAction::ToolsExpand,
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await
+    );
     assert!(app.transcript.tools_expanded);
     assert_eq!(app.status, "Tool output: expanded");
 
     assert!(!app.transcript.hide_thinking_block);
-    assert!(controller::execute_app_action(
-        keybindings::AppAction::ThinkingToggle,
-        &mut app,
-        &session,
-        &handle,
-        &trust,
-        &sender,
-        &mut clipboard,
-    ));
+    assert!(
+        controller::execute_app_action(
+            keybindings::AppAction::ThinkingToggle,
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await
+    );
     assert!(app.transcript.hide_thinking_block);
 
-    assert!(controller::execute_app_action(
-        keybindings::AppAction::ModelSelect,
-        &mut app,
-        &session,
-        &handle,
-        &trust,
-        &sender,
-        &mut clipboard,
-    ));
+    assert!(
+        controller::execute_app_action(
+            keybindings::AppAction::ModelSelect,
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await
+    );
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Model));
     sessions.shutdown().await.unwrap();
 }
@@ -2042,7 +2068,7 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
     )
     .unwrap();
 
-    let sessions = pi_session::MultiSessionManager::new(
+    let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
             let runtime = pi_runtime::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
@@ -2057,21 +2083,20 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,
-                pi_session::AgentSessionOptions::default(),
+                pi_session::SessionOptions::default(),
             ))
         },
     );
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let (trust, _) = ProjectTrustService::new(
         &agent_dir,
         Some(false),
@@ -2095,11 +2120,11 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert_eq!(app.composer.input.text(), "queued follow up");
     {
@@ -2111,11 +2136,11 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert!(
         app.composer.input.is_empty(),
@@ -2133,11 +2158,11 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert!(
         app.composer.input.is_empty(),
@@ -2156,11 +2181,11 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert_eq!(app.status, "Abort requested");
 
@@ -2175,11 +2200,11 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut ui,
-        );
+        )
+        .await;
     }
     assert!(app.quit, "custom app.exit (Alt+Q) should quit when empty");
 
@@ -2404,22 +2429,21 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
     cfg.offline = true;
     cfg.discover_extensions = false;
     cfg.load_mcp_config = false;
-    let sessions = MultiSessionManager::new(ProductSessionFactory::new(
+    let sessions = SessionManager::new(ProductSessionFactory::new(
         cfg,
         trust.clone(),
         SettingsManager::new(&agent_dir),
     ));
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("session.jsonl")).unwrap(),
                 &root,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let mut app = App::new(&session, &session.snapshot());
 
     let suggestions = command_suggestions("/", &app.session.command_specs);
@@ -2447,7 +2471,6 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
     submit_editor(
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
@@ -2461,12 +2484,11 @@ async fn dream_slash_command_supports_completion_help_and_controller_dispatch() 
     assert!(err.contains("usage:"), "unexpected error: {err}");
 
     // Valid `/dream status` executes cleanly through `WikiMemoryPlugin`'s `DreamService`.
-    let mut events = session.subscribe();
+    let mut events = session.subscribe_run();
     app.composer.input.set_text("/dream status");
     submit_editor(
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
@@ -2548,22 +2570,21 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
     base_cfg.offline = true;
     base_cfg.discover_extensions = false;
     base_cfg.load_mcp_config = false;
-    let trusted_sessions = MultiSessionManager::new(ProductSessionFactory::new(
+    let trusted_sessions = SessionManager::new(ProductSessionFactory::new(
         base_cfg.clone(),
         trusted_service,
         SettingsManager::new(&agent_dir),
     ));
-    let trusted_handle = trusted_sessions
+    let trusted_session = trusted_sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.join("trusted-session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("trusted-session.jsonl")).unwrap(),
                 &switched_cwd,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let trusted_session = trusted_handle.current();
     assert!(
         trusted_session
             .catalog()
@@ -2572,7 +2593,7 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
             .any(|cmd| cmd.name == "dream"),
         "expected session-only trust + switched cwd to register /dream via WikiMemoryPlugin"
     );
-    let mut trusted_events = trusted_session.subscribe();
+    let mut trusted_events = trusted_session.subscribe_run();
     let outcome = trusted_session
         .prompt("/dream status")
         .await
@@ -2605,22 +2626,21 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
     let mut preset_cfg = base_cfg.clone();
     preset_cfg.workspace_preset = Some("switched".to_owned());
     let preset_workspace = pi_coding::load_coding_workspace(&preset_cfg).unwrap();
-    let preset_sessions = MultiSessionManager::new(ProductSessionFactory::new(
+    let preset_sessions = SessionManager::new(ProductSessionFactory::new(
         preset_cfg,
         untrusted_service.clone(),
         SettingsManager::new(&agent_dir),
     ));
-    let preset_handle = preset_sessions
+    let preset_session = preset_sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_workspace(
-                pi_coding::jsonl_session_options(root.join("preset-session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("preset-session.jsonl")).unwrap(),
                 &preset_workspace.spec,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let preset_session = preset_handle.current();
     assert!(
         preset_session
             .catalog()
@@ -2632,22 +2652,21 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
 
     // Case C: Untrusted session without workspace preset has `features.memory = false`, so
     // `WikiMemoryPlugin` is not attached and `/dream` must not be registered.
-    let disabled_sessions = MultiSessionManager::new(ProductSessionFactory::new(
+    let disabled_sessions = SessionManager::new(ProductSessionFactory::new(
         base_cfg,
         untrusted_service,
         SettingsManager::new(&agent_dir),
     ));
-    let disabled_handle = disabled_sessions
+    let disabled_session = disabled_sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.join("disabled-session.jsonl")),
+                pi_coding::jsonl_session_options(root.join("disabled-session.jsonl")).unwrap(),
                 &switched_cwd,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let disabled_session = disabled_handle.current();
     assert!(
         !disabled_session
             .catalog()
@@ -2669,7 +2688,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     use pi_runtime::PiRuntime;
     use pi_session::{
         InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
-        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionStore, StepKind,
+        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionLog, StepKind,
     };
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use serde_json::json;
@@ -2760,7 +2779,11 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }
 
-    let store = SessionStore::ephemeral(SessionHeader::new("tui-interrupted")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("tui-interrupted"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -2778,35 +2801,35 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         id: "u1".to_string(),
         entry: Arc::new(user_entry),
     };
-    store
-        .append_record(NewLaneRecord {
-            id: "run-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user_msg],
-                    initial_messages: vec![user_prov.clone()],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
-    store.append_entry(user_prov, MAIN_LANE).unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "step-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::StepAttempt {
-                run_id: "run-tui-1".to_string(),
-                step: StepKind::Assistant,
-                attempt: 1,
-                result_entry_id: "a1".to_string(),
-                compaction_reason: None,
-            }),
-        })
-        .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "run-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: vec![user_msg],
+                initial_messages: vec![user_prov.clone()],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+    log.append_record(NewLaneRecord {
+        id: "step-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::StepAttempt {
+            run_id: "run-tui-1".to_string(),
+            step: StepKind::Assistant,
+            attempt: 1,
+            result_entry_id: "a1".to_string(),
+            compaction_reason: None,
+        }),
+    })
+    .await
+    .unwrap();
     let assistant_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -2829,35 +2852,35 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }))
     .unwrap();
-    store
-        .append_entry(
-            ProvisionedEntry {
-                id: "a1".to_string(),
-                entry: Arc::new(assistant_entry),
-            },
-            MAIN_LANE,
-        )
-        .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "ts-tui-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::ToolStarted {
-                run_id: "run-tui-1".to_string(),
-                assistant_entry_id: "a1".to_string(),
-                tool_index: 0,
-                tool_call_id: "call-read-1".to_string(),
-                tool_name: "read".to_string(),
-                effective_args: raw_json(json!({"path": "README.md"})),
-                replay: ToolReplay::Safe,
-                result_entry_id: "tr1".to_string(),
-            }),
-        })
-        .unwrap();
+    log.append_entry(
+        ProvisionedEntry {
+            id: "a1".to_string(),
+            entry: Arc::new(assistant_entry),
+        },
+        MAIN_LANE,
+    )
+    .await
+    .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "ts-tui-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::ToolStarted {
+            run_id: "run-tui-1".to_string(),
+            assistant_entry_id: "a1".to_string(),
+            tool_index: 0,
+            tool_call_id: "call-read-1".to_string(),
+            tool_name: "read".to_string(),
+            effective_args: raw_json(json!({"path": "README.md"})),
+            replay: ToolReplay::Safe,
+            result_entry_id: "tr1".to_string(),
+        }),
+    })
+    .await
+    .unwrap();
 
     let read_runs = Arc::new(AtomicUsize::new(0));
     let read_runs_for_factory = Arc::clone(&read_runs);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         InMemorySessionRepository::new(),
         move |_req: SessionGenerationRequest| {
             let read_runs = Arc::clone(&read_runs_for_factory);
@@ -2880,19 +2903,18 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         },
     ));
-    let session_handle = manager
+    let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await
         .unwrap();
-    let session = session_handle.current();
     let mut app = App::new(&session, &session.snapshot());
     let screen = render_app(&app, 100, 24);
     assert!(
@@ -2901,7 +2923,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     );
     assert_eq!(read_runs.load(Ordering::SeqCst), 0);
 
-    let status = run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
+    let status = run_effect(&session, "/continue", EffectMode::Submit)
         .await
         .expect("/continue should succeed");
     assert!(!status.is_empty());
@@ -2916,11 +2938,10 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
 
     // 4. Manual Esc/abort (`session.abort()`) settles the turn as Stopped (`pending_recovery == None`),
     //    and `/continue` resumes the manually stopped turn in place.
-    let mut sub = session.subscribe().events;
+    let mut sub = session.subscribe_run().events;
     let manual_prompt = tokio::spawn({
-        let handle = session_handle.clone();
-        let sess = Arc::clone(&session);
-        async move { run_effect(&handle, &sess, "follow up question", EffectMode::Submit).await }
+        let sess = session.clone();
+        async move { run_effect(&sess, "follow up question", EffectMode::Submit).await }
     });
     loop {
         let ev = sub.recv().await.unwrap();
@@ -2941,14 +2962,13 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     assert!(session.pending_recovery().is_none());
     assert!(session.can_continue_stopped());
 
-    let manual_continue_status =
-        run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
-            .await
-            .expect("/continue after manual stop should succeed");
+    let manual_continue_status = run_effect(&session, "/continue", EffectMode::Submit)
+        .await
+        .expect("/continue after manual stop should succeed");
     assert_eq!(manual_continue_status, "Ready");
     assert!(!session.can_continue_stopped());
     assert_eq!(
-        run_effect(&session_handle, &session, "/continue", EffectMode::Submit)
+        run_effect(&session, "/continue", EffectMode::Submit)
             .await
             .unwrap(),
         "No interrupted run to continue"
@@ -2962,7 +2982,7 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
         std::iter::empty(),
     ));
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
@@ -2976,21 +2996,20 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     });
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let (trust, _) = ProjectTrustService::new(
         &directory.path().join("agent"),
         Some(false),
@@ -3011,11 +3030,11 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
             &mut app,
             &session,
-            &handle,
             &trust,
             &sender,
             &mut clipboard,
-        );
+        )
+        .await;
     }
     assert_eq!(app.modal.selector().query, "th");
     // Move down to row 1 (Thinking level) and simulate a non-zero scroll offset on Settings.
@@ -3023,11 +3042,11 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     let saved_selection = app.modal.selection().borrow().selected();
     assert_eq!(saved_selection, Some(1));
 
@@ -3036,11 +3055,11 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Thinking));
     assert!(app.modal.selector().query.is_empty());
 
@@ -3049,11 +3068,11 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
     assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Settings));
     assert_eq!(app.modal.selector().query, "th");
     assert_eq!(app.modal.selection().borrow().selected(), Some(1));
@@ -3065,7 +3084,7 @@ async fn picker_selection_dispatches_without_clobbering_composer_draft_or_histor
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
         std::iter::empty(),
     ));
-    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+    let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
@@ -3079,21 +3098,20 @@ async fn picker_selection_dispatches_without_clobbering_composer_draft_or_histor
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default(),
+                SessionOptions::default(),
             ))
         }
     });
-    let handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = handle.current();
     let (trust, _) = ProjectTrustService::new(
         &directory.path().join("agent"),
         Some(false),
@@ -3116,11 +3134,11 @@ async fn picker_selection_dispatches_without_clobbering_composer_draft_or_histor
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
         &session,
-        &handle,
         &trust,
         &sender,
         &mut clipboard,
-    );
+    )
+    .await;
 
     assert_eq!(app.active_bottom_view(), None);
     assert_eq!(app.composer.input.text(), "unfinished user prompt");

@@ -30,7 +30,7 @@ impl Plugin for Example {
 ```
 
 Register once on `PiRuntime::builder()` using `plugin_factory`, `try_plugin`, or typed
-`prepare_plugin::<P>(options)`. `AgentSessionOptions` has no separate plugin list.
+`prepare_plugin::<P>(options)`. `SessionOptions` has no separate plugin list.
 `PluginDriver` owns the immutable registration set and directly dispatches both callback families.
 Session dispatch receives a `SessionDispatchContext` containing identity and generation; capabilities
 come from the driver's generation-bound context. Agent, Session and Provider hooks return `PluginError`.
@@ -130,11 +130,14 @@ command vtables, exported descriptors and library-lifetime policy are unchanged.
 Native authors enable the `native` feature and use `pi_plugin::prelude` and `#[pi_plugin::native_plugin]`. Configured native plugins
 use `#[pi_plugin::native_plugin(factory)]` and additionally derive `schemars::JsonSchema` for options.
 Ratatui TUI plugins enable `features = ["native", "ratatui"]`, implement the companion `pi_plugin::ratatui::TuiPlugin` trait, and annotate their `impl Plugin` with `#[pi_plugin::native_plugin(ratatui)]` (combinable with `factory` and `id = "..."`).
-ABI 43 has two kinds (`plugin`, `provider`), passes domain-neutral `Environment` through
-`PrepareContext` and `CommandContext`, exposes the lean semantic `Presentation` IR plus background
-`ActivitySnapshot` publishing and isolated-session progress subscriptions, and adds layout-invariant
-Ratatui descriptor metadata plus dual-handle `pi_plugin_create_tui_v43` exports (while preserving
-headless loading via `pi_plugin_create_v43`); older native libraries must be rebuilt. The SDK owns
-exports, macros generate their glue, and `pi-plugin-manager::loader` owns discovery and library lifetime.
+ABI 47 has three kinds (`plugin`, `provider`, `channel`), makes all journal-mutating
+`SessionContext` / `CommandSessionContext` / `IsolatedSessionHandle` and `ModelsContextAccess::set_thinking_level`
+write capabilities asynchronous, passes domain-neutral `Environment` through
+`PrepareContext` and `CommandContext`, exposes `Provider::classify_error` / `ProviderErrorClass`, the
+lean semantic `Presentation` IR plus background `ActivitySnapshot` publishing and isolated-session
+progress subscriptions, and layout-invariant Ratatui and Channel descriptor metadata plus dual-handle
+`pi_plugin_create_tui_v47` exports (while preserving headless loading via `pi_plugin_create_v47`);
+older native libraries must be rebuilt. The SDK owns exports, macros generate their glue, and
+`pi-plugin-manager::loader` owns discovery and library lifetime.
 
 See the [native author guide](docs/native.md) and [host manager](../pi-plugin-manager/README.md).

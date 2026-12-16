@@ -242,9 +242,10 @@ impl AgentTurnControl for FnTurnControl {
     }
 }
 
+#[async_trait]
 pub trait AgentMessageQueues: Send + Sync {
-    fn drain_steering(&self) -> Vec<Message>;
-    fn drain_follow_up(&self) -> Vec<Message>;
+    async fn drain_steering(&self) -> Vec<Message>;
+    async fn drain_follow_up(&self) -> Vec<Message>;
 }
 
 pub struct NoopMessageQueues;
@@ -273,12 +274,13 @@ struct AssistantResponseServices {
     events: Arc<dyn AgentEventSink>,
 }
 
+#[async_trait]
 impl AgentMessageQueues for NoopMessageQueues {
-    fn drain_steering(&self) -> Vec<Message> {
+    async fn drain_steering(&self) -> Vec<Message> {
         Vec::new()
     }
 
-    fn drain_follow_up(&self) -> Vec<Message> {
+    async fn drain_follow_up(&self) -> Vec<Message> {
         Vec::new()
     }
 }
@@ -472,7 +474,7 @@ async fn run_loop(
         telemetry,
         events: Arc::clone(&events),
     };
-    let mut pending = queues.drain_steering();
+    let mut pending = queues.drain_steering().await;
     let mut tool_iterations = 0usize;
     let mut stop = AgentLoopStop::Completed;
     let mut last_batch_terminated = false;
@@ -510,7 +512,7 @@ async fn run_loop(
                 // Preparation can queue new steering. Preserve an already
                 // drained batch so one-at-a-time delivery stays one-at-a-time.
                 if pending.is_empty() {
-                    pending = queues.drain_steering();
+                    pending = queues.drain_steering().await;
                 }
                 emit(&events, AgentEvent::TurnStart, &signal).await?;
             }
@@ -580,7 +582,7 @@ async fn run_loop(
                     .should_continue_after_turn(completed_turn.clone(), signal.clone())
                     .await?;
                 last_completed_turn = Some(completed_turn);
-                pending = queues.drain_steering();
+                pending = queues.drain_steering().await;
                 continue;
             }
 
@@ -672,6 +674,7 @@ async fn run_loop(
                 if let Some(intent_sink) = &intent_sink {
                     intent_sink
                         .record_assistant_step_attempt()
+                        .await
                         .map_err(AgentLoopError::Event)?;
                 }
                 let mut assistant = stream_assistant_response(
@@ -829,13 +832,13 @@ async fn run_loop(
             // Steering is polled after every completed turn, including a final
             // text-only turn and a terminating tool batch. This matches Pi's
             // contract: steering may keep an otherwise settled run alive.
-            pending = queues.drain_steering();
+            pending = queues.drain_steering().await;
         }
 
         if stop != AgentLoopStop::Completed {
             break;
         }
-        let follow_up = queues.drain_follow_up();
+        let follow_up = queues.drain_follow_up().await;
         if follow_up.is_empty() {
             if last_batch_terminated {
                 stop = AgentLoopStop::TerminatedByTools;
@@ -1497,8 +1500,15 @@ async fn poll_deferred_until_settled(
                     .await;
                 }
                 let err_text = error.to_string();
+                // Classify the provider's own text, not the Rust diagnostic prefix.
+                let provider_text = match &error {
+                    pi_plugin::ProviderError::Failure(text)
+                    | pi_plugin::ProviderError::Protocol(text) => text.as_str(),
+                    pi_plugin::ProviderError::Aborted => err_text.as_str(),
+                };
                 if transient_retries < MAX_TRANSIENT_POLL_RETRIES
-                    && pi_plugin::is_retryable_provider_error_message(&err_text)
+                    && provider.classify_error(provider_text)
+                        == pi_plugin::ProviderErrorClass::Transient
                 {
                     transient_retries = transient_retries.saturating_add(1);
                     let failed_probe = deferred_failure_message(
@@ -1571,7 +1581,8 @@ async fn poll_deferred_until_settled(
                         .unwrap_or("Unknown error")
                         .to_string();
                     if transient_retries < MAX_TRANSIENT_POLL_RETRIES
-                        && pi_plugin::is_retryable_provider_error_message(&err_text)
+                        && provider.classify_error(&err_text)
+                            == pi_plugin::ProviderErrorClass::Transient
                     {
                         transient_retries = transient_retries.saturating_add(1);
                         finish_ai_request(&telemetry_span, &polled, 0, Some(elapsed_ms));
@@ -1696,6 +1707,7 @@ async fn commit_settled_deferred(
 ) -> Result<AssistantMessage, AgentLoopError> {
     if let Some(sink) = intent_sink {
         sink.record_assistant_step_attempt()
+            .await
             .map_err(AgentLoopError::Event)?;
     }
     if let Some(cost) = model_cost

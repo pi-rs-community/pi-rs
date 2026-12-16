@@ -7,10 +7,10 @@ use pi_core::PluginId;
 use pi_plugin::{Plugin, PluginError, SessionPluginContext};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionEvent, AgentSessionOptions, AgentSessionReplacement, CreateSessionOptions,
-    InMemorySessionRepository, MultiSessionManager, NoticeLevel, PreparedSessionGeneration,
-    SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionError, SessionGenerationFactory,
-    SessionGenerationRequest, SessionObservation, SessionRepository, SessionResetReason,
+    AgentSessionEvent, CreateSessionOptions, InMemorySessionRepository, NoticeLevel,
+    PreparedSessionGeneration, SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionManager,
+    SessionObservation, SessionOptions, SessionReplacement, SessionRepository, SessionResetReason,
     SessionStartEvent, SessionStartReason, SessionUpdate,
 };
 use pi_test_support::ScriptedProviderPlugin;
@@ -46,7 +46,7 @@ impl SessionGenerationFactory for Factory {
             .build()?;
         Ok(PreparedSessionGeneration::new(
             runtime,
-            AgentSessionOptions::default(),
+            SessionOptions::default(),
         ))
     }
 }
@@ -91,15 +91,15 @@ async fn next(observation: &mut SessionObservation) -> SessionUpdate {
 
 #[tokio::test]
 async fn replacements_coalesce_and_never_relabel_old_generation_events() {
-    let manager = MultiSessionManager::new(Factory(Arc::default()));
+    let manager = SessionManager::new(Factory(Arc::default()));
     let handle = manager
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();
-    let first = observation.current();
+    let first = observation.current_generation();
     let first_id = handle.id();
-    first.notify_plugin("old event".into(), NoticeLevel::Info);
+    handle.notify_plugin("old event".into(), NoticeLevel::Info);
     handle.reload().await.unwrap();
     handle.reload().await.unwrap();
 
@@ -115,12 +115,14 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
     assert_eq!(version.epoch, 2);
     assert_eq!(version.revision, snapshot.revision);
     assert_eq!(handle.id(), first_id);
-    assert!(!Arc::ptr_eq(&first, &observation.current()));
-    assert!(Arc::ptr_eq(&handle.current(), &observation.current()));
+    assert!(!first.ptr_eq(&observation.current_generation()));
+    assert!(
+        handle
+            .current_generation()
+            .ptr_eq(&observation.current_generation())
+    );
 
-    observation
-        .current()
-        .notify_plugin("new event".into(), NoticeLevel::Info);
+    handle.notify_plugin("new event".into(), NoticeLevel::Info);
     let SessionUpdate::Event { version, event } = next(&mut observation).await else {
         panic!("expected event")
     };
@@ -141,7 +143,10 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
             ..
         }
     ));
-    assert_ne!(observation.current().history().header().id, first_id);
+    assert_ne!(
+        observation.current_generation().history().header().id,
+        first_id
+    );
     manager.shutdown().await.unwrap();
 }
 
@@ -149,45 +154,45 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
 async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     let repo = InMemorySessionRepository::new();
     let fixture = Arc::new(Fixture::default());
-    let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
+    let manager = SessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("first").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("first")).await.unwrap(),
         ))
         .await
         .unwrap();
     let mut observation = handle.observe();
-    let first = observation.current();
+    let first = observation.current_generation();
     fixture.fail.store(true, Ordering::Release);
     assert!(handle.reload().await.is_err());
     fixture.fail.store(false, Ordering::Release);
     fixture.cancel.store(true, Ordering::Release);
     assert_eq!(
         handle
-            .replace_session(CreateSessionOptions::backend_spec(
-                repo.create_backend_spec("cancelled").unwrap(),
+            .replace_session(CreateSessionOptions::journal(
+                repo.create(&SessionHeader::new("cancelled")).await.unwrap(),
             ))
             .await
             .unwrap(),
-        AgentSessionReplacement::Cancelled
+        SessionReplacement::Cancelled
     );
-    first.notify_plugin("still active".into(), NoticeLevel::Info);
+    handle.notify_plugin("still active".into(), NoticeLevel::Info);
     assert!(
         matches!(next(&mut observation).await, SessionUpdate::Event {
         version: pi_session::SessionVersion { epoch: 0, .. },
         event: AgentSessionEvent::PluginNotice { message, .. }
     } if message == "still active")
     );
-    assert!(Arc::ptr_eq(&observation.current(), &first));
+    assert!(observation.current_generation().ptr_eq(&first));
     assert!(!first.is_closed());
-    assert!(repo.open("cancelled").is_err());
+    assert!(repo.open("cancelled").await.is_err());
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn retired_generation_during_reload_is_not_final_closure() {
     let fixture = Arc::new(Fixture::default());
-    let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
+    let manager = SessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
         .create_session(CreateSessionOptions::ephemeral())
         .await
@@ -201,7 +206,7 @@ async fn retired_generation_during_reload_is_not_final_closure() {
     tokio::time::timeout(Duration::from_secs(2), fixture.start_entered.notified())
         .await
         .unwrap();
-    assert!(observation.current().is_closed());
+    assert!(observation.current_generation().is_closed());
     assert!(
         tokio::time::timeout(Duration::from_millis(10), observation.recv())
             .await
@@ -221,17 +226,20 @@ async fn retired_generation_during_reload_is_not_final_closure() {
 
 #[tokio::test]
 async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
-    let manager = MultiSessionManager::new(Factory(Arc::default()));
+    let manager = SessionManager::new(Factory(Arc::default()));
     let handle = manager
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();
-    let session = handle.current();
     for index in 0..1024 {
-        session.notify_plugin(format!("notice {index}"), NoticeLevel::Info);
+        handle.notify_plugin(format!("notice {index}"), NoticeLevel::Info);
     }
-    session.set_name(Some("latest name".into())).await.unwrap();
+    handle
+        .config()
+        .set_name(Some("latest name".into()))
+        .await
+        .unwrap();
     let SessionUpdate::Reset {
         version,
         reason: SessionResetReason::Lagged { missed_events },
@@ -243,14 +251,14 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
     assert!(missed_events > 0);
     assert_eq!(version.epoch, 0);
     assert_eq!(snapshot.name.as_deref(), Some("latest name"));
-    assert_eq!(snapshot.revision, session.snapshot().revision);
+    assert_eq!(snapshot.revision, handle.snapshot().revision);
     assert_eq!(version.revision, snapshot.revision);
     assert!(
         tokio::time::timeout(Duration::from_millis(10), observation.recv())
             .await
             .is_err()
     );
-    session.notify_plugin("after reset".into(), NoticeLevel::Info);
+    handle.notify_plugin("after reset".into(), NoticeLevel::Info);
     let SessionUpdate::Event {
         version: next_version,
         event,
@@ -267,7 +275,7 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
 
 #[tokio::test]
 async fn close_drains_final_events_and_terminates_even_when_handles_are_retained() {
-    let manager = MultiSessionManager::new(Factory(Arc::default()));
+    let manager = SessionManager::new(Factory(Arc::default()));
     let handle = manager
         .create_session(CreateSessionOptions::ephemeral())
         .await
@@ -279,9 +287,7 @@ async fn close_drains_final_events_and_terminates_even_when_handles_are_retained
             .await
             .is_err()
     );
-    handle
-        .current()
-        .notify_plugin("final notice".into(), NoticeLevel::Info);
+    handle.notify_plugin("final notice".into(), NoticeLevel::Info);
     manager.close_session(&handle).await.unwrap();
     assert!(
         matches!(next(&mut observation).await, SessionUpdate::Event { event: AgentSessionEvent::PluginNotice { message, .. }, .. } if message == "final notice")
@@ -292,7 +298,7 @@ async fn close_drains_final_events_and_terminates_even_when_handles_are_retained
             .unwrap()
             .is_none()
     );
-    assert!(handle.current().is_closed());
+    assert!(handle.is_closed());
     assert!(handle.observe().recv().await.is_none());
     manager.shutdown().await.unwrap();
 }

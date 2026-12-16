@@ -40,7 +40,6 @@ async fn saved_from_inventory(
     let name = tokio::time::timeout(TIMEOUT, async {
         loop {
             if let Some(spec) = session
-                .current()
                 .catalog()
                 .tool_specs()
                 .into_iter()
@@ -54,31 +53,33 @@ async fn saved_from_inventory(
     })
     .await
     .unwrap();
-    session.current().set_active_tools([name.clone()]).unwrap();
     session
-        .current()
+        .config()
+        .set_active_tools([name.clone()])
+        .await
+        .unwrap();
+    session
         .prompt("materialize the selected tool")
         .await
         .unwrap();
-    let path = session.session_file().unwrap();
+    let path = session.location().file_path().unwrap().to_path_buf();
     assert!(path.exists());
     manager.shutdown().await.unwrap();
     fixture.http.deleted(&["connection-1"]).await;
     (path, name)
 }
 
-fn is_desired(session: &PiSession, name: &str) -> bool {
+fn is_desired(session: &Session, name: &str) -> bool {
     session
-        .current()
+        .config()
         .desired_active_tools()
         .unwrap()
         .iter()
         .any(|item| item == name)
 }
 
-fn is_active(session: &PiSession, name: &str) -> bool {
+fn is_active(session: &Session, name: &str) -> bool {
     session
-        .current()
         .snapshot()
         .agent
         .active_tools
@@ -134,14 +135,12 @@ async fn delayed_mixed_hashed_collision_and_truncated_identities_require_exact_i
         assert!(!is_active(&session, &name));
         assert!(
             !session
-                .current()
                 .catalog()
                 .tool_specs()
                 .iter()
                 .any(|tool| tool.name == name)
         );
         session
-            .current()
             .prompt("withhold unresolved identity")
             .await
             .unwrap();
@@ -154,7 +153,6 @@ async fn delayed_mixed_hashed_collision_and_truncated_identities_require_exact_i
             "exact ready identity not restored: {name}"
         );
         session
-            .current()
             .prompt("use only the exact ready identity")
             .await
             .unwrap();
@@ -196,14 +194,12 @@ async fn completed_hidden_or_renamed_inventory_prunes_unresolved_intent() {
         assert!(!is_active(&session, &name));
         assert!(
             !session
-                .current()
                 .catalog()
                 .tool_specs()
                 .iter()
                 .any(|tool| tool.name == name)
         );
         session
-            .current()
             .prompt("do not execute a hidden or renamed identity")
             .await
             .unwrap();
@@ -239,7 +235,6 @@ async fn overlapping_pending_namespace_quarantines_even_a_ready_alias_until_reso
     assert!(!is_active(&session, &name));
     assert!(
         !session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -247,7 +242,6 @@ async fn overlapping_pending_namespace_quarantines_even_a_ready_alias_until_reso
         "partial inventory must not publish a guessed alias"
     );
     session
-        .current()
         .prompt("namespace identity remains unresolved")
         .await
         .unwrap();
@@ -256,7 +250,7 @@ async fn overlapping_pending_namespace_quarantines_even_a_ready_alias_until_reso
     super::super::super::mcp_test_support::wait_for_tools(&session, &[&name]).await;
     assert!(is_desired(&session, &name));
     assert!(is_active(&session, &name));
-    let tools = session.current().catalog().tool_specs();
+    let tools = session.catalog().tool_specs();
     assert_eq!(tools.iter().filter(|tool| tool.name == name).count(), 1);
     assert_eq!(
         tools
@@ -274,7 +268,7 @@ async fn overlapping_pending_namespace_quarantines_even_a_ready_alias_until_reso
 async fn bounded_setup_timeout_preserves_intent_for_later_reopen_without_replaying_calls() {
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
-    let path = saved(&fixture, "timeout-selection.jsonl");
+    let path = saved(&fixture, "timeout-selection.jsonl").await;
     let manager = fixture.manager();
     let session = manager
         .open_session(&path, Default::default())
@@ -295,7 +289,6 @@ async fn bounded_setup_timeout_preserves_intent_for_later_reopen_without_replayi
     assert!(selected(&session));
     assert!(!effective(&session));
     session
-        .current()
         .prompt("failed setup does not declare a pending tool")
         .await
         .unwrap();

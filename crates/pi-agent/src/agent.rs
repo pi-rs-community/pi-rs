@@ -368,6 +368,7 @@ struct AgentInner {
     active_run: Mutex<Option<ActiveRun>>,
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     listeners: Arc<RwLock<RegisteredListeners>>,
     next_subscription: AtomicU64,
     runtime: RwLock<Arc<AgentRuntime>>,
@@ -383,18 +384,22 @@ struct AgentInner {
 struct QueueAdapter {
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     skip_next_steering_poll: AtomicBool,
 }
 
+#[async_trait::async_trait]
 impl AgentMessageQueues for QueueAdapter {
-    fn drain_steering(&self) -> Vec<Message> {
+    async fn drain_steering(&self) -> Vec<Message> {
+        let _edit_gate = self.queue_edit_gate.lock().await;
         if self.skip_next_steering_poll.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
         self.steering.drain()
     }
 
-    fn drain_follow_up(&self) -> Vec<Message> {
+    async fn drain_follow_up(&self) -> Vec<Message> {
+        let _edit_gate = self.queue_edit_gate.lock().await;
         self.follow_up.drain()
     }
 }
@@ -484,6 +489,7 @@ impl Agent {
                 active_run: Mutex::new(None),
                 steering: Arc::new(PendingMessageQueue::new(options.steering_mode)),
                 follow_up: Arc::new(PendingMessageQueue::new(options.follow_up_mode)),
+                queue_edit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 listeners: Arc::new(RwLock::new(Vec::new())),
                 next_subscription: AtomicU64::new(1),
                 runtime: RwLock::new(runtime),
@@ -546,6 +552,14 @@ impl Agent {
         &self,
         input: impl Into<PromptInput>,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.prompt_with_abort(input, AbortHandle::new().0).await
+    }
+
+    pub async fn prompt_with_abort(
+        &self,
+        input: impl Into<PromptInput>,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         let prompts = match input.into() {
             PromptInput::Text(text) => {
                 vec![Message::User(UserMessage::text(text, now_ms()))]
@@ -558,17 +572,35 @@ impl Agent {
                 skip_initial_steering_poll: false,
             },
             true,
+            abort,
         )
         .await
     }
 
     pub async fn continue_run(&self) -> Result<AgentLoopOutcome, AgentError> {
-        self.run(RunKind::Continue, true).await
+        self.continue_run_with_abort(AbortHandle::new().0).await
+    }
+
+    pub async fn continue_run_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(RunKind::Continue, true, abort).await
     }
 
     /// Continue a session-owned activity using its last effective prompt and input preparation.
     pub async fn continue_activity(&self) -> Result<AgentLoopOutcome, AgentError> {
-        self.run(RunKind::Continue, false).await
+        self.continue_activity_with_abort(AbortHandle::new().0)
+            .await
+    }
+
+    /// Continue a session-owned activity using a caller-owned abort handle so cancellation
+    /// cannot race ahead of `active_run` registration.
+    pub async fn continue_activity_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(RunKind::Continue, false, abort).await
     }
 
     pub async fn resume_tool_batch(
@@ -576,12 +608,23 @@ impl Agent {
         assistant: AssistantMessage,
         plans: Vec<crate::ToolCallRecoveryPlan>,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.resume_tool_batch_with_abort(assistant, plans, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_tool_batch_with_abort(
+        &self,
+        assistant: AssistantMessage,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         self.run(
             RunKind::RecoverTools {
                 assistant: Box::new(assistant),
                 plans,
             },
             true,
+            abort,
         )
         .await
     }
@@ -590,11 +633,21 @@ impl Agent {
         &self,
         handle: pi_core::DeferredHandle,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.resume_deferred_with_abort(handle, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_deferred_with_abort(
+        &self,
+        handle: pi_core::DeferredHandle,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         self.run(
             RunKind::RecoverDeferred {
                 handle: Box::new(handle),
             },
             true,
+            abort,
         )
         .await
     }
@@ -621,20 +674,57 @@ impl Agent {
         queue.enqueue_with_id(Some(id), message);
     }
 
-    /// Commits an owner transaction while excluding consumption of this queue.
-    /// Returns false if any expected item has already been consumed or replaced.
-    pub fn replace_identified_queue<E>(
+    /// Commits an owner transaction while excluding queue draining across `.await`.
+    /// Returns `Ok(false)` without running `commit` if any expected item has
+    /// already been consumed or replaced. On `Err`, the queue is untouched.
+    pub async fn replace_identified_queue<E, F, Fut>(
         &self,
         destination: crate::QueueDestination,
         expected: &[String],
         replacement: Vec<(String, Message)>,
-        commit: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
+        commit: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let _edit_gate = self.inner.queue_edit_gate.lock().await;
         let queue = match destination {
             crate::QueueDestination::Steering => &self.inner.steering,
             crate::QueueDestination::FollowUp => &self.inner.follow_up,
         };
-        queue.replace_identified(expected, replacement, commit)
+        if !queue.matches_identities(expected) {
+            return Ok(false);
+        }
+        commit().await?;
+        queue.replace_all_identified(replacement);
+        Ok(true)
+    }
+
+    /// Atomically clears both identified queues after an owner commit while
+    /// excluding queue draining across `.await`. Returns `Ok(false)` without
+    /// running `commit` if either queue no longer matches its expected
+    /// identities. On `Err`, both queues remain untouched.
+    pub async fn clear_identified_queues<E, F, Fut>(
+        &self,
+        expected_steering: &[String],
+        expected_follow_up: &[String],
+        commit: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let _edit_gate = self.inner.queue_edit_gate.lock().await;
+        if !self.inner.steering.matches_identities(expected_steering)
+            || !self.inner.follow_up.matches_identities(expected_follow_up)
+        {
+            return Ok(false);
+        }
+        commit().await?;
+        self.inner.steering.clear();
+        self.inner.follow_up.clear();
+        Ok(true)
     }
 
     /// Inspect pending steering followed by follow-up messages without consuming them.
@@ -1080,16 +1170,26 @@ impl Agent {
         &self,
         kind: RunKind,
         prepare_input: bool,
+        abort_handle: AbortHandle,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        let abort_signal = abort_handle.signal();
         let _run_guard = self
             .inner
             .run_gate
             .try_lock()
             .map_err(|_| AgentError::AlreadyRunning)?;
         let kind = match kind {
-            RunKind::Continue => match self.state().messages.last() {
-                None => return Err(AgentError::Loop("agent context is empty".to_string())),
-                Some(Message::Assistant(_)) => {
+            RunKind::Continue => {
+                let last_is_assistant = {
+                    let state = self.state();
+                    match state.messages.last() {
+                        None => return Err(AgentError::Loop("agent context is empty".to_string())),
+                        Some(Message::Assistant(_)) => true,
+                        Some(_) => false,
+                    }
+                };
+                if last_is_assistant {
+                    let _edit_gate = self.inner.queue_edit_gate.lock().await;
                     let steering = self.inner.steering.drain();
                     if !steering.is_empty() {
                         RunKind::Prompt {
@@ -1111,14 +1211,14 @@ impl Agent {
                             skip_initial_steering_poll: false,
                         }
                     }
+                } else {
+                    RunKind::Continue
                 }
-                Some(_) => RunKind::Continue,
-            },
+            }
             kind => kind,
         };
         let runtime = self.runtime();
         let run_id = RunId::next();
-        let (abort_handle, abort_signal) = AbortHandle::new();
         let (completion_sender, completion) = watch::channel(false);
         *self
             .inner
@@ -1162,7 +1262,7 @@ impl Agent {
                 Vec::new()
             }
         };
-        let hook = if prepare_input {
+        let hook = if prepare_input && !abort_signal.is_aborted() {
             match runtime
                 .plugins()
                 .before_agent_start(
@@ -1191,7 +1291,10 @@ impl Agent {
         } else {
             pi_plugin::BeforeAgentStartPatch {
                 prompt_contributions: Vec::new(),
-                system_prompt: Some(self.effective_system_prompt()),
+                system_prompt: prompt_state
+                    .as_ref()
+                    .map(|state| state.text().to_string())
+                    .or_else(|| Some(self.effective_system_prompt())),
                 prompt_state,
                 messages: Vec::new(),
             }
@@ -1258,6 +1361,7 @@ impl Agent {
         let queue_adapter: Arc<dyn AgentMessageQueues> = Arc::new(QueueAdapter {
             steering: Arc::clone(&self.inner.steering),
             follow_up: Arc::clone(&self.inner.follow_up),
+            queue_edit_gate: Arc::clone(&self.inner.queue_edit_gate),
             skip_next_steering_poll: AtomicBool::new(matches!(
                 &kind,
                 RunKind::Prompt {
@@ -1439,4 +1543,322 @@ enum RunKind {
     RecoverDeferred {
         handle: Box<pi_core::DeferredHandle>,
     },
+}
+
+#[cfg(test)]
+mod queue_edit_tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    fn test_agent() -> Agent {
+        Agent::new(
+            AgentOptions::default(),
+            Arc::new(pi_plugin::RegistriesBuilder::default().freeze()),
+            Arc::new(PluginDriver::new(Vec::new()).unwrap()),
+        )
+    }
+
+    fn user(text: &str, ts: i64) -> Message {
+        Message::User(UserMessage::text(text, ts))
+    }
+
+    #[tokio::test]
+    async fn replace_and_clear_identified_queues_preserve_items_on_error_or_stale_ids() {
+        let agent = test_agent();
+        agent.enqueue_identified(
+            "s1".into(),
+            user("first", 1),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "s2".into(),
+            user("second", 2),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "f1".into(),
+            user("follow", 3),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let err = agent
+            .replace_identified_queue(
+                crate::QueueDestination::Steering,
+                &["s1".into(), "s2".into()],
+                Vec::new(),
+                || async { Err::<(), &str>("journal error") },
+            )
+            .await;
+        assert_eq!(err, Err("journal error"));
+        assert_eq!(
+            agent.peek_queued_messages(),
+            vec![user("first", 1), user("second", 2), user("follow", 3)]
+        );
+
+        let mut called = false;
+        let stale = agent
+            .replace_identified_queue(
+                crate::QueueDestination::Steering,
+                &["wrong".into()],
+                Vec::new(),
+                || {
+                    called = true;
+                    async { Ok::<(), ()>(()) }
+                },
+            )
+            .await;
+        assert_eq!(stale, Ok(false));
+        assert!(!called);
+
+        let cleared_err = agent
+            .clear_identified_queues(&["s1".into(), "s2".into()], &["f1".into()], || async {
+                Err::<(), &str>("clear failed")
+            })
+            .await;
+        assert_eq!(cleared_err, Err("clear failed"));
+        assert_eq!(agent.peek_queued_messages().len(), 3);
+
+        assert_eq!(
+            agent
+                .clear_identified_queues(&["s1".into(), "s2".into()], &["f1".into()], || async {
+                    Ok::<(), ()>(())
+                })
+                .await,
+            Ok(true)
+        );
+        assert!(!agent.has_queued_messages());
+    }
+
+    #[tokio::test]
+    async fn queue_adapter_drain_waits_for_in_flight_replace_without_observing_empty() {
+        let agent = test_agent();
+        agent.enqueue_identified(
+            "f1".into(),
+            user("one", 1),
+            crate::QueueDestination::FollowUp,
+        );
+        agent.enqueue_identified(
+            "f2".into(),
+            user("two", 2),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let adapter = QueueAdapter {
+            steering: Arc::clone(&agent.inner.steering),
+            follow_up: Arc::clone(&agent.inner.follow_up),
+            queue_edit_gate: Arc::clone(&agent.inner.queue_edit_gate),
+            skip_next_steering_poll: AtomicBool::new(false),
+        };
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let edit_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .replace_identified_queue(
+                        crate::QueueDestination::FollowUp,
+                        &["f1".into(), "f2".into()],
+                        vec![
+                            ("f2-new".into(), user("two", 2)),
+                            ("f1-new".into(), user("one", 1)),
+                        ],
+                        || async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok::<(), ()>(())
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let drain_task = tokio::spawn(async move { adapter.drain_follow_up().await });
+        tokio::task::yield_now().await;
+        assert!(
+            !drain_task.is_finished(),
+            "drain must wait for in-flight queue edit commit"
+        );
+
+        release.notify_one();
+        assert!(edit_task.await.unwrap());
+        let drained = drain_task.await.unwrap();
+        assert_eq!(drained, vec![user("two", 2)]);
+    }
+
+    fn scripted_continue_agent(
+        turns: impl IntoIterator<Item = pi_test_support::ScriptedTurn>,
+    ) -> (Agent, Arc<pi_test_support::ScriptedProvider>) {
+        let provider_plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(turns));
+        let provider = provider_plugin.provider();
+        let provider_plugins: Vec<Arc<dyn pi_plugin::ProviderPlugin>> = vec![provider_plugin];
+        let (plugins, provider_plugins, registries) = pi_plugin::RegistriesBuilder::new()
+            .register_plugin_sets(Vec::new(), provider_plugins)
+            .unwrap();
+        let options = AgentOptions::default();
+        let runtime = Arc::new(AgentRuntime::new(
+            1,
+            options.system_prompt.clone(),
+            Arc::new(registries),
+            Arc::new(plugins),
+            Arc::new(provider_plugins),
+        ));
+        (Agent::with_runtime(options, runtime), provider)
+    }
+
+    #[tokio::test]
+    async fn continue_run_waits_for_in_flight_replace_and_executes_reordered_queue() {
+        let (agent, provider) = scripted_continue_agent([
+            pi_test_support::ScriptedTurn::Text("seed-done".into()),
+            pi_test_support::ScriptedTurn::Text("reply-1".into()),
+            pi_test_support::ScriptedTurn::Text("reply-2".into()),
+        ]);
+        agent.prompt("seed").await.unwrap();
+        assert_eq!(provider.requests().len(), 1);
+
+        agent.enqueue_identified(
+            "f1".into(),
+            user("first", 3),
+            crate::QueueDestination::FollowUp,
+        );
+        agent.enqueue_identified(
+            "f2".into(),
+            user("second", 4),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let edit_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .replace_identified_queue(
+                        crate::QueueDestination::FollowUp,
+                        &["f1".into(), "f2".into()],
+                        vec![
+                            ("f2-new".into(), user("second", 4)),
+                            ("f1-new".into(), user("first", 3)),
+                        ],
+                        || async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok::<(), ()>(())
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let cont_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.continue_run().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !cont_task.is_finished(),
+            "continue_run must wait on queue_edit_gate while replace is in flight"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "continue_run must not drain pre-commit items before replace finishes"
+        );
+
+        release.notify_one();
+        assert!(edit_task.await.unwrap());
+        cont_task.await.unwrap().unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].messages.last(), Some(&user("second", 4)));
+        assert_eq!(requests[2].messages.last(), Some(&user("first", 3)));
+    }
+
+    #[tokio::test]
+    async fn continue_run_waits_for_in_flight_clear_and_does_not_execute_cancelled_items() {
+        let (agent, provider) = scripted_continue_agent([
+            pi_test_support::ScriptedTurn::Text("seed-done".into()),
+            pi_test_support::ScriptedTurn::Text("unexpected".into()),
+        ]);
+        agent.prompt("seed").await.unwrap();
+        assert_eq!(provider.requests().len(), 1);
+
+        agent.enqueue_identified(
+            "s1".into(),
+            user("cancelled-steer", 3),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "f1".into(),
+            user("cancelled-follow", 4),
+            crate::QueueDestination::FollowUp,
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let clear_task = tokio::spawn({
+            let agent = agent.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                agent
+                    .clear_identified_queues(&["s1".into()], &["f1".into()], || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok::<(), ()>(())
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+
+        entered.notified().await;
+        let cont_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.continue_run().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !cont_task.is_finished(),
+            "continue_run must wait on queue_edit_gate while clear is in flight"
+        );
+
+        release.notify_one();
+        assert!(clear_task.await.unwrap());
+        let err = cont_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, AgentError::Loop(ref msg) if msg.contains("cannot continue from an assistant message")),
+            "unexpected continue_run result after clear: {err:?}"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "cancelled items must never be drained or sent to provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_with_abort_respects_pre_aborted_handle_without_calling_provider() {
+        let (agent, provider) = scripted_continue_agent([pi_test_support::ScriptedTurn::Text(
+            "unexpected provider response".into(),
+        )]);
+        let (abort, _) = AbortHandle::new();
+        abort.abort();
+
+        let outcome = agent.prompt_with_abort("hello", abort).await.unwrap();
+        assert_eq!(outcome.stop, crate::AgentLoopStop::Aborted);
+        assert!(
+            provider.requests().is_empty(),
+            "pre-aborted run must never call the provider"
+        );
+    }
 }

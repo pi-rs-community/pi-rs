@@ -1,19 +1,19 @@
 //! Reliable observation is independent of the lossy snapshot/broadcast frontend contract.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_core::AbortSignal;
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionEvent, AgentSessionOptions, NoticeLevel, RevisionedAgentSessionEvent,
-    SessionEventObserver,
+    AgentSessionEvent, NoticeLevel, RevisionedAgentSessionEvent, Session, SessionEventObserver,
+    SessionOptions, WeakSession,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
 
-async fn session(turns: Vec<ScriptedTurn>) -> Arc<AgentSession> {
+async fn session(turns: Vec<ScriptedTurn>) -> Session {
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
@@ -23,14 +23,12 @@ async fn session(turns: Vec<ScriptedTurn>) -> Arc<AgentSession> {
         })
         .build()
         .unwrap();
-    let options = AgentSessionOptions::default();
-    AgentSession::create_ephemeral(runtime, options)
-        .await
-        .unwrap()
+    let options = SessionOptions::default();
+    Session::ephemeral(runtime, options).await.unwrap()
 }
 
 struct QueueReader {
-    session: Weak<AgentSession>,
+    session: WeakSession,
     observed: Arc<AtomicBool>,
     reads: Mutex<Vec<(u64, bool)>>,
 }
@@ -66,12 +64,12 @@ fn queue_observer_can_read_activity_without_blocking_the_publishing_executor() {
             .await;
             let observed = Arc::new(AtomicBool::new(false));
             let observer = Arc::new(QueueReader {
-                session: Arc::downgrade(&session),
+                session: session.downgrade(),
                 observed: observed.clone(),
                 reads: Mutex::default(),
             });
             let _guard = session.observe_events(observer.clone());
-            session.clear_queue().unwrap();
+            session.queue().clear().await.unwrap();
             assert!(observed.load(Ordering::SeqCst));
             // Exercise idle enqueue/activation, explicit next-run admission, and
             // queue edits as well as empty clear. Every callback reads activity.
@@ -90,18 +88,18 @@ fn queue_observer_can_read_activity_without_blocking_the_publishing_executor() {
             session.queue_next_run("first").await.unwrap();
             session.queue_next_run("second").await.unwrap();
             let first = session.snapshot().queue.items[0].entry_id.clone();
-            session.move_queued(&first, None).unwrap();
+            session.queue().move_item(&first, None).await.unwrap();
             let cancel = session.snapshot().queue.items[0].entry_id.clone();
-            session.cancel_queued(&cancel).unwrap();
+            session.queue().cancel(&cancel).await.unwrap();
             session.run_next_queued().await.unwrap();
-            session.clear_queue().unwrap();
+            session.queue().clear().await.unwrap();
             {
                 let reads = observer.reads.lock().unwrap();
                 assert!(reads.iter().any(|(_, pending)| *pending));
                 assert!(!reads.last().unwrap().1);
                 assert!(reads.windows(2).all(|pair| pair[0].0 < pair[1].0));
             }
-            session.shutdown().await;
+            session.close().await.unwrap();
         });
         completed.send(()).unwrap();
     });
@@ -115,7 +113,7 @@ fn queue_observer_can_read_activity_without_blocking_the_publishing_executor() {
 }
 
 struct ReentrantObserver {
-    session: Weak<AgentSession>,
+    session: WeakSession,
     messages: Mutex<Vec<String>>,
     first: AtomicBool,
 }
@@ -138,9 +136,9 @@ impl SessionEventObserver for ReentrantObserver {
 #[tokio::test]
 async fn synchronous_observers_are_reentrant_ordered_and_do_not_share_broadcast_lag() {
     let session = session(vec![]).await;
-    let mut broadcast = session.subscribe();
+    let mut broadcast = session.subscribe_run();
     let observer = Arc::new(ReentrantObserver {
-        session: Arc::downgrade(&session),
+        session: session.downgrade(),
         messages: Mutex::new(vec![]),
         first: AtomicBool::new(true),
     });
@@ -206,7 +204,7 @@ async fn exercise_backpressure(cancel: bool) {
         .unwrap()
         .unwrap()
         .unwrap();
-    session.shutdown().await;
+    session.close().await.unwrap();
     assert_eq!(
         Arc::strong_count(&observer),
         1,
@@ -270,7 +268,7 @@ async fn dropping_shutdown_during_its_publication_fence_releases_acknowledgement
             .await
             .is_pending()
     );
-    let mut closing = Box::pin(session.shutdown());
+    let mut closing = Box::pin(session.close());
     assert!(
         poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx)))
             .await
@@ -437,7 +435,7 @@ async fn rotate_observers(remove_all: bool, first_poll: FirstPoll) {
     expected.push("future".to_string());
     assert_eq!(*new.0.lock().unwrap(), expected);
     drop(new_guard);
-    session.shutdown().await;
+    session.close().await.unwrap();
     assert_eq!(Arc::strong_count(&old), 1);
     assert_eq!(Arc::strong_count(&gate), 1);
 }

@@ -5,7 +5,7 @@
 //!
 //! Inspired by `rig`'s client-and-agent builder ergonomics while preserving Pi's
 //! immutable generation-based plugin architecture, v4 session tree, and pluggable
-//! [`SessionJournalBackend`] persistence ports.
+//! async [`SessionJournal`] / [`SessionRepository`] persistence ports.
 //!
 //! By default, every client and session in this crate is **diskless and isolated**:
 //! no `.pi/` directories are scanned, no `.jsonl` files are written, and no ambient
@@ -38,14 +38,16 @@ pub use pi_runtime::{
     SystemPromptRenderer,
 };
 pub use pi_session::{
-    AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions, ForkRollbackGuard,
-    HistoryError, InMemorySessionRepository, LoadedSessionJournal, MultiSessionManager,
-    MultiSessionManagerError, NewSessionAllocationRequest, OpenSessionOptions, PiSession,
-    PromptOutcome, RepositorySessionFactory, SessionBackendFactory, SessionBackendSpec,
-    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest, SessionHeader,
-    SessionInput, SessionJournalBackend, SessionObservation, SessionPersistenceConfig,
-    SessionPersistenceSnapshot, SessionRepository, SessionResetReason, SessionSource, SessionStore,
-    SessionSummary, SessionUpdate, SessionVersion, StagedSessionFork,
+    AllocatedSessionTarget, CommitReceipt, CreateSessionOptions, GenerationHandle, HistoryError,
+    InMemorySessionRepository, IsolatedSessions, LoadedSessionJournal, NewSessionAllocationRequest,
+    OpenSessionOptions, OpenedJournal, PromptOutcome, RepositorySessionFactory, Session,
+    SessionCompaction, SessionConfig, SessionGenerationFactory, SessionGenerationOverlay,
+    SessionGenerationRequest, SessionHeader, SessionInput, SessionJournal, SessionLocation,
+    SessionLog, SessionManager, SessionManagerError, SessionNavigation, SessionObservation,
+    SessionOptions, SessionPersistenceConfig, SessionPersistenceSnapshot, SessionQueue,
+    SessionReplacement, SessionRepository, SessionResetReason, SessionSource, SessionState,
+    SessionSummary, SessionUpdate, SessionVersion, StagedJournal, StagedPublicationGuard,
+    ValidatedBatch, WeakGenerationHandle, WeakSession,
 };
 pub use tool::{IntoToolFactory, IntoToolOutput, Json, ToolFn};
 
@@ -113,8 +115,8 @@ pub mod prelude {
     pub use crate::SubagentProfile;
     pub use crate::{
         Agent, AgentBuilder, AgentSessionHandle, Environment, HistoryError, IntoModelSelection,
-        Json, PiError, PromptResponse, SessionHeader, SessionJournalBackend, ThinkingLevel,
-        ToolContext, ToolFn, ToolResult,
+        Json, PiError, PromptResponse, SessionHeader, SessionJournal, SessionLocation,
+        ThinkingLevel, ToolContext, ToolFn, ToolResult,
     };
 }
 

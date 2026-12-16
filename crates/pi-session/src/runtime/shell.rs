@@ -1,6 +1,6 @@
 use super::activity::ActivityPhase;
 use super::context::ContextActivation;
-use super::{AgentSession, ShellExecutionOptions};
+use super::{Generation, ShellExecutionOptions};
 use crate::{AgentMessage, SessionEntry, SessionError, next_unique_id, now_ms};
 use async_trait::async_trait;
 use pi_core::AbortHandle;
@@ -24,7 +24,7 @@ pub trait SessionShellExecutor: Send + Sync {
     async fn execute(&self, request: ShellRequest) -> Result<ShellResult, ShellError>;
 }
 
-impl AgentSession {
+impl Generation {
     pub async fn execute_shell(
         &self,
         command: impl Into<String>,
@@ -50,7 +50,8 @@ impl AgentSession {
         let events = Arc::clone(&self.events);
         let update_id = id.clone();
         let effective_cwd = options.cwd.clone().or_else(|| {
-            self.shell_executor
+            self.config
+                .shell_executor
                 .as_deref()
                 .and_then(|executor| executor.default_cwd().map(Path::to_path_buf))
         });
@@ -102,7 +103,7 @@ impl AgentSession {
                 .await
                 .map_err(|error| SessionError::Runtime(error.to_string()));
             }
-            let executor = self.shell_executor.as_ref().ok_or_else(|| {
+            let executor = self.config.shell_executor.as_ref().ok_or_else(|| {
                 SessionError::InvalidPayload(
                     "shell execution is not configured for this session".to_string(),
                 )
@@ -137,11 +138,15 @@ impl AgentSession {
             .map_err(SessionError::InvalidPayload)?,
         )?;
         let entry = SessionEntry::message(message);
-        if let Err(error) = self.context_updates.append_from(
-            entry,
-            ContextActivation::Restore,
-            crate::EntryAppendOrigin::Shell,
-        ) {
+        if let Err(error) = self
+            .context_updates
+            .append_from(
+                entry,
+                ContextActivation::Restore,
+                crate::EntryAppendOrigin::Shell,
+            )
+            .await
+        {
             self.events
                 .publish_bash_end(id, Some(result), Some(error.to_string()));
             return Err(error);

@@ -3,14 +3,14 @@
 //! never retry a model turn or tool execution to hide a missing-tool failure.
 use std::time::Duration;
 
-use pi_session::{AgentSessionEvent, PiSession};
+use pi_session::{AgentSessionEvent, Session};
 
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) async fn wait_for_tools(session: &PiSession, names: &[&str]) {
+pub(super) async fn wait_for_tools(session: &Session, names: &[&str]) {
     tokio::time::timeout(READINESS_TIMEOUT, async {
         loop {
-            let tools = session.current().catalog().tool_specs();
+            let tools = session.catalog().tool_specs();
             if names
                 .iter()
                 .all(|name| tools.iter().any(|tool| tool.name == *name))
@@ -25,10 +25,9 @@ pub(super) async fn wait_for_tools(session: &PiSession, names: &[&str]) {
     .unwrap_or_else(|_| panic!("MCP catalog did not become ready for {names:?}"));
 }
 
-pub(super) async fn status(session: &PiSession) -> String {
-    let current = session.current();
-    let mut events = current.subscribe().events;
-    current
+pub(super) async fn status(session: &Session) -> String {
+    let mut events = session.subscribe_run().events;
+    session
         .prompt("/mcp status")
         .await
         .expect("read MCP status");
@@ -41,7 +40,7 @@ pub(super) async fn status(session: &PiSession) -> String {
     notices.join("\n")
 }
 
-pub(super) async fn wait_for_status(session: &PiSession, server: &str, expected: &str) -> String {
+pub(super) async fn wait_for_status(session: &Session, server: &str, expected: &str) -> String {
     tokio::time::timeout(READINESS_TIMEOUT, async {
         loop {
             let report = status(session).await;

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use pi_js_package_manager::PackageManager as JsPackageManager;
-use pi_session::SessionStore;
+use pi_session::OpenedJournal;
 use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_settings::SettingsManager;
 
@@ -12,7 +12,7 @@ pub(crate) type AppConfig = pi_coding::Config;
 pub(crate) struct PreparedSessionLaunch {
     pub(crate) startup_name: Option<String>,
     pub(crate) create_session_id: Option<String>,
-    pub(crate) resumed_store: Option<SessionStore>,
+    pub(crate) resumed_journal: Option<OpenedJournal>,
 }
 
 pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
@@ -127,7 +127,7 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     Ok(config)
 }
 
-pub(crate) fn prepare_session_launch(
+pub(crate) async fn prepare_session_launch(
     cli: &Cli,
     config: &mut AppConfig,
     session_dir_override: Option<&str>,
@@ -142,115 +142,145 @@ pub(crate) fn prepare_session_launch(
                 .ok_or_else(|| "--name requires a non-empty value".to_string())
         })
         .transpose()?;
-    let mut create_session_id = cli.no_session.then(|| cli.session_id.clone()).flatten();
-    if let Some(session_id) = &cli.session_id
-        && !cli.no_session
-    {
-        let sessions_root = config
-            .session_path
-            .parent()
-            .map_or_else(|| config.agent_dir.join("sessions"), PathBuf::from);
-        let resolution = if let Some(preset) = config.workspace_preset.as_deref() {
-            if session_dir_override.is_some_and(|path| !path.trim().is_empty()) {
-                JsonlSessionRepo::resolve_exact_id_in_directory(
-                    &sessions_root,
-                    &config.cwd,
-                    session_id,
-                )
-            } else {
-                let bucket = pi_coding::workspace_session_directory_name(preset);
-                JsonlSessionRepo::new(sessions_root).resolve_exact_id_in_bucket(
-                    &bucket,
-                    &config.cwd,
-                    session_id,
-                )
+    let initial_create_session_id = cli.no_session.then(|| cli.session_id.clone()).flatten();
+    let session_id = cli.session_id.clone();
+    let no_session = cli.no_session;
+    let continue_session = cli.continue_session;
+    let acp = cli.acp;
+    let has_explicit_session = cli.session.is_some();
+    let session_dir_override = session_dir_override.map(str::to_owned);
+    let mut session_path = config.session_path.clone();
+    let agent_dir = config.agent_dir.clone();
+    let cwd = config.cwd.clone();
+    let workspace_preset = config.workspace_preset.clone();
+
+    let (session_path, create_session_id, session_exists) =
+        tokio::task::spawn_blocking(move || {
+            let mut create_session_id = initial_create_session_id;
+            if let Some(session_id) = &session_id
+                && !no_session
+            {
+                let sessions_root = session_path
+                    .parent()
+                    .map_or_else(|| agent_dir.join("sessions"), PathBuf::from);
+                let resolution = if let Some(preset) = workspace_preset.as_deref() {
+                    if session_dir_override
+                        .as_deref()
+                        .is_some_and(|path| !path.trim().is_empty())
+                    {
+                        JsonlSessionRepo::resolve_exact_id_in_directory(
+                            &sessions_root,
+                            &cwd,
+                            session_id,
+                        )
+                    } else {
+                        let bucket = pi_coding::workspace_session_directory_name(preset);
+                        JsonlSessionRepo::new(sessions_root)
+                            .resolve_exact_id_in_bucket(&bucket, &cwd, session_id)
+                    }
+                } else {
+                    JsonlSessionRepo::new(sessions_root).resolve_exact_id(&cwd, session_id)
+                }
+                .map_err(|error| error.to_string())?;
+                match resolution {
+                    ExactSessionIdResolution::Existing(metadata) => {
+                        session_path = metadata.path;
+                    }
+                    ExactSessionIdResolution::New { id, path, .. } => {
+                        session_path = path;
+                        create_session_id = Some(id);
+                    }
+                }
+            } else if continue_session && !no_session {
+                let probe_target = if session_dir_override
+                    .as_deref()
+                    .is_some_and(|path| !path.trim().is_empty())
+                {
+                    let sessions_root = session_path
+                        .parent()
+                        .map_or_else(|| agent_dir.join("sessions"), PathBuf::from);
+                    JsonlSessionRepo::allocate_new_in_directory(&sessions_root, &cwd)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    let repo = JsonlSessionRepo::new(agent_dir.join("sessions"));
+                    if let Some(preset) = workspace_preset.as_deref() {
+                        let bucket = pi_coding::workspace_session_directory_name(preset);
+                        repo.allocate_new_in_bucket(&bucket, &cwd)
+                    } else {
+                        repo.allocate_new(&cwd)
+                    }
+                    .map_err(|error| error.to_string())?
+                };
+                if let Some(recent_path) = crate::tui::most_recent_session_path(
+                    &probe_target.path,
+                    &cwd,
+                    workspace_preset.as_deref(),
+                ) {
+                    session_path = recent_path;
+                } else {
+                    session_path = probe_target.path;
+                    create_session_id = Some(probe_target.id);
+                }
+            } else if !acp
+                && !no_session
+                && !has_explicit_session
+                && session_dir_override
+                    .as_deref()
+                    .is_none_or(|path| path.trim().is_empty())
+            {
+                let repo = JsonlSessionRepo::new(agent_dir.join("sessions"));
+                let target = if let Some(preset) = workspace_preset.as_deref() {
+                    let bucket = pi_coding::workspace_session_directory_name(preset);
+                    repo.allocate_new_in_bucket(&bucket, &cwd)
+                } else {
+                    repo.allocate_new(&cwd)
+                }
+                .map_err(|error| error.to_string())?;
+                session_path = target.path;
+                create_session_id = Some(target.id);
             }
-        } else {
-            JsonlSessionRepo::new(sessions_root).resolve_exact_id(&config.cwd, session_id)
-        }
-        .map_err(|error| error.to_string())?;
-        match resolution {
-            ExactSessionIdResolution::Existing(metadata) => {
-                config.session_path = metadata.path;
-            }
-            ExactSessionIdResolution::New { id, path, .. } => {
-                config.session_path = path;
-                create_session_id = Some(id);
-            }
-        }
-    } else if cli.continue_session && !cli.no_session {
-        let probe_target = if session_dir_override.is_some_and(|path| !path.trim().is_empty()) {
-            let sessions_root = config
-                .session_path
-                .parent()
-                .map_or_else(|| config.agent_dir.join("sessions"), PathBuf::from);
-            JsonlSessionRepo::allocate_new_in_directory(&sessions_root, &config.cwd)
-                .map_err(|error| error.to_string())?
-        } else {
-            let repo = JsonlSessionRepo::new(config.agent_dir.join("sessions"));
-            if let Some(preset) = config.workspace_preset.as_deref() {
-                let bucket = pi_coding::workspace_session_directory_name(preset);
-                repo.allocate_new_in_bucket(&bucket, &config.cwd)
-            } else {
-                repo.allocate_new(&config.cwd)
-            }
-            .map_err(|error| error.to_string())?
-        };
-        if let Some(recent_path) = crate::tui::most_recent_session_path(
-            &probe_target.path,
-            &config.cwd,
-            config.workspace_preset.as_deref(),
-        ) {
-            config.session_path = recent_path;
-        } else {
-            config.session_path = probe_target.path;
-            create_session_id = Some(probe_target.id);
-        }
-    } else if !cli.acp
-        && !cli.no_session
-        && cli.session.is_none()
-        && session_dir_override.is_none_or(|path| path.trim().is_empty())
-    {
-        let repo = JsonlSessionRepo::new(config.agent_dir.join("sessions"));
-        let target = if let Some(preset) = config.workspace_preset.as_deref() {
-            let bucket = pi_coding::workspace_session_directory_name(preset);
-            repo.allocate_new_in_bucket(&bucket, &config.cwd)
-        } else {
-            repo.allocate_new(&config.cwd)
-        }
-        .map_err(|error| error.to_string())?;
-        config.session_path = target.path;
-        create_session_id = Some(target.id);
-    }
-    let session_exists = !cli.acp && !cli.no_session && config.session_path.exists();
-    let resumed_store = if session_exists {
-        let store = pi_session_jsonl::open_jsonl_handle(&config.session_path)
+            let session_exists = !acp && !no_session && session_path.exists();
+            Ok::<_, String>((session_path, create_session_id, session_exists))
+        })
+        .await
+        .map_err(|error| format!("session launch preparation task failed: {error}"))??;
+
+    config.session_path = session_path;
+    let resumed_journal = if session_exists {
+        let opened = pi_session_jsonl::open_jsonl_journal(&config.session_path)
+            .await
             .map_err(|error| error.to_string())?;
         use pi_coding::SessionHeaderWorkspaceExt;
-        let header = store.header();
-        let resumed_cwd = header
+        let resumed_cwd = opened
+            .loaded
+            .header
             .cwd()
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
-        config.cwd = std::fs::canonicalize(&resumed_cwd).map_err(|error| {
-            format!(
-                "cannot access resumed session cwd {}: {error}",
-                resumed_cwd.display()
-            )
-        })?;
+        config.cwd = tokio::task::spawn_blocking(move || {
+            std::fs::canonicalize(&resumed_cwd).map_err(|error| {
+                format!(
+                    "cannot access resumed session cwd {}: {error}",
+                    resumed_cwd.display()
+                )
+            })
+        })
+        .await
+        .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
         if cli.workspace.is_none() {
-            let (saved_preset, _) =
-                pi_coding::parse_workspace_preset_metadata(header.metadata.as_deref());
+            let (saved_preset, _) = pi_coding::parse_workspace_preset_metadata(
+                opened.loaded.header.metadata.as_deref(),
+            );
             config.workspace_preset = saved_preset;
         }
-        Some(store)
+        Some(opened)
     } else {
         None
     };
     Ok(PreparedSessionLaunch {
         startup_name,
         create_session_id,
-        resumed_store,
+        resumed_journal,
     })
 }
 
@@ -393,8 +423,8 @@ mod tests {
         assert!(!session_path.parent().unwrap().exists());
     }
 
-    #[test]
-    fn default_startup_allocates_a_deferred_project_session() {
+    #[tokio::test]
+    async fn default_startup_allocates_a_deferred_project_session() {
         let directory = tempfile::tempdir().unwrap();
         let agent_dir = directory.path().join("agent");
         let parsed = cli(&[
@@ -408,7 +438,9 @@ mod tests {
             .allocate_new(&config.cwd)
             .unwrap();
 
-        let launch = prepare_session_launch(&parsed, &mut config, None).unwrap();
+        let launch = prepare_session_launch(&parsed, &mut config, None)
+            .await
+            .unwrap();
 
         assert_eq!(config.session_path.parent(), target.path.parent());
         let id = launch.create_session_id.expect("allocated session ID");
@@ -420,12 +452,12 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(&format!("_{id}.jsonl"))
         );
-        assert!(launch.resumed_store.is_none());
+        assert!(launch.resumed_journal.is_none());
         assert!(!agent_dir.join("sessions").exists());
     }
 
-    #[test]
-    fn startup_keeps_the_custom_session_directory_without_adding_a_cwd_bucket() {
+    #[tokio::test]
+    async fn startup_keeps_the_custom_session_directory_without_adding_a_cwd_bucket() {
         let directory = tempfile::tempdir().unwrap();
         let agent_dir = directory.path().join("agent");
         let sessions = directory.path().join("custom-sessions");
@@ -440,11 +472,13 @@ mod tests {
         config.apply_session_dir_setting(session_dir_override, false);
         let configured_path = config.session_path.clone();
 
-        let launch = prepare_session_launch(&parsed, &mut config, session_dir_override).unwrap();
+        let launch = prepare_session_launch(&parsed, &mut config, session_dir_override)
+            .await
+            .unwrap();
 
         assert_eq!(config.session_path, configured_path);
         assert_eq!(config.session_path.parent(), Some(sessions.as_path()));
-        assert!(launch.resumed_store.is_none());
+        assert!(launch.resumed_journal.is_none());
         assert!(!sessions.exists());
     }
 
@@ -647,8 +681,9 @@ mod tests {
         assert_eq!(plain_ui.enabled_models, None);
     }
 
-    #[test]
-    fn workspace_startup_and_session_id_allocate_inside_workspace_bucket_and_expand_default() {
+    #[tokio::test]
+    async fn workspace_startup_and_session_id_allocate_inside_workspace_bucket_and_expand_default()
+    {
         let root = tempfile::tempdir().unwrap();
         let root_canonical = fs::canonicalize(root.path()).unwrap();
         let agent_dir = root_canonical.join("agent");
@@ -681,7 +716,9 @@ mod tests {
         ]);
         let mut default_cfg = resolve_app_config(&default_cli).unwrap();
         assert_eq!(default_cfg.workspace_preset.as_deref(), Some("review"));
-        let _ = prepare_session_launch(&default_cli, &mut default_cfg, None).unwrap();
+        let _ = prepare_session_launch(&default_cli, &mut default_cfg, None)
+            .await
+            .unwrap();
         assert_eq!(
             default_cfg.session_path.parent(),
             Some(agent_dir.join("sessions/--workspace-review--").as_path())
@@ -697,7 +734,9 @@ mod tests {
             "shared-id",
         ]);
         let mut review_id_cfg = resolve_app_config(&review_id_cli).unwrap();
-        let _ = prepare_session_launch(&review_id_cli, &mut review_id_cfg, None).unwrap();
+        let _ = prepare_session_launch(&review_id_cli, &mut review_id_cfg, None)
+            .await
+            .unwrap();
         assert_eq!(
             review_id_cfg.session_path.parent(),
             Some(agent_dir.join("sessions/--workspace-review--").as_path())
@@ -712,7 +751,9 @@ mod tests {
             "shared-id",
         ]);
         let mut impl_id_cfg = resolve_app_config(&impl_id_cli).unwrap();
-        let _ = prepare_session_launch(&impl_id_cli, &mut impl_id_cfg, None).unwrap();
+        let _ = prepare_session_launch(&impl_id_cli, &mut impl_id_cfg, None)
+            .await
+            .unwrap();
         assert_eq!(
             impl_id_cfg.session_path.parent(),
             Some(agent_dir.join("sessions/--workspace-impl--").as_path())

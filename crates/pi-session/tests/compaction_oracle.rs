@@ -4,8 +4,8 @@ use std::sync::Arc;
 use pi_core::Message;
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, InMemorySessionRepository,
-    SessionContextBuildOptions, SessionEntry, SessionRecord, SessionRepository,
-    SharedSessionRecord, build_session_context,
+    SessionContextBuildOptions, SessionEntry, SessionHeader, SessionLog, SessionRecord,
+    SessionRepository, SharedSessionRecord, build_session_context,
 };
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -118,21 +118,21 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
 #[tokio::test]
 async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_timestamp() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(pi_session::SessionHeader::new("live"))
-        .unwrap();
+    let header = SessionHeader::new("live");
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
-        store
-            .append_message(AgentMessage::custom(raw_json(message.clone())).unwrap())
+        log.append_message(AgentMessage::custom(raw_json(message.clone())).unwrap())
+            .await
             .unwrap();
     }
-    store
-        .append_message(pi_core::Message::User(pi_core::UserMessage::text(
-            "request", 3,
-        )))
-        .unwrap();
-    drop(store);
+    log.append_message(pi_core::Message::User(pi_core::UserMessage::text(
+        "request", 3,
+    )))
+    .await
+    .unwrap();
+    drop(log);
     let runtime = pi_runtime::PiRuntime::builder()
         .provider(pi_test_support::ScriptedProviderPlugin::scripted([]))
         .agent_options(pi_agent::AgentOptions {
@@ -142,16 +142,17 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         })
         .build()
         .unwrap();
-    let session = pi_session::AgentSession::open_store(
+    let session = pi_session::Session::open_standalone(
         runtime,
-        repo.open("live").unwrap(),
+        repo.open("live").await.unwrap(),
         Default::default(),
     )
     .await
     .unwrap();
-    let mut events = session.subscribe();
+    let mut events = session.subscribe_run();
     session
-        .append_compaction(CompactionEntry {
+        .compaction()
+        .append(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -195,7 +196,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         estimate,
         fixture["cases"][1]["estimatedTokensAfter"].as_u64()
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[test]

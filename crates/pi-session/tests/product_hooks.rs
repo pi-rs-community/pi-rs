@@ -1,7 +1,7 @@
 //! Product hooks execute at the session mutation boundary used by RPC and embedded clients.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
@@ -13,8 +13,8 @@ use pi_plugin::{
 };
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_session::{
-    AgentSession, AgentSessionEvent, AgentSessionOptions, InMemorySessionRepository,
-    SessionRepository, ShellExecutionOptions,
+    AgentSessionEvent, InMemorySessionRepository, Session, SessionHeader, SessionOptions,
+    SessionPersistenceConfig, SessionRepository, ShellExecutionOptions, WeakSession,
 };
 use pi_test_support::ScriptedProviderPlugin;
 
@@ -90,10 +90,12 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
             calls: calls.clone(),
         });
     }
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         builder.build().unwrap(),
-        repo.create_backend_spec("session").unwrap(),
-        AgentSessionOptions::default(),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
+        ),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -112,7 +114,7 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
     assert_eq!(result.full_output_path, complete.full_output_path);
     assert!(result.truncated);
     assert!(!session.history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
+    assert!(repo.list().await.unwrap().is_empty());
     assert!(session.snapshot().bash.is_none());
     assert!(session.snapshot().agent.messages.is_empty());
     let document = session.history().shared_document().unwrap();
@@ -143,7 +145,7 @@ async fn user_bash_failure_stops_later_hooks_and_leaves_no_history() {
             calls: calls.clone(),
         });
     }
-    let session = AgentSession::create_ephemeral(builder.build().unwrap(), Default::default())
+    let session = Session::ephemeral(builder.build().unwrap(), Default::default())
         .await
         .unwrap();
     let error = session
@@ -190,7 +192,7 @@ impl UserBashOperations for StreamingOperations {
 #[tokio::test]
 async fn user_bash_operations_stream_and_cancel_through_the_session() {
     for wait_for_abort in [false, true] {
-        let session = AgentSession::create_ephemeral(
+        let session = Session::ephemeral(
             runtime_builder()
                 .plugin(BashPlugin {
                     name: "remote",
@@ -205,7 +207,7 @@ async fn user_bash_operations_stream_and_cancel_through_the_session() {
         )
         .await
         .unwrap();
-        let mut events = session.subscribe().events;
+        let mut events = session.subscribe_run().events;
         let execution = {
             let session = session.clone();
             tokio::spawn(async move {
@@ -278,7 +280,7 @@ impl ProviderPlugin for ModelCatalog {
 }
 
 struct ModelObserver {
-    session: Arc<Mutex<Weak<AgentSession>>>,
+    session: Arc<Mutex<Option<WeakSession>>>,
     events: Arc<Mutex<Vec<ModelSelectEvent>>>,
 }
 
@@ -293,7 +295,14 @@ impl Plugin for ModelObserver {
         _context: &SessionPluginContext,
         event: &ModelSelectEvent,
     ) -> Result<(), PluginError> {
-        let session = self.session.lock().unwrap().upgrade().unwrap();
+        let session = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
         let state = session.snapshot().agent;
         assert_eq!(state.provider_id, event.model.provider);
         assert_eq!(state.model_id, event.model.id);
@@ -307,7 +316,7 @@ impl Plugin for ModelObserver {
 
 #[tokio::test]
 async fn model_select_observes_committed_state_and_distinguishes_set_from_cycle() {
-    let retained = Arc::new(Mutex::new(Weak::new()));
+    let retained = Arc::new(Mutex::new(None));
     let events = Arc::new(Mutex::new(Vec::new()));
     let runtime = runtime_builder()
         .provider(ModelCatalog)
@@ -323,22 +332,30 @@ async fn model_select_observes_committed_state_and_distinguishes_set_from_cycle(
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Session::ephemeral(runtime, Default::default())
         .await
         .unwrap();
-    *retained.lock().unwrap() = Arc::downgrade(&session);
+    *retained.lock().unwrap() = Some(session.downgrade());
     session
+        .config()
         .set_model_with_hooks("scripted".into(), "reasoning".into())
         .await
         .unwrap();
     assert!(events.lock().unwrap().is_empty());
     session
+        .config()
         .set_model_with_hooks("scripted".into(), "plain".into())
         .await
         .unwrap();
-    let cycled = session.cycle_model_with_hooks().await.unwrap().unwrap();
+    let cycled = session
+        .config()
+        .cycle_model_with_hooks()
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         session
+            .config()
             .set_model_with_hooks("missing".into(), "plain".into())
             .await
             .is_err()
@@ -399,14 +416,17 @@ async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_cl
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, Default::default())
+    let session = Session::ephemeral(runtime, Default::default())
         .await
         .unwrap();
-    // Native notifications can call synchronous capabilities from a thread without a Tokio runtime.
-    let setter = session.clone();
-    std::thread::spawn(move || setter.set_thinking_level(ThinkingLevel::Low).unwrap())
-        .join()
-        .unwrap();
+    // Async durable commit completes promptly without blocking on slow observers.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.config().set_thinking_level(ThinkingLevel::Low),
+    )
+    .await
+    .expect("set_thinking_level must not block on observers")
+    .unwrap();
     assert_eq!(session.snapshot().agent.thinking_level, ThinkingLevel::Low);
     let event = tokio::time::timeout(Duration::from_secs(2), observed.recv())
         .await
@@ -419,8 +439,13 @@ async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_cl
             previous_level: ThinkingLevel::High
         }
     );
-    session.set_thinking_level(ThinkingLevel::Low).unwrap();
     session
+        .config()
+        .set_thinking_level(ThinkingLevel::Low)
+        .await
+        .unwrap();
+    session
+        .config()
         .set_model_with_hooks("scripted".into(), "plain".into())
         .await
         .unwrap();

@@ -476,6 +476,7 @@ impl Plugin for HermesMemoryPlugin {
                 Ok(outcome) => {
                     for error in
                         transport::finish_review(&context.session, &context.ui, &config, &outcome)
+                            .await
                     {
                         context.report_hook_error("background_review", error);
                     }

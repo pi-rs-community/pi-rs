@@ -1,5 +1,4 @@
 use std::fs;
-use std::sync::Arc;
 
 const EMPTY: &str = "{\n  \"version\": 1,\n  \"mcpServers\": {}\n}\n";
 
@@ -23,7 +22,7 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent.join("test.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("test.jsonl")).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -32,21 +31,20 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .unwrap();
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
             .any(|spec| spec.name == "mcp")
     );
-    let before = session.current();
-    before.prompt("/mcp paths").await.unwrap();
+    let before = session.current_generation();
+    session.prompt("/mcp paths").await.unwrap();
     fs::write(agent.join("mcp.json"), "invalid").unwrap();
     assert!(session.reload().await.is_err());
-    assert!(Arc::ptr_eq(&before, &session.current()));
+    assert!(before.ptr_eq(&session.current_generation()));
     assert!(!agent.join("test.jsonl").exists());
     fs::write(agent.join("mcp.json"), EMPTY).unwrap();
-    session.current().prompt("/mcp reload").await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &session.current()));
+    session.prompt("/mcp reload").await.unwrap();
+    assert!(!before.ptr_eq(&session.current_generation()));
     assert!(!agent.join("test.jsonl").exists());
     fs::write(agent.join("mcp.json"), "invalid").unwrap();
     config.load_mcp_config = false;
@@ -55,7 +53,7 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent.join("acp.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("acp.jsonl")).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -63,8 +61,7 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .await
         .unwrap();
     assert!(
-        !acp.current()
-            .catalog()
+        !acp.catalog()
             .command_specs()
             .iter()
             .any(|spec| spec.name == "mcp")
@@ -121,7 +118,7 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -132,16 +129,12 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
     super::mcp_test_support::wait_for_status(&session, "account", "failed").await;
     assert!(!agent.join("mcp-auth.json").exists());
     assert_eq!(fs::read(project.join("count")).unwrap(), b"x");
-    session.current().catalog().command_completions();
-    session.current().prompt("/mcp paths").await.unwrap();
+    session.catalog().command_completions();
+    session.prompt("/mcp paths").await.unwrap();
     assert_eq!(fs::read(project.join("count")).unwrap(), b"x");
     session.reload().await.unwrap();
     assert_eq!(fs::read(project.join("count")).unwrap(), b"x");
-    session
-        .current()
-        .prompt("/mcp reconnect account")
-        .await
-        .unwrap();
+    session.prompt("/mcp reconnect account").await.unwrap();
     super::mcp_test_support::wait_for_status(&session, "account", "failed").await;
     assert_eq!(fs::read(project.join("count")).unwrap(), b"xx");
     // An effective local-input change, unlike an unchanged generation rebuild,
@@ -166,7 +159,7 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(agent.join("acp.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("acp.jsonl")).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -174,8 +167,7 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
         .await
         .unwrap();
     assert!(
-        !acp.current()
-            .catalog()
+        !acp.catalog()
             .command_specs()
             .iter()
             .any(|command| command.name == "mcp")

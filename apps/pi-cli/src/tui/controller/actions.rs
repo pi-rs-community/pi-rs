@@ -1,10 +1,8 @@
 //! Keybinding action execution, clipboard copy/paste, and plugin overlay lifecycle dispatch.
 
-use std::sync::Arc;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_coding::ProjectTrustService;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 
 use super::keys::{reindex_transcript_search, scroll_transcript_to_row};
 use crate::tui::bottom_pane::activate_bottom_view_for_command;
@@ -113,11 +111,10 @@ pub(in crate::tui) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bo
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tui) fn execute_app_action(
+pub(in crate::tui) async fn execute_app_action(
     action: keybindings::AppAction,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -156,7 +153,7 @@ pub(in crate::tui) fn execute_app_action(
                 .position(|c| c.level.as_str() == app.session.thinking)
                 .unwrap_or(0);
             let next = choices[(current + 1) % choices.len()].level;
-            if let Err(err) = session.set_thinking_level(next) {
+            if let Err(err) = session.config().set_thinking_level(next).await {
                 app.status = format!("Error: {err}");
             } else {
                 app.session.thinking = next.as_str().to_string();
@@ -181,11 +178,11 @@ pub(in crate::tui) fn execute_app_action(
             true
         }
         A::ModelCycleForward => {
-            cycle_scoped_model(app, session, 1);
+            cycle_scoped_model(app, session, 1).await;
             true
         }
         A::ModelCycleBackward => {
-            cycle_scoped_model(app, session, -1);
+            cycle_scoped_model(app, session, -1).await;
             true
         }
         A::ModelSelect => {
@@ -210,7 +207,7 @@ pub(in crate::tui) fn execute_app_action(
             true
         }
         A::Dequeue => {
-            if let Ok(queue) = session.clear_queue() {
+            if let Ok(queue) = session.queue().clear().await {
                 let restored = queue
                     .steering
                     .into_iter()
@@ -255,7 +252,6 @@ pub(in crate::tui) fn execute_app_action(
             submit_editor(
                 app,
                 session,
-                session_handle,
                 project_trust,
                 sender,
                 clipboard,
@@ -292,11 +288,10 @@ pub(in crate::tui) fn execute_app_action(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handle_app_action_key(
+pub(super) async fn handle_app_action_key(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -329,21 +324,14 @@ pub(super) fn handle_app_action_key(
             continue;
         }
         if app.host.keybindings.matches(key, action) {
-            return execute_app_action(
-                action,
-                app,
-                session,
-                session_handle,
-                project_trust,
-                sender,
-                clipboard,
-            );
+            return execute_app_action(action, app, session, project_trust, sender, clipboard)
+                .await;
         }
     }
     false
 }
 
-fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
+async fn cycle_scoped_model(app: &mut App, session: &Session, delta: isize) {
     let candidates: Vec<&ModelSpec> = if let Some(enabled) =
         app.host.ui_settings.enabled_models.as_ref()
         && !enabled.is_empty()
@@ -372,7 +360,11 @@ fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
     let len = candidates.len() as isize;
     let next_idx = ((current as isize + delta).rem_euclid(len)) as usize;
     let next = candidates[next_idx];
-    if let Err(err) = session.set_model(next.provider.clone(), next.id.clone()) {
+    if let Err(err) = session
+        .config()
+        .set_model(next.provider.clone(), next.id.clone())
+        .await
+    {
         app.status = format!("Error: {err}");
     } else {
         app.session.provider = next.provider.to_string();
@@ -629,11 +621,10 @@ pub(in crate::tui) fn dispatch_plugin_overlay_paste(
     outcome.dirty
 }
 
-pub(in crate::tui) fn handle_plugin_overlay_key<C: ClipboardWriter>(
+pub(in crate::tui) async fn handle_plugin_overlay_key<C: ClipboardWriter>(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut C,
     slot: PluginOverlaySlot,
@@ -676,17 +667,17 @@ pub(in crate::tui) fn handle_plugin_overlay_key<C: ClipboardWriter>(
     );
     if let Some(effect) = outcome.effect
         && crate::tui::ratatui_host::execute_tui_effect(effect, app, Some(clipboard), Some(session))
+            .await
     {
-        crate::tui::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+        crate::tui::ratatui_host::spawn_tui_reload(app, session, sender);
     }
     outcome.consumed || slot == PluginOverlaySlot::BottomPane
 }
 
-pub(super) fn handle_plugin_popover_key<C: ClipboardWriter>(
+pub(super) async fn handle_plugin_popover_key<C: ClipboardWriter>(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut C,
 ) -> bool {
@@ -697,9 +688,9 @@ pub(super) fn handle_plugin_popover_key<C: ClipboardWriter>(
         key,
         app,
         session,
-        session_handle,
         sender,
         clipboard,
         PluginOverlaySlot::Popover,
     )
+    .await
 }

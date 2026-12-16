@@ -29,8 +29,8 @@ use pi_core::{
 use pi_plugin::{
     AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec, ContextParts,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
-    PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderRequest,
-    is_retryable_provider_error_message,
+    PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderError, ProviderErrorClass,
+    ProviderRequest, classify_provider_error_message,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
@@ -229,10 +229,22 @@ impl PreparedRuntimePrompt {
     }
 
     pub async fn run(self) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.run_with_abort(AbortHandle::new().0).await
+    }
+
+    pub async fn run_with_abort(
+        self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.runtime
-            .prompt_locked(PromptInput::Messages(vec![Message::User(
-                input_user_message(self.text, self.images, self.timestamp_ms),
-            )]))
+            .prompt_locked(
+                PromptInput::Messages(vec![Message::User(input_user_message(
+                    self.text,
+                    self.images,
+                    self.timestamp_ms,
+                ))]),
+                abort,
+            )
             .await
     }
 }
@@ -247,8 +259,15 @@ impl PreparedRuntimeMessages {
     }
 
     pub async fn run(self) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.run_with_abort(AbortHandle::new().0).await
+    }
+
+    pub async fn run_with_abort(
+        self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.runtime
-            .prompt_locked(PromptInput::Messages(self.messages))
+            .prompt_locked(PromptInput::Messages(self.messages), abort)
             .await
     }
 }
@@ -259,7 +278,14 @@ impl PreparedRuntimeContinuation {
     }
 
     pub async fn run(self) -> Result<AgentLoopOutcome, RuntimeError> {
-        self.runtime.continue_run_locked().await
+        self.run_with_abort(AbortHandle::new().0).await
+    }
+
+    pub async fn run_with_abort(
+        self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.runtime.continue_run_locked(abort).await
     }
 }
 
@@ -284,14 +310,23 @@ fn parse_command(input: &str) -> Option<(&str, &str)> {
     })
 }
 
-fn completion_result_is_retryable(result: &Result<AssistantMessage, RuntimeError>) -> bool {
+fn completion_result_is_retryable(
+    result: &Result<AssistantMessage, RuntimeError>,
+    provider: Option<&dyn pi_plugin::Provider>,
+) -> bool {
+    let transient = |text: &str| {
+        let text = ProviderError::strip_display_prefix(text);
+        provider.map_or_else(
+            || classify_provider_error_message(text),
+            |provider| provider.classify_error(text),
+        ) == ProviderErrorClass::Transient
+    };
     match result {
-        Ok(message) if message.stop_reason == pi_core::StopReason::Error => message
-            .error_message
-            .as_deref()
-            .is_some_and(is_retryable_provider_error_message),
+        Ok(message) if message.stop_reason == pi_core::StopReason::Error => {
+            message.error_message.as_deref().is_some_and(transient)
+        }
         Err(RuntimeError::Provider(message) | RuntimeError::Assembly(message)) => {
-            is_retryable_provider_error_message(message)
+            transient(message)
         }
         Ok(_) | Err(_) => false,
     }
@@ -842,7 +877,7 @@ impl PiRuntime {
         input: impl Into<PromptInput>,
     ) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
-        self.prompt_locked(input.into()).await
+        self.prompt_locked(input.into(), AbortHandle::new().0).await
     }
 
     /// Runs command dispatch, input hooks, and the agent under one generation
@@ -1087,16 +1122,26 @@ impl PiRuntime {
     /// Continues from the restored transcript. This is used after overflow
     /// compaction and transient provider failures.
     pub async fn continue_run(&self) -> Result<AgentLoopOutcome, RuntimeError> {
-        let _reload_guard = self.reload_lock.lock().await;
-        self.continue_run_locked().await
+        self.continue_run_with_abort(AbortHandle::new().0).await
     }
 
-    async fn continue_run_locked(&self) -> Result<AgentLoopOutcome, RuntimeError> {
+    pub async fn continue_run_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.continue_run_locked(abort).await
+    }
+
+    async fn continue_run_locked(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self
             .agent
-            .continue_run()
+            .continue_run_with_abort(abort)
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()));
         self.finish_discovery(before, result)
@@ -1104,12 +1149,20 @@ impl PiRuntime {
 
     /// Resume a session's current activity without repeating input preparation hooks.
     pub async fn continue_activity(&self) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.continue_activity_with_abort(AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn continue_activity_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self
             .agent
-            .continue_activity()
+            .continue_activity_with_abort(abort)
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()));
         self.finish_discovery(before, result)
@@ -1120,12 +1173,22 @@ impl PiRuntime {
         assistant: AssistantMessage,
         plans: Vec<pi_agent::ToolCallRecoveryPlan>,
     ) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.resume_tool_batch_activity_with_abort(assistant, plans, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_tool_batch_activity_with_abort(
+        &self,
+        assistant: AssistantMessage,
+        plans: Vec<pi_agent::ToolCallRecoveryPlan>,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self
             .agent
-            .resume_tool_batch(assistant, plans)
+            .resume_tool_batch_with_abort(assistant, plans, abort)
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()));
         self.finish_discovery(before, result)
@@ -1135,12 +1198,21 @@ impl PiRuntime {
         &self,
         handle: pi_core::DeferredHandle,
     ) -> Result<AgentLoopOutcome, RuntimeError> {
+        self.resume_deferred_activity_with_abort(handle, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_deferred_activity_with_abort(
+        &self,
+        handle: pi_core::DeferredHandle,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self
             .agent
-            .resume_deferred(handle)
+            .resume_deferred_with_abort(handle, abort)
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()));
         self.finish_discovery(before, result)
@@ -1294,6 +1366,11 @@ impl PiRuntime {
                 model_id: state.model_id,
             }
         });
+        let provider = generation
+            .agent
+            .registries()
+            .model_runtime()
+            .provider(&selection.provider);
         let mut retry_attempt = 0_u32;
         let result = loop {
             let result = Self::complete_once(
@@ -1312,7 +1389,7 @@ impl PiRuntime {
             };
             if !policy.enabled
                 || retry_attempt >= policy.max_retries
-                || !completion_result_is_retryable(&result)
+                || !completion_result_is_retryable(&result, provider.as_deref())
             {
                 break result;
             }
@@ -1527,12 +1604,16 @@ impl PiRuntime {
             .map_err(|error| RuntimeError::Input(error.to_string()))
     }
 
-    async fn prompt_locked(&self, input: PromptInput) -> Result<AgentLoopOutcome, RuntimeError> {
+    async fn prompt_locked(
+        &self,
+        input: PromptInput,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.refresh_discovery_prompt()?;
         let before = self.active_tools();
         let result = self
             .agent
-            .prompt(input)
+            .prompt_with_abort(input, abort)
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()));
         self.finish_discovery(before, result)

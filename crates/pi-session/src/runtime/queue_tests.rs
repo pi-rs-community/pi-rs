@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
-    let session = AgentSession::create_ephemeral(
+    let session = Generation::create_ephemeral(
         scripted_runtime([ScriptedTurn::Text("unused".into())]),
         Default::default(),
     )
@@ -17,6 +17,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     let run = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
+        .await
         .unwrap();
     let arguments = (0..512).fold(serde_json::Value::Null, |value, _| {
         serde_json::Value::Array(vec![value])
@@ -32,6 +33,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     let PromptOutcome::Queued { entry_id, .. } = session
         .activity
         .enqueue_message(agent, deep, QueueKind::FollowUp)
+        .await
         .unwrap()
     else {
         panic!("expected queued input")
@@ -40,9 +42,10 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     session
         .activity
         .edit_queue(agent, &entry_id, Some(Some(&entry_id)))
+        .await
         .unwrap();
 
-    session.clear_queue().unwrap();
+    session.clear_queue().await.unwrap();
     drop(run);
     drop(operation);
     session.shutdown().await;
@@ -53,9 +56,9 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
 {
     for commit in [false, true] {
         let repo = InMemorySessionRepository::new();
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_journal(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
-            repo.create_backend_spec("in-flight").unwrap(),
+            repo.create(&SessionHeader::new("in-flight")).await.unwrap(),
             Default::default(),
         )
         .await
@@ -71,14 +74,19 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         let run = session
             .activity
             .begin_messages(1, std::slice::from_ref(&input))
+            .await
             .unwrap();
-        session.activity.message_started(&input, &agent.downgrade());
-        session.activity.message_ended(&input, None).unwrap();
+        session
+            .activity
+            .message_started(&input, &agent.downgrade())
+            .await;
+        session.activity.message_ended(&input, None).await.unwrap();
         let queued = Message::User(UserMessage::text("queued", 2));
         let other = Message::User(UserMessage::text("other", 3));
         let PromptOutcome::Queued { entry_id: id, .. } = session
             .activity
             .enqueue_message(agent, queued.clone(), QueueKind::FollowUp)
+            .await
             .unwrap()
         else {
             panic!("queued")
@@ -88,6 +96,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         } = session
             .activity
             .enqueue_message(agent, other.clone(), QueueKind::FollowUp)
+            .await
             .unwrap()
         else {
             panic!("queued")
@@ -99,25 +108,30 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
                     pi_agent::QueueDestination::FollowUp,
                     &[id.clone(), other_id.clone()],
                     vec![(other_id, other)],
-                    || Ok::<_, SessionError>(())
+                    || async { Ok::<_, SessionError>(()) }
                 )
+                .await
                 .unwrap()
         );
         let consumed = session
             .activity
             .message_started(&queued, &agent.downgrade())
+            .await
             .unwrap();
         assert_eq!(consumed.follow_up, ["other"]);
-        session.events.publish_queue(consumed);
         assert!(
             session.history().get_entry(&id).is_none(),
             "start must not persist an unpatched input"
         );
-        session.clear_queue().unwrap();
+        session.clear_queue().await.unwrap();
         assert!(session.snapshot().queue.items.is_empty());
         if commit {
             let patched = Message::User(UserMessage::text("hook-patched delivery", 2));
-            let result = session.activity.message_ended(&patched, None).unwrap();
+            let result = session
+                .activity
+                .message_ended(&patched, None)
+                .await
+                .unwrap();
             assert_eq!(result.entry.id, id);
             assert!(
                 result.queue.is_none(),
@@ -135,6 +149,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
                 &run,
                 &Err(SessionError::Runtime("delivery interrupted".into())),
             )
+            .await
             .unwrap();
         drop(guard);
         let expected = if commit {
@@ -157,9 +172,9 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         }
         session.shutdown().await;
         drop(session);
-        let reopened = AgentSession::open_store(
+        let reopened = Generation::open_log(
             scripted_runtime([]),
-            repo.open("in-flight").unwrap(),
+            open_repo_log(&repo, "in-flight").await,
             Default::default(),
         )
         .await
@@ -186,9 +201,11 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder().provider(plugin).build().unwrap();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("aborted-follow-up").unwrap(),
+        repo.create(&SessionHeader::new("aborted-follow-up"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -309,9 +326,9 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     );
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("aborted-follow-up").unwrap(),
+        open_repo_log(&repo, "aborted-follow-up").await,
         Default::default(),
     )
     .await
@@ -332,9 +349,11 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
             ScriptedTurn::Text("follow-up answer".into()),
         ]);
         let provider = plugin.provider();
-        let session = AgentSession::create_with_spec(
+        let session = Generation::create_with_journal(
             PiRuntime::builder().provider(plugin).build().unwrap(),
-            repo.create_backend_spec("aborted-mixed-queue").unwrap(),
+            repo.create(&SessionHeader::new("aborted-mixed-queue"))
+                .await
+                .unwrap(),
             Default::default(),
         )
         .await
@@ -424,12 +443,12 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         drop(session);
         let replay_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("fresh".into())]);
         let replay_provider = replay_plugin.provider();
-        let reopened = AgentSession::open_store(
+        let reopened = Generation::open_log(
             PiRuntime::builder()
                 .provider(replay_plugin)
                 .build()
                 .unwrap(),
-            repo.open("aborted-mixed-queue").unwrap(),
+            open_repo_log(&repo, "aborted-mixed-queue").await,
             Default::default(),
         )
         .await
@@ -445,12 +464,14 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
 async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Text("follow-up answer".into()),
         ]),
-        repo.create_backend_spec("idle-queue").unwrap(),
+        repo.create(&SessionHeader::new("idle-queue"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -484,12 +505,12 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
         "idle queue does not materialize a session"
     );
     assert!(
-        repo.open("idle-queue").is_err(),
+        repo.open("idle-queue").await.is_err(),
         "idle queue does not materialize a session"
     );
     session.prompt("start explicitly").await.unwrap();
     assert!(session.history().is_materialized());
-    assert!(repo.open("idle-queue").is_ok());
+    assert!(repo.open("idle-queue").await.is_ok());
     assert!(session.snapshot().queue.items.is_empty());
     let user_texts = session
         .snapshot()
@@ -514,9 +535,9 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
     assert_eq!(settled, [false]);
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("idle-queue").unwrap(),
+        open_repo_log(&repo, "idle-queue").await,
         Default::default(),
     )
     .await
@@ -531,9 +552,11 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
 async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
     use pi_plugin::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        repo.create_backend_spec("idle-recovery").unwrap(),
+        repo.create(&SessionHeader::new("idle-recovery"))
+            .await
+            .unwrap(),
         Default::default(),
     )
     .await
@@ -547,7 +570,7 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .queue_user_input("follow-up", InputStreamingBehavior::FollowUp)
         .await
         .unwrap();
-    let cleared = session.clear_queue().unwrap();
+    let cleared = session.clear_queue().await.unwrap();
     assert_eq!(cleared.steering, ["steering"]);
     assert_eq!(cleared.follow_up, ["follow-up"]);
     session
@@ -556,9 +579,9 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("idle-recovery").unwrap(),
+        open_repo_log(&repo, "idle-recovery").await,
         Default::default(),
     )
     .await
@@ -588,9 +611,9 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
 #[tokio::test]
 async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     let repo = InMemorySessionRepository::new();
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        repo.create_backend_spec("queue").unwrap(),
+        repo.create(&SessionHeader::new("queue")).await.unwrap(),
         Default::default(),
     )
     .await
@@ -602,12 +625,13 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     let items = session.snapshot().queue.items;
     assert!(items.iter().all(|item| item.kind == QueueKind::NextRun));
     assert_ne!(items[0].entry_id, items[1].entry_id);
-    session.cancel_queued(&items[0].entry_id).unwrap();
+    session.cancel_queued(&items[0].entry_id).await.unwrap();
     session
         .move_queued(&items[2].entry_id, Some(&items[1].entry_id))
+        .await
         .unwrap();
     assert!(
-        session.cancel_queued(&items[1].entry_id).is_err(),
+        session.cancel_queued(&items[1].entry_id).await.is_err(),
         "reordered identities cannot cancel a newer queue"
     );
     let expected = session.snapshot().queue.items;
@@ -620,9 +644,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     let history_len = session.history().load().unwrap().entries.len();
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([ScriptedTurn::Text("explicit queued response".into())]),
-        repo.open("queue").unwrap(),
+        open_repo_log(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -642,9 +666,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     assert_eq!(reopened.snapshot().queue.items, expected[1..]);
     drop(reopened);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("queue").unwrap(),
+        open_repo_log(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -660,12 +684,12 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
 async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence() {
     let repo = InMemorySessionRepository::new();
     let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         scripted_runtime([
             ScriptedTurn::Text("saved".into()),
             ScriptedTurn::WaitForAbort,
         ]),
-        fail_toggle_backend_spec(&repo, "live", Arc::clone(&fail_writes)),
+        fail_toggle_journal(&repo, "live", Arc::clone(&fail_writes)).await,
         Default::default(),
     )
     .await
@@ -686,9 +710,10 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         session.follow_up(text).await.unwrap();
     }
     let items = session.snapshot().queue.items;
-    session.cancel_queued(&items[0].entry_id).unwrap();
+    session.cancel_queued(&items[0].entry_id).await.unwrap();
     session
         .move_queued(&items[2].entry_id, Some(&items[1].entry_id))
+        .await
         .unwrap();
     assert_eq!(session.snapshot().queue.follow_up, ["last", "same"]);
     let agent_queue = session.runtime().agent().peek_queued_messages();
@@ -700,6 +725,7 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
     assert!(
         session
             .cancel_queued(&before.queue.items[0].entry_id)
+            .await
             .is_err()
     );
     assert_eq!(session.snapshot().revision, before.revision);
@@ -721,9 +747,9 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         "the live queue retains its mode for the next explicit prompt"
     );
     drop(session);
-    let reopened = AgentSession::open_store(
+    let reopened = Generation::open_log(
         scripted_runtime([]),
-        repo.open("live").unwrap(),
+        open_repo_log(&repo, "live").await,
         Default::default(),
     )
     .await
@@ -737,4 +763,529 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
             .iter()
             .all(|item| item.kind == QueueKind::NextRun)
     );
+}
+
+type AppendGate = Arc<
+    Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
+struct GatedJournal {
+    inner: Box<dyn SessionJournal>,
+    gate: AppendGate,
+}
+
+#[async_trait]
+impl SessionJournal for GatedJournal {
+    fn location(&self) -> &SessionLocation {
+        self.inner.location()
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    async fn materialize(
+        &mut self,
+        header: &SessionHeader,
+        backlog: &[SessionMutation],
+    ) -> Result<bool, crate::HistoryError> {
+        self.inner.materialize(header, backlog).await
+    }
+
+    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        self.inner.append(batch).await
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        self.inner.modified_at_ms().await
+    }
+}
+
+#[tokio::test]
+async fn message_started_serializes_with_concurrent_edit_queue_and_never_commits_cancelled_id() {
+    let repo = InMemorySessionRepository::new();
+    let gate = Arc::new(Mutex::new(None));
+    let journal = Box::new(GatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("race-f1-s1"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let agent = session.runtime.agent();
+    let _guard = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let run_id = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    session
+        .activity
+        .message_started(&seed, &agent.downgrade())
+        .await;
+    session.activity.message_ended(&seed, None).await.unwrap();
+
+    let f1 = Message::User(UserMessage::text("follow-up-1", 2));
+    let s1 = Message::User(UserMessage::text("steer-1", 3));
+    let PromptOutcome::Queued {
+        entry_id: id_f1, ..
+    } = session
+        .activity
+        .enqueue_message(agent, f1, QueueKind::FollowUp)
+        .await
+        .unwrap()
+    else {
+        panic!("expected queued follow-up");
+    };
+    let PromptOutcome::Queued {
+        entry_id: id_s1, ..
+    } = session
+        .activity
+        .enqueue_message(agent, s1.clone(), QueueKind::Steer)
+        .await
+        .unwrap()
+    else {
+        panic!("expected queued steer");
+    };
+
+    // Simulate Agent draining S1 from steering before MessageStart(S1) runs.
+    assert!(
+        agent
+            .replace_identified_queue(
+                pi_agent::QueueDestination::Steering,
+                std::slice::from_ref(&id_s1),
+                Vec::new(),
+                || async { Ok::<_, SessionError>(()) },
+            )
+            .await
+            .unwrap()
+    );
+
+    // Pause journal append on cancel_queued(id_f1).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let cancel_task = tokio::spawn({
+        let session = session.clone();
+        let id_f1 = id_f1.clone();
+        async move { session.cancel_queued(&id_f1).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Concurrently deliver MessageStart(S1) while edit_queue is mid-journal-I/O.
+    let start_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let weak_agent = agent.downgrade();
+        let s1 = s1.clone();
+        async move { activity.message_started(&s1, &weak_agent).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !start_task.is_finished(),
+        "message_started must wait on queue_gate during edit_queue journal I/O"
+    );
+
+    release_tx.send(()).unwrap();
+    cancel_task.await.unwrap().unwrap();
+    let start_snapshot = start_task.await.unwrap().unwrap();
+    assert!(
+        start_snapshot.items.is_empty(),
+        "cancelled F1 must not survive alongside consumed S1"
+    );
+
+    let committed = session.activity.message_ended(&s1, None).await.unwrap();
+    assert_eq!(
+        committed.entry.id, id_s1,
+        "S1 must commit under its own ID, never cancelled F1's ID"
+    );
+    assert!(session.history().get_entry(&id_f1).is_none());
+
+    session
+        .activity
+        .finish_run(
+            agent,
+            &run_id,
+            &Ok(pi_agent::AgentLoopOutcome {
+                new_messages: Vec::new(),
+                final_context: pi_core::AgentContext {
+                    system_prompt: String::new(),
+                    messages: Vec::new(),
+                    active_tools: Vec::new(),
+                },
+                stop: AgentLoopStop::Completed,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        session.snapshot().queue.items.is_empty(),
+        "S1 must not be falsely requeued to NextRun on finish_run"
+    );
+}
+
+#[tokio::test]
+async fn resume_existing_run_serializes_with_concurrent_clear_queue() {
+    let repo = InMemorySessionRepository::new();
+    let gate = Arc::new(Mutex::new(None));
+    let journal = Box::new(GatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("resume-clear"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+    session.queue_next_run("idle-n1").await.unwrap();
+
+    let resumed_steer = ProvisionedEntry {
+        id: "resumed-steer-id".into(),
+        entry: Arc::new(message_entry(Message::User(UserMessage::text(
+            "resumed-steer",
+            10,
+        )))),
+    };
+    let resumed_follow = ProvisionedEntry {
+        id: "resumed-follow-id".into(),
+        entry: Arc::new(message_entry(Message::User(UserMessage::text(
+            "resumed-follow",
+            11,
+        )))),
+    };
+    let op = crate::LaneOperationState {
+        id: "resumed-run-1".into(),
+        kind: crate::OperationKind::Run,
+        intent: OperationIntent::Run {
+            original_prompt: Vec::new(),
+            initial_messages: Vec::new(),
+            system_prompt_override: None,
+            resume_data: None,
+        },
+        aborting: false,
+        step: None,
+        tool_batch: None,
+        missing_initial_messages: Vec::new(),
+        pending_steer: vec![resumed_steer],
+        pending_follow_up: vec![resumed_follow],
+        pending_writes: Vec::new(),
+        deferred: None,
+        overflow_recovery_used: false,
+        newest_own: None,
+        targets: Default::default(),
+    };
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let clear_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.clear_queue().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let resume_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let agent = session.runtime.agent().clone();
+        let generation = session.runtime.generation();
+        async move { activity.resume_existing_run(&op, generation, &agent).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !resume_task.is_finished(),
+        "resume_existing_run must wait on queue_gate while clear_queue commits"
+    );
+
+    release_tx.send(()).unwrap();
+    let cleared = clear_task.await.unwrap().unwrap();
+    assert_eq!(cleared.follow_up, ["idle-n1"]);
+    resume_task.await.unwrap().unwrap();
+
+    let snapshot = session.snapshot().queue;
+    assert_eq!(snapshot.steering, ["resumed-steer"]);
+    assert_eq!(snapshot.follow_up, ["resumed-follow"]);
+    assert_eq!(session.runtime.agent().peek_queued_messages().len(), 2);
+}
+
+type ResultAppendGate = Arc<
+    Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<Result<(), crate::HistoryError>>,
+        )>,
+    >,
+>;
+
+struct ResultGatedJournal {
+    inner: Box<dyn SessionJournal>,
+    gate: ResultAppendGate,
+}
+
+#[async_trait]
+impl SessionJournal for ResultGatedJournal {
+    fn location(&self) -> &SessionLocation {
+        self.inner.location()
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    async fn materialize(
+        &mut self,
+        header: &SessionHeader,
+        backlog: &[SessionMutation],
+    ) -> Result<bool, crate::HistoryError> {
+        self.inner.materialize(header, backlog).await
+    }
+
+    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            if let Ok(result) = release.await {
+                result?;
+            }
+        }
+        self.inner.append(batch).await
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        self.inner.modified_at_ms().await
+    }
+}
+
+#[tokio::test]
+async fn finish_run_keeps_pending_messages_visible_during_slow_journal_io() {
+    let repo = InMemorySessionRepository::new();
+    let gate: ResultAppendGate = Arc::new(Mutex::new(None));
+    let journal = Box::new(ResultGatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("finish-run-slow-io"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let agent = session.runtime.agent();
+    let _guard = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let run_id = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    session
+        .activity
+        .message_started(&seed, &agent.downgrade())
+        .await;
+    session.activity.message_ended(&seed, None).await.unwrap();
+
+    let queued = Message::User(UserMessage::text("queued-during-finish", 2));
+    session
+        .activity
+        .enqueue_message(agent, queued, QueueKind::FollowUp)
+        .await
+        .unwrap();
+    assert!(session.has_pending_messages());
+    assert!(session.accepts_live_messages());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let finish_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let agent = agent.clone();
+        let run_id = run_id.clone();
+        async move {
+            activity
+                .finish_run(
+                    &agent,
+                    &run_id,
+                    &Err(SessionError::Runtime("interrupted".into())),
+                )
+                .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While `finish_run` awaits slow journal requeue I/O, pending messages remain
+    // visible to readers while settling refuses new live messages.
+    assert!(
+        session.has_pending_messages(),
+        "has_pending_messages() must not transiently report false while finish_run awaits journal I/O"
+    );
+    assert!(
+        !session.accepts_live_messages(),
+        "settling run must not accept new live messages while finish_run awaits journal I/O"
+    );
+
+    release_tx.send(Ok(())).unwrap();
+    finish_task.await.unwrap().unwrap();
+
+    assert!(session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+    assert_eq!(session.snapshot().queue.follow_up, ["queued-during-finish"]);
+    assert!(agent.peek_queued_messages().is_empty());
+}
+
+#[tokio::test]
+async fn finish_run_publishes_cleared_queue_snapshot_when_requeue_write_fails() {
+    let repo = InMemorySessionRepository::new();
+    let gate: ResultAppendGate = Arc::new(Mutex::new(None));
+    let journal = Box::new(ResultGatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("finish-run-fail-io"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let agent = session.runtime.agent();
+    let _guard = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let run_id = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    session
+        .activity
+        .message_started(&seed, &agent.downgrade())
+        .await;
+    session.activity.message_ended(&seed, None).await.unwrap();
+
+    let queued = Message::User(UserMessage::text("queued-will-fail", 2));
+    session
+        .activity
+        .enqueue_message(agent, queued, QueueKind::FollowUp)
+        .await
+        .unwrap();
+    let mut events = session.subscribe();
+    assert_eq!(session.snapshot().queue.follow_up, ["queued-will-fail"]);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let finish_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let agent = agent.clone();
+        let run_id = run_id.clone();
+        async move {
+            activity
+                .finish_run(
+                    &agent,
+                    &run_id,
+                    &Err(SessionError::Runtime("interrupted".into())),
+                )
+                .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+
+    release_tx
+        .send(Err(crate::HistoryError::Storage(
+            "injected finish_run requeue failure".into(),
+        )))
+        .unwrap();
+    let err = finish_task.await.unwrap().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected finish_run requeue failure"),
+        "expected injected journal error, got: {err}"
+    );
+
+    assert!(!session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+    assert!(session.snapshot().queue.items.is_empty());
+    assert!(agent.peek_queued_messages().is_empty());
+
+    let mut published = None;
+    while let Ok(event) = events.events.try_recv() {
+        if let AgentSessionEvent::QueueUpdate {
+            origin,
+            items,
+            steering,
+            follow_up,
+        } = event.event
+        {
+            published = Some((origin, items, steering, follow_up));
+        }
+    }
+    let (origin, items, steering, follow_up) =
+        published.expect("finish_run failure must publish the cleared queue snapshot to frontends");
+    assert_eq!(origin, crate::QueueUpdateOrigin::Mutation);
+    assert!(items.is_empty());
+    assert!(steering.is_empty());
+    assert!(follow_up.is_empty());
 }

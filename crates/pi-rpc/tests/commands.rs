@@ -14,10 +14,10 @@ use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
 use pi_rpc::rpc::dispatch;
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, CreateSessionOptions,
-    InMemorySessionRepository, ModelSwitchPolicy, MultiSessionManager, OpenSessionOptions,
-    PiSession, PreparedSessionGeneration, RepositorySessionFactory, SessionEntry,
-    SessionGenerationRequest, SessionHeader, SessionSetting, SessionSettingsWriter, SessionStore,
+    AgentMessage, CompactionSettings, CreateSessionOptions, InMemorySessionRepository,
+    ModelSwitchPolicy, OpenSessionOptions, PreparedSessionGeneration, RepositorySessionFactory,
+    Session, SessionEntry, SessionGenerationRequest, SessionHeader, SessionLog, SessionManager,
+    SessionOptions, SessionRepository, SessionSetting, SessionSettingsWriter,
 };
 use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
@@ -95,7 +95,7 @@ fn make_manager(
     models: Vec<ModelSpec>,
     policy: ModelSwitchPolicy,
     preferences: Arc<Preferences>,
-) -> MultiSessionManager {
+) -> SessionManager {
     manager_with_repo_and_plugin(
         InMemorySessionRepository::new(),
         models,
@@ -110,7 +110,7 @@ fn manager_with_plugin(
     policy: ModelSwitchPolicy,
     preferences: Arc<Preferences>,
     plugin: Option<Arc<dyn Plugin>>,
-) -> MultiSessionManager {
+) -> SessionManager {
     manager_with_repo_and_plugin(
         InMemorySessionRepository::new(),
         models,
@@ -126,8 +126,8 @@ fn manager_with_repo_and_plugin(
     policy: ModelSwitchPolicy,
     preferences: Arc<Preferences>,
     plugin: Option<Arc<dyn Plugin>>,
-) -> MultiSessionManager {
-    MultiSessionManager::new(RepositorySessionFactory::new(
+) -> SessionManager {
+    SessionManager::new(RepositorySessionFactory::new(
         repo,
         move |request: SessionGenerationRequest| {
             let models = models.clone();
@@ -170,7 +170,7 @@ fn manager_with_repo_and_plugin(
                 let runtime = builder.build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default()
+                    SessionOptions::default()
                         .compaction(CompactionSettings {
                             enabled: false,
                             keep_recent_tokens: 1,
@@ -348,29 +348,29 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
             request(&empty, json!({"type":"compact"})).await["error"],
             "Nothing to compact (session too small)"
         );
-        let store = repo
-            .create_store(SessionHeader::new("control-history"))
-            .unwrap();
-        let session_locator = store.storage_key().unwrap().to_string();
+        let log = create_materialized_log(&repo, "control-history").await;
+        let session_locator = log.storage_key().unwrap().to_string();
         append(
-            &store,
+            &log,
             json!({"role":"user","content":"first question","timestamp":1}),
-        );
-        append(&store, assistant("first answer", "stop"));
+        )
+        .await;
+        append(&log, assistant("first answer", "stop")).await;
         let last_user = append(
-            &store,
+            &log,
             json!({"role":"user","content":"second question","timestamp":3}),
-        );
-        append(&store, assistant("second answer", "stop"));
+        )
+        .await;
+        append(&log, assistant("second answer", "stop")).await;
         let session = manager
             .open_session(
-                pi_session::SessionSource::Store(store),
+                pi_session::SessionSource::Log(log),
                 OpenSessionOptions::default(),
             )
             .await
             .unwrap();
-        let before = session.current().history().header().id;
-        let mut events = session.current().subscribe();
+        let before = session.history().header().id;
+        let mut events = session.subscribe_run();
         let compact = request(
             &session,
             json!({"type":"compact", "customInstructions":"requested summary"}),
@@ -378,6 +378,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
         .await;
         let mut wire_events = Vec::new();
         let mut native_compaction_entry = false;
+        let generation = session.current_generation();
         while let Ok(event) = events.events.try_recv() {
             if let pi_session::AgentSessionEvent::EntryAppended { entry, origin } = &event.event
                 && matches!(entry.entry.as_ref(), SessionEntry::Compaction(_))
@@ -386,7 +387,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
                 assert_eq!(*origin, pi_session::EntryAppendOrigin::Compaction);
             }
             if let Some(event) =
-                pi_rpc::json_wire::session_event_json(event.event, &session.current()).unwrap()
+                pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap()
             {
                 wire_events.push(event);
             }
@@ -405,7 +406,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
                 json!({"type":"switch_session", "sessionPath":session_locator}),
             ] {
                 assert_eq!(success(&session, command).await, json!({"cancelled":true}));
-                assert_eq!(session.current().history().header().id, before);
+                assert_eq!(session.history().header().id, before);
             }
         } else {
             assert_eq!(compact["success"], true, "{compact}");
@@ -433,21 +434,21 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
     }
 }
 
-fn export_html(_: &AgentSession, output: Option<&str>) -> Result<PathBuf, String> {
+fn export_html(_: &Session, output: Option<&str>) -> Result<PathBuf, String> {
     Ok(PathBuf::from(output.unwrap_or("session.html")))
 }
 
-async fn request(session: &PiSession, command: Value) -> Value {
+async fn request(session: &Session, command: Value) -> Value {
     dispatch(session, command, export_html).await.unwrap()
 }
 
-async fn success(session: &PiSession, command: Value) -> Value {
+async fn success(session: &Session, command: Value) -> Value {
     let response = request(session, command).await;
     assert_eq!(response["success"], true, "{response}");
     response["data"].clone()
 }
 
-async fn create(manager: &MultiSessionManager, cwd: &Path) -> PiSession {
+async fn create(manager: &SessionManager, cwd: &Path) -> Session {
     manager
         .create_session(
             CreateSessionOptions::ephemeral()
@@ -641,7 +642,7 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
     let directory = tempfile::tempdir().unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = create(&manager, directory.path()).await;
-    let mut events = session.current().subscribe().events;
+    let mut events = session.subscribe_run().events;
     success(
         &session,
         json!({"type":"set_session_name", "name":"checkpoint"}),
@@ -664,8 +665,9 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
     };
     assert_eq!(entry.id, name_id);
     session
-        .current()
+        .navigation()
         .set_label(name_id, Some("bookmark".into()))
+        .await
         .unwrap();
     let labels = success(&session, json!({"type":"get_entries", "since":name_id})).await;
     let label_entry = &labels["entries"][0];
@@ -686,12 +688,12 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
     let node = find_node(&tree["tree"], name_id).unwrap();
     assert_eq!(node["label"], "bookmark");
     assert_eq!(node["labelTimestamp"], label_entry["timestamp"]);
-    session.current().set_label(name_id, None).unwrap();
+    session.navigation().set_label(name_id, None).await.unwrap();
     let tree = success(&session, json!({"type":"get_tree"})).await;
     let node = find_node(&tree["tree"], name_id).unwrap();
     assert!(node.get("label").is_none());
     assert!(node.get("labelTimestamp").is_none());
-    let persisted = session.current().history().load().unwrap();
+    let persisted = session.history().load().unwrap();
     assert!(persisted.entries.iter().any(|record| record.id == name_id));
     assert!(
         persisted
@@ -704,17 +706,23 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
 
 #[tokio::test]
 async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-tree")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-tree"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     append(
-        &store,
+        &log,
         json!({"role":"user","content":"root question","timestamp":1}),
-    );
-    let root = append(&store, assistant("root answer", "stop"));
+    )
+    .await;
+    let root = append(&log, assistant("root answer", "stop")).await;
     append(
-        &store,
+        &log,
         json!({"role":"user","content":"branch work","timestamp":3}),
-    );
-    let branch = append(&store, assistant("branch answer", "stop"));
+    )
+    .await;
+    let branch = append(&log, assistant("branch answer", "stop")).await;
     let manager = manager_with_plugin(
         models(&["a"]),
         ModelSwitchPolicy::default(),
@@ -723,7 +731,7 @@ async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
     );
     let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -826,10 +834,18 @@ fn assistant(text: &str, reason: &str) -> Value {
     json!({"role":"assistant","content":[{"type":"text","text":text}],"api":"scripted","provider":"scripted","model":"a","usage":pi_core::Usage::default(),"stopReason":reason,"timestamp":2})
 }
 
-fn append(store: &SessionStore, message: Value) -> String {
+async fn create_materialized_log(repo: &InMemorySessionRepository, id: &str) -> SessionLog {
+    let header = SessionHeader::new(id);
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    log.materialize().await.unwrap();
+    log
+}
+
+async fn append(log: &SessionLog, message: Value) -> String {
     let message: AgentMessage = serde_json::from_value(message).unwrap();
-    store
-        .append_session_record(SessionEntry::message(message))
+    log.append_session_record(SessionEntry::message(message))
+        .await
         .unwrap()
         .id
         .clone()
@@ -837,28 +853,33 @@ fn append(store: &SessionStore, message: Value) -> String {
 
 #[tokio::test]
 async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-history")).unwrap();
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-history"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user = json!({"role":"user","content":"first","timestamp":1,"futureField":{"keep":true}});
-    let user_id = append(&store, user.clone());
+    let user_id = append(&log, user.clone()).await;
     append(
-        &store,
+        &log,
         json!({"role":"user","content":[{"type":"image","data":"YWJj","mimeType":"image/png"}],"timestamp":1}),
-    );
-    append(&store, assistant("previous", "stop"));
-    append(&store, assistant("  partial reply\n", "aborted"));
+    )
+    .await;
+    append(&log, assistant("previous", "stop")).await;
+    append(&log, assistant("  partial reply\n", "aborted")).await;
     let hidden_bash = json!({"role":"bashExecution","command":"pwd","output":"/repo","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true,"timestamp":2});
-    append(&store, hidden_bash.clone());
+    append(&log, hidden_bash.clone()).await;
     let opaque =
         json!({"role":"futureRole", "content":"opaque", "future":{"retained":true}, "timestamp":2});
-    append(&store, opaque.clone());
-    let last_id = append(&store, assistant("", "error"));
-    store
-        .set_label(&user_id, Some("first turn".into()))
+    append(&log, opaque.clone()).await;
+    let last_id = append(&log, assistant("", "error")).await;
+    log.set_label(&user_id, Some("first turn".into()))
+        .await
         .unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = manager
         .open_session(
-            pi_session::SessionSource::Store(store),
+            pi_session::SessionSource::Log(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -945,19 +966,20 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         success(&session, json!({"type":"get_state"})).await["sessionName"],
         "example"
     );
-    let store = repo.create_store(SessionHeader::new("rpc-saved")).unwrap();
-    let saved_locator = store.storage_key().unwrap().to_string();
+    let log = create_materialized_log(&repo, "rpc-saved").await;
+    let saved_locator = log.storage_key().unwrap().to_string();
     let user = append(
-        &store,
+        &log,
         json!({"role":"user","content":"fork text","timestamp":1}),
-    );
-    let assistant = append(&store, assistant("reply", "stop"));
-    store
-        .append_session_record(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
-            provider: "scripted".into(),
-            model_id: "a".into(),
-        }))
-        .unwrap();
+    )
+    .await;
+    let assistant = append(&log, assistant("reply", "stop")).await;
+    log.append_session_record(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
+        provider: "scripted".into(),
+        model_id: "a".into(),
+    }))
+    .await
+    .unwrap();
     assert_eq!(
         success(
             &session,
@@ -990,7 +1012,7 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         .await,
         json!({"cancelled":false})
     );
-    let metadata = session.current().history().header().metadata.unwrap();
+    let metadata = session.history().header().metadata.unwrap();
     let metadata: Value = serde_json::from_str(metadata.get()).unwrap();
     assert_eq!(metadata["pi.coding-agent.parentSession"], "parent.jsonl");
     manager.shutdown().await.unwrap();
@@ -1001,8 +1023,8 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
     let directory = tempfile::tempdir().unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = create(&manager, directory.path()).await;
-    let current = session.current();
-    let mut native = current.subscribe();
+    let generation = session.current_generation();
+    let mut native = session.subscribe_run();
     let before = success(&session, json!({"type":"get_entries"})).await;
     success(
         &session,
@@ -1026,7 +1048,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         entry.id
     );
     assert_eq!(
-        pi_rpc::json_wire::session_event_json(event.event, &current).unwrap(),
+        pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap(),
         None
     );
     // The adapter must use provenance, not a blanket model_change payload filter.
@@ -1035,17 +1057,19 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         origin: pi_session::EntryAppendOrigin::Explicit,
     };
     assert_eq!(
-        pi_rpc::json_wire::session_event_json(explicit, &current)
+        pi_rpc::json_wire::session_event_json(explicit, &generation)
             .unwrap()
             .unwrap()["entry"]["type"],
         "model_change"
     );
 
-    let id = current
+    let id = session
+        .navigation()
         .append_custom_entry("explicit", Some(raw_json_value(&json!({"keep":false}))))
+        .await
         .unwrap();
     let event = native.events.recv().await.unwrap();
-    let wire = pi_rpc::json_wire::session_event_json(event.event, &current)
+    let wire = pi_rpc::json_wire::session_event_json(event.event, &generation)
         .unwrap()
         .unwrap();
     assert_eq!(wire["type"], "entry_appended");
@@ -1059,8 +1083,8 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
     let directory = tempfile::tempdir().unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = create(&manager, directory.path()).await;
-    let current = session.current();
-    let mut native = current.subscribe();
+    let generation = session.current_generation();
+    let mut native = session.subscribe_run();
     let message = pi_core::CustomMessageInput {
         custom_type: "fixture".into(),
         content: pi_core::CustomMessageContent::Text("hello".into()),
@@ -1068,14 +1092,19 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
         details: Some(raw_json_value(&json!({"kept":false}))),
     }
     .into_message(42);
-    let id = current.append_custom_message(message).unwrap();
+    let id = session
+        .navigation()
+        .append_custom_message(message)
+        .await
+        .unwrap();
     let mut wires = Vec::new();
     let mut entries = Vec::new();
     while let Ok(event) = native.events.try_recv() {
         if let pi_session::AgentSessionEvent::EntryAppended { entry, .. } = &event.event {
             entries.push(entry.id.clone());
         }
-        if let Some(wire) = pi_rpc::json_wire::session_event_json(event.event, &current).unwrap() {
+        if let Some(wire) = pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap()
+        {
             wires.push(wire);
         }
     }
@@ -1136,8 +1165,8 @@ async fn shell_message_provenance_keeps_history_without_an_extra_entry_notificat
         Some(Arc::new(Shell)),
     );
     let session = create(&manager, directory.path()).await;
-    let current = session.current();
-    let mut native = current.subscribe();
+    let generation = session.current_generation();
+    let mut native = session.subscribe_run();
     assert_eq!(
         success(&session, json!({"type":"bash", "command":"fixture"})).await["output"],
         "fixture output"
@@ -1148,7 +1177,7 @@ async fn shell_message_provenance_keeps_history_without_an_extra_entry_notificat
             entries.push(entry.id.clone());
         }
         assert_ne!(
-            pi_rpc::json_wire::session_event_json(event.event, &current)
+            pi_rpc::json_wire::session_event_json(event.event, &generation)
                 .unwrap()
                 .map(|value| value["type"].clone()),
             Some(json!("entry_appended"))
@@ -1197,7 +1226,7 @@ async fn bash_hook_error_response_uses_the_raw_typed_message() {
     let session = create(&manager, directory.path()).await;
     let result = request(&session, json!({"type":"bash","command":"must not run"})).await;
     assert_eq!(result["error"], "bash boom");
-    let diagnostics = session.current().catalog().plugin_diagnostics();
+    let diagnostics = session.catalog().plugin_diagnostics();
     assert_eq!(diagnostics.len(), 1);
     assert!(
         diagnostics[0]
@@ -1250,7 +1279,6 @@ async fn busy_prompt_returns_the_raw_error_without_changing_contextual_display()
         .unwrap();
     let response = request(&session, json!({"type":"prompt", "message":"not queued"})).await;
     let contextual = session
-        .current()
         .prompt_with_streaming_behavior_and_receipt("not queued either", None, |_| {})
         .await
         .unwrap_err();
@@ -1310,16 +1338,20 @@ async fn all_model_response_surfaces_preserve_optional_catalog_metadata() {
 async fn last_assistant_text_matches_executed_legacy_oracle() {
     let corpus: Value = serde_json::from_str(include_str!("fixtures/rpc-last-text.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
-        let store = SessionStore::ephemeral(SessionHeader::new("last-text")).unwrap();
+        let log = SessionLog::ephemeral(
+            SessionHeader::new("last-text"),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         for input in case["messages"].as_array().unwrap() {
             let mut message = assistant("", input["stopReason"].as_str().unwrap());
             message["content"] = input["content"].clone();
-            append(&store, message);
+            append(&log, message).await;
         }
         let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
         let session = manager
             .open_session(
-                pi_session::SessionSource::Store(store),
+                pi_session::SessionSource::Log(log),
                 OpenSessionOptions::default(),
             )
             .await
@@ -1398,7 +1430,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
 
     let safe_runs = Arc::new(AtomicUsize::new(0));
     let safe_runs_for_factory = Arc::clone(&safe_runs);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         InMemorySessionRepository::new(),
         move |_request: SessionGenerationRequest| {
             let safe_runs = Arc::clone(&safe_runs_for_factory);
@@ -1419,7 +1451,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         },
@@ -1437,8 +1469,12 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     );
     manager.shutdown().await.unwrap();
 
-    // 2. Build an interrupted v4 store with a `ToolReplay::Safe` in-flight tool call.
-    let store = SessionStore::ephemeral(SessionHeader::new("rpc-interrupted")).unwrap();
+    // 2. Build an interrupted v4 log with a `ToolReplay::Safe` in-flight tool call.
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("rpc-interrupted"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let user_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -1456,35 +1492,35 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
         id: "u1".to_string(),
         entry: Arc::new(user_entry),
     };
-    store
-        .append_record(NewLaneRecord {
-            id: "run-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: None,
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user_msg],
-                    initial_messages: vec![user_prov.clone()],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
-    store.append_entry(user_prov, MAIN_LANE).unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "step-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::StepAttempt {
-                run_id: "run-rpc-1".to_string(),
-                step: StepKind::Assistant,
-                attempt: 1,
-                result_entry_id: "a1".to_string(),
-                compaction_reason: None,
-            }),
-        })
-        .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "run-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: None,
+            intent: OperationIntent::Run {
+                original_prompt: vec![user_msg],
+                initial_messages: vec![user_prov.clone()],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
+    log.append_entry(user_prov, MAIN_LANE).await.unwrap();
+    log.append_record(NewLaneRecord {
+        id: "step-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::StepAttempt {
+            run_id: "run-rpc-1".to_string(),
+            step: StepKind::Assistant,
+            attempt: 1,
+            result_entry_id: "a1".to_string(),
+            compaction_reason: None,
+        }),
+    })
+    .await
+    .unwrap();
     let assistant_entry: SessionEntry = serde_json::from_value(json!({
         "type": "message",
         "message": {
@@ -1507,33 +1543,33 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
         }
     }))
     .unwrap();
-    store
-        .append_entry(
-            ProvisionedEntry {
-                id: "a1".to_string(),
-                entry: Arc::new(assistant_entry),
-            },
-            MAIN_LANE,
-        )
-        .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "ts-rpc-1".to_string(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::ToolStarted {
-                run_id: "run-rpc-1".to_string(),
-                assistant_entry_id: "a1".to_string(),
-                tool_index: 0,
-                tool_call_id: "call-safe-1".to_string(),
-                tool_name: "safe_echo".to_string(),
-                effective_args: raw_json_value(&json!({"v": "hello-rpc"})),
-                replay: ToolReplay::Safe,
-                result_entry_id: "tr1".to_string(),
-            }),
-        })
-        .unwrap();
+    log.append_entry(
+        ProvisionedEntry {
+            id: "a1".to_string(),
+            entry: Arc::new(assistant_entry),
+        },
+        MAIN_LANE,
+    )
+    .await
+    .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "ts-rpc-1".to_string(),
+        lane: MAIN_LANE.to_string(),
+        record: Arc::new(LaneRecordEntry::ToolStarted {
+            run_id: "run-rpc-1".to_string(),
+            assistant_entry_id: "a1".to_string(),
+            tool_index: 0,
+            tool_call_id: "call-safe-1".to_string(),
+            tool_name: "safe_echo".to_string(),
+            effective_args: raw_json_value(&json!({"v": "hello-rpc"})),
+            replay: ToolReplay::Safe,
+            result_entry_id: "tr1".to_string(),
+        }),
+    })
+    .await
+    .unwrap();
 
-    let manager2 = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(
         InMemorySessionRepository::new(),
         {
             let safe_runs = Arc::clone(&safe_runs);
@@ -1556,7 +1592,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
                         .build()?;
                     Ok(PreparedSessionGeneration::new(
                         runtime,
-                        AgentSessionOptions::default(),
+                        SessionOptions::default(),
                     ))
                 }
             }
@@ -1564,7 +1600,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     ));
     let resumed = manager2
         .open_session(
-            pi_session::SessionSource::Store(store.clone()),
+            pi_session::SessionSource::Log(log.clone()),
             OpenSessionOptions::default(),
         )
         .await
@@ -1586,7 +1622,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
         true
     );
 
-    let mut sub = resumed.current().subscribe();
+    let mut sub = resumed.subscribe_run();
     let resume_resp = success(&resumed, json!({"type": "resume_interrupted"})).await;
     assert_eq!(resume_resp["status"], "completed");
     assert_eq!(safe_runs.load(Ordering::SeqCst), 1);

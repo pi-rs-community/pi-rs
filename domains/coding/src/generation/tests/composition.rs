@@ -3,8 +3,8 @@ use std::sync::Arc;
 use pi::SubagentRuntime;
 use pi::runtime::{PiRuntime, QueueMode, RuntimeError};
 use pi::session::{
-    self as pi_session, AgentSession, AgentSessionOptions,
-    CompactionSettings as SessionCompactionSettings, SessionGenerationOverlay,
+    self as pi_session, CompactionSettings as SessionCompactionSettings, Session,
+    SessionGenerationOverlay, SessionOptions,
 };
 use pi_core::{ModelId, ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_js_plugin::JsPluginGeneration;
@@ -72,7 +72,6 @@ fn build_runtime_with_codex_credentials(
         subagents: &SubagentRuntime::default(),
         budget_service: None,
         budget_origin_override: None,
-        extra_plugins: &[],
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -118,7 +117,6 @@ async fn build_runtime_with_first_party_memory(
         subagents: &SubagentRuntime::default(),
         budget_service: None,
         budget_origin_override: None,
-        extra_plugins: &[],
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -175,7 +173,6 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 subagents: &SubagentRuntime::default(),
                 budget_service: None,
                 budget_origin_override: None,
-                extra_plugins: &[],
             };
             let catalog_config = load_provider_catalog_config(&config, &settings.values);
             let runtime = components
@@ -1044,16 +1041,18 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     let path = directory.path().join("resume.jsonl");
     let settings = GenerationSettings::default();
 
-    pi_session_jsonl::create_jsonl(
+    pi_session_jsonl::create_jsonl_journal(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("resume"),
             directory.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    let original = AgentSession::open_store(
+    let original = Session::open_standalone(
         build_test_runtime(
             &app_config(directory.path(), None),
             &settings,
@@ -1063,18 +1062,20 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         Default::default(),
     )
     .await
     .unwrap();
     original
+        .config()
         .set_model(ProviderId::new("catalog-provider"), ModelId::new("beta"))
+        .await
         .unwrap();
-    original.shutdown().await;
+    original.close().await.unwrap();
 
     let config = app_config(directory.path(), Some("alpha"));
-    let resumed = AgentSession::open_store(
+    let resumed = Session::open_standalone(
         build_test_runtime(
             &config,
             &settings,
@@ -1084,8 +1085,8 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
-        AgentSessionOptions::default().initial_model(initial_model_request(
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        SessionOptions::default().initial_model(initial_model_request(
             config.requested_provider.as_deref(),
             config.model.as_deref(),
             &settings.values,
@@ -1097,7 +1098,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
 
     assert_eq!(state.provider_id.as_str(), "catalog-provider");
     assert_eq!(state.model_id.as_str(), "alpha");
-    resumed.shutdown().await;
+    resumed.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1329,7 +1330,6 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             subagents: &SubagentRuntime::default(),
             budget_service: None,
             budget_origin_override: None,
-            extra_plugins: &[],
         }
         .build_runtime(RuntimeBuildInput {
             config,

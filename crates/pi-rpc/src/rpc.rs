@@ -12,8 +12,8 @@ use std::task::Poll;
 use pi_agent::QueueMode;
 use pi_core::{ContentBlock, ImageContent, Message, ModelSpec, StopReason, ThinkingLevel};
 use pi_session::{
-    AgentSession, AgentSessionReplacement, ForkPosition, PiSession, PromptDisposition,
-    SessionDocument, SessionEntry, SessionInput, SessionRecord, ShellExecutionOptions,
+    ForkPosition, PromptDisposition, Session, SessionDocument, SessionEntry, SessionInput,
+    SessionManagerError, SessionRecord, SessionReplacement, ShellExecutionOptions,
     aggregate_document_usage, current_session_context_tokens,
 };
 use serde::Deserialize;
@@ -202,15 +202,15 @@ impl RpcCommand {
     }
 }
 
-pub type HtmlExporter = fn(&AgentSession, Option<&str>) -> Result<PathBuf, String>;
+pub type HtmlExporter = fn(&Session, Option<&str>) -> Result<PathBuf, String>;
 
-pub async fn run(session: PiSession, export_html: HtmlExporter) -> Result<(), String> {
+pub async fn run(session: Session, export_html: HtmlExporter) -> Result<(), String> {
     run_connection(session, export_html, crate::ui::RpcConnection::stdio()).await
 }
 
 /// Runs with the same connection whose UI bridge was installed before session construction.
 pub async fn run_connection(
-    session: PiSession,
+    session: Session,
     export_html: HtmlExporter,
     connection: crate::ui::RpcConnection,
 ) -> Result<(), String> {
@@ -220,13 +220,15 @@ pub async fn run_connection(
 /// Extension-requested shutdown waits for outstanding responses and session settlement.
 /// Closing stdin still cancels outstanding work and disposes the connection immediately.
 pub async fn run_connection_with_shutdown(
-    session: PiSession,
+    session: Session,
     export_html: HtmlExporter,
     mut connection: crate::ui::RpcConnection,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let output = connection.bridge.output.clone();
-    connection.bridge.bind_session(&session.current());
+    connection
+        .bridge
+        .bind_generation(&session.current_generation());
     let mut commands = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
@@ -235,8 +237,9 @@ pub async fn run_connection_with_shutdown(
             while let Some(result) = commands.try_join_next() {
                 result.map_err(|error| error.to_string())??;
             }
-            let current = session.current();
-            connection.bridge.bind_session(&current);
+            connection
+                .bridge
+                .bind_generation(&session.current_generation());
             let line = tokio::select! {
                 biased;
                 // Read commands already delivered before an idle shutdown request.
@@ -255,7 +258,7 @@ pub async fn run_connection_with_shutdown(
                     shutdown_requested = true;
                     continue;
                 },
-                () = current.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
+                () = session.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
             };
             let input = line?;
             let command_session = session.clone();
@@ -281,7 +284,7 @@ pub async fn run_connection_with_shutdown(
     connection.bridge.close_events();
     connection.bridge.cancel_pending();
     session.abort();
-    session.current().abort_shell();
+    session.abort_shell();
     commands.abort_all();
     while commands.join_next().await.is_some() {}
     let flushed = output.flush().await;
@@ -289,7 +292,7 @@ pub async fn run_connection_with_shutdown(
 }
 
 async fn handle_line(
-    session: PiSession,
+    session: Session,
     bridge: Arc<crate::ui::RpcUiBridge>,
     input: crate::ui::RpcInput,
     export_html: HtmlExporter,
@@ -331,7 +334,9 @@ async fn handle_line(
         // Publications caused by this command must enter the shared writer first.
         // This waits for synchronous projection, not I/O, so piped queries can
         // still enqueue their response during the initial poll before stdin EOF.
-        bridge.publication_barrier(&session.current()).await?;
+        bridge
+            .publication_barrier(&session.current_generation())
+            .await?;
         output.emit_prepared(response).await?;
     }
     Ok(())
@@ -343,7 +348,7 @@ async fn handle_line(
 /// decoding, response correlation and session operations with the stdio adapter
 /// without starting a CLI process or acquiring stdin/stdout.
 pub async fn dispatch(
-    session: &PiSession,
+    session: &Session,
     parsed: Value,
     export_html: HtmlExporter,
 ) -> Option<Value> {
@@ -351,7 +356,7 @@ pub async fn dispatch(
 }
 
 async fn dispatch_with_receipt(
-    session: &PiSession,
+    session: &Session,
     parsed: Value,
     export_html: HtmlExporter,
     prompt_output: Option<RpcOutput>,
@@ -424,7 +429,7 @@ async fn dispatch_with_receipt(
 }
 
 async fn handle_command(
-    session: &PiSession,
+    session: &Session,
     command: RpcCommand,
     export_html: HtmlExporter,
     receipt: Option<PromptReceipt>,
@@ -438,7 +443,7 @@ async fn handle_command(
             ..
         } => {
             let disposition = start_prompt(
-                session.current(),
+                session.clone(),
                 message,
                 images,
                 streaming_behavior,
@@ -450,35 +455,26 @@ async fn handle_command(
         RpcCommand::Steer {
             message, images, ..
         } => {
-            let disposition = queue_message(
-                &session.current(),
-                message,
-                images,
-                StreamingBehavior::Steer,
-            )
-            .await?;
+            let disposition =
+                queue_message(session, message, images, StreamingBehavior::Steer).await?;
             Ok(Some(disposition_json(disposition)))
         }
         RpcCommand::FollowUp {
             message, images, ..
         } => {
-            let disposition = queue_message(
-                &session.current(),
-                message,
-                images,
-                StreamingBehavior::FollowUp,
-            )
-            .await?;
+            let disposition =
+                queue_message(session, message, images, StreamingBehavior::FollowUp).await?;
             Ok(Some(disposition_json(disposition)))
         }
         RpcCommand::Abort { .. } => {
-            session.current().abort_and_wait().await;
+            session.abort_and_wait().await;
             Ok(None)
         }
         RpcCommand::ClearQueue { .. } => {
             let queue = session
-                .current()
-                .clear_queue()
+                .queue()
+                .clear()
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(Some(json!({
                 "steering":queue.steering,
@@ -504,26 +500,26 @@ async fn handle_command(
                 json!({"cancelled":replacement_cancelled(replacement)}),
             ))
         }
-        RpcCommand::GetState { .. } => Ok(Some(state_json(&session.current())?)),
+        RpcCommand::GetState { .. } => Ok(Some(state_json(session)?)),
         RpcCommand::SetModel {
             provider, model_id, ..
         } => {
-            let current = session.current();
-            let model = current
+            let model = session
                 .catalog()
                 .available_models()
                 .into_iter()
                 .find(|model| model.provider.as_str() == provider && model.id.as_str() == model_id)
                 .ok_or_else(|| format!("Model not found: {provider}/{model_id}"))?;
-            current
+            session
+                .config()
                 .set_model_with_hooks(provider.into(), model_id.into())
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(Some(model_json(&model)?))
         }
         RpcCommand::CycleModel { .. } => {
-            let current = session.current();
-            let Some(result) = current
+            let Some(result) = session
+                .config()
                 .cycle_model_with_hooks()
                 .await
                 .map_err(|error| error.to_string())?
@@ -538,7 +534,6 @@ async fn handle_command(
         }
         RpcCommand::GetAvailableModels { .. } => {
             let models = session
-                .current()
                 .catalog()
                 .available_models()
                 .iter()
@@ -547,42 +542,46 @@ async fn handle_command(
             Ok(Some(json!({"models":models})))
         }
         RpcCommand::SetThinkingLevel { level, .. } => {
-            let current = session.current();
-            current
+            session
+                .config()
                 .set_thinking_level(level)
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::CycleThinkingLevel { .. } => {
-            let current = session.current();
-            let levels = available_thinking_levels(&current);
+            let levels = available_thinking_levels(session);
             if levels == [ThinkingLevel::Off] {
                 return Ok(Some(Value::Null));
             }
-            let active = current.snapshot().agent.thinking_level;
+            let active = session.snapshot().agent.thinking_level;
             let index = levels
                 .iter()
                 .position(|level| *level == active)
                 .map_or(0, |index| (index + 1) % levels.len());
-            current
+            session
+                .config()
                 .set_thinking_level(levels[index])
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(Some(json!({"level":levels[index]})))
         }
         RpcCommand::GetAvailableThinkingLevels { .. } => Ok(Some(json!({
-            "levels":available_thinking_levels(&session.current()),
+            "levels":available_thinking_levels(session),
         }))),
         RpcCommand::SetSteeringMode { mode, .. } => {
             session
-                .current()
+                .config()
                 .update_setting(pi_session::SessionSetting::SteeringMode(mode.into()))
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::SetFollowUpMode { mode, .. } => {
             session
-                .current()
+                .config()
                 .update_setting(pi_session::SessionSetting::FollowUpMode(mode.into()))
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
@@ -590,15 +589,15 @@ async fn handle_command(
             custom_instructions,
             ..
         } => {
-            let current = session.current();
-            let completed = current
+            let completed = session
+                .compaction()
                 .compact_with_result(custom_instructions)
                 .await
                 .map_err(|error| match error {
                     pi_session::SessionError::Cancelled(_) => "Compaction cancelled".to_string(),
                     error => error.to_string(),
                 })?;
-            let document = current
+            let document = session
                 .history()
                 .load()
                 .map_err(|error| error.to_string())?;
@@ -608,20 +607,22 @@ async fn handle_command(
         }
         RpcCommand::SetAutoCompaction { enabled, .. } => {
             session
-                .current()
+                .config()
                 .update_setting(pi_session::SessionSetting::AutoCompaction(enabled))
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::SetAutoRetry { enabled, .. } => {
             session
-                .current()
+                .config()
                 .update_setting(pi_session::SessionSetting::AutoRetry(enabled))
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::AbortRetry { .. } => {
-            session.current().abort_retry();
+            session.abort_retry();
             Ok(None)
         }
         RpcCommand::Bash {
@@ -630,7 +631,6 @@ async fn handle_command(
             exclude_from_context,
         } => {
             let result = session
-                .current()
                 .execute_shell(
                     command,
                     ShellExecutionOptions {
@@ -651,13 +651,12 @@ async fn handle_command(
             }))))
         }
         RpcCommand::AbortBash { .. } => {
-            session.current().abort_shell();
+            session.abort_shell();
             Ok(None)
         }
-        RpcCommand::GetSessionStats { .. } => Ok(Some(session_stats_json(&session.current())?)),
+        RpcCommand::GetSessionStats { .. } => Ok(Some(session_stats_json(session)?)),
         RpcCommand::ExportHtml { output_path, .. } => {
-            let current = session.current();
-            let path = export_html(&current, output_path.as_deref())?;
+            let path = export_html(session, output_path.as_deref())?;
             Ok(Some(json!({"path":path})))
         }
         RpcCommand::SwitchSession { session_path, .. } => {
@@ -671,7 +670,6 @@ async fn handle_command(
         }
         RpcCommand::Fork { entry_id, .. } => {
             let selected_text = session
-                .current()
                 .history()
                 .get_entry(&entry_id)
                 .and_then(|record| user_entry_text(&record));
@@ -687,7 +685,6 @@ async fn handle_command(
         }
         RpcCommand::CloneSession { .. } => {
             let leaf = session
-                .current()
                 .history()
                 .leaf_id()
                 .ok_or_else(|| "Cannot clone session: no current entry selected".to_string())?;
@@ -701,7 +698,6 @@ async fn handle_command(
         }
         RpcCommand::GetForkMessages { .. } => {
             let document = session
-                .current()
                 .history()
                 .load()
                 .map_err(|error| error.to_string())?;
@@ -718,7 +714,6 @@ async fn handle_command(
         }
         RpcCommand::GetEntries { since, .. } => {
             let document = session
-                .current()
                 .history()
                 .load()
                 .map_err(|error| error.to_string())?;
@@ -742,7 +737,6 @@ async fn handle_command(
         }
         RpcCommand::GetTree { .. } => {
             let document = session
-                .current()
                 .history()
                 .load()
                 .map_err(|error| error.to_string())?;
@@ -759,9 +753,9 @@ async fn handle_command(
             label,
             ..
         } => {
-            let current = session.current();
             if summarize {
-                current
+                session
+                    .navigation()
                     .summarize_branch_and_checkout(
                         &entry_id,
                         custom_instructions,
@@ -771,13 +765,16 @@ async fn handle_command(
                     .await
                     .map_err(|error| error.to_string())?;
             } else {
-                current
+                session
+                    .navigation()
                     .checkout(Some(&entry_id))
                     .await
                     .map_err(|error| error.to_string())?;
                 if let Some(label) = label {
-                    current
+                    session
+                        .navigation()
                         .set_label(&entry_id, Some(label))
+                        .await
                         .map_err(|error| error.to_string())?;
                 }
             }
@@ -787,13 +784,14 @@ async fn handle_command(
             entry_id, label, ..
         } => {
             session
-                .current()
+                .navigation()
                 .set_label(&entry_id, label)
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::GetLastAssistantText { .. } => Ok(Some(omit_null_fields(json!({
-            "text":last_assistant_text(&session.current()),
+            "text":last_assistant_text(session),
         })))),
         RpcCommand::SetSessionName { name, .. } => {
             let name = name.trim();
@@ -801,16 +799,17 @@ async fn handle_command(
                 return Err("Session name cannot be empty".to_string());
             }
             session
-                .current()
-                .set_session_name(Some(name.to_string()))
+                .config()
+                .set_name_detached(Some(name.to_string()))
+                .await
                 .map_err(|error| error.to_string())?;
             Ok(None)
         }
         RpcCommand::GetMessages { .. } => Ok(Some(json!({
-            "messages":session.current().context_messages().map_err(|error| error.to_string())?,
+            "messages":session.context_messages().map_err(|error| error.to_string())?,
         }))),
         RpcCommand::GetCommands { .. } => {
-            let mut catalog = session.current().catalog().command_catalog();
+            let mut catalog = session.catalog().command_catalog();
             catalog.sort_by_key(|command| match command.metadata.source {
                 pi_plugin::CommandSource::Extension => 0,
                 pi_plugin::CommandSource::Prompt => 1,
@@ -830,19 +829,18 @@ async fn handle_command(
             Ok(Some(json!({"commands":commands})))
         }
         RpcCommand::ResumeInterrupted { restart_limit } => {
-            let current = session.current();
             let options = pi_session::ReplayOptions {
                 restart_limit: restart_limit
                     .unwrap_or_else(|| pi_session::ReplayOptions::default().restart_limit),
             };
-            let outcome = current
+            let outcome = session
                 .resume_interrupted(options)
                 .await
                 .map_err(session_error_message)?;
             let data = match outcome {
                 pi_session::ResumeOutcome::NothingToResume => {
-                    if current.can_continue_stopped() {
-                        match current
+                    if session.can_continue_stopped() {
+                        match session
                             .continue_stopped()
                             .await
                             .map_err(session_error_message)?
@@ -865,7 +863,6 @@ async fn handle_command(
         }
         RpcCommand::AbandonInterrupted {} => {
             let abandoned = session
-                .current()
                 .abandon_interrupted()
                 .await
                 .map_err(session_error_message)?;
@@ -875,7 +872,7 @@ async fn handle_command(
 }
 
 async fn start_prompt(
-    session: Arc<AgentSession>,
+    session: Session,
     message: String,
     images: Vec<ImageContent>,
     streaming_behavior: Option<StreamingBehavior>,
@@ -946,7 +943,7 @@ fn disposition_json(disposition: PromptDisposition) -> Value {
 }
 
 async fn queue_message(
-    session: &Arc<AgentSession>,
+    session: &Session,
     text: String,
     images: Vec<ImageContent>,
     behavior: StreamingBehavior,
@@ -982,8 +979,10 @@ fn session_input(text: String, images: Vec<ImageContent>) -> SessionInput {
     }
 }
 
-fn state_json(session: &AgentSession) -> Result<Value, String> {
+fn state_json(session: &Session) -> Result<Value, String> {
     let snapshot = session.snapshot();
+    let location = session.location();
+    let config = session.config();
     let model = session
         .catalog()
         .model(&snapshot.agent.provider_id, &snapshot.agent.model_id)
@@ -994,19 +993,19 @@ fn state_json(session: &AgentSession) -> Result<Value, String> {
         "thinkingLevel": snapshot.agent.thinking_level,
         "isStreaming": snapshot.agent.is_running,
         "isCompacting": snapshot.compaction.is_some(),
-        "steeringMode": queue_mode_name(session.steering_mode()),
-        "followUpMode": queue_mode_name(session.follow_up_mode()),
-        "sessionFile": session.history().session_file(),
-        "sessionId": session.history().header().id,
+        "steeringMode": queue_mode_name(config.steering_mode()),
+        "followUpMode": queue_mode_name(config.follow_up_mode()),
+        "sessionFile": location.file_path(),
+        "sessionId": session.id(),
         "sessionName": snapshot.name,
-        "autoCompactionEnabled": session.auto_compaction_enabled(),
+        "autoCompactionEnabled": config.auto_compaction_enabled(),
         "messageCount": session.context_messages().map_err(|error| error.to_string())?.len(),
         "pendingMessageCount": snapshot.queue.steering.len() + snapshot.queue.follow_up.len(),
         "pendingRecovery": snapshot.pending_recovery,
     })))
 }
 
-fn available_thinking_levels(session: &AgentSession) -> Vec<ThinkingLevel> {
+fn available_thinking_levels(session: &Session) -> Vec<ThinkingLevel> {
     let state = session.snapshot().agent;
     let Some(model) = session.catalog().model(&state.provider_id, &state.model_id) else {
         return ThinkingLevel::ALL.to_vec();
@@ -1042,8 +1041,8 @@ fn queue_mode_name(mode: QueueMode) -> &'static str {
     }
 }
 
-fn replacement_cancelled(replacement: AgentSessionReplacement) -> bool {
-    replacement == AgentSessionReplacement::Cancelled
+fn replacement_cancelled(replacement: SessionReplacement) -> bool {
+    replacement == SessionReplacement::Cancelled
 }
 
 fn success_response(id: Option<&str>, command: &str, data: Option<Value>) -> Value {
@@ -1072,7 +1071,8 @@ fn error_response(id: Option<&str>, command: &str, error: &str) -> Value {
     Value::Object(object)
 }
 
-fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
+fn session_stats_json(session: &Session) -> Result<Value, String> {
+    let location = session.location();
     let document = session
         .history()
         .load()
@@ -1100,8 +1100,8 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
     }
     let usage = aggregate_document_usage(&document);
     let mut value = json!({
-        "sessionFile": session.history().session_file(),
-        "sessionId":session.history().header().id,
+        "sessionFile": location.file_path(),
+        "sessionId": session.id(),
         "userMessages":user_messages,
         "assistantMessages":assistant_messages,
         "toolCalls":tool_calls,
@@ -1194,16 +1194,16 @@ fn user_entry_text(record: &SessionRecord) -> Option<String> {
     )
 }
 
-fn fork_error(error: pi_session::MultiSessionManagerError) -> String {
+fn fork_error(error: SessionManagerError) -> String {
     match error {
-        pi_session::MultiSessionManagerError::Session(
-            pi_session::SessionError::InvalidForkTarget(_),
-        ) => "Invalid entry ID for forking".to_string(),
+        SessionManagerError::Session(pi_session::SessionError::InvalidForkTarget(_)) => {
+            "Invalid entry ID for forking".to_string()
+        }
         error => error.to_string(),
     }
 }
 
-fn last_assistant_text(session: &AgentSession) -> Option<String> {
+fn last_assistant_text(session: &Session) -> Option<String> {
     session
         .context_messages()
         .ok()?

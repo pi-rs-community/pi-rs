@@ -1,10 +1,8 @@
 //! Single unified slash-command router shared by composer submission, bottom-pane pickers,
 //! and plugin `TuiEffect::RunCommand` effects.
 
-use std::sync::Arc;
-
 use pi_coding::ProjectTrustService;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 
 use super::effects::{EffectDone, EffectMode, spawn_effect};
 use super::registry::{command_argument, incomplete_command_status};
@@ -24,8 +22,7 @@ enum CommandDispatchSource {
 #[allow(clippy::too_many_arguments)]
 fn dispatch_command(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -120,8 +117,7 @@ fn dispatch_command(
     }
     spawn_effect(
         app,
-        Arc::clone(session),
-        session_handle.clone(),
+        session.clone(),
         trimmed.to_string(),
         mode,
         sender.clone(),
@@ -131,8 +127,7 @@ fn dispatch_command(
 pub(in crate::tui) fn run_tui_command(
     command: String,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -140,7 +135,6 @@ pub(in crate::tui) fn run_tui_command(
     dispatch_command(
         app,
         session,
-        session_handle,
         project_trust,
         sender,
         clipboard,
@@ -152,8 +146,7 @@ pub(in crate::tui) fn run_tui_command(
 
 pub(in crate::tui) fn dispatch_picker_command(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -162,7 +155,6 @@ pub(in crate::tui) fn dispatch_picker_command(
     dispatch_command(
         app,
         session,
-        session_handle,
         project_trust,
         sender,
         clipboard,
@@ -174,8 +166,7 @@ pub(in crate::tui) fn dispatch_picker_command(
 
 pub(in crate::tui) fn submit_editor(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -185,7 +176,6 @@ pub(in crate::tui) fn submit_editor(
     dispatch_command(
         app,
         session,
-        session_handle,
         project_trust,
         sender,
         clipboard,

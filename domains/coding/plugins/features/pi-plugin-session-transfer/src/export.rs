@@ -4,9 +4,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pi_core::{ContentBlock, CustomMessageContent, Message};
-use pi_session::{
-    AgentMessage, AgentSession, SessionDocument, SessionEntry, SessionError, SessionStore,
-};
+use pi_session::{AgentMessage, Session, SessionDocument, SessionEntry, SessionError, SessionLog};
 use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde_json::Value;
@@ -53,10 +51,7 @@ pub fn resolve_user_path(cwd: &Path, input: &str) -> PathBuf {
     }
 }
 
-pub fn export_jsonl(
-    session: &AgentSession,
-    requested_path: Option<&str>,
-) -> Result<PathBuf, String> {
+pub fn export_jsonl(session: &Session, requested_path: Option<&str>) -> Result<PathBuf, String> {
     let cwd = session
         .catalog()
         .env()
@@ -75,24 +70,32 @@ pub fn export_jsonl(
 }
 
 /// Exports the active branch from an existing materialized session file.
-pub fn export_jsonl_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let (store, _) = pi_session_jsonl::open_jsonl(source).map_err(|error| error.to_string())?;
-    export_branch(&store, destination).map_err(|error| error.to_string())
+pub async fn export_jsonl_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
+    let opened = pi_session_jsonl::open_jsonl_journal(source)
+        .await
+        .map_err(|error| error.to_string())?;
+    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        .map_err(|error| error.to_string())?;
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || export_branch(&log, &destination))
+        .await
+        .map_err(|error| format!("session export task failed: {error}"))?
+        .map_err(|error| error.to_string())
 }
 
 /// Writes the active branch as a portable v4 file, replacing its destination atomically.
-pub fn export_branch(store: &SessionStore, destination: &Path) -> Result<PathBuf, SessionError> {
+pub fn export_branch(log: &SessionLog, destination: &Path) -> Result<PathBuf, SessionError> {
     export_snapshot(
-        store.is_materialized(),
-        store.session_file(),
-        store.header(),
-        || store.main_branch_snapshot().map_err(Into::into),
+        log.is_materialized(),
+        log.session_file(),
+        log.header(),
+        || log.main_branch_snapshot().map_err(Into::into),
         destination,
     )
 }
 
 fn export_history(
-    history: pi_session::SessionHistory<'_>,
+    history: pi_session::SessionHistory,
     destination: &Path,
 ) -> Result<PathBuf, SessionError> {
     export_snapshot(
@@ -140,10 +143,7 @@ fn export_snapshot(
     Ok(destination.to_path_buf())
 }
 
-pub fn export_html(
-    session: &AgentSession,
-    requested_path: Option<&str>,
-) -> Result<PathBuf, String> {
+pub fn export_html(session: &Session, requested_path: Option<&str>) -> Result<PathBuf, String> {
     let cwd = session
         .catalog()
         .env()
@@ -161,7 +161,7 @@ pub fn export_html(
     export_html_to(session, &destination)
 }
 
-pub fn export_html_to(session: &AgentSession, destination: &Path) -> Result<PathBuf, String> {
+pub fn export_html_to(session: &Session, destination: &Path) -> Result<PathBuf, String> {
     if !session.history().is_materialized() {
         return Err("nothing to export yet; start a conversation first".to_string());
     }
@@ -176,7 +176,7 @@ pub fn export_html_to(session: &AgentSession, destination: &Path) -> Result<Path
 
 /// Renders an existing materialized session file as standalone HTML.
 pub fn export_html_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let (_, document) = pi_session_jsonl::open_jsonl(source).map_err(|error| error.to_string())?;
+    let document = pi_session_jsonl::read_jsonl(source).map_err(|error| error.to_string())?;
     let rendered = render_document_html(&document).map_err(|error| error.to_string())?;
     atomic_write(destination, rendered.as_bytes()).map_err(|error| error.to_string())?;
     Ok(destination.to_path_buf())
@@ -581,28 +581,29 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn export_rejects_unmaterialized_sessions_without_creating_files() {
+    #[tokio::test]
+    async fn export_rejects_unmaterialized_sessions_without_creating_files() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("portable.jsonl");
-        let log = pi_session_jsonl::create_deferred_jsonl(
-            &source,
+        let journal = pi_session_jsonl::JsonlJournal::deferred(&source).unwrap();
+        let log = SessionLog::deferred(
             SessionHeader::new("source")
                 .with_cwd(directory.path())
                 .unwrap(),
+            Box::new(journal),
+            tokio::runtime::Handle::current(),
         )
         .unwrap();
-        log.append_message(Message::User(UserMessage::text("pending", 1)))
-            .unwrap();
+        log.append_custom_entry("setup", None).await.unwrap();
 
         assert!(export_branch(&log, &destination).is_err());
         assert!(!source.exists());
         assert!(!destination.exists());
     }
 
-    #[test]
-    fn exports_only_the_active_branch_as_a_portable_v4_session() {
+    #[tokio::test]
+    async fn exports_only_the_active_branch_as_a_portable_v4_session() {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
@@ -610,24 +611,34 @@ mod tests {
             .with_cwd(directory.path())
             .unwrap();
         source_header.parent_session_id = Some("parent-session".to_string());
-        let log = pi_session_jsonl::create_jsonl(&source_path, source_header).unwrap();
+        let opened = pi_session_jsonl::create_jsonl_journal(&source_path, source_header, &[])
+            .await
+            .unwrap();
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let root = log
             .append_message(Message::User(UserMessage::text("root", 1)))
+            .await
             .unwrap();
         let abandoned = log
             .append_message(Message::User(UserMessage::text("abandoned", 2)))
+            .await
             .unwrap();
-        log.branch(Some(&root)).unwrap();
+        log.branch(Some(&root)).await.unwrap();
         let active = log
             .append_message(Message::User(UserMessage::text("active", 3)))
+            .await
             .unwrap();
-        log.set_name(Some("portable name".to_string())).unwrap();
-        log.set_label(&active, Some("chosen".to_string())).unwrap();
+        log.set_name(Some("portable name".to_string()))
+            .await
+            .unwrap();
+        log.set_label(&active, Some("chosen".to_string()))
+            .await
+            .unwrap();
         std::fs::write(&export_path, "replace me").unwrap();
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let (_, document) = pi_session_jsonl::open_jsonl(&export_path).unwrap();
+        let document = pi_session_jsonl::read_jsonl(&export_path).unwrap();
         assert_eq!(document.header.id, log.header().id);
         assert_eq!(document.header.parent_session_id, None);
         assert_eq!(document.name.as_deref(), Some("portable name"));
@@ -642,66 +653,78 @@ mod tests {
         assert!(source_path.exists());
     }
 
-    #[test]
-    fn exports_the_active_branch_when_its_leaf_is_not_a_message() {
+    #[tokio::test]
+    async fn exports_the_active_branch_when_its_leaf_is_not_a_message() {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
-        let log = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &source_path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         log.append_message(Message::User(UserMessage::text("root", 1)))
+            .await
             .unwrap();
         let custom = log
             .append_custom_entry(
                 "fixture.metadata",
                 Some(raw_json_value(&serde_json::json!({"kept": true}))),
             )
+            .await
             .unwrap();
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let (_, document) = pi_session_jsonl::open_jsonl(&export_path).unwrap();
+        let document = pi_session_jsonl::read_jsonl(&export_path).unwrap();
         assert!(document.entries.iter().any(|entry| entry.id == custom));
         assert_eq!(document.branch().unwrap().len(), 2);
     }
 
-    #[test]
-    fn export_rejects_the_active_session_path() {
+    #[tokio::test]
+    async fn export_rejects_the_active_session_path() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let log = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
 
         let error = export_branch(&log, &path).unwrap_err();
 
         assert!(error.to_string().contains("active session file"));
-        assert!(pi_session_jsonl::open_jsonl(path).is_ok());
+        assert!(pi_session_jsonl::read_jsonl(path).is_ok());
     }
 
-    #[test]
-    fn html_export_renders_markdown_and_escapes_active_content() {
+    #[tokio::test]
+    async fn html_export_renders_markdown_and_escapes_active_content() {
         let directory = tempfile::tempdir().unwrap();
-        let log = pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             directory.path().join("session.jsonl"),
             SessionHeader::new("html")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         log.append_message(Message::User(UserMessage::text(
             "# Request\n<script>alert(1)</script>\n[bad](javascript:alert(1))",
             1,
         )))
+        .await
         .unwrap();
         log.append_message(Message::assistant(AssistantMessage {
             duration_ms: None,
@@ -722,6 +745,7 @@ mod tests {
             end_turn: None,
             timestamp_ms: 2,
         }))
+        .await
         .unwrap();
         let document = log.load().unwrap();
 

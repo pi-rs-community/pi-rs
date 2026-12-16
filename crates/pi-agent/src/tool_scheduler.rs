@@ -28,12 +28,13 @@ pub struct ToolExecutionIntent {
 
 /// Optional durable-journal sink notified immediately before provider steps
 /// and executable top-level tool calls begin.
+#[async_trait::async_trait]
 pub trait ToolIntentSink: Send + Sync {
-    fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
+    async fn record_assistant_step_attempt(&self) -> Result<Option<String>, String> {
         Ok(None)
     }
 
-    fn record_tool_started(&self, intent: ToolExecutionIntent) -> Result<String, String>;
+    async fn record_tool_started(&self, intent: ToolExecutionIntent) -> Result<String, String>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1101,13 +1102,15 @@ impl ToolScheduler {
                         )
                     } else if self.parent_call_id.is_none()
                         && let Some(intent_sink) = &self.intent_sink
-                        && let Err(error) = intent_sink.record_tool_started(ToolExecutionIntent {
-                            tool_index: source_index,
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            effective_args: Arc::clone(&args),
-                            replay: tool.replay_policy(),
-                        })
+                        && let Err(error) = intent_sink
+                            .record_tool_started(ToolExecutionIntent {
+                                tool_index: source_index,
+                                tool_call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                effective_args: Arc::clone(&args),
+                                replay: tool.replay_policy(),
+                            })
+                            .await
                     {
                         lifetime.settle().await;
                         return FinalizedToolCall {
@@ -2134,6 +2137,161 @@ mod tests {
                 .map(|m| m.tool_call_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["c1", "c2", "c3", "c4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn async_tool_intent_sink_completes_before_tool_execution_begins() {
+        struct GatedIntentSink {
+            log: Arc<Mutex<Vec<String>>>,
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<Result<String, String>>>>,
+        }
+
+        #[async_trait]
+        impl ToolIntentSink for GatedIntentSink {
+            async fn record_tool_started(
+                &self,
+                intent: ToolExecutionIntent,
+            ) -> Result<String, String> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("intent_start:{}", intent.tool_call_id));
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("release gate present");
+                let result = rx.await.expect("release gate resolved");
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("intent_done:{}", intent.tool_call_id));
+                result
+            }
+        }
+
+        // 1. Success path: tool execution waits until the async intent sink resolves.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let sink: Arc<dyn ToolIntentSink> = Arc::new(GatedIntentSink {
+            log: Arc::clone(&log),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let ok_scheduler = scheduler(Arc::clone(&log)).with_intent_sink(Some(sink));
+        let (_abort, signal) = AbortHandle::new();
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::clone(&log),
+            abort_after_result: None,
+        });
+
+        let batch = tokio::spawn(async move {
+            ok_scheduler
+                .execute_batch(
+                    &RunId::new("run-intent"),
+                    &assistant(),
+                    context(),
+                    vec![ToolCall::new("call-1", "one", raw_json("{}"))],
+                    ToolExecutionMode::Sequential,
+                    signal,
+                    events,
+                    1,
+                )
+                .await
+                .unwrap()
+        });
+
+        entered_rx.await.unwrap();
+        // Yield a few times to prove tool execution cannot run while intent persistence is pending.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == "execute:call-1"),
+            "tool must not execute before async ToolIntentSink finishes"
+        );
+
+        release_tx.send(Ok("intent-entry-1".to_string())).unwrap();
+        let outcome = batch.await.unwrap();
+        assert_eq!(outcome.messages.len(), 1);
+        assert!(!outcome.messages[0].is_error);
+
+        {
+            let recorded = log.lock().unwrap();
+            let intent_start = recorded
+                .iter()
+                .position(|entry| entry == "intent_start:call-1")
+                .unwrap();
+            let intent_done = recorded
+                .iter()
+                .position(|entry| entry == "intent_done:call-1")
+                .unwrap();
+            let execute = recorded
+                .iter()
+                .position(|entry| entry == "execute:call-1")
+                .unwrap();
+            assert!(intent_start < intent_done);
+            assert!(intent_done < execute);
+        }
+
+        // 2. Failure path: async intent persistence error prevents tool execution.
+        let fail_log = Arc::new(Mutex::new(Vec::new()));
+        let (fail_entered_tx, fail_entered_rx) = tokio::sync::oneshot::channel();
+        let (fail_release_tx, fail_release_rx) = tokio::sync::oneshot::channel();
+        let fail_sink: Arc<dyn ToolIntentSink> = Arc::new(GatedIntentSink {
+            log: Arc::clone(&fail_log),
+            entered_tx: Mutex::new(Some(fail_entered_tx)),
+            release_rx: Mutex::new(Some(fail_release_rx)),
+        });
+        let fail_scheduler = scheduler(Arc::clone(&fail_log)).with_intent_sink(Some(fail_sink));
+        let (_abort, signal) = AbortHandle::new();
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::clone(&fail_log),
+            abort_after_result: None,
+        });
+        let fail_batch = tokio::spawn(async move {
+            fail_scheduler
+                .execute_batch(
+                    &RunId::new("run-intent-fail"),
+                    &assistant(),
+                    context(),
+                    vec![ToolCall::new("call-2", "one", raw_json("{}"))],
+                    ToolExecutionMode::Sequential,
+                    signal,
+                    events,
+                    1,
+                )
+                .await
+                .unwrap()
+        });
+        fail_entered_rx.await.unwrap();
+        fail_release_tx
+            .send(Err("journal unavailable".to_string()))
+            .unwrap();
+        let fail_outcome = fail_batch.await.unwrap();
+        assert_eq!(fail_outcome.messages.len(), 1);
+        assert!(fail_outcome.messages[0].is_error);
+        assert!(
+            format!("{:?}", fail_outcome.messages[0].content)
+                .contains("Failed to persist tool start intent: journal unavailable")
+        );
+        assert!(
+            !fail_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == "execute:call-2")
         );
     }
 }

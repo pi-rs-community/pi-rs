@@ -763,8 +763,7 @@ impl DaemonSessionRunner {
             .cloned();
 
         let toast_message = if let Some(entry) = cached_entry {
-            let current = entry.session.current();
-            if !current.is_idle() {
+            if !entry.session.is_idle() {
                 self.log_event(
                     ChannelLogLevel::Warn,
                     "daemon.control",
@@ -774,7 +773,9 @@ impl DaemonSessionRunner {
                     "当前会话正在执行任务，请等待完成或先 /stop 后再切换模型",
                 ));
             }
-            if let Err(err) = current
+            if let Err(err) = entry
+                .session
+                .config()
                 .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
                 .await
             {
@@ -884,7 +885,7 @@ impl DaemonSessionRunner {
             .cloned();
 
         let toast_message = if let Some(entry) = cached_entry {
-            if !entry.session.current().is_idle() {
+            if !entry.session.is_idle() {
                 self.log_event(
                     ChannelLogLevel::Warn,
                     "daemon.control",
@@ -1063,7 +1064,7 @@ impl DaemonSessionRunner {
             .get(thread)
             .cloned()
         {
-            let state = entry.session.current().snapshot().agent;
+            let state = entry.session.snapshot().agent;
             return (
                 Some(format!("{}/{}", state.provider_id, state.model_id)),
                 false,

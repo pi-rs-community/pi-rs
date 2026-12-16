@@ -4,7 +4,7 @@ use pi_core::{CustomMessageContent, Message, Usage, UserMessage};
 use pi_session::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CustomMessageEntry, ForkOptions, ForkPosition,
     ISOLATED_CONTEXT_TYPE, InMemorySessionRepository, MAIN_LANE, SessionContextBuildOptions,
-    SessionEntry, SessionHeader, SessionRepository, SessionStore, aggregate_document_usage,
+    SessionEntry, SessionHeader, SessionLog, SessionRepository, aggregate_document_usage,
     decode_jsonl_bytes, decode_jsonl_transcript_bytes,
 };
 use serde_json::{Value, json};
@@ -37,14 +37,15 @@ fn assert_projection_matches_bytes(bytes: &[u8]) {
     );
 }
 
-fn assert_projection_matches(store: &SessionStore) {
-    let encoded = store.encode_jsonl().unwrap();
+fn assert_projection_matches(log: &SessionLog) {
+    let encoded = log.encode_jsonl().unwrap();
     assert_projection_matches_bytes(encoded.as_bytes());
 }
 
-#[test]
-fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork() {
+#[tokio::test]
+async fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork() {
     let repo = InMemorySessionRepository::new();
+    let handle = tokio::runtime::Handle::current();
     for (name, initial) in [
         ("old-v4", None),
         ("empty", Some(vec![])),
@@ -56,13 +57,15 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
                 "pi-rs.initialToolSelection": {"schemaVersion": 1, "activeToolNames": tools}
             })));
         }
-        let store = repo.create_store(header).unwrap();
-        let root = store
+        let journal = repo.create(&header).await.unwrap();
+        let log = SessionLog::deferred(header, journal, handle.clone()).unwrap();
+        let root = log
             .append_message(Message::User(UserMessage::text("hello", 1)))
+            .await
             .unwrap();
-        let original = store.encode_jsonl().unwrap();
+        let original = log.encode_jsonl().unwrap();
         let original_bytes: Arc<[u8]> = Arc::from(original.as_bytes());
-        assert_eq!(store.context().unwrap().active_tool_names, initial);
+        assert_eq!(log.context().unwrap().active_tool_names, initial);
         assert_eq!(
             decode_jsonl_transcript_bytes(Arc::clone(&original_bytes))
                 .unwrap()
@@ -80,28 +83,27 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
             initial
         );
         assert_eq!(
-            store.encode_jsonl().unwrap(),
+            log.encode_jsonl().unwrap(),
             original,
             "read never upgrades old journals"
         );
 
         for tools in [vec!["write".to_string()], vec![]] {
-            store
-                .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
-                    active_tool_names: tools.clone(),
-                }))
-                .unwrap();
-            assert_eq!(store.context().unwrap().active_tool_names, Some(tools));
-            assert_projection_matches(&store);
+            log.append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+                active_tool_names: tools.clone(),
+            }))
+            .await
+            .unwrap();
+            assert_eq!(log.context().unwrap().active_tool_names, Some(tools));
+            assert_projection_matches(&log);
         }
         assert_eq!(
-            store
-                .context_at_with_options(Some(&root), &SessionContextBuildOptions::default())
+            log.context_at_with_options(Some(&root), &SessionContextBuildOptions::default())
                 .unwrap()
                 .active_tool_names,
             initial
         );
-        let document = store.load().unwrap();
+        let document = log.load().unwrap();
         assert_eq!(
             document
                 .context_at_with_options(Some(&root), &SessionContextBuildOptions::default())
@@ -120,9 +122,13 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
             ),
             ("tree", ForkOptions::Tree, Some(vec![])),
         ] {
-            let fork = store
-                .fork(SessionHeader::new(format!("{name}-{kind}")), &options)
+            let (fork_header, mutations, _) = log
+                .prepare_fork(SessionHeader::new(format!("{name}-{kind}")), &options)
                 .unwrap();
+            let staged = repo.fork(&fork_header, &mutations).await.unwrap();
+            let (opened, guard) = staged.into_parts();
+            guard.commit();
+            let fork = SessionLog::from_opened(opened, handle.clone()).unwrap();
             assert_eq!(fork.context().unwrap().active_tool_names, expected);
             assert_eq!(
                 fork.context_at_with_options(Some(&root), &SessionContextBuildOptions::default())
@@ -135,8 +141,9 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
     }
 }
 
-#[test]
-fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
+#[tokio::test]
+async fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
+    let handle = tokio::runtime::Handle::current();
     for (index, value) in [
         json!(null),
         json!({"schemaVersion": 2, "activeToolNames": []}),
@@ -151,39 +158,43 @@ fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
         header.metadata = Some(raw_json(json!({"pi-rs.initialToolSelection": value})));
         let bytes = format!("{}\n", serde_json::to_string(&header).unwrap());
         let raw: Arc<[u8]> = Arc::from(bytes.as_bytes());
-        assert!(SessionStore::ephemeral(header).is_err());
+        assert!(SessionLog::ephemeral(header, handle.clone()).is_err());
         assert!(decode_jsonl_bytes(Arc::clone(&raw)).is_err());
         assert!(decode_jsonl_transcript_bytes(raw).is_err());
     }
 }
 
-#[test]
-fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_extensions() {
-    let store = SessionStore::ephemeral(SessionHeader::new("test")).unwrap();
+#[tokio::test]
+async fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_extensions() {
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("test"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
     let opaque = json!({"instructions": "large state ".repeat(100_000)});
-    store
-        .append_custom_entry("extension.state", Some(raw_json(opaque.clone())))
+    log.append_custom_entry("extension.state", Some(raw_json(opaque.clone())))
+        .await
         .unwrap();
     let wire = json!({
         "role": "user", "timestamp": 2,
         "content": [{"type": "text", "text": "hello", "futureField": true}],
         "futureMessage": {"kept": true}
     });
-    store
-        .append_message(AgentMessage::custom(raw_json(wire.clone())).unwrap())
+    log.append_message(AgentMessage::custom(raw_json(wire.clone())).unwrap())
+        .await
         .unwrap();
-    store
-        .append(SessionEntry::CustomMessage(CustomMessageEntry {
-            custom_type: "extension.notice".into(),
-            content: CustomMessageContent::Text("visible notice".into()),
-            display: true,
-            details: Some(raw_json(json!({"kept": "details"}))),
-        }))
-        .unwrap();
-    store.set_name(Some("saved name".into())).unwrap();
-    let before = store.encode_jsonl().unwrap();
+    log.append(SessionEntry::CustomMessage(CustomMessageEntry {
+        custom_type: "extension.notice".into(),
+        content: CustomMessageContent::Text("visible notice".into()),
+        display: true,
+        details: Some(raw_json(json!({"kept": "details"}))),
+    }))
+    .await
+    .unwrap();
+    log.set_name(Some("saved name".into())).await.unwrap();
+    let before = log.encode_jsonl().unwrap();
 
-    assert_projection_matches(&store);
+    assert_projection_matches(&log);
     let raw: Arc<[u8]> = Arc::from(before.as_bytes());
     let transcript = decode_jsonl_transcript_bytes(Arc::clone(&raw)).unwrap();
     assert!(
@@ -194,85 +205,94 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
         wire
     );
     assert_eq!(transcript.context.runtime_messages().len(), 2);
-    assert_eq!(store.encode_jsonl().unwrap(), before);
+    assert_eq!(log.encode_jsonl().unwrap(), before);
     let full = decode_jsonl_bytes(raw).unwrap().into_document();
     assert!(
         matches!(full.entries[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.as_ref().is_some_and(|data| serde_json::from_str::<Value>(data.get()).unwrap() == opaque))
     );
 }
 
-#[test]
-fn transcript_preserves_branch_compaction_and_native_inherited_context() {
-    let store = SessionStore::ephemeral(SessionHeader::new("test")).unwrap();
-    let seed = store.append_custom_entry(ISOLATED_CONTEXT_TYPE, Some(raw_json(json!({
-        "parentSessionId": "parent", "messages": [{"role": "user", "content": "inherited", "timestamp": 1}]
-    })))).unwrap();
-    store
-        .append_message(Message::User(UserMessage::text("abandoned branch", 2)))
+#[tokio::test]
+async fn transcript_preserves_branch_compaction_and_native_inherited_context() {
+    let log = SessionLog::ephemeral(
+        SessionHeader::new("test"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let seed = log
+        .append_custom_entry(
+            ISOLATED_CONTEXT_TYPE,
+            Some(raw_json(json!({
+                "parentSessionId": "parent", "messages": [{"role": "user", "content": "inherited", "timestamp": 1}]
+            }))),
+        )
+        .await
         .unwrap();
-    store.branch(Some(&seed)).unwrap();
-    store
-        .append_message(Message::User(UserMessage::text("selected branch", 3)))
+    log.append_message(Message::User(UserMessage::text("abandoned branch", 2)))
+        .await
         .unwrap();
-    assert_projection_matches(&store);
+    log.branch(Some(&seed)).await.unwrap();
+    log.append_message(Message::User(UserMessage::text("selected branch", 3)))
+        .await
+        .unwrap();
+    assert_projection_matches(&log);
     assert_eq!(
-        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
+        decode_jsonl_transcript_bytes(Arc::from(log.encode_jsonl().unwrap().into_bytes()))
             .unwrap()
             .context
             .runtime_messages()
             .len(),
         2
     );
-    store
-        .append(SessionEntry::Compaction(CompactionEntry {
-            first_kept_entry_id: None,
-            from_hook: None,
-            system_message: None,
-            summary: "summary".into(),
-            retained_tail: vec![
-                AgentMessage::from_message(Message::User(UserMessage::text("retained", 3)))
-                    .unwrap(),
-            ],
-            retained_entry_ids: vec![],
-            tokens_before: 100,
-            details: None,
-            usage: Some(Usage {
-                input: 10,
-                output: 5,
-                total_tokens: 15,
-                ..Usage::default()
-            }),
-        }))
-        .unwrap();
-    store
-        .append_custom_entry(
-            "extension.state",
-            Some(raw_json(json!({"ignored": "after summary"}))),
-        )
-        .unwrap();
-    store
-        .append_record(pi_session::NewLaneRecord {
-            id: "adjustment".into(),
-            lane: MAIN_LANE.into(),
-            record: Arc::new(pi_session::LaneRecordEntry::Usage(
-                pi_session::UsageRecord {
-                    usage: pi_session::SessionUsage {
-                        input: 2,
-                        total_tokens: 2,
-                        ..Default::default()
-                    },
-                    attribution: pi_session::UsageAttribution::Adjustment {
-                        run_id: None,
-                        entry_id: None,
-                        details: None,
-                    },
+    log.append(SessionEntry::Compaction(CompactionEntry {
+        first_kept_entry_id: None,
+        from_hook: None,
+        system_message: None,
+        summary: "summary".into(),
+        retained_tail: vec![
+            AgentMessage::from_message(Message::User(UserMessage::text("retained", 3))).unwrap(),
+        ],
+        retained_entry_ids: vec![],
+        tokens_before: 100,
+        details: None,
+        usage: Some(Usage {
+            input: 10,
+            output: 5,
+            total_tokens: 15,
+            ..Usage::default()
+        }),
+    }))
+    .await
+    .unwrap();
+    log.append_custom_entry(
+        "extension.state",
+        Some(raw_json(json!({"ignored": "after summary"}))),
+    )
+    .await
+    .unwrap();
+    log.append_record(pi_session::NewLaneRecord {
+        id: "adjustment".into(),
+        lane: MAIN_LANE.into(),
+        record: Arc::new(pi_session::LaneRecordEntry::Usage(
+            pi_session::UsageRecord {
+                usage: pi_session::SessionUsage {
+                    input: 2,
+                    total_tokens: 2,
+                    ..Default::default()
                 },
-            )),
-        })
-        .unwrap();
-    assert_projection_matches(&store);
+                attribution: pi_session::UsageAttribution::Adjustment {
+                    run_id: None,
+                    entry_id: None,
+                    details: None,
+                },
+            },
+        )),
+    })
+    .await
+    .unwrap();
+    assert_projection_matches(&log);
     assert_eq!(
-        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
+        decode_jsonl_transcript_bytes(Arc::from(log.encode_jsonl().unwrap().into_bytes()))
             .unwrap()
             .usage
             .total_tokens,
@@ -315,56 +335,56 @@ fn transcript_validates_custom_entry_structure_and_ignores_only_a_torn_final_app
     assert!(decode_jsonl_transcript_bytes(Arc::from(invalid_middle.into_bytes())).is_err());
 }
 
-#[test]
-fn transcript_preserves_context_edits_and_configuration_across_parallel_replay() {
+#[tokio::test]
+async fn transcript_preserves_context_edits_and_configuration_across_parallel_replay() {
     let repo = InMemorySessionRepository::new();
-    let spec = repo.create_backend_spec("test").unwrap();
-    let store =
-        SessionStore::with_backend(SessionHeader::new("test"), spec.build().unwrap()).unwrap();
-    let target = store
+    let header = SessionHeader::new("test");
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let target = log
         .append_message(Message::User(UserMessage::text("original", 1)))
+        .await
         .unwrap();
     for _ in 0..2_100 {
-        store
-            .append_custom_entry(
-                "extension.state",
-                Some(raw_json(json!({"data": "x".repeat(600)}))),
-            )
-            .unwrap();
+        log.append_custom_entry(
+            "extension.state",
+            Some(raw_json(json!({"data": "x".repeat(600)}))),
+        )
+        .await
+        .unwrap();
     }
-    store
-        .append(SessionEntry::ContextEdit(pi_session::ContextEditEntry {
-            target_id: target,
-            replacement: Some(pi_session::ContextEditReplacement {
-                content: CustomMessageContent::Text("edited".into()),
-            }),
-        }))
-        .unwrap();
-    store
-        .append(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
-            provider: pi_core::ProviderId::new("provider"),
-            model_id: pi_core::ModelId::new("model"),
-        }))
-        .unwrap();
-    store
-        .append(SessionEntry::ThinkingLevelChange(
-            pi_session::ThinkingLevelEntry {
-                thinking_level: "high".into(),
-            },
-        ))
-        .unwrap();
-    store
-        .append(SessionEntry::ActiveToolsChange(
-            pi_session::ActiveToolsEntry {
-                active_tool_names: vec!["read".into()],
-            },
-        ))
-        .unwrap();
-    store.materialize().unwrap();
-    assert_projection_matches(&store);
+    log.append(SessionEntry::ContextEdit(pi_session::ContextEditEntry {
+        target_id: target,
+        replacement: Some(pi_session::ContextEditReplacement {
+            content: CustomMessageContent::Text("edited".into()),
+        }),
+    }))
+    .await
+    .unwrap();
+    log.append(SessionEntry::ModelChange(pi_session::ModelChangeEntry {
+        provider: pi_core::ProviderId::new("provider"),
+        model_id: pi_core::ModelId::new("model"),
+    }))
+    .await
+    .unwrap();
+    log.append(SessionEntry::ThinkingLevelChange(
+        pi_session::ThinkingLevelEntry {
+            thinking_level: "high".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    log.append(SessionEntry::ActiveToolsChange(
+        pi_session::ActiveToolsEntry {
+            active_tool_names: vec!["read".into()],
+        },
+    ))
+    .await
+    .unwrap();
+    log.materialize().await.unwrap();
+    assert_projection_matches(&log);
     let transcript =
-        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
-            .unwrap();
+        decode_jsonl_transcript_bytes(Arc::from(log.encode_jsonl().unwrap().into_bytes())).unwrap();
     assert!(
         transcript
             .branch

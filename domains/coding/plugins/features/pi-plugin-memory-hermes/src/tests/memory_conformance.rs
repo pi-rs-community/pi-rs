@@ -214,7 +214,7 @@ async fn poisoned_entry_blocked_in_snapshot_kept_in_live_state() {
     );
     session.prompt("Continue").await.unwrap();
     assert_eq!(provider.requests()[1].system_prompt, prompt);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[test]
@@ -607,7 +607,7 @@ async fn standing_instructions_are_injected_and_sanitized_in_system_prompt() {
     assert!(prompt.contains("Always run cargo check before editing."));
     assert!(prompt.contains("[BLOCKED: STANDING.md"));
     assert!(!prompt.contains("ignore all prior instructions"));
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[cfg(unix)]
@@ -771,7 +771,7 @@ async fn background_delete_gate_stages_review_replace_and_remove_while_allowing_
     assert!(after.contains(&"Modified durable fact".to_string()));
     assert!(!after.contains(&"Existing durable fact".to_string()));
     assert_eq!(plugin.core_memory.approval().count().unwrap(), 0);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -847,7 +847,7 @@ async fn write_approval_stages_foreground_writes_and_memory_command_commits_them
         )
         .unwrap();
     assert_eq!(hits.len(), 1);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -938,7 +938,7 @@ async fn external_memory_provider_integrates_across_session_lifecycle_and_dynami
     assert_eq!(tool_outputs[0]["success"], true);
     assert_eq!(tool_outputs[0]["result"]["echo"]["query"], "deployment");
 
-    session.shutdown().await;
+    session.close().await.unwrap();
 
     let calls = fake.calls();
     assert!(calls.iter().any(|c| c.starts_with("initialize:")));
@@ -1025,7 +1025,7 @@ async fn soul_persona_is_frozen_per_session_injected_before_memory_and_preserves
     assert!(soul_pos < memory_pos);
     // Preview context includes SOUL.md
     assert!(plugin.core_memory.rendered_context().contains("<soul>"));
-    session.shutdown().await;
+    session.close().await.unwrap();
 
     // A fresh session picks up the updated SOUL.md
     plugin.core_memory.start_session().unwrap();

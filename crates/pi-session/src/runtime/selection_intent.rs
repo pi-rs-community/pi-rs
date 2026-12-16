@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use pi_runtime::PiRuntime;
 
-use crate::{AgentSessionOptions, SessionError, ToolSelectionAvailability};
+use crate::{SessionError, SessionOptions, ToolSelectionAvailability};
 
 pub(super) struct ToolSelection {
     registered: HashSet<String>,
@@ -15,7 +15,7 @@ pub(super) struct ToolSelection {
 }
 
 impl ToolSelection {
-    pub(super) fn new(runtime: &PiRuntime, options: &AgentSessionOptions) -> Self {
+    pub(super) fn new(runtime: &PiRuntime, options: &SessionOptions) -> Self {
         use ToolSelectionAvailability::{Denied, TemporarilyUnavailable, UnresolvedUntilInventory};
         let registered: HashSet<_> = runtime
             .tool_specs()

@@ -90,7 +90,7 @@ accidental complexity:
 - `models.json` owns registered model/provider catalog and request routing. Keep credentials and
   environment expansion request-time only.
 - Initial model priority is explicit request, restorable session model, catalog default, then
-  runtime fallback. Keep this policy in `AgentSessionOptions` / `InitialModelRequest`, outside the
+  runtime fallback. Keep this policy in `SessionOptions` / `InitialModelRequest`, outside the
   catalog loader.
 - Generation-time prompt changes flow through plugin hooks. Prompt contributions are run-local and
   must not mutate the reusable base prompt.
@@ -99,9 +99,9 @@ accidental complexity:
 
 - Preserve the Pi v4 JSONL schema, shared mutation sequence, tree/lane semantics, and provider
   projection rules. Unknown agent-message wire extensions must survive replay.
-- A new `AgentSession` exists in memory immediately, and its JSONL file materializes on the first
+- A new `Session` exists in memory immediately, and its journal materializes on the first
   user or assistant message (`message_end`). Quit-before-prompt and shell-only use leave no resume
-  entry. Reloading an unsaved session reuses its in-memory log; an unsaved session cannot be forked.
+  entry. Reloading an unsaved session reuses its in-memory `SessionLog`; an unsaved session cannot be forked.
 - Persist every assistant tool call with its matching tool result before the next provider request.
   Recovery and context projection must never emit a dangling tool call.
 - Session plugins receive lifecycle events; executable plugin code and resources are rebuilt, not
@@ -109,8 +109,7 @@ accidental complexity:
 
 ### Product UI
 
-- Drive every frontend mode from the same session runtime (`PiSession` over `AgentSession`
-  generations) and semantic product-event stream.
+- Drive every frontend mode from the same `Session` / `SessionManager` runtime and semantic product-event stream.
   Provider errors, tool failures, queues, reloads, and resumed history must remain visible without
   writing application output outside the TUI renderer.
 - Fullscreen alternate-screen mode is the default. Preserve main-screen opt-out, Unicode/IME input,

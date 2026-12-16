@@ -12,9 +12,9 @@ use pi_plugin_read::ReadPlugin;
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, PiPluginContext,
-    PluginContextBinding, PreparedSessionGeneration, RepositorySessionFactory, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionRepository,
+    InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
+    RepositorySessionFactory, Session, SessionError, SessionGenerationFactory,
+    SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
@@ -24,12 +24,12 @@ type RecordedRuntimes = Arc<Mutex<std::collections::HashMap<String, PiRuntime>>>
 
 #[derive(Clone)]
 struct TestSession {
-    session: pi_session::PiSession,
+    session: Session,
     runtimes: RecordedRuntimes,
 }
 
 impl std::ops::Deref for TestSession {
-    type Target = pi_session::PiSession;
+    type Target = Session;
     fn deref(&self) -> &Self::Target {
         &self.session
     }
@@ -84,7 +84,7 @@ impl TestFactory {
 
 #[async_trait]
 impl SessionGenerationFactory for TestFactory {
-    fn session_registered(&self, session: &pi_session::PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
 
@@ -178,23 +178,21 @@ impl SessionGenerationFactory for TestFactory {
                 ..AgentOptions::default()
             })
             .build()?;
-        let options = AgentSessionOptions::default();
+        let options = SessionOptions::default();
         let captured = runtime.clone();
         let runtimes = Arc::clone(&self.runtimes);
-        Ok(
-            PreparedSessionGeneration::new(runtime, options).bind_session(move |session| {
+        Ok(PreparedSessionGeneration::new(runtime, options)
+            .bind_plugin_context(plugin_context)
+            .bind_generation(move |generation| {
                 runtimes
                     .lock()
                     .unwrap()
-                    .insert(session.history().id().to_owned(), captured);
-                plugin_context.bind_generation_session(session);
-            }),
-        )
+                    .insert(generation.id().to_owned(), captured);
+            }))
     }
 }
 
 async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolResult {
-    let session = root.current();
     // The fixture retains its composed runtime; production Session exposes no mutable owner.
     let runtime = root
         .runtimes
@@ -212,7 +210,7 @@ async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolRe
     let (_, signal) = pi_core::AbortHandle::new();
     let context = pi_plugin::ToolContext::with_plugin_context(
         signal,
-        pi_plugin::ContextParts::new(session.plugin_context(pi_plugin::PluginContextScope::Base)),
+        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -248,19 +246,19 @@ async fn root_in_repo(
     repo: &InMemorySessionRepository,
     factory: TestFactory,
     directory: &tempfile::TempDir,
-) -> (MultiSessionManager, TestSession, String) {
+) -> (SessionManager, TestSession, String) {
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
-    let spec = repo.create_backend_spec("parent").unwrap();
-    let storage_key = spec.storage_key().unwrap().to_string();
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(spec)
+            pi_session::CreateSessionOptions::repository()
+                .session_id("parent".to_string())
                 .with_cwd(directory.path())
                 .unwrap(),
         )
         .await
         .unwrap();
+    let storage_key = root.location().storage_key().unwrap().to_string();
     (
         manager,
         TestSession {
@@ -274,14 +272,14 @@ async fn root_in_repo(
 async fn root(
     factory: TestFactory,
     directory: &tempfile::TempDir,
-) -> (MultiSessionManager, TestSession) {
+) -> (SessionManager, TestSession) {
     let repo = InMemorySessionRepository::new();
     let (manager, session, _) = root_in_repo(&repo, factory, directory).await;
     (manager, session)
 }
 
-fn assert_no_desktop_widgets(root: &pi_session::PiSession) {
-    let document = root.current().history().load().unwrap();
+fn assert_no_desktop_widgets(root: &Session) {
+    let document = root.history().load().unwrap();
     assert!(
         document
             .entries
@@ -290,9 +288,8 @@ fn assert_no_desktop_widgets(root: &pi_session::PiSession) {
     );
 }
 
-fn joined_reports(root: &pi_session::PiSession) -> Vec<Value> {
-    root.current()
-        .history()
+fn joined_reports(root: &Session) -> Vec<Value> {
+    root.history()
         .load()
         .unwrap()
         .entries
@@ -360,7 +357,6 @@ async fn native_commands_preserve_agent_control_without_desktop_state() {
     assert_eq!(started["childSessionId"], tool_details(&spawn)["sessionId"]);
 
     let stopped = root
-        .current()
         .prompt(pi_session::SessionInput::new(format!(
             "/subagents:interrupt {}",
             json!({"target":id}),
@@ -377,7 +373,6 @@ async fn native_commands_preserve_agent_control_without_desktop_state() {
     wait_for_agent_state(&root, &id, "interrupted").await;
 
     let followed_up = root
-        .current()
         .prompt(pi_session::SessionInput::new(format!(
             "/subagents:followup {}",
             json!({"target":id,"task":"continue"}),
@@ -415,20 +410,20 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .as_str()
         .unwrap()
         .to_string();
+    let other_journal = InMemorySessionRepository::new()
+        .create(&pi_session::SessionHeader::new("other"))
+        .await
+        .unwrap();
     let other = manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(
-                InMemorySessionRepository::new()
-                    .create_backend_spec("other")
-                    .unwrap(),
-            )
-            .with_cwd(directory.path())
-            .unwrap(),
+            pi_session::CreateSessionOptions::journal(other_journal)
+                .session_id("other".to_string())
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .await
         .unwrap();
     let error = other
-        .current()
         .prompt(pi_session::SessionInput::new(format!(
             "/subagents:interrupt {}",
             json!({"target":id}),
@@ -439,13 +434,12 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
     root.reload().await.unwrap();
     let restored = wait_for_agent_state(&root, &id, "interrupted").await;
     assert_eq!(restored["id"], id);
-    root.current()
-        .prompt(pi_session::SessionInput::new(format!(
-            "/subagents:followup {}",
-            json!({"target":id,"task":"continue"}),
-        )))
-        .await
-        .unwrap();
+    root.prompt(pi_session::SessionInput::new(format!(
+        "/subagents:followup {}",
+        json!({"target":id,"task":"continue"}),
+    )))
+    .await
+    .unwrap();
     invoke(&root, "interrupt_agent", json!({"target":id})).await;
     wait_for_agent_state(&root, &id, "interrupted").await;
     assert_no_desktop_widgets(&root);
@@ -570,10 +564,10 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
     let providers = Arc::clone(&factory.providers);
     let (manager, root) = root(factory, &directory).await;
 
-    let running_root = root.current();
+    let running_root = root.session.clone();
     let root_turn = tokio::spawn(async move { running_root.prompt("hold parent open").await });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !root.current().snapshot().agent.is_running
+    while !root.snapshot().agent.is_running
         || !providers
             .lock()
             .unwrap()
@@ -647,7 +641,6 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
     assert_eq!(tool_details(&repeated)["timedOut"], true);
 
     let record = root
-        .current()
         .history()
         .load()
         .unwrap()
@@ -662,7 +655,7 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
     assert_eq!(record["data"]["recipientSessionId"], root.id());
 
     invoke(&root, "interrupt_agent", json!({"target":agent_id})).await;
-    root.current().abort();
+    root.abort();
     root_turn.await.unwrap().unwrap();
     manager.shutdown().await.unwrap();
 }
@@ -693,7 +686,7 @@ async fn child_message_to_an_idle_parent_is_durable_before_projection() {
         .find(|session| session.id() == child_session_id)
         .expect("spawned child session");
 
-    assert!(!root.current().snapshot().agent.is_running);
+    assert!(!root.snapshot().agent.is_running);
     let sent = invoke(
         &TestSession {
             session: child.clone(),
@@ -708,8 +701,7 @@ async fn child_message_to_an_idle_parent_is_durable_before_projection() {
         .unwrap()
         .to_string();
     assert!(
-        root.current()
-            .history()
+        root.history()
             .load()
             .unwrap()
             .entries
@@ -718,7 +710,7 @@ async fn child_message_to_an_idle_parent_is_durable_before_projection() {
     );
 
     invoke(&root, "interrupt_agent", json!({"target":agent_id})).await;
-    root.current().abort();
+    root.abort();
     manager.shutdown().await.unwrap();
 }
 
@@ -988,8 +980,7 @@ async fn profile_without_model_or_thinking_inherits_the_parent_selection() {
         .into_iter()
         .find(|session| session.id() == child_session_id)
         .expect("spawned child session");
-    let child_session = child.current();
-    let agent = child_session.snapshot().agent;
+    let agent = child.snapshot().agent;
     assert_eq!(
         (agent.provider_id, agent.model_id),
         (ProviderId::new("scripted"), ModelId::new("test"))
@@ -1008,9 +999,9 @@ async fn spawn_fork_turns_keeps_only_the_requested_recent_parent_turns() {
     ]);
     let providers = Arc::clone(&factory.providers);
     let (manager, root) = root(factory, &directory).await;
-    root.current().prompt("user one").await.unwrap();
-    root.current().prompt("user two").await.unwrap();
-    root.current().prompt("user three").await.unwrap();
+    root.prompt("user one").await.unwrap();
+    root.prompt("user two").await.unwrap();
+    root.prompt("user three").await.unwrap();
 
     let spawn = invoke(
         &root,
@@ -1081,7 +1072,7 @@ async fn completed_reports_join_the_parent_context_unless_detached() {
             tokio::time::Instant::now() < deadline,
             "completed report did not join the parent context: agents={:?}, entries={:?}",
             invoke(&root, "list_agents", json!({})).await.details,
-            root.current().history().load().unwrap().entries
+            root.history().load().unwrap().entries
         );
         tokio::task::yield_now().await;
     }
@@ -1203,10 +1194,7 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
         &directory,
     )
     .await;
-    root.current()
-        .prompt("initialize persisted parent")
-        .await
-        .unwrap();
+    root.prompt("initialize persisted parent").await.unwrap();
     let spawn = invoke(
         &root,
         "spawn_agent",
@@ -1237,7 +1225,7 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
     let factory = TestFactory::new([ScriptedTurn::Text("after restart".into())]);
     let providers = factory.providers.clone();
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
             .open_session(&parent_key, Default::default())
@@ -1282,10 +1270,7 @@ async fn process_restart_interrupts_running_turn_but_replays_queued_launches_onl
         &directory,
     )
     .await;
-    root.current()
-        .prompt("initialize persisted parent")
-        .await
-        .unwrap();
+    root.prompt("initialize persisted parent").await.unwrap();
     let mut ids = Vec::new();
     for index in 0..9 {
         let spawn = invoke(
@@ -1314,7 +1299,7 @@ async fn process_restart_interrupts_running_turn_but_replays_queued_launches_onl
     let factory = TestFactory::new([ScriptedTurn::Text("recovered queued task".into())]);
     let providers = factory.providers.clone();
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
             .open_session(&parent_key, Default::default())
@@ -1383,7 +1368,7 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
 
     #[async_trait]
     impl SessionGenerationFactory for SkillTestFactory {
-        fn session_registered(&self, session: &pi_session::PiSession) {
+        fn session_registered(&self, session: &Session) {
             self.binding.bind(session.clone());
         }
 
@@ -1481,13 +1466,13 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             let captured = runtime.clone();
             let runtimes = Arc::clone(&self.runtimes);
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(plugin_context)
+                    .bind_generation(move |generation| {
                         runtimes
                             .lock()
                             .unwrap()
-                            .insert(session.history().id().to_owned(), captured);
-                        plugin_context.bind_generation_session(session);
+                            .insert(generation.id().to_owned(), captured);
                     }),
             )
         }
@@ -1521,8 +1506,6 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     .unwrap();
 
     let repo = InMemorySessionRepository::new();
-    let parent_spec = repo.create_backend_spec("skill-parent").unwrap();
-    let parent_key = parent_spec.storage_key().unwrap().to_string();
     let factory = SkillTestFactory {
         subagents: SubagentRuntime::default(),
         binding: PluginContextBinding::new(),
@@ -1536,11 +1519,12 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     };
     let providers = Arc::clone(&factory.providers);
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
             .create_session(
-                pi_session::CreateSessionOptions::backend_spec(parent_spec)
+                pi_session::CreateSessionOptions::repository()
+                    .session_id("skill-parent".to_string())
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -1548,10 +1532,8 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             .unwrap(),
         runtimes,
     };
-    root.current()
-        .prompt("initialize persisted parent")
-        .await
-        .unwrap();
+    let parent_key = root.location().storage_key().unwrap().to_string();
+    root.prompt("initialize persisted parent").await.unwrap();
 
     let spawn = invoke(
         &root,
@@ -1609,8 +1591,7 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     };
     let restart_providers = Arc::clone(&restart_factory.providers);
     let restart_runtimes = Arc::clone(&restart_factory.runtimes);
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), restart_factory));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), restart_factory));
     let root = TestSession {
         session: manager
             .open_session(&parent_key, Default::default())
@@ -1659,7 +1640,6 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
     )
     .await;
     root_session
-        .current()
         .prompt("initialize persisted parent")
         .await
         .unwrap();
@@ -1683,7 +1663,6 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
     wait_for_agent_state(&root_session, &agent_id, "idle").await;
 
     let checkpoints: Vec<Value> = root_session
-        .current()
         .history()
         .load()
         .unwrap()
@@ -1724,18 +1703,17 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
         &legacy_dir,
     )
     .await;
-    let legacy_spec = legacy_repo.create_backend_spec("legacy-v1").unwrap();
-    let legacy_key = legacy_spec.storage_key().unwrap().to_string();
     let legacy_session = legacy_manager
         .create_session(
-            pi_session::CreateSessionOptions::backend_spec(legacy_spec)
+            pi_session::CreateSessionOptions::repository()
+                .session_id("legacy-v1".to_string())
                 .with_cwd(legacy_dir.path())
                 .unwrap(),
         )
         .await
         .unwrap();
+    let legacy_key = legacy_session.location().storage_key().unwrap().to_string();
     legacy_session
-        .current()
         .prompt("materialize legacy root")
         .await
         .unwrap();
@@ -1758,7 +1736,7 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
         }
     });
     legacy_session
-        .current()
+        .navigation()
         .append_custom_record(
             "pi.subagents.agent",
             Some(raw_json_value(&json!({
@@ -1768,13 +1746,14 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
                 "agent": v1_agent,
             }))),
         )
+        .await
         .unwrap();
     drop(legacy_root);
     legacy_manager.shutdown().await.unwrap();
 
     let reopen_factory = TestFactory::new([ScriptedTurn::Text("after v1".into())]);
     let reopen_runtimes = Arc::clone(&reopen_factory.runtimes);
-    let reopen_manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let reopen_manager = SessionManager::new(RepositorySessionFactory::new(
         legacy_repo.clone(),
         reopen_factory,
     ));

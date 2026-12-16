@@ -6,10 +6,10 @@ use pi_plugin::Plugin;
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, InMemorySessionRepository, LaneRecordEntry, MultiSessionManager,
-    PiPluginContext, PiSession, PluginContextBinding, PluginError, PreparedSessionGeneration,
-    RepositorySessionFactory, SessionError, SessionGenerationFactory, SessionGenerationRequest,
-    SessionHeader, SessionPluginContext, SessionRepository, SessionShutdownEvent,
+    InMemorySessionRepository, LaneRecordEntry, PiPluginContext, PluginContextBinding, PluginError,
+    PreparedSessionGeneration, RepositorySessionFactory, Session, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionManager,
+    SessionOptions, SessionPluginContext, SessionRepository, SessionShutdownEvent,
     SessionStartEvent,
 };
 use pi_test_support::ScriptedProviderPlugin;
@@ -59,16 +59,20 @@ impl Plugin for CheckpointPlugin {
         if self.0.checkpoint {
             context
                 .session
-                .append_entry("checkpoint-fixture", Some(raw_json(json!({"saved": true}))))?;
+                .append_entry("checkpoint-fixture", Some(raw_json(json!({"saved": true}))))
+                .await?;
         }
-        context.session.record_usage(
-            Usage {
-                input: 7,
-                total_tokens: 7,
-                ..Usage::default()
-            },
-            Some(raw_json(json!({"source": "shutdown-fixture"}))),
-        )?;
+        context
+            .session
+            .record_usage(
+                Usage {
+                    input: 7,
+                    total_tokens: 7,
+                    ..Usage::default()
+                },
+                Some(raw_json(json!({"source": "shutdown-fixture"}))),
+            )
+            .await?;
         if let Some(entered) = &self.0.pause_shutdown {
             entered.notify_one();
             std::future::pending::<()>().await;
@@ -97,28 +101,32 @@ impl SessionGenerationFactory for CheckpointFactory {
             })
             .plugin_context(access.clone() as Arc<dyn PluginContext>)
             .build()?;
-        let options = AgentSessionOptions::default();
-        Ok(PreparedSessionGeneration::new(runtime, options)
-            .bind_session(move |session| access.bind_generation_session(session)))
+        let options = SessionOptions::default();
+        Ok(PreparedSessionGeneration::new(runtime, options).bind_plugin_context(access))
     }
 }
 
 async fn fixture_session(
-    manager: &MultiSessionManager,
+    manager: &SessionManager,
     repo: &InMemorySessionRepository,
     id: &str,
     materialized: bool,
-) -> PiSession {
+) -> Session {
+    let header = SessionHeader::new(id);
     if materialized {
-        let log = repo.create_store(SessionHeader::new(id)).unwrap();
+        let mut journal = repo.create(&header).await.unwrap();
+        journal.materialize(&header, &[]).await.unwrap();
+        let log =
+            pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
+                .unwrap();
         manager
-            .open_session(pi_session::SessionSource::Store(log), Default::default())
+            .open_session(pi_session::SessionSource::Log(log), Default::default())
             .await
             .unwrap()
     } else {
         manager
-            .create_session(pi_session::CreateSessionOptions::backend_spec(
-                repo.create_backend_spec(id).unwrap(),
+            .create_session(pi_session::CreateSessionOptions::journal(
+                repo.create(&header).await.unwrap(),
             ))
             .await
             .unwrap()
@@ -132,8 +140,7 @@ async fn shutdown_checkpoint_is_available_when_reopening() {
         checkpoint: true,
         ..CheckpointFactory::default()
     };
-    let manager =
-        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = fixture_session(&manager, &repo, "checkpoint-session", true).await;
     manager.close_session(&session).await.unwrap();
     let _reopened = manager
@@ -150,15 +157,14 @@ async fn shutdown_checkpoint_is_available_when_reopening() {
 async fn reload_retains_shutdown_records_and_continuous_log_sequences() {
     for materialized in [false, true] {
         let repo = InMemorySessionRepository::new();
-        let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        let manager = SessionManager::new(RepositorySessionFactory::new(
             repo.clone(),
             CheckpointFactory::default(),
         ));
         let session = fixture_session(&manager, &repo, "checkpoint-session", materialized).await;
         session.reload().await.unwrap();
-        let current = session.current();
         assert_eq!(
-            current
+            session
                 .history()
                 .load()
                 .unwrap()
@@ -169,10 +175,15 @@ async fn reload_retains_shutdown_records_and_continuous_log_sequences() {
             1,
             "the replacement must include final plugin writes (materialized={materialized})",
         );
-        current.append_custom_entry("after-reload", None).unwrap();
-        assert_eq!(current.history().is_materialized(), materialized);
+        session
+            .navigation()
+            .append_custom_entry("after-reload", None)
+            .await
+            .unwrap();
+        assert_eq!(session.history().is_materialized(), materialized);
         if materialized {
             repo.open("checkpoint-session")
+                .await
                 .expect("reload must not reuse an already written sequence");
         }
         manager.shutdown().await.unwrap();
@@ -188,7 +199,7 @@ async fn reload_start_sees_the_previous_plugins_shutdown_checkpoint() {
             ..CheckpointFactory::default()
         };
         let manager =
-            MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+            SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
         let session = fixture_session(&manager, &repo, "checkpoint-session", materialized).await;
         session.reload().await.unwrap();
         assert!(
@@ -197,7 +208,7 @@ async fn reload_start_sees_the_previous_plugins_shutdown_checkpoint() {
                 .any(|entry| { entry["customType"] == "checkpoint-fixture" }),
             "new plugin must read previous checkpoint (materialized={materialized})"
         );
-        assert_eq!(session.current().history().is_materialized(), materialized);
+        assert_eq!(session.history().is_materialized(), materialized);
         manager.shutdown().await.unwrap();
     }
 }
@@ -205,27 +216,47 @@ async fn reload_start_sees_the_previous_plugins_shutdown_checkpoint() {
 #[tokio::test]
 async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
     let entered = Arc::new(tokio::sync::Notify::new());
-    let manager = MultiSessionManager::new(CheckpointFactory {
-        checkpoint: true,
-        pause_shutdown: Some(entered.clone()),
-        ..CheckpointFactory::default()
-    });
-    let owner = manager
-        .create_session(pi_session::CreateSessionOptions::ephemeral())
+    let binding = PluginContextBinding::new();
+    let access = Arc::new(PiPluginContext::new(
+        PresentationMode::Print,
+        binding.clone(),
+    ));
+    let runtime = PiRuntime::builder()
+        .plugin(CheckpointPlugin(CheckpointFactory {
+            checkpoint: true,
+            pause_shutdown: Some(entered.clone()),
+            ..CheckpointFactory::default()
+        }))
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .plugin_context(access as Arc<dyn PluginContext>)
+        .build()
+        .unwrap();
+    let session = Session::ephemeral(runtime, SessionOptions::default())
         .await
         .unwrap();
-    let session = owner.current();
+    binding.bind(session.clone());
     let retained = pi_plugin::CommandContextParts::new(
         session.plugin_context(pi_plugin::PluginContextScope::Command),
     );
     let shutdown = tokio::spawn({
-        let session = Arc::clone(&session);
-        async move { session.shutdown().await }
+        let session = session.clone();
+        async move { session.close().await }
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
-    assert!(session.append_custom_entry("external-write", None).is_err());
+    assert!(
+        session
+            .navigation()
+            .append_custom_entry("external-write", None)
+            .await
+            .is_err()
+    );
     shutdown.abort();
     assert!(shutdown.await.unwrap_err().is_cancelled());
     assert!(session.is_closed());
@@ -233,15 +264,21 @@ async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
         retained
             .session
             .append_entry("retired-write", None)
+            .await
             .is_err()
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
     let entries = session.history().load().unwrap().entries;
-    assert_eq!(entries.iter().filter(|entry| matches!(
-        entry.entry.as_ref(),
-        pi_session::SessionEntry::Custom(custom) if custom.custom_type == "checkpoint-fixture"
-    )).count(), 1);
-    manager.shutdown().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry.entry.as_ref(),
+                pi_session::SessionEntry::Custom(custom) if custom.custom_type == "checkpoint-fixture"
+            ))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -253,7 +290,7 @@ async fn resuming_the_current_file_keeps_shutdown_writes_and_sequence_ownership(
             ..CheckpointFactory::default()
         };
         let manager =
-            MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
+            SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
         let session = fixture_session(&manager, &repo, "checkpoint-session", true).await;
         let target = if alias {
             "checkpoint-session".to_string()
@@ -268,10 +305,11 @@ async fn resuming_the_current_file_keeps_shutdown_writes_and_sequence_ownership(
             "same-file resume must include shutdown checkpoint (alias={alias})"
         );
         session
-            .current()
+            .navigation()
             .append_custom_entry("after-resume", None)
+            .await
             .unwrap();
-        repo.open("checkpoint-session").unwrap();
+        repo.open("checkpoint-session").await.unwrap();
         manager.shutdown().await.unwrap();
     }
 }

@@ -11,7 +11,7 @@ use crate::optional_json_value;
 use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
 use pi_core::{ContentBlock, Message};
-use pi_session::{PiSession, PromptOutcome, SessionEntry};
+use pi_session::{PromptOutcome, Session, SessionEntry};
 use serde_json::{Value, json};
 
 const SEARCH: &str = "mcp__docs__search";
@@ -70,7 +70,7 @@ async fn provider_response(
 struct Fixture {
     directory: tempfile::TempDir,
     pi: Pi,
-    session: PiSession,
+    session: Session,
     base: String,
     script: Arc<Mutex<ProviderScript>>,
     remote_calls: Arc<Mutex<Vec<Value>>>,
@@ -197,7 +197,7 @@ impl Fixture {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")).unwrap(),
                     &project,
                 )
                 .unwrap(),
@@ -251,7 +251,6 @@ impl Fixture {
     fn assert_active(&self, name: &str, expected: bool) {
         assert_eq!(
             self.session
-                .current()
                 .snapshot()
                 .agent
                 .active_tools
@@ -314,14 +313,13 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     super::mcp_test_support::wait_for_tools(&fixture.session, &[SEARCH, UNUSED]).await;
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
     assert!(fixture.script.lock().unwrap().requests.is_empty());
-    assert!(!fixture.session.session_file().unwrap().exists());
+    assert!(!fixture.session.location().file_path().unwrap().exists());
     fixture.assert_active("tool_search", true);
     fixture.assert_active(SEARCH, false);
     fixture.assert_active(UNUSED, false);
     assert!(
         !fixture
             .session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -335,7 +333,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     ]);
     let PromptOutcome::Agent(outcome) = fixture
         .session
-        .current()
         .prompt("Find and use the docs tool.")
         .await
         .unwrap()
@@ -372,7 +369,7 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     )));
     fixture.assert_active(SEARCH, true);
     fixture.assert_active(UNUSED, false);
-    let budget = fixture.session.current().context_budget().unwrap();
+    let budget = fixture.session.context_budget().unwrap();
     let mcp = budget
         .request
         .categories
@@ -392,7 +389,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     assert!(
         fixture
             .session
-            .current()
             .snapshot()
             .agent
             .messages
@@ -441,10 +437,15 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     }
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
 
-    let current = fixture.session.current();
-    let session_path = current.history().session_file().unwrap().to_path_buf();
-    let last = current.history().leaf_id().unwrap();
-    let first_user = current
+    let session_path = fixture
+        .session
+        .history()
+        .session_file()
+        .unwrap()
+        .to_path_buf();
+    let last = fixture.session.history().leaf_id().unwrap();
+    let first_user = fixture
+        .session
         .history()
         .branch_entries()
         .unwrap()
@@ -455,11 +456,20 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         .unwrap()
         .id
         .clone();
-    current.checkout(Some(&first_user)).await.unwrap();
+    fixture
+        .session
+        .navigation()
+        .checkout(Some(&first_user))
+        .await
+        .unwrap();
     fixture.assert_active(SEARCH, false);
-    current.checkout(Some(&last)).await.unwrap();
+    fixture
+        .session
+        .navigation()
+        .checkout(Some(&last))
+        .await
+        .unwrap();
     fixture.assert_active(SEARCH, true);
-    drop(current);
 
     fixture.session.reload().await.unwrap();
     fixture.assert_active(SEARCH, true);
@@ -476,11 +486,10 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         .open_session(&session_path, Default::default())
         .await
         .unwrap();
-    let resumed_selection = fixture.session.current().snapshot().agent.active_tools;
+    let resumed_selection = fixture.session.snapshot().agent.active_tools;
     super::mcp_test_support::wait_for_tools(&fixture.session, &[SEARCH, UNUSED]).await;
     if !fixture
         .session
-        .current()
         .snapshot()
         .agent
         .active_tools
@@ -489,7 +498,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     {
         let journal_selections: Vec<_> = fixture
             .session
-            .current()
             .history()
             .branch_entries()
             .unwrap()
@@ -510,7 +518,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     fixture.set_script([(SEARCH, json!({"query":"again"}))]);
     fixture
         .session
-        .current()
         .prompt("Use the loaded tool after resume.")
         .await
         .unwrap();
@@ -527,7 +534,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     assert!(
         !fixture
             .session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -536,7 +542,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     fixture.set_script([]);
     fixture
         .session
-        .current()
         .prompt("Continue after hiding the server.")
         .await
         .unwrap();
@@ -549,7 +554,6 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     assert!(
         fixture
             .session
-            .current()
             .snapshot()
             .agent
             .messages
@@ -596,7 +600,6 @@ async fn ready_deferred_resource_only_servers_load_shared_tools_on_demand() {
     ]);
     let PromptOutcome::Agent(outcome) = fixture
         .session
-        .current()
         .prompt("Find and read the guide resource.")
         .await
         .unwrap()
@@ -654,24 +657,26 @@ async fn deferred_override_activates_search_even_before_any_matching_tool_exists
 #[tokio::test]
 async fn auto_codemode_is_active_at_startup_and_executes_ready_mcp_without_declaring_it() {
     let fixture = Fixture::configured(false, json!({}), None, Some(&["read"])).await;
-    let current = fixture.session.current();
-    assert_eq!(current.snapshot().agent.active_tools, ["read", "codemode"]);
+    assert_eq!(
+        fixture.session.snapshot().agent.active_tools,
+        ["read", "codemode"]
+    );
     assert!(
-        !current.history().session_file().unwrap().exists(),
+        !fixture.session.history().session_file().unwrap().exists(),
         "startup selection must remain lazily persisted"
     );
     super::mcp_test_support::wait_for_tools(&fixture.session, &[SEARCH, UNUSED]).await;
     assert!(fixture.script.lock().unwrap().requests.is_empty());
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
-    let current = fixture.session.current();
-    assert!(!current.history().session_file().unwrap().exists());
+    assert!(!fixture.session.history().session_file().unwrap().exists());
     fixture.set_script([(
         "codemode",
         json!({"code":
             "text(await tools.mcp__docs__search({query: 'automatic'}));"
         }),
     )]);
-    let PromptOutcome::Agent(outcome) = current
+    let PromptOutcome::Agent(outcome) = fixture
+        .session
         .prompt("Search the docs through codemode.")
         .await
         .unwrap()
@@ -682,9 +687,9 @@ async fn auto_codemode_is_active_at_startup_and_executes_ready_mcp_without_decla
         Message::ToolResult(result) if result.tool_name == "codemode" && !result.is_error
             && result.content.iter().any(|content| matches!(content, ContentBlock::Text(text) if text.text.contains("automatic guide")))
     )));
-    assert!(current.history().session_file().unwrap().exists());
+    assert!(fixture.session.history().session_file().unwrap().exists());
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
-    let budget = current.context_budget().unwrap();
+    let budget = fixture.session.context_budget().unwrap();
     assert!(
         budget
             .request
@@ -758,7 +763,6 @@ async fn ready_mcp_resource_declarations_match_their_structured_returns_in_codem
     "#}))]);
     let PromptOutcome::Agent(outcome) = fixture
         .session
-        .current()
         .prompt("Inspect the resource tools and use them.")
         .await
         .unwrap()
@@ -859,36 +863,23 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
     fixture.set_auto_enable(json!(true));
     fixture.session.reload().await.unwrap();
     fixture.assert_active("codemode", true);
-    assert!(
-        !fixture
-            .session
-            .current()
-            .history()
-            .session_file()
-            .unwrap()
-            .exists()
-    );
+    assert!(!fixture.session.history().session_file().unwrap().exists());
 
     fixture.set_auto_enable(json!(false));
     fixture.session.reload().await.unwrap();
     fixture.assert_active("codemode", true);
     fixture
         .session
-        .current()
+        .config()
         .set_active_tools(["read"])
+        .await
         .unwrap();
     fixture.session.reload().await.unwrap();
     fixture.assert_active("codemode", false);
 
-    fixture
-        .session
-        .current()
-        .prompt("Save this session.")
-        .await
-        .unwrap();
+    fixture.session.prompt("Save this session.").await.unwrap();
     let path = fixture
         .session
-        .current()
         .history()
         .session_file()
         .unwrap()
@@ -907,12 +898,7 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
         .await
         .unwrap();
     fixture.assert_active("codemode", true);
-    let records = fixture
-        .session
-        .current()
-        .history()
-        .branch_entries()
-        .unwrap();
+    let records = fixture.session.history().branch_entries().unwrap();
     assert!(
         records
             .iter()
@@ -927,18 +913,17 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
 
     fixture
         .session
-        .current()
+        .config()
         .set_active_tools(["read"])
+        .await
         .unwrap();
     fixture
         .session
-        .current()
         .prompt("Save a fork point with the reduced selection.")
         .await
         .unwrap();
     let fork_point = fixture
         .session
-        .current()
         .history()
         .branch_entries()
         .unwrap()
@@ -955,7 +940,7 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
         .unwrap();
     fixture.assert_active("codemode", true);
 
-    let previous = fixture.session.current();
+    let previous = fixture.session.current_generation();
     fixture.set_auto_enable(json!("invalid"));
     assert!(
         fixture
@@ -966,7 +951,7 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
             .to_string()
             .contains("autoEnableCodemode")
     );
-    assert!(Arc::ptr_eq(&previous, &fixture.session.current()));
+    assert!(previous.ptr_eq(&fixture.session.current_generation()));
     fixture.assert_active("codemode", true);
     fixture.shutdown().await;
 }
@@ -987,7 +972,8 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
             let permitted = tools.contains(&entry);
             let id = fixture
                 .session
-                .launch_isolated_session(
+                .children()
+                .launch(
                     IsolatedSessionRequest::new(CustomMessageContent::Text(
                         "Inspect independently.".into(),
                     ))
@@ -998,11 +984,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 )
                 .await
                 .unwrap();
-            let outcome = fixture
-                .session
-                .wait_for_isolated_session(&id)
-                .await
-                .unwrap();
+            let outcome = fixture.session.children().wait(&id).await.unwrap();
             let child = fixture
                 .pi
                 .sessions()
@@ -1011,9 +993,8 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 .find(|session| session.id() == outcome.session_id)
                 .unwrap();
             let assert_entry = || {
-                let current = child.current();
                 assert_eq!(
-                    current
+                    child
                         .catalog()
                         .tool_specs()
                         .iter()
@@ -1021,7 +1002,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                     permitted
                 );
                 assert_eq!(
-                    current
+                    child
                         .snapshot()
                         .agent
                         .active_tools
@@ -1032,9 +1013,9 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
             };
             assert_entry();
             if permitted {
-                child.current().set_active_tools(["read"]).unwrap();
+                child.config().set_active_tools(["read"]).await.unwrap();
             } else {
-                assert!(child.current().set_active_tools([entry]).is_err());
+                assert!(child.config().set_active_tools([entry]).await.is_err());
             }
             child.reload().await.unwrap();
             assert_entry();
@@ -1055,30 +1036,25 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                     ]);
                 }
                 child
-                    .current()
                     .prompt("Use the permitted discovery entry.")
                     .await
                     .unwrap();
                 assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
-                child.current().set_active_tools(["read"]).unwrap();
+                child.config().set_active_tools(["read"]).await.unwrap();
             }
-            let path = child.session_file().unwrap();
+            let path = child.location().file_path().unwrap().to_path_buf();
+            let storage_key = child.location().storage_key().unwrap().to_owned();
             fixture.pi.sessions().close_session(&child).await.unwrap();
-            let restored_id = fixture
-                .session
-                .restore_isolated_session(&path)
-                .await
-                .unwrap();
+            let restored_id = fixture.session.children().restore(&path).await.unwrap();
             let restored = fixture
                 .pi
                 .sessions()
                 .sessions()
                 .into_iter()
-                .find(|session| session.session_file().as_deref() == Some(path.as_path()))
+                .find(|session| session.location().storage_key() == Some(storage_key.as_str()))
                 .unwrap();
             assert_eq!(
                 restored
-                    .current()
                     .snapshot()
                     .agent
                     .active_tools
@@ -1088,7 +1064,6 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
             );
             assert_eq!(
                 restored
-                    .current()
                     .catalog()
                     .tool_specs()
                     .iter()

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
 
-//! Self-contained ABI 45 spend budget gate plugin for `pi-rs`.
+//! Self-contained ABI 47 spend budget gate plugin for `pi-rs`.
 
 pub mod clock;
 pub mod command;

@@ -1,6 +1,6 @@
 //! Immutable, generation-scoped programmable environment.
 //!
-//! Mirrors `SessionJournalBackend`'s externalized design: core crates never
+//! Mirrors `SessionJournal` / `SessionRepository`'s externalized design: core crates never
 //! hardcode filesystem directories, workspaces, agent profile paths, or local
 //! trust booleans. Hosts and plugins attach domain environment data through two
 //! complementary layers:

@@ -9,9 +9,10 @@ use pi_core::{Message, ModelSpec, PluginId, StopReason, StreamEvent, Usage};
 use pi_plugin::Plugin;
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionOptions, AutoRetrySettings, CompactionEntry, CompactionReason,
-    CompactionSettings, InMemorySessionRepository, PluginError, SessionBeforeCompactEvent,
-    SessionBeforeCompactResult, SessionEntry, SessionPluginContext, SessionRepository,
+    AutoRetrySettings, CompactionEntry, CompactionReason, CompactionSettings,
+    InMemorySessionRepository, PluginError, Session, SessionBeforeCompactEvent,
+    SessionBeforeCompactResult, SessionEntry, SessionOptions, SessionPersistenceConfig,
+    SessionPluginContext, SessionRepository, WeakSession,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 
@@ -84,7 +85,7 @@ impl Plugin for SummaryHook {
 
 struct Harness {
     repo: InMemorySessionRepository,
-    session: Arc<AgentSession>,
+    session: Session,
     provider: Arc<ScriptedProvider>,
     reasons: Arc<Mutex<Vec<(CompactionReason, bool)>>>,
 }
@@ -105,10 +106,14 @@ impl Harness {
             })
             .build()
             .unwrap();
-        let session = AgentSession::create_with_spec(
+        let session = Session::create_standalone(
             runtime,
-            repo.create_backend_spec("session").unwrap(),
-            AgentSessionOptions::default()
+            SessionPersistenceConfig::Journal(
+                repo.create(&pi_session::SessionHeader::new("session"))
+                    .await
+                    .unwrap(),
+            ),
+            SessionOptions::default()
                 .context_window(100_000)
                 .compaction(CompactionSettings {
                     reserve_tokens: 100,
@@ -329,6 +334,7 @@ async fn threshold_uses_valid_last_response_usage_instead_of_unsent_custom_input
     harness.session.prompt("seed history").await.unwrap();
     harness
         .session
+        .navigation()
         .append_custom_message(pi_core::CustomMessage {
             custom_type: "unsent-context".into(),
             content: pi_core::CustomMessageContent::Text("x".repeat(500_000)),
@@ -336,6 +342,7 @@ async fn threshold_uses_valid_last_response_usage_instead_of_unsent_custom_input
             details: None,
             timestamp_ms: 10,
         })
+        .await
         .unwrap();
     harness.session.prompt("new work").await.unwrap();
     assert!(harness.reasons.lock().unwrap().is_empty());
@@ -387,9 +394,17 @@ async fn handled_input_does_not_start_pre_prompt_compaction() {
         false,
     )
     .await;
-    harness.session.set_auto_compaction_enabled(false);
+    harness
+        .session
+        .config()
+        .set_auto_compaction_enabled(false)
+        .await;
     harness.session.prompt("work").await.unwrap();
-    harness.session.set_auto_compaction_enabled(true);
+    harness
+        .session
+        .config()
+        .set_auto_compaction_enabled(true)
+        .await;
     assert!(matches!(
         harness.session.prompt("handled input").await.unwrap(),
         pi_session::PromptOutcome::Handled
@@ -409,10 +424,18 @@ async fn pre_prompt_recovery_does_not_continue_the_old_turn() {
         false,
     )
     .await;
-    harness.session.set_auto_compaction_enabled(false);
+    harness
+        .session
+        .config()
+        .set_auto_compaction_enabled(false)
+        .await;
     harness.session.prompt("seed history").await.unwrap();
     harness.session.prompt("failed request").await.unwrap();
-    harness.session.set_auto_compaction_enabled(true);
+    harness
+        .session
+        .config()
+        .set_auto_compaction_enabled(true)
+        .await;
     harness.session.prompt("the new prompt").await.unwrap();
     assert_eq!(harness.provider.requests().len(), 3);
     assert_eq!(
@@ -425,7 +448,7 @@ async fn pre_prompt_recovery_does_not_continue_the_old_turn() {
     );
 }
 
-struct AbortAtStart(std::sync::Weak<AgentSession>);
+struct AbortAtStart(WeakSession);
 impl pi_session::SessionEventObserver for AbortAtStart {
     fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
         if matches!(
@@ -433,7 +456,7 @@ impl pi_session::SessionEventObserver for AbortAtStart {
             pi_session::AgentSessionEvent::CompactionStart { .. }
         ) && let Some(session) = self.0.upgrade()
         {
-            session.abort_compaction();
+            session.compaction().abort();
         }
         Ok(())
     }
@@ -445,9 +468,9 @@ async fn cancellation_from_compaction_start_prevents_hooks_and_summary_requests(
     harness.session.prompt("seed history").await.unwrap();
     let _observer = harness
         .session
-        .observe_events(Arc::new(AbortAtStart(Arc::downgrade(&harness.session))));
+        .observe_events(Arc::new(AbortAtStart(harness.session.downgrade())));
     assert!(matches!(
-        harness.session.compact(None).await,
+        harness.session.compaction().compact(None).await,
         Err(pi_session::SessionError::Cancelled(_))
     ));
     assert!(harness.reasons.lock().unwrap().is_empty());
@@ -455,7 +478,7 @@ async fn cancellation_from_compaction_start_prevents_hooks_and_summary_requests(
     assert!(harness.session.is_idle());
 }
 
-struct AbortOnAssistantEnd(std::sync::Weak<AgentSession>);
+struct AbortOnAssistantEnd(WeakSession);
 impl pi_session::SessionEventObserver for AbortOnAssistantEnd {
     fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
         if matches!(&event.event, pi_session::AgentSessionEvent::Agent(event)
@@ -483,9 +506,7 @@ async fn abort_at_message_end_never_starts_post_run_compaction() {
     .await;
     let _observer = harness
         .session
-        .observe_events(Arc::new(AbortOnAssistantEnd(Arc::downgrade(
-            &harness.session,
-        ))));
+        .observe_events(Arc::new(AbortOnAssistantEnd(harness.session.downgrade())));
     harness.session.prompt("work").await.unwrap();
     assert!(harness.reasons.lock().unwrap().is_empty());
     assert_eq!(harness.provider.requests().len(), 1);
@@ -530,7 +551,7 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
         let provider = plugin.provider();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let session = AgentSession::create_ephemeral(
+        let session = Session::ephemeral(
             PiRuntime::builder()
                 .provider(plugin)
                 .plugin(PausedSummary {
@@ -540,7 +561,7 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
                 })
                 .build()
                 .unwrap(),
-            AgentSessionOptions::default().compaction(CompactionSettings {
+            SessionOptions::default().compaction(CompactionSettings {
                 keep_recent_tokens: 1,
                 ..Default::default()
             }),
@@ -605,7 +626,7 @@ async fn recovery_budget_resets_when_a_queued_user_message_starts() {
     let provider = plugin.provider();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let session = AgentSession::create_ephemeral(
+    let session = Session::ephemeral(
         PiRuntime::builder()
             .provider(plugin)
             .provider(Catalog)
@@ -616,7 +637,7 @@ async fn recovery_budget_resets_when_a_queued_user_message_starts() {
             })
             .build()
             .unwrap(),
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..Default::default()
         }),
@@ -667,30 +688,31 @@ async fn prompt_too_long_recovers_without_requiring_the_word_context() {
 #[tokio::test]
 async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_new_prompt() {
     let repo = InMemorySessionRepository::new();
-    let store = repo
-        .create_store(pi_session::SessionHeader::new("resumed-recovery"))
+    let header = pi_session::SessionHeader::new("resumed-recovery");
+    let journal = repo.create(&header).await.unwrap();
+    let log = pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
         .unwrap();
-    store
-        .append_message(Message::User(pi_core::UserMessage::text(
-            "unfinished work",
-            1,
-        )))
-        .unwrap();
+    log.append_message(Message::User(pi_core::UserMessage::text(
+        "unfinished work",
+        1,
+    )))
+    .await
+    .unwrap();
     let failed: Message = serde_json::from_value(serde_json::json!({
         "role": "assistant", "api": "scripted", "provider": "scripted", "model": "test",
         "content": [{"type":"toolCall", "id":"failed-call", "name":"echo", "arguments":{}}],
         "usage": Usage::default(), "stopReason":"error", "errorMessage":"prompt is too long", "timestamp":2,
     })).unwrap();
-    let failed_id = store.append_message(failed).unwrap();
+    let failed_id = log.append_message(failed).await.unwrap();
     let result: Message = serde_json::from_value(serde_json::json!({
         "role":"toolResult", "toolCallId":"failed-call", "toolName":"echo",
         "content":[{"type":"text", "text":"partial tool result"}], "isError":false, "timestamp":3,
     }))
     .unwrap();
-    let result_id = store.append_message(result).unwrap();
+    let result_id = log.append_message(result).await.unwrap();
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("new answer".into())]);
     let provider = plugin.provider();
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         PiRuntime::builder()
             .provider(plugin)
             .provider(Catalog)
@@ -703,8 +725,8 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
             })
             .build()
             .unwrap(),
-        repo.open("resumed-recovery").unwrap(),
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        repo.open("resumed-recovery").await.unwrap(),
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
         }),
@@ -744,9 +766,9 @@ async fn failed_summary_does_not_resurrect_the_recovery_attempt() {
         ScriptedTurn::Error("summary generator unavailable".into()),
     ]);
     let provider = plugin.provider();
-    let session = AgentSession::create_ephemeral(
+    let session = Session::ephemeral(
         PiRuntime::builder().provider(plugin).build().unwrap(),
-        AgentSessionOptions::default()
+        SessionOptions::default()
             .compaction(CompactionSettings {
                 keep_recent_tokens: 1,
                 ..CompactionSettings::default()
@@ -832,14 +854,14 @@ async fn cancelled_recovery_omission_is_durable_even_without_a_summary() {
             .any(|message| matches!(message,
         Message::Assistant(message) if message.stop_reason == StopReason::Error))
     );
-    harness.session.shutdown().await;
-    let reopened = AgentSession::open_store(
+    harness.session.close().await.unwrap();
+    let reopened = Session::open_standalone(
         PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
-        harness.repo.open("session").unwrap(),
-        AgentSessionOptions::default(),
+        harness.repo.open("session").await.unwrap(),
+        SessionOptions::default(),
     )
     .await
     .unwrap();

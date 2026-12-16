@@ -1,21 +1,27 @@
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use pi_session_store::{
-    HistoryError, SESSION_SCHEMA_VERSION, SessionBackendSpec, SessionDocument, SessionRepository,
-    SessionStore, SessionSummary, decode_header_line, validate_session_id,
+    HistoryError, OpenedJournal, SESSION_SCHEMA_VERSION, SessionDocument, SessionHeader,
+    SessionJournal, SessionLocation, SessionMutation, SessionRepository, SessionSummary,
+    StagedJournal, decode_header_line, validate_header, validate_session_id,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
-use crate::backend::JsonlJournalBackend;
-use crate::paths::comparable_path;
-use crate::store::{JsonlSessionMetadata, open_jsonl_handle, read_jsonl};
+use crate::import::stage_session_import_sync;
+use crate::journal::{JsonlJournal, stage_fork_to_path_sync};
+use crate::paths::{comparable_path, isolated_session_directory, isolated_session_path};
+use crate::store::{
+    JsonlSessionMetadata, metadata_modified_at, open_jsonl_journal_parts, read_first_line_bytes,
+    read_jsonl,
+};
 
 const PARALLEL_LOOKUP_MIN_FILES: usize = 64;
 const MAX_LOOKUP_WORKERS: usize = 8;
+const PARENT_SESSION_METADATA_KEY: &str = "pi.coding-agent.parentSession";
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct JsonlSessionRepo {
     sessions_root: PathBuf,
 }
@@ -131,82 +137,239 @@ impl JsonlSessionRepo {
     }
 }
 
-impl SessionRepository for JsonlSessionRepo {
-    fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
-        if !self.sessions_root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut summaries = Vec::new();
-        let mut line_buf = Vec::with_capacity(512);
-        let mut dirs = vec![self.sessions_root.clone()];
-        while let Some(dir) = dirs.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    if path.parent() == Some(self.sessions_root.as_path()) {
-                        dirs.push(path);
-                    }
-                    continue;
-                }
-                if path.extension() != Some(OsStr::new("jsonl")) {
-                    continue;
-                }
-                let Ok(mut file) = std::fs::File::open(&path) else {
-                    continue;
-                };
-                if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
-                    continue;
-                }
-                let Ok(header) = decode_header_line(&line_buf, 1) else {
-                    continue;
-                };
-                let modified_at = file
-                    .metadata()
-                    .ok()
-                    .and_then(|metadata| metadata.modified().ok())
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0);
-                summaries.push(SessionSummary {
-                    id: header.id,
-                    created_at: header.created_at,
-                    modified_at,
-                    source_format: SESSION_SCHEMA_VERSION,
-                    storage_key: Some(comparable_path(&path).to_string_lossy().into_owned()),
-                    session_file: Some(path),
-                    parent_session_id: header.parent_session_id,
-                    metadata: header.metadata,
-                    wire_fields: header.extra,
-                });
+fn parent_file_path(parent: &SessionLocation) -> Result<&Path, HistoryError> {
+    match parent {
+        SessionLocation::File { path, .. } => Ok(path.as_path()),
+        SessionLocation::Ephemeral => Err(HistoryError::Storage(
+            "ephemeral session has no persistent isolated child namespace".to_string(),
+        )),
+        _ => Err(HistoryError::Storage(
+            "JSONL repository requires a file parent session location".to_string(),
+        )),
+    }
+}
+
+fn has_non_file_trailing_syntax(locator: &str) -> bool {
+    locator.is_empty()
+        || locator.ends_with(std::path::is_separator)
+        || matches!(locator, "." | "..")
+        || locator.ends_with("/.")
+        || locator.ends_with("\\.")
+        || locator.ends_with("/..")
+        || locator.ends_with("\\..")
+}
+
+fn resolve_fork_directory(
+    sessions_root: &Path,
+    header: &SessionHeader,
+) -> Result<PathBuf, HistoryError> {
+    let root = absolute_path(sessions_root)?;
+    if let Ok(Some(raw_parent)) = header.metadata_field(PARENT_SESSION_METADATA_KEY)
+        && let Ok(parent_locator) = serde_json::from_str::<String>(raw_parent.get())
+    {
+        let parent_path = PathBuf::from(parent_locator);
+        if let Some(parent_dir) = parent_path.parent()
+            && !parent_dir.as_os_str().is_empty()
+        {
+            let canonical_root = comparable_path(&root);
+            let canonical_parent_dir = comparable_path(parent_dir);
+            if canonical_parent_dir == canonical_root
+                || canonical_parent_dir.parent() == Some(canonical_root.as_path())
+            {
+                return Ok(parent_dir.to_path_buf());
             }
         }
-        summaries.sort_by(|left, right| {
-            right
-                .modified_at
-                .total_cmp(&left.modified_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(summaries)
+    }
+    Ok(root)
+}
+
+fn import_destination_in(directory: &Path, source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| {
+            !stem.is_empty() && *stem != "." && *stem != ".." && !stem.contains(['/', '\\', '\0'])
+        })
+        .unwrap_or("imported-session");
+    let suffix = format!(".imported-{}.jsonl", uuid::Uuid::now_v7());
+    let max_stem_bytes = 240usize.saturating_sub(suffix.len());
+    let truncated_stem = if stem.len() > max_stem_bytes {
+        let mut end = max_stem_bytes;
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            "imported-session"
+        } else {
+            &stem[..end]
+        }
+    } else {
+        stem
+    };
+    directory.join(format!("{truncated_stem}{suffix}"))
+}
+
+#[async_trait]
+impl SessionRepository for JsonlSessionRepo {
+    async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
+        let sessions_root = self.sessions_root.clone();
+        tokio::task::spawn_blocking(move || list_sessions_sync(&sessions_root))
+            .await
+            .map_err(|error| HistoryError::Storage(format!("JSONL list task failed: {error}")))?
     }
 
-    fn create_backend_spec(&self, session_id: &str) -> Result<SessionBackendSpec, HistoryError> {
-        validate_session_id(session_id)?;
-        let root = absolute_path(&self.sessions_root)?;
-        let path = root.join(format!(
-            "{}_{session_id}.jsonl",
-            session_timestamp(now_ms())
-        ));
-        Ok(JsonlJournalBackend::deferred_spec(path))
+    async fn create(
+        &self,
+        header: &SessionHeader,
+    ) -> Result<Box<dyn SessionJournal>, HistoryError> {
+        validate_header(header)?;
+        validate_session_id(&header.id)?;
+        let sessions_root = self.sessions_root.clone();
+        let session_id = header.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = absolute_path(&sessions_root)?;
+            let path = root.join(format!(
+                "{}_{session_id}.jsonl",
+                session_timestamp(now_ms())
+            ));
+            let journal = JsonlJournal::deferred(path)?;
+            Ok(Box::new(journal) as Box<dyn SessionJournal>)
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(format!("JSONL create task failed: {error}")))?
     }
 
-    fn open(&self, locator: &str) -> Result<SessionStore, HistoryError> {
-        open_jsonl_handle(locator)
+    async fn open(&self, locator: &str) -> Result<OpenedJournal, HistoryError> {
+        let path = PathBuf::from(locator);
+        tokio::task::spawn_blocking(move || {
+            let (loaded, journal) = open_jsonl_journal_parts(path, false)?;
+            Ok(OpenedJournal {
+                loaded,
+                journal: Box::new(journal),
+            })
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(format!("JSONL open task failed: {error}")))?
     }
 
-    fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
-        read_jsonl(locator)
+    async fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
+        let path = PathBuf::from(locator);
+        tokio::task::spawn_blocking(move || read_jsonl(&path))
+            .await
+            .map_err(|error| HistoryError::Storage(format!("JSONL read task failed: {error}")))?
+    }
+
+    async fn fork(
+        &self,
+        header: &SessionHeader,
+        snapshot: &[SessionMutation],
+    ) -> Result<StagedJournal, HistoryError> {
+        validate_header(header)?;
+        validate_session_id(&header.id)?;
+        let sessions_root = self.sessions_root.clone();
+        let header = header.clone();
+        let snapshot = snapshot.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let target_dir = resolve_fork_directory(&sessions_root, &header)?;
+            let target_path = target_dir.join(format!(
+                "{}_{}.jsonl",
+                session_timestamp(now_ms()),
+                header.id
+            ));
+            stage_fork_to_path_sync(target_path, header, snapshot)
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(format!("JSONL fork task failed: {error}")))?
+    }
+
+    async fn create_child(
+        &self,
+        parent: &SessionLocation,
+        header: &SessionHeader,
+    ) -> Result<Box<dyn SessionJournal>, HistoryError> {
+        validate_header(header)?;
+        validate_session_id(&header.id)?;
+        let parent_path = parent_file_path(parent)?.to_path_buf();
+        let child_id = header.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let child_path = isolated_session_path(&parent_path, &child_id);
+            let journal = JsonlJournal::deferred(child_path)?;
+            Ok(Box::new(journal) as Box<dyn SessionJournal>)
+        })
+        .await
+        .map_err(|error| {
+            HistoryError::Storage(format!("JSONL child create task failed: {error}"))
+        })?
+    }
+
+    async fn open_child(
+        &self,
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<OpenedJournal, HistoryError> {
+        let canonical = self.validate_child_locator(parent, locator).await?;
+        self.open(&canonical).await
+    }
+
+    async fn validate_child_locator(
+        &self,
+        parent: &SessionLocation,
+        locator: &str,
+    ) -> Result<String, HistoryError> {
+        let parent_path = parent_file_path(parent)?.to_path_buf();
+        let locator = locator.to_string();
+        tokio::task::spawn_blocking(move || {
+            let expected_directory = comparable_path(&isolated_session_directory(&parent_path));
+            let raw_candidate = Path::new(&locator);
+            if has_non_file_trailing_syntax(&locator) || raw_candidate.file_name().is_none() {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must be directly inside {}",
+                    expected_directory.display()
+                )));
+            }
+            if std::fs::symlink_metadata(raw_candidate)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must not be a symlink outside {}",
+                    expected_directory.display()
+                )));
+            }
+            let candidate = comparable_path(raw_candidate);
+            if candidate.file_name().is_none()
+                || candidate.parent() != Some(expected_directory.as_path())
+            {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must be directly inside {}",
+                    expected_directory.display()
+                )));
+            }
+            if std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(HistoryError::Storage(format!(
+                    "restored child path must not be a symlink outside {}",
+                    expected_directory.display()
+                )));
+            }
+            Ok(candidate.to_string_lossy().into_owned())
+        })
+        .await
+        .map_err(|error| {
+            HistoryError::Storage(format!("JSONL child locator task failed: {error}"))
+        })?
+    }
+
+    async fn import(&self, source: &str) -> Result<StagedJournal, HistoryError> {
+        let sessions_root = self.sessions_root.clone();
+        let source_path = PathBuf::from(source);
+        tokio::task::spawn_blocking(move || {
+            let root = absolute_path(&sessions_root)?;
+            let destination = import_destination_in(&root, &source_path);
+            stage_session_import_sync(&source_path, &destination)
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(format!("JSONL import task failed: {error}")))?
     }
 
     fn normalize_locator(&self, locator: &str) -> String {
@@ -215,13 +378,73 @@ impl SessionRepository for JsonlSessionRepo {
             .into_owned()
     }
 
-    fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
-        match std::fs::remove_file(locator) {
+    async fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
+        let path = PathBuf::from(locator);
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
+        })
+        .await
+        .map_err(|error| HistoryError::Storage(format!("JSONL delete task failed: {error}")))?
+    }
+}
+
+fn list_sessions_sync(sessions_root: &Path) -> Result<Vec<SessionSummary>, HistoryError> {
+    if !sessions_root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut summaries = Vec::new();
+    let mut line_buf = Vec::with_capacity(512);
+    let mut dirs = vec![sessions_root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if path.parent() == Some(sessions_root) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if path.extension() != Some(OsStr::new("jsonl")) {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
+                continue;
+            }
+            let Ok(header) = decode_header_line(&line_buf, 1) else {
+                continue;
+            };
+            let modified_at = file
+                .metadata()
+                .ok()
+                .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+            summaries.push(SessionSummary {
+                id: header.id,
+                created_at: header.created_at,
+                modified_at,
+                source_format: SESSION_SCHEMA_VERSION,
+                storage_key: Some(comparable_path(&path).to_string_lossy().into_owned()),
+                session_file: Some(path),
+                parent_session_id: header.parent_session_id,
+                metadata: header.metadata,
+                wire_fields: header.extra,
+            });
         }
     }
+    summaries.sort_by(|left, right| {
+        right
+            .modified_at
+            .total_cmp(&left.modified_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(summaries)
 }
 
 fn new_target_in(
@@ -330,22 +553,14 @@ fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessi
         let modified_at = file
             .metadata()
             .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0);
-        let cwd = header.wire_field_as::<PathBuf>("cwd").ok().flatten();
+            .map_or(0.0, |metadata| metadata_modified_at(&metadata));
         select_newer(
             &mut latest,
-            Some(JsonlSessionMetadata {
-                id: header.id,
-                created_at: header.created_at,
-                cwd,
+            Some(JsonlSessionMetadata::from_header(
                 path,
+                &header,
                 modified_at,
-                source_format: SESSION_SCHEMA_VERSION,
-                parent_session_id: header.parent_session_id,
-                metadata: header.metadata,
-            }),
+            )),
         );
     }
     latest
@@ -362,30 +577,6 @@ fn select_newer(
     {
         *latest = Some(candidate);
     }
-}
-
-fn read_first_line_bytes(file: &mut std::fs::File, buf: &mut Vec<u8>) -> Option<()> {
-    buf.clear();
-    let mut chunk = [0_u8; 512];
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                let slice = &chunk[..read];
-                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                    buf.extend_from_slice(&slice[..pos]);
-                    break;
-                }
-                buf.extend_from_slice(slice);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    if buf.ends_with(b"\r") {
-        buf.pop();
-    }
-    (!buf.is_empty()).then_some(())
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -443,7 +634,11 @@ mod tests {
     use pi_session_store::SessionHeader;
 
     use super::*;
-    use crate::store::create_jsonl;
+    use crate::store::create_jsonl_journal_parts;
+
+    fn create_empty_jsonl(path: &Path, header: SessionHeader) {
+        create_jsonl_journal_parts(path.to_path_buf(), header, &[]).unwrap();
+    }
 
     #[test]
     fn windows_extended_paths_encode_like_regular_windows_paths() {
@@ -508,7 +703,7 @@ mod tests {
             } else {
                 "other"
             };
-            drop(create_jsonl(&path, SessionHeader::new(id)).unwrap());
+            create_empty_jsonl(&path, SessionHeader::new(id));
             File::open(&path)
                 .unwrap()
                 .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
@@ -568,7 +763,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
         let target = repo.allocate_new(directory.path()).unwrap();
-        drop(create_jsonl(&target.path, SessionHeader::new(&target.id)).unwrap());
+        create_empty_jsonl(&target.path, SessionHeader::new(&target.id));
         let parent = target.path.parent().unwrap();
         std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o444)).unwrap();
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -603,7 +798,7 @@ mod tests {
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let existing_path = path.clone();
-        create_jsonl(&existing_path, SessionHeader::new("botmux-session")).unwrap();
+        create_empty_jsonl(&existing_path, SessionHeader::new("botmux-session"));
         assert!(matches!(
             repo.resolve_exact_id(&first_project, "botmux-session")
                 .unwrap(),
@@ -655,7 +850,7 @@ mod tests {
             serde_json::value::to_raw_value(&serde_json::json!({ "padding": "p".repeat(1024) }))
                 .unwrap(),
         ));
-        drop(create_jsonl(&long_path, long_header).unwrap());
+        create_empty_jsonl(&long_path, long_header);
         assert!(matches!(
             repo.resolve_exact_id(&cwd, "long-id").unwrap(),
             ExactSessionIdResolution::Existing(metadata) if metadata.path == long_path
@@ -698,7 +893,7 @@ mod tests {
             Some(sessions_root.join("--workspace-review--").as_path())
         );
         std::fs::create_dir_all(rev_path.parent().unwrap()).unwrap();
-        drop(create_jsonl(&rev_path, SessionHeader::new("shared-id")).unwrap());
+        create_empty_jsonl(&rev_path, SessionHeader::new("shared-id"));
 
         assert!(matches!(
             repo.resolve_exact_id_in_bucket("--workspace-review--", &cwd, "shared-id")
@@ -715,11 +910,547 @@ mod tests {
         let custom_target = JsonlSessionRepo::allocate_new_in_directory(&custom_dir, &cwd).unwrap();
         assert_eq!(custom_target.path.parent(), Some(custom_dir.as_path()));
         std::fs::create_dir_all(&custom_dir).unwrap();
-        drop(create_jsonl(&custom_target.path, SessionHeader::new(&custom_target.id)).unwrap());
+        create_empty_jsonl(&custom_target.path, SessionHeader::new(&custom_target.id));
         assert!(matches!(
             JsonlSessionRepo::resolve_exact_id_in_directory(&custom_dir, &cwd, &custom_target.id)
                 .unwrap(),
             ExactSessionIdResolution::Existing(meta) if meta.path == custom_target.path
         ));
+    }
+
+    #[tokio::test]
+    async fn deferred_journal_not_materialized_without_conversation() {
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::SessionState;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sessions_root = directory.path().join("sessions");
+        let repo = JsonlSessionRepo::new(&sessions_root);
+        let header = SessionHeader::new("deferred-no-conv");
+
+        let mut journal = repo.create(&header).await.unwrap();
+        let path = journal.location().file_path().unwrap().to_path_buf();
+        assert!(!journal.is_materialized());
+        assert!(!path.exists());
+        assert!(!sessions_root.exists());
+        assert_eq!(journal.modified_at_ms().await.unwrap(), None);
+        assert!(repo.list().await.unwrap().is_empty());
+
+        let mut state = SessionState::new();
+        let name_batch = state.prepare_set_name(Some("draft".into())).unwrap();
+        assert!(!name_batch.contains_conversation());
+        state.apply(name_batch);
+        let (_custom_id, custom_batch) = state.prepare_append_custom_entry("note", None).unwrap();
+        assert!(!custom_batch.contains_conversation());
+        state.apply(custom_batch);
+
+        assert!(!state.has_conversation());
+        assert!(!journal.is_materialized());
+        assert!(!path.exists());
+        assert!(journal.append(&state.mutations()).await.is_err());
+        assert!(repo.list().await.unwrap().is_empty());
+
+        let (_msg_id, msg_batch) = state
+            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .unwrap();
+        assert!(msg_batch.contains_conversation());
+        let mut backlog = state.mutations();
+        backlog.extend_from_slice(msg_batch.mutations());
+
+        assert!(journal.materialize(&header, &backlog).await.unwrap());
+        state.apply(msg_batch);
+        assert!(journal.is_materialized());
+        assert!(!journal.materialize(&header, &[]).await.unwrap());
+        assert!(path.exists());
+        assert!(journal.modified_at_ms().await.unwrap().is_some());
+        assert_eq!(repo.list().await.unwrap().len(), 1);
+
+        let opened = repo
+            .open(journal.location().storage_key().unwrap())
+            .await
+            .unwrap();
+        let reopened = SessionState::from_loaded(&opened.loaded).unwrap();
+        assert_eq!(reopened.name().as_deref(), Some("draft"));
+        assert_eq!(reopened.sequence(), 3);
+        assert_eq!(reopened.stats().message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn jsonl_write_failure_leaves_memory_unchanged() {
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::{SessionJournal, SessionState};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("write-fail.jsonl");
+        let header = SessionHeader::new("write-fail");
+        let mut journal = JsonlJournal::deferred(&path).unwrap();
+        let mut state = SessionState::new();
+
+        let (_id1, b1) = state
+            .prepare_append_message(Message::User(UserMessage::text("one", 1)))
+            .unwrap();
+        assert!(journal.materialize(&header, b1.mutations()).await.unwrap());
+        state.apply(b1);
+
+        journal.test_set_fail_sync();
+        let (_id2, b2) = state
+            .prepare_append_message(Message::User(UserMessage::text("two", 2)))
+            .unwrap();
+        let error = journal.append(b2.mutations()).await.unwrap_err();
+        assert!(error.to_string().contains("injected journal sync failure"));
+        assert_eq!(state.stats().message_count, 1);
+        assert_eq!(state.sequence(), 1);
+        assert!(!journal.test_writer_state().0);
+    }
+
+    #[tokio::test]
+    async fn jsonl_round_trip_matches_pi_v4_fixture() {
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::{
+            AgentMessage, HeaderKind, LaneRecordEntry, MAIN_LANE, NewLaneRecord, SessionEntry,
+            SessionJournal, SessionState, SessionUsage, UsageAttribution, UsageRecord,
+        };
+        use serde_json::Value;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v4-fixture.jsonl");
+        let mut header = SessionHeader {
+            kind: HeaderKind::Header,
+            version: 4,
+            id: "fixture-v4".to_string(),
+            created_at: 1_767_225_600_000,
+            parent_session_id: Some("parent-v4".to_string()),
+            metadata: Some(std::sync::Arc::from(
+                serde_json::value::to_raw_value(&serde_json::json!({ "source": "fixture" }))
+                    .unwrap(),
+            )),
+            extra: std::collections::BTreeMap::new(),
+        };
+        header
+            .set_wire_field_value("cwd", Some(&"/workspace/project"))
+            .unwrap();
+        header
+            .set_wire_field_value("customHeaderExt", Some(&serde_json::json!({"v": 1})))
+            .unwrap();
+
+        let mut journal = JsonlJournal::deferred(&path).unwrap();
+        let mut state = SessionState::new();
+        let (first_id, b1) = state
+            .prepare_append_message(
+                AgentMessage::custom(std::sync::Arc::from(
+                    serde_json::value::to_raw_value(&serde_json::json!({
+                        "role": "user",
+                        "content": [{"type": "text", "text": "hello fixture"}],
+                        "timestamp": 100,
+                        "wireExt": {"keep": true}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(journal.materialize(&header, b1.mutations()).await.unwrap());
+        state.apply(b1);
+
+        let b2 = state
+            .prepare_set_name(Some("Fixture Session".into()))
+            .unwrap();
+        journal.append(b2.mutations()).await.unwrap();
+        state.apply(b2);
+
+        let b3 = state
+            .prepare_set_label(&first_id, Some("start".into()))
+            .unwrap();
+        journal.append(b3.mutations()).await.unwrap();
+        state.apply(b3);
+
+        let b4 = state
+            .prepare_create_lane("review", Some(&first_id))
+            .unwrap();
+        journal.append(b4.mutations()).await.unwrap();
+        state.apply(b4);
+
+        let (_rec, b5) = state
+            .prepare_append_lane_record(NewLaneRecord {
+                id: "rec-usage-1".to_string(),
+                lane: MAIN_LANE.to_string(),
+                record: std::sync::Arc::new(LaneRecordEntry::Usage(UsageRecord {
+                    usage: SessionUsage::default(),
+                    attribution: UsageAttribution::Hook {
+                        run_id: "run-1".to_string(),
+                        entry_id: first_id.clone(),
+                    },
+                })),
+            })
+            .unwrap();
+        journal.append(b5.mutations()).await.unwrap();
+        state.apply(b5);
+
+        let (_second_id, b6) = state
+            .prepare_append_entry(
+                SessionEntry::message(
+                    AgentMessage::from_message(Message::User(UserMessage::text("second", 200)))
+                        .unwrap(),
+                ),
+                MAIN_LANE,
+            )
+            .unwrap();
+        journal.append(b6.mutations()).await.unwrap();
+        state.apply(b6);
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = on_disk
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0]["kind"], "header");
+        assert_eq!(lines[0]["version"], 4);
+        assert_eq!(lines[0]["id"], "fixture-v4");
+        assert_eq!(lines[0]["parentSessionId"], "parent-v4");
+        assert_eq!(lines[0]["cwd"], "/workspace/project");
+        assert_eq!(lines[0]["customHeaderExt"], serde_json::json!({"v": 1}));
+        assert_eq!(lines[1]["kind"], "entry");
+        assert_eq!(lines[1]["seq"], 1);
+        assert_eq!(
+            lines[1]["message"]["wireExt"],
+            serde_json::json!({"keep": true})
+        );
+        assert_eq!(lines[2]["kind"], "fact");
+        assert_eq!(lines[2]["seq"], 2);
+        assert_eq!(lines[3]["kind"], "fact");
+        assert_eq!(lines[3]["seq"], 3);
+        assert_eq!(lines[4]["kind"], "lane");
+        assert_eq!(lines[4]["seq"], 4);
+        assert_eq!(lines[5]["kind"], "record");
+        assert_eq!(lines[5]["seq"], 5);
+        assert_eq!(lines[6]["kind"], "entry");
+        assert_eq!(lines[6]["seq"], 6);
+
+        let opened = crate::open_jsonl_journal(&path).await.unwrap();
+        let reopened_state = SessionState::from_loaded(&opened.loaded).unwrap();
+        assert_eq!(
+            reopened_state.encode_jsonl(&opened.loaded.header).unwrap(),
+            on_disk
+        );
+        let doc_from_open = reopened_state.document(&opened.loaded.header);
+        let doc_from_read = read_jsonl(&path).unwrap();
+        assert_eq!(doc_from_open.header, doc_from_read.header);
+        assert_eq!(doc_from_open.entries, doc_from_read.entries);
+        assert_eq!(doc_from_open.lanes, doc_from_read.lanes);
+        assert_eq!(doc_from_open.labels, doc_from_read.labels);
+        assert_eq!(doc_from_open.name, doc_from_read.name);
+        assert_eq!(doc_from_open.log, doc_from_read.log);
+        assert_eq!(doc_from_open.stats, doc_from_read.stats);
+    }
+
+    #[tokio::test]
+    async fn jsonl_repository_create_open_fork_child_import_delete() {
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::{ForkOptions, ForkPosition, SessionState};
+
+        let directory = tempfile::tempdir().unwrap();
+        let sessions_root = directory.path().join("sessions");
+        let repo = JsonlSessionRepo::new(&sessions_root);
+
+        // 1. Create deferred journal (zero disk writes) and materialize.
+        let header = SessionHeader::new("repo-sess");
+        let mut journal = repo.create(&header).await.unwrap();
+        assert!(!journal.is_materialized());
+        assert!(repo.list().await.unwrap().is_empty());
+
+        let mut state = SessionState::new();
+        let (first_id, b1) = state
+            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .unwrap();
+        assert!(journal.materialize(&header, b1.mutations()).await.unwrap());
+        state.apply(b1);
+
+        let (_second_id, b2) = state
+            .prepare_append_message(Message::User(UserMessage::text("world", 2)))
+            .unwrap();
+        journal.append(b2.mutations()).await.unwrap();
+        state.apply(b2);
+
+        let parent_location = journal.location().clone();
+        let parent_key = parent_location.storage_key().unwrap().to_string();
+        assert_eq!(
+            repo.normalize_locator(&parent_location.file_path().unwrap().to_string_lossy()),
+            parent_key
+        );
+        assert_eq!(repo.list().await.unwrap().len(), 1);
+        assert_eq!(
+            repo.read_document(&parent_key)
+                .await
+                .unwrap()
+                .messages()
+                .len(),
+            2
+        );
+
+        // 2. Fork: uncommitted drop rolls back; committed fork persists; bucket preserved when under root.
+        let fork_snapshot = state
+            .create_fork_mutations(&ForkOptions::Branch {
+                entry_id: Some(first_id.clone()),
+                position: Some(ForkPosition::At),
+            })
+            .unwrap();
+        let dropped_fork = repo
+            .fork(&SessionHeader::new("fork-drop"), &fork_snapshot)
+            .await
+            .unwrap();
+        let dropped_fork_path = dropped_fork.location().file_path().unwrap().to_path_buf();
+        assert!(dropped_fork_path.exists());
+        assert!(dropped_fork.validate_publication().is_ok());
+        drop(dropped_fork);
+        assert!(!dropped_fork_path.exists());
+
+        // Replaced fork destination fails publication validation and is preserved on rollback.
+        let replaced_fork = repo
+            .fork(&SessionHeader::new("fork-replaced"), &fork_snapshot)
+            .await
+            .unwrap();
+        let replaced_fork_path = replaced_fork.location().file_path().unwrap().to_path_buf();
+        let external_replacement = b"external fork replacement\n";
+        std::fs::remove_file(&replaced_fork_path).unwrap();
+        std::fs::write(&replaced_fork_path, external_replacement).unwrap();
+        assert!(replaced_fork.validate_publication().is_err());
+        drop(replaced_fork);
+        assert_eq!(
+            std::fs::read(&replaced_fork_path).unwrap(),
+            external_replacement
+        );
+        std::fs::remove_file(&replaced_fork_path).unwrap();
+
+        // Bucketed parent metadata stays in the parent's bucket under sessions_root.
+        let bucket_dir = sessions_root.join("--workspace-a--");
+        std::fs::create_dir_all(&bucket_dir).unwrap();
+        let mut bucket_fork_header = SessionHeader::new("fork-keep");
+        bucket_fork_header
+            .set_metadata_value(
+                PARENT_SESSION_METADATA_KEY,
+                Some(&bucket_dir.join("parent.jsonl").to_string_lossy().as_ref()),
+            )
+            .unwrap();
+        let committed_fork = repo
+            .fork(&bucket_fork_header, &fork_snapshot)
+            .await
+            .unwrap()
+            .commit();
+        let fork_path = committed_fork.location().file_path().unwrap().to_path_buf();
+        assert_eq!(fork_path.parent(), Some(bucket_dir.as_path()));
+        assert_eq!(committed_fork.loaded.mutations.len(), fork_snapshot.len());
+        assert_eq!(repo.list().await.unwrap().len(), 2);
+
+        // Outside-root parentSession metadata falls back safely into sessions_root.
+        let mut outside_fork_header = SessionHeader::new("fork-outside-fallback");
+        outside_fork_header
+            .set_metadata_value(
+                PARENT_SESSION_METADATA_KEY,
+                Some(
+                    &directory
+                        .path()
+                        .join("outside/parent.jsonl")
+                        .to_string_lossy()
+                        .as_ref(),
+                ),
+            )
+            .unwrap();
+        let outside_fork = repo
+            .fork(&outside_fork_header, &fork_snapshot)
+            .await
+            .unwrap();
+        let outside_fork_path = outside_fork.location().file_path().unwrap().to_path_buf();
+        assert_eq!(
+            outside_fork_path.parent(),
+            Some(std::path::absolute(&sessions_root).unwrap().as_path())
+        );
+        drop(outside_fork);
+        assert!(!outside_fork_path.exists());
+
+        // 3. Isolated child lifecycle: deferred create_child, materialize, excluded from list(),
+        //    strict validate_child_locator, open_child.
+        let child_header = SessionHeader::new("child-1");
+        let mut child_journal = repo
+            .create_child(&parent_location, &child_header)
+            .await
+            .unwrap();
+        let child_path = child_journal.location().file_path().unwrap().to_path_buf();
+        let child_key_before_materialize =
+            child_journal.location().storage_key().unwrap().to_string();
+        assert!(!child_journal.is_materialized());
+        assert!(!child_path.exists());
+
+        let mut child_state = SessionState::new();
+        let (_cid, cb) = child_state
+            .prepare_append_message(Message::User(UserMessage::text("subtask", 3)))
+            .unwrap();
+        assert!(
+            child_journal
+                .materialize(&child_header, cb.mutations())
+                .await
+                .unwrap()
+        );
+        child_state.apply(cb);
+
+        // Isolated children are excluded from top-level list().
+        assert_eq!(repo.list().await.unwrap().len(), 2);
+
+        let validated_child_key = repo
+            .validate_child_locator(&parent_location, &child_path.to_string_lossy())
+            .await
+            .unwrap();
+        assert_eq!(validated_child_key, child_key_before_materialize);
+
+        // Path traversal / outside-parent locators are rejected.
+        let traversal = isolated_session_directory(parent_location.file_path().unwrap())
+            .join("../escape.jsonl");
+        assert!(
+            repo.validate_child_locator(&parent_location, &traversal.to_string_lossy())
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.validate_child_locator(&parent_location, &fork_path.to_string_lossy())
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.open_child(&parent_location, &fork_path.to_string_lossy())
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = isolated_session_directory(parent_location.file_path().unwrap())
+                .join("symlink-escape.jsonl");
+            symlink(&fork_path, &escape_link).unwrap();
+            assert!(
+                repo.validate_child_locator(&parent_location, &escape_link.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                repo.open_child(&parent_location, &escape_link.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&escape_link).unwrap();
+        }
+
+        let opened_child = repo
+            .open_child(&parent_location, &child_path.to_string_lossy())
+            .await
+            .unwrap();
+        assert_eq!(
+            SessionState::from_loaded(&opened_child.loaded)
+                .unwrap()
+                .sequence(),
+            1
+        );
+
+        // 4. Delete removes existing file and returns false when absent.
+        let fork_key = committed_fork.location().storage_key().unwrap().to_string();
+        assert!(repo.delete(&fork_key).await.unwrap());
+        assert!(!repo.delete(&fork_key).await.unwrap());
+        assert_eq!(repo.list().await.unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_child_locator_rejects_symlink_bypass_with_trailing_slash_or_dot() {
+        use std::os::unix::fs::symlink;
+
+        use pi_core::{Message, UserMessage};
+        use pi_session_store::SessionState;
+
+        let directory = tempfile::tempdir().unwrap();
+        let sessions_root = directory.path().join("sessions");
+        let repo = JsonlSessionRepo::new(&sessions_root);
+
+        let parent_header = SessionHeader::new("parent-symlink-test");
+        let mut parent_journal = repo.create(&parent_header).await.unwrap();
+        let parent_state = SessionState::new();
+        let (_id, batch) = parent_state
+            .prepare_append_message(Message::User(UserMessage::text("parent", 1)))
+            .unwrap();
+        parent_journal
+            .materialize(&parent_header, batch.mutations())
+            .await
+            .unwrap();
+        let parent_location = parent_journal.location().clone();
+
+        // Create an external session file outside the isolated child directory.
+        let external_path = directory.path().join("external-secret.jsonl");
+        let external_state = SessionState::new();
+        let (_eid, ebatch) = external_state
+            .prepare_append_message(Message::User(UserMessage::text("secret", 2)))
+            .unwrap();
+        create_jsonl_journal_parts(
+            external_path.clone(),
+            SessionHeader::new("external-secret"),
+            ebatch.mutations(),
+        )
+        .unwrap();
+
+        let isolated_dir = isolated_session_directory(parent_location.file_path().unwrap());
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+
+        // Regular symlink pointing to the external file.
+        let escape_link = isolated_dir.join("escape.jsonl");
+        symlink(&external_path, &escape_link).unwrap();
+
+        // Dangling symlink pointing to a non-existent external file.
+        let dangling_link = isolated_dir.join("dangling.jsonl");
+        symlink(
+            directory.path().join("missing-external.jsonl"),
+            &dangling_link,
+        )
+        .unwrap();
+
+        for base in [&escape_link, &dangling_link] {
+            let base_str = base.to_string_lossy().into_owned();
+            for candidate in [
+                base_str.clone(),
+                format!("{base_str}/"),
+                format!("{base_str}/."),
+                format!("{base_str}/./"),
+            ] {
+                assert!(
+                    repo.validate_child_locator(&parent_location, &candidate)
+                        .await
+                        .is_err(),
+                    "validate_child_locator must reject symlink variant {candidate:?}"
+                );
+                assert!(
+                    repo.open_child(&parent_location, &candidate).await.is_err(),
+                    "open_child must reject symlink variant {candidate:?}"
+                );
+            }
+        }
+
+        // Also reject trailing `/` or `/.` on a legitimate regular child file.
+        let regular_child = isolated_dir.join("legit-child.jsonl");
+        create_jsonl_journal_parts(
+            regular_child.clone(),
+            SessionHeader::new("legit-child"),
+            &[],
+        )
+        .unwrap();
+        let regular_str = regular_child.to_string_lossy().into_owned();
+        assert!(
+            repo.validate_child_locator(&parent_location, &regular_str)
+                .await
+                .is_ok()
+        );
+        for candidate in [format!("{regular_str}/"), format!("{regular_str}/.")] {
+            assert!(
+                repo.validate_child_locator(&parent_location, &candidate)
+                    .await
+                    .is_err(),
+                "validate_child_locator must reject trailing non-file syntax {candidate:?}"
+            );
+        }
     }
 }

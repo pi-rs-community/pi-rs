@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn test_wiki_plugin_registers_dream_command_and_completions_only_with_dream_service() {
         use crate::dreaming::{DreamSessionHost, StaticDreamHostFactory};
-        use pi_session::{PiSession, SessionGenerationOverlay};
+        use pi_session::{Session, SessionGenerationOverlay};
 
         struct DummyHost;
         #[async_trait]
@@ -796,13 +796,13 @@ mod tests {
                 &self,
                 _overlay: SessionGenerationOverlay,
                 _workspace_dir: &Path,
-            ) -> Result<PiSession, crate::WikiMemoryError> {
+            ) -> Result<Session, crate::WikiMemoryError> {
                 Err(crate::WikiMemoryError::InvalidConfig("dummy".to_owned()))
             }
-            async fn close_session(&self, _session: &PiSession) {}
+            async fn close_session(&self, _session: &Session) {}
             async fn apply_optional_model(
                 &self,
-                _session: &PiSession,
+                _session: &Session,
                 _configured_model: &str,
                 _role_label: &str,
             ) {

@@ -34,7 +34,9 @@ pub(crate) async fn flush_if_due(
     )
     .await
     {
-        Ok(outcome) => transport::finish_review(&context.session, &context.ui, config, &outcome),
+        Ok(outcome) => {
+            transport::finish_review(&context.session, &context.ui, config, &outcome).await
+        }
         Err(error) => vec![error],
     };
     for error in errors {

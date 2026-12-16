@@ -474,7 +474,7 @@ impl Plugin for DaemonSessionPlugin {
     }
 }
 
-/// Adapts [`ApprovalGatePlugin`] so warm cached [`pi::session::PiSession`]s dynamically receive
+/// Adapts [`ApprovalGatePlugin`] so warm cached [`pi::session::Session`]s dynamically receive
 /// the live per-wake [`RunOutboxContext`] (`now_ms`, `target`, `source_thread`, and promoted
 /// `workspace_enter` `workspace`) via `AgentPluginContext::with_env` without requiring session
 /// reloads between wakes.

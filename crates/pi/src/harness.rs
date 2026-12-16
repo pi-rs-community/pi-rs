@@ -9,10 +9,10 @@ use pi_runtime::{
     SystemPrompt,
 };
 use pi_session::{
-    AgentSessionOptions, InitialModelRequest, MultiSessionManager, PiPluginContext, PiSession,
-    PluginContextBinding, PreparedSessionGeneration, RestoredToolSelection, SessionError,
-    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
-    SessionRepository, SessionStore,
+    InitialModelRequest, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
+    RestoredToolSelection, Session, SessionError, SessionGenerationFactory,
+    SessionGenerationOverlay, SessionGenerationRequest, SessionManager, SessionOptions,
+    SessionRepository,
 };
 
 type PluginFactory = Arc<dyn Fn() -> Result<Arc<dyn Plugin>, String> + Send + Sync>;
@@ -20,14 +20,14 @@ type ProviderFactory = Arc<dyn Fn() -> Result<Arc<dyn ProviderPlugin>, String> +
 
 /// A domain-neutral agent harness using the same managed sessions as the Coding product.
 pub struct AgentHarness {
-    sessions: MultiSessionManager,
+    sessions: SessionManager,
 }
 
 /// Explicit composition for a domain. No tools or provider plugins are installed implicitly.
 ///
 /// Owns the configuration and implements [`SessionGenerationFactory`] to rebuild plugins for
 /// each session generation. [`Self::build`] transfers ownership to the harness's session manager;
-/// applications can also pass the builder directly to [`MultiSessionManager::new`].
+/// applications can also pass the builder directly to [`SessionManager::new`].
 pub struct AgentHarnessBuilder {
     model: ModelSelection,
     system_prompt: SystemPrompt,
@@ -36,7 +36,7 @@ pub struct AgentHarnessBuilder {
     max_tool_iterations: Option<usize>,
     active_tools: Option<Vec<String>>,
     telemetry: pi_telemetry::TelemetryContext,
-    session_options: AgentSessionOptions,
+    session_options: SessionOptions,
     plugins: Vec<PluginFactory>,
     providers: Vec<ProviderFactory>,
     session_repository: Option<Arc<dyn SessionRepository>>,
@@ -55,7 +55,7 @@ impl AgentHarness {
             max_tool_iterations: AgentOptions::default().max_tool_iterations,
             active_tools: None,
             telemetry: pi_telemetry::TelemetryContext::noop(),
-            session_options: AgentSessionOptions::default(),
+            session_options: SessionOptions::default(),
             plugins: Vec::new(),
             providers: Vec::new(),
             session_repository: None,
@@ -70,12 +70,12 @@ impl AgentHarness {
         F: SessionGenerationFactory + 'static,
     {
         Self {
-            sessions: MultiSessionManager::new(factory),
+            sessions: SessionManager::new(factory),
         }
     }
 
     /// Creates, resumes, forks, closes, and coordinates sessions through the shared manager.
-    pub fn sessions(&self) -> &MultiSessionManager {
+    pub fn sessions(&self) -> &SessionManager {
         &self.sessions
     }
 }
@@ -188,7 +188,7 @@ impl AgentHarnessBuilder {
 
     /// Supplies the shared session policies, including retry, context projection, and compaction.
     /// `initial_model` can explicitly override a saved model; otherwise resume uses the journal.
-    pub fn session_options(mut self, options: AgentSessionOptions) -> Self {
+    pub fn session_options(mut self, options: SessionOptions) -> Self {
         self.session_options = options;
         self
     }
@@ -213,7 +213,7 @@ impl AgentHarnessBuilder {
     /// Registration errors are returned from session creation, resume, or reload.
     pub fn build(self) -> AgentHarness {
         AgentHarness {
-            sessions: MultiSessionManager::new(self),
+            sessions: SessionManager::new(self),
         }
     }
 
@@ -292,33 +292,12 @@ impl AgentHarnessBuilder {
 
 #[async_trait]
 impl SessionGenerationFactory for AgentHarnessBuilder {
-    fn session_registered(&self, session: &PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
 
-    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
-        let Some(repository) = &self.session_repository else {
-            return Err(SessionError::Runtime(format!(
-                "no session repository configured on AgentHarness to open locator: {locator}"
-            )));
-        };
-        repository.open(locator).map_err(Into::into)
-    }
-
-    fn normalize_storage_key(&self, locator: &str) -> String {
-        self.session_repository.as_ref().map_or_else(
-            || locator.to_string(),
-            |repo| repo.normalize_locator(locator),
-        )
-    }
-
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
-        let Some(repository) = &self.session_repository else {
-            return Err(SessionError::Runtime(format!(
-                "no session repository configured on AgentHarness to resolve parent: {locator}"
-            )));
-        };
-        Ok(repository.read_document(locator)?.header.id)
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        self.session_repository.clone()
     }
 
     async fn prepare_generation(
@@ -349,8 +328,7 @@ impl SessionGenerationFactory for AgentHarnessBuilder {
             options.initial_model =
                 InitialModelRequest::default().requested(model.provider, model.model_id.as_str());
         }
-        Ok(PreparedSessionGeneration::new(runtime, options)
-            .bind_session(move |session| context.bind_generation_session(session)))
+        Ok(PreparedSessionGeneration::new(runtime, options).bind_plugin_context(context))
     }
 }
 

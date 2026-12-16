@@ -8,7 +8,7 @@ paths and architecture described below refer to the desktop branch. Shared Rust 
 values and plugin hooks remain runtime contracts; the desktop branch retains those crates as
 local dependencies. Runtime updates flow from `codex/agent` into `codex/desktop`.
 
-The current product is a plugin-first Rust coding agent with one `MultiSessionManager` / `PiSession`
+The current product is a plugin-first Rust coding agent with one `SessionManager` / `Session`
 Interface behind interactive TUI, print, Pi-compatible NDJSON, and stdin/stdout RPC modes. Both the
 standalone binary and the Node extension host delegate interactive terminal ownership to the
 Ratatui frontend in `apps/pi-cli`.
@@ -28,7 +28,7 @@ product seam.
 ## Domain composition
 
 The reusable framework and the Coding product share one Agent loop, Plugin/ProviderPlugin contract,
-`MultiSessionManager`, and generation transaction. `crates/pi` exposes both the fluent Rig-style `Client` / `Catalog` / `Agent` API (with `#[pi::tool]`
+`SessionManager`, and generation transaction. `crates/pi` exposes both the fluent Rig-style `Client` / `Catalog` / `Agent` API (with `#[pi::tool]`
 via `crates/pi-macros`) and the lower-level `AgentHarness` / `AgentHarnessBuilder` /
 `GenerationBuilder` for explicit model, prompt, tool, provider, and dynamic session-generation
 composition. It exposes no Project or Workspace APIs on its top-level surface and has no dependency on `pi-coding`,
@@ -39,14 +39,14 @@ The caller chooses plugin factories and session options. Each session binds its 
 capabilities, preserves its internal environment snapshot, and retains current/restored model and tool selections.
 
 `AgentHarnessBuilder` owns its configuration and implements `SessionGenerationFactory` directly.
-`build(self)` moves it into `MultiSessionManager`, while `AgentHarness::from_factory(...)` and
+`build(self)` moves it into `SessionManager`, while `AgentHarness::from_factory(...)` and
 `GenerationBuilder` allow dynamic domain hosts (such as `domains/coding`) to construct candidate
 runtime generations through the same `pi` SDK seam rather than depending directly on lower-level
 `pi-agent`, `pi-runtime`, `pi-session`, or `pi-provider-catalog` crates. This is a deliberate Rust
 composition choice; the shared generation preparation, activation, rollback, and session-binding
 contract is unchanged.
 
-For a fresh SDK session, a configured AgentSessionOptions.initial_model request is resolved through
+For a fresh SDK session, a configured `SessionOptions.initial_model` request is resolved through
 InitialModelRequest before the initial runtime model is recorded. Resume still resolves against the
 saved model, isolated sessions retain their supplied initial state, and reload retains the live model.
 An absent options-level request preserves the model supplied to AgentHarness::builder. This keeps
@@ -129,13 +129,13 @@ when an edge violates either rule.
 
 `pi-session` owns operation admission, cancellation, event ordering and persistence/compaction
 cut points; it delegates durable v4 history/reducer state to the zero-disk `pi-session-store` crate
-and re-exports its public history API through `pi_session::history`. Optional local `.jsonl` file
+and re-exports its public history API at the `pi_session` crate root. Optional local `.jsonl` file
 persistence lives in its own adapter crate (`crates/pi-session-jsonl`, crate `pi-session-jsonl`).
 `EntryAppendOrigin` is transient event provenance: automatic agent persistence and configuration
 updates remain visible to native observers/history while the Pi RPC projector omits their redundant
 `entry_appended` frames. Explicit custom/context appends keep that notification. Provenance is not
 stored in v4 records and is not inferred from command names or entry payload types.
-`AgentSessionOptions` selects a shell executor and compaction policy. Defaults have no
+`SessionOptions` selects a shell executor and compaction policy. Defaults have no
 shell executor and use `GenericCompactionPolicy`; `domains/coding/src/session` supplies
 `CodingShellExecutor` and `CodingCompactionPolicy`, including shell defaults, Coding summary text,
 and read/write/edit tracking. The shell request/result types and old `bashExecution` projections
@@ -161,82 +161,94 @@ Session persistence and execution are split across three crates so generic SDK h
 completely diskless or plug in arbitrary storage backends (SQLite, Postgres, S3, CBOR, in-memory)
 without pulling local `.jsonl` file I/O:
 
-1. **`crates/pi-session-store`** (`pi-session-store`): pure zero-disk v4 `SessionStore`,
-   `SessionDocument`, `SessionMutation`, pure v4 JSONL codec, context projection, recovery reducer,
-   structured `SessionJournalBackend` (`append_mutations(&mut self, &[SessionMutation])`),
-   `SessionBackendSpec`, `SessionRepository`, and `InMemorySessionRepository`. Zero `std::fs`,
+1. **`crates/pi-session-store`** (`pi-session-store`): pure zero-disk, zero-tokio v4 `SessionState`
+   (`validate` → `ValidatedBatch` → `apply`, `has_conversation`), `SessionDocument`,
+   `SessionMutation`, pure v4 JSONL codec, context projection, recovery reducer, async
+   `SessionJournal` (`materialize(&mut self, header, backlog)`, `append(&mut self, batch)`),
+   `LoadedSessionJournal`, `OpenedJournal`, `StagedJournal`, `StagedPublicationGuard`,
+   `SessionLocation`, async `SessionRepository`, and `InMemorySessionRepository`. Zero `std::fs`,
    `same-file`, `tempfile`, or `tokio` in `[dependencies]`.
 2. **`crates/pi-session`** (`pi-session`): domain-neutral, zero-disk session runtime and lifecycle
-   (`AgentSession`, `MultiSessionManager`, `PiSession`, `RepositorySessionFactory`,
-   `PiPluginContext`), re-exporting `pi-session-store`.
+   (`SessionLog`, crate-private `Generation`, read-only `GenerationHandle` / `WeakGenerationHandle`,
+   `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles
+   `SessionConfig` / `SessionQueue` / `SessionNavigation` / `SessionCompaction` /
+   `IsolatedSessions`, `RepositorySessionFactory`, `PiPluginContext`), re-exporting
+   `pi-session-store` at the `pi_session` crate root. Zero `runtime/` → `management/` coupling
+   (enforced by `tests/module_boundaries.rs`).
 3. **`crates/pi-session-jsonl`** (`pi-session-jsonl`): optional local `.jsonl` adapter crate
-   owning `JsonlJournalBackend`, `JournalWriter`, `JsonlSessionRepo` (implementing
-   `SessionRepository`), `stage_session_import`, `StagedSessionImport`, and `same_file` handle
-   verification.
+   owning async `JsonlJournal`, `JournalWriter`, async `JsonlSessionRepo` (implementing
+   `SessionRepository` via `tokio::task::spawn_blocking`), async `stage_session_import` returning
+   `pi_session_store::StagedJournal`, and `same_file` handle verification (zero `as_any`).
 
 ```mermaid
 flowchart TD
     Frontends["CLI / TUI / RPC / ACP / Desktop / SDK"] --> Management
-    Frontends --> Runtime
-    Jsonl["crates/pi-session-jsonl<br/>JsonlJournalBackend / JsonlSessionRepo / stage_session_import"] --> Store
+    Jsonl["crates/pi-session-jsonl<br/>JsonlJournal / JsonlSessionRepo / stage_session_import"] --> Store
     subgraph Session["pi-session (zero-disk)"]
         Adapter["Plugin Adapter<br/>PiPluginContext · plugin/"] --> Management
         Adapter --> Runtime
-        Management["Session Management<br/>MultiSessionManager / PiSession<br/>management/"] --> Runtime
+        Management["Session Management<br/>SessionManager / Session / Grouped Handles<br/>management/"] --> Runtime
         Management --> Store
-        Runtime["Session Runtime<br/>AgentSession · runtime/"] --> Store
+        Runtime["Session Runtime<br/>SessionLog / Generation (pub(crate)) / GenerationHandle · runtime/"] --> Store
     end
-    Store["pi-session-store (zero-disk)<br/>SessionStore / SessionJournalBackend / SessionRepository / codec / reducer"] --> Core["pi-core / pi-utils"]
+    Store["pi-session-store (zero-disk, zero-tokio)<br/>SessionState / SessionJournal / SessionRepository / codec / reducer"] --> Core["pi-core / pi-utils"]
     Runtime --> Agent["PiRuntime / Agent<br/>immutable generations and Agent loop"]
 ```
 
 | Crate / Module | Owns | Does not own |
 | --- | --- | --- |
-| `pi-session-store` | v4 state & pure codec, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction, `SessionJournalBackend` & `SessionRepository` ports, `InMemorySessionRepository` | local `.jsonl` filesystem I/O, Agent execution, plugin capability contracts, shell execution |
-| `pi-session` Runtime | one generation's input, activity, queues, delivery, retry, compaction, context activation, configuration, semantic events | generation replacement, managed child ownership, product discovery/defaults, `.jsonl` I/O |
-| `pi-session` Management | stable handles, unique active storage keys, generation preparation/publication, `RepositorySessionFactory`, isolated child lifetime, cross-generation observation | transcript reduction, input delivery policy, terminal/UI rendering, `.jsonl` path layout |
-| `pi-session` Plugin Adapter | generation-bound native/JS capabilities, model/session/UI adaptation, typed/wire conversion | durable state, run admission and timing, a second runtime lifecycle |
-| `crates/pi-session-jsonl` | `JsonlJournalBackend`, `JsonlSessionRepo`, local `.jsonl` file open/create/fork/read helpers, `stage_session_import` / `StagedSessionImport` | generic runtime/session loop, non-file backends |
+| `pi-session-store` | pure v4 `SessionState` / `ValidatedBatch` & codec, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction, async `SessionJournal` & `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard` ports, `SessionLocation`, `InMemorySessionRepository` | local `.jsonl` filesystem I/O, Tokio runtime, Agent execution, plugin capability contracts, shell execution |
+| `pi-session` Runtime | cancel-safe write-ahead async `SessionLog`, crate-private `Generation` (`LifecyclePhase`, `SessionLifecycle`, `RunFlags`, `SessionConfigState`), read-only `GenerationHandle` / `WeakGenerationHandle`, one generation's input, activity, queues, delivery, retry, provider-delegated error classification, compaction, context activation, configuration, semantic events | `management/` imports, generation replacement, managed child ownership, product discovery/defaults, `.jsonl` I/O |
+| `pi-session` Management | `SessionManager` / `Session` / `WeakSession`, grouped borrow handles (`SessionConfig`, `SessionQueue`, `SessionNavigation`, `SessionCompaction`, `IsolatedSessions`), unique active storage keys, generation preparation/publication, `RepositorySessionFactory`, isolated child lifetime, cross-generation observation | transcript reduction, input delivery policy, terminal/UI rendering, `.jsonl` path layout |
+| `pi-session` Plugin Adapter | generation-bound native/JS capabilities (`PiPluginContext`, `PluginContextBinding`), async journal/model write & read adaptation, typed/wire conversion | durable state, run admission and timing, a second runtime lifecycle |
+| `crates/pi-session-jsonl` | async `JsonlJournal` (`spawn_blocking`), async `JsonlSessionRepo`, local `.jsonl` file open/create/fork/read helpers, `stage_session_import` returning `StagedJournal` | generic runtime/session loop, non-file backends |
 
-`AgentSession` remains the runtime object; no public `SessionRuntime` wrapper is added around
-`PiRuntime`. The private `SessionSlot` replaces the old internal `AgentSessionRuntime` name and
-owns the current generation plus its factory. `SessionGenerationFactory` remains the injected
-product seam, implemented by the generic SDK (`AgentHarnessBuilder`, optionally configured with
+`Generation` is crate-private (`pub(crate) struct Generation`) behind the single public `Session`
+handle (plus read-only `GenerationHandle` / `WeakGenerationHandle` for pre-activation observer
+binding); there is no separate public runtime session type or `SessionRuntime` wrapper around
+`PiRuntime`. The crate-private `SessionSlot` owns the current `Generation` plus its factory.
+`SessionGenerationFactory` (with optional `session_repository()`) remains the injected product
+seam, implemented by the generic SDK (`AgentHarnessBuilder`, optionally configured with
 `.session_repository(...)`) and Coding composition (`ProductSessionFactory` wired to
-`pi-session-jsonl`). Runtime initial/restored
-configuration values live in `runtime/options`, so Session Runtime does not import Management or
-the concrete Plugin Adapter. It dispatches only `pi-plugin` contracts.
+`pi-session-jsonl`). Runtime initial/restored configuration values (`SessionOptions`,
+`SessionInitialState`, `SessionInitialModelSource`, `SessionPersistenceConfig`) live in
+`runtime/options`, and `crates/pi-session/tests/module_boundaries.rs` enforces zero `runtime/` →
+`management/` coupling; Session Runtime dispatches only `pi-plugin` contracts.
 
-Pure history types and storage ports live in `crates/pi-session-store`, which depends only on
+Pure history types and async storage ports live in `crates/pi-session-store`, which depends only on
 `pi-core` and `pi-utils` (zero `std::fs`, zero `same-file`, zero `tempfile`, zero `tokio`), and
 `pi-session` re-exports its public surface.
 
 Native v4 `.jsonl` import staging lives in `crates/pi-session-jsonl`. `stage_session_import`
 creates an exclusive destination, copies the source byte-for-byte, validates the created handle as
-v4 storage, and returns a `StagedSessionImport` rollback owner. The source is opened read-only.
-Dropping an uncommitted stage retires the shared journal writer (via `SessionStore::retire_for_rollback`
-and `SessionJournalBackend::as_any` downcast for `same_file::Handle` identity checks) and removes
-only the filesystem identity created by that stage. The session-transfer plugin wraps the stage and
-its prepared `SessionStore` as an erased `PreparedSessionSwitch`, so managed replacement reuses the
-exact validated store, performs the last fallible identity check before lifecycle transition,
-publishes, and commits afterward.
-`SessionStore` is the mutable history owner, `SessionHistory` is its read-only view, and
-`SessionDocument` is a complete history snapshot. Direct storage operations
+v4 storage, and returns a `pi_session_store::StagedJournal` rollback owner (carrying a
+`StagedPublicationGuard` with zero `as_any` downcasting). The source is opened read-only. Dropping
+an uncommitted stage or its `StagedPublicationGuard` retires the staged `JsonlJournal` writer,
+checks `same_file::Handle` identity, and removes only the filesystem identity created by that
+stage. The session-transfer plugin splits `staged.into_parts()` into `(OpenedJournal,
+StagedPublicationGuard)`, constructs `SessionLog::from_opened`, and wraps the log and guard as an
+erased `PreparedSessionSwitch`, so managed replacement reuses the exact validated `SessionLog`,
+performs the last fallible identity check before lifecycle transition, publishes, and commits
+afterward.
+`SessionLog` is the cancel-safe, write-ahead, non-blocking-read async owner of mutable history
+(wrapping pure `SessionState` and an optional `Box<dyn SessionJournal>`), `SessionHistory` is its
+read-only view, and `SessionDocument` is a complete history snapshot. Direct storage operations
 return `HistoryError`; runtime and managed operations use `SessionError` with explicit
 variant-preserving conversion. `ForkPosition` is a shared `pi-core` value re-exported through its
 existing plugin/session paths. These are Rust Interface changes, with no v4 schema or plugin-wire
 change.
 
-Internal historical context queries have typed Session owners: `AgentSession::context_usage`
-combines the active model window with default-history checkpoint accounting, while
-`SessionHistory::context_entries` selects the default context-bearing records from a shared
-journal snapshot. Both retain the built-in history view rather than running generation-specific
-transforms or projectors. Historical usage can remain unknown after edits or compaction and is
-separate from configured `context_messages` and the latest-request `context_budget`. The Plugin
-Adapter delegates these queries and only converts errors and serializes entry values; the internal
-queries preserve the original History errors and do not expand the public Rust Interface.
+Internal historical context queries have typed Session owners: crate-private
+`Generation::context_usage` combines the active model window with default-history checkpoint
+accounting, while `SessionHistory::context_entries` selects the default context-bearing records
+from a shared journal snapshot. Both retain the built-in history view rather than running
+generation-specific transforms or projectors. Historical usage can remain unknown after edits or
+compaction and is separate from configured `context_messages` and the latest-request
+`context_budget`. The Plugin Adapter delegates these queries and only converts errors and
+serializes entry values; the internal queries preserve the original History errors and do not
+expand the public Rust Interface.
 
-`PiSession::observe()` captures a generation and initial snapshot, then returns `SessionUpdate`:
+`Session::observe()` captures a generation and initial snapshot, then returns `SessionUpdate`:
 `Event` carries `(epoch, revision)` and a product event; `Reset` carries the same cursor, a full
 snapshot and either `Replacement` or `Lagged`. A replacement increments the epoch even on reload
 of the same session ID. Revisions are monotonic within an epoch and can have gaps from direct
@@ -244,11 +256,12 @@ snapshot refreshes. Event revision assignment and broadcast publication share on
 The observer prefers a published replacement over queued old-generation events and filters
 revisions already represented by its subscription/reset snapshot. It uses the existing watch
 channel without a forwarding task or another transcript reducer. Closing the managed handle wakes
-observers, drains final events and ends the stream even while callers retain a `PiSession`.
+observers, drains final events and ends the stream even while callers retain a `Session`.
 
 Lag recovery restores current state; it cannot replay missed transient notices/errors. TUI and
 Desktop rehydrate their presentation. RPC instead installs a generation-bound synchronous
-`SessionEventObserver` through the existing pre-start binding seam. It projects into one ordered
+`SessionEventObserver` through `PreparedSessionGeneration::bind_generation` and
+`GenerationHandle::observe_events`. It projects into one ordered
 writer at publication time and does not forward the lossy broadcast or maintain a replay cache.
 Agent execution awaits actual observer/writer acknowledgement; command responses fence prior
 synchronous publications, while prompt receipts enqueue at the runtime's preflight callback.
@@ -262,8 +275,9 @@ before closing leases; it does not await external stdout flush. Forced runtime c
 releases leases without pretending dropped publications were delivered. The existing manager's
 complete-on-drop replacement transaction remains distinct from cancelling a direct runtime shutdown. Desktop's own message refresh
 keeps the observation cursor unchanged: covered message deltas can be skipped while pending
-lifecycle, error and notice events are still projected. Run-scoped ACP/print subscriptions remain
-pinned to their original generation. Low-level `subscribe()` remains available for those callers.
+lifecycle, error and notice events are still projected. ACP and print (along with NDJSON) use
+cross-generation `Session::observe()` to follow stale-generation replacements, while
+`Session::subscribe_run()` remains available for generation-pinned consumers.
 
 Plugin message delivery is planned and admitted by Session Runtime. It distinguishes durable-run
 acceptance from activity idleness, queues before-settle continuations, carries image attachments
@@ -276,22 +290,27 @@ reload, shutdown-hook checkpoint writes, ordered lifecycle hooks, and assistant/
 pairing before the next provider request. History performs pure interrupted-state reduction;
 Session Runtime applies accepted recovery writes. It does not replay external tool side effects.
 
-`SessionStore` decouples v4 history/reducer state from external storage via the structured
-`SessionJournalBackend` trait (`append_mutations(&mut self, &[SessionMutation])`, `materialize`,
-`load`, `fork_staged`, `allocate_sibling_backend_spec`, `spawn_isolated_backend_spec`,
-`validate_isolated_child_locator`, `open_isolated_child`, `retire_for_rollback`) and
-`SessionRepository` (`list`, `create_backend_spec`, `open`, `read_document`, `normalize_locator`,
-`delete`). Without an attached backend (`CreateSessionOptions::ephemeral()` or
+`SessionLog` decouples pure v4 `SessionState` / `ValidatedBatch` history and reducer state from
+external storage via the async `SessionJournal` trait (`location`, `is_materialized`,
+`modified_at_ms`, `materialize(&mut self, header, backlog)`, `append(&mut self, batch)`) and async
+`SessionRepository` (`list`, `create`, `open`, `read_document`, `fork`, `create_child`,
+`open_child`, `validate_child_locator`, `import`, `normalize_locator`, `delete`). Commits validate
+under a brief read lock, execute write-ahead async journal I/O on the log's Tokio executor (so
+caller cancellation never leaves external storage ahead of memory, and write failures roll back
+without advancing in-memory state), then apply the `ValidatedBatch` infallibly under a brief write
+lock; synchronous reads acquire only the `RwLock` read guard and never block on I/O. Without an
+attached journal (`SessionPersistenceConfig::Ephemeral` via `CreateSessionOptions::ephemeral()` or
 `CreateSessionOptions::without_persistence()`, exposed by the CLI as `--no-session`), sessions run
-purely in memory with no file path or disk/memory boolean. `InMemorySessionRepository` provides a
-full zero-disk reference repository; `pi-session-jsonl::JsonlJournalBackend` and `JsonlSessionRepo`
-implement Pi's deferred local `.jsonl` file storage in `crates/pi-session-jsonl`; server
-embedders can attach custom SQLite/Postgres/S3/CBOR `SessionJournalBackend` and `SessionRepository`
-implementations via `CreateSessionOptions::backend_spec(...)` and
+purely in memory with `SessionLocation::Ephemeral` and no file path or disk/memory boolean.
+`InMemorySessionRepository` provides a full zero-disk async reference repository;
+`pi-session-jsonl::JsonlJournal` and `JsonlSessionRepo` implement Pi's deferred local `.jsonl` file
+storage in `crates/pi-session-jsonl` via `tokio::task::spawn_blocking`; server embedders can attach
+custom SQLite/Postgres/S3/CBOR `SessionJournal` and `SessionRepository` implementations via
+`CreateSessionOptions::journal(...)`, `CreateSessionOptions::repository()`, and
 `AgentHarnessBuilder::session_repository(...)` (or `RepositorySessionFactory`).
 New-session replacements, reloads and forks preserve non-persistent mode. Explicitly opening saved
-history selects its persistent store. A deferred persistent draft still cannot be forked until it
-materializes on its first user or assistant message.
+history selects its persistent journal. A deferred persistent draft still cannot be forked until it
+materializes on its first user or assistant message (`SessionState::has_conversation`).
 
 Cross-domain plugins likewise avoid dual memory/disk enums or fake path sentinels:
 - `pi-plugin-mcp` abstracts OAuth credential storage behind `McpCredentialRepository`
@@ -317,12 +336,12 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 45** (`PluginCreateV45`, `PluginCreateTuiV45`,
-  `ProviderPluginCreateV45`, and `ChannelPluginCreateV45`).
+  (`env()`). Native plugins use **ABI 47** (`PluginCreateV47`, `PluginCreateTuiV47`,
+  `ProviderPluginCreateV47`, and `ChannelPluginCreateV47`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
-  new-session storage path and header allocation (mirroring `SessionJournalBackend`).
+  new-session storage target and header allocation (mirroring `SessionJournal` / `SessionRepository`).
 
 In the Coding domain, the execution model is `WorkspaceSpec → Session → Generation`:
 `pi-workspace` (`domains/coding/workspace`, re-exported by `pi-plugin-workspace` and `pi-coding`)
@@ -517,7 +536,9 @@ crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
 crates/pi-media                 multimodal byte processing; image detection, conversion and inline limits
 crates/pi-utils                 policy-free shared mechanics, namespaced by concept
-crates/pi-session               Pi v4 storage/runtime, SessionJournalBackend port, and shared lifecycle values
+crates/pi-session-store         pure zero-disk, zero-tokio Pi v4 SessionState, codec, reducer, and async SessionJournal / SessionRepository ports
+crates/pi-session               zero-disk async SessionLog, Session / SessionManager / grouped handles, and generation lifecycle
+crates/pi-session-jsonl         optional local .jsonl async JsonlJournal, JsonlSessionRepo, and stage_session_import adapter
 crates/pi-macros                #[pi::tool] typed JSON-schema tool proc-macro
 crates/pi                       single-crate Rig-style programmable SDK (Client, Catalog, Agent, AgentHarness)
 domains/coding                 headless Coding product composition ({host,auth,prompt,generation,session})
@@ -587,7 +608,9 @@ pi-agent             -> pi-core + pi-plugin
 pi-provider          -> pi-core + pi-plugin
 pi-media             -> pi-core + image codecs
 pi-utils             -> standard library; serde + YAML decoding behind its `frontmatter` feature
-pi-session           -> pi-core + pi-plugin + pi-runtime
+pi-session-store     -> pi-core + pi-utils (zero-disk, zero-tokio)
+pi-session           -> pi-core + pi-plugin + pi-runtime + pi-session-store
+pi-session-jsonl     -> pi-session-store + tokio + same-file + tempfile
 pi-daemon-kernel     -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
 pi-daemon            -> pi-daemon-kernel + pi + pi-coding + domains/coding/plugins/*
 pi-settings          -> serde JSON + filesystem persistence only
@@ -771,7 +794,7 @@ plugin lifecycle.
 
 `EvalRunner::run` creates a temporary workspace and session path, copies a fixture, and invokes a
 caller-supplied preparation function once. `PreparedEvalTarget` supplies an existing
-`MultiSessionManager`, provider/model report labels, explicit template bindings and an optional
+`SessionManager`, provider/model report labels, explicit template bindings and an optional
 fallible prompt transform. The preparer applies `EvalRunContext::active_tools` before the first
 prompt render. The runner owns session creation and shutdown, including cleanup after execution
 errors. After preparation, a cleanup task retains the workspace, manager and active operation;
@@ -883,28 +906,32 @@ previously deselected in-session tools stay disabled unless newly added to `defa
 children never gain new tool permissions.
 Plugin activation may select an already permitted entry point such as codemode. Other restore
 paths retain the saved tool selection and existing plugin-tool activation policy.
-Beneath that interface, two public session
-Modules remain responsible for session behavior. `MultiSessionManager`
-owns the runtime factory, manager shutdown, and a private table of active handles. `PiSession` is the
-cloneable per-frontend handle for current-session events and new/resume/fork/reload transitions.
-There is deliberately no public `SessionRegistry`: duplicate-path checks and handle bookkeeping are
-implementation details of `MultiSessionManager`. `SessionSlot` and its storage target are
-crate-private implementation details of the lower-level replacement transaction inside each
-`PiSession`; frontend adapters cannot bypass the managed Interface, and runtime failures use the
-shared public `SessionError` vocabulary.
-The internal History module owns shared mutation sequencing, validation, state projection, pure recovery
-reduction, JSONL persistence, repositories, and the read-only Legacy input codec. The `pi-session`
-crate root re-exports its values and `SessionStore` for existing import paths. SessionTransferPlugin
-retains only command policy and a thin compatibility adapter around that codec.
-The print, NDJSON and ACP run Adapters pin `PiSession::current()` for one invocation; TUI, RPC and
-Desktop use `PiSession::observe()` for managed events. This keeps generation changes behind one
-Interface while preventing a single in-flight submission from crossing generations.
+Beneath that interface, `SessionManager` and `Session` remain responsible for session behavior.
+`SessionManager` owns the runtime factory, manager shutdown, and a private table of active handles.
+`Session` is the single cloneable per-frontend handle (with grouped borrow handles `config()`,
+`queue()`, `navigation()`, `compaction()`, and `children()`) for current-session operations, events,
+and new/resume/fork/reload transitions. There is deliberately no public `SessionRegistry`:
+duplicate-key checks and handle bookkeeping are implementation details of `SessionManager`.
+`SessionSlot` and `Generation` are crate-private implementation details of the lower-level runtime
+and replacement transaction inside each `Session`; frontend adapters cannot bypass the managed
+interface, and runtime failures use the shared public `SessionError` / `SessionManagerError`
+vocabulary.
+`pi-session-store` owns pure v4 state (`SessionState` / `ValidatedBatch`), shared mutation
+sequencing, validation, state projection, pure recovery reduction, and async `SessionJournal` /
+`SessionRepository` ports. `pi-session` re-exports `pi-session-store` at the `pi_session` crate
+root alongside its async `SessionLog` owner. `SessionTransferPlugin` retains only
+command policy and a thin compatibility adapter around the codec and `pi-session-jsonl`.
+TUI, Desktop, print, NDJSON, and ACP use cross-generation `Session::observe()` to follow
+stale-generation replacements, RPC uses `GenerationHandle::observe_events` for zero-lag synchronous
+projection, and `Session::subscribe_run()` remains available for generation-pinned consumers. This
+keeps generation changes behind one interface while preventing a single in-flight submission from
+crossing generations.
 
 `apps/pi-desktop` is an experimental desktop Adapter that provides workspace, thread, Git, file,
-terminal, and conversation presentation on top of the in-process `pi-coding` / `MultiSessionManager`
-/ `PiSession` Interface. CLI and desktop do not assemble independent provider, tool, skill, or
+terminal, and conversation presentation on top of the in-process `pi-coding` / `SessionManager`
+/ `Session` interface. CLI and desktop do not assemble independent provider, tool, skill, or
 prompt runtimes; those product defaults belong to `pi-coding`.
-`PiRuntimeState` owns native sessions, `SessionStore` owns create/open/fork/archive/unarchive/delete
+`PiRuntimeState` owns native sessions, the Desktop session catalog owns create/open/fork/archive/unarchive/delete
 discovery, and one projection Module translates Pi lifecycle events into the UI's `thread/*`,
 `turn/*`, and `item/*` vocabulary. The Adapter emits that vocabulary through its own `pi-event`
 channel; there is no external app-server protocol or child-process boundary. Registered
@@ -924,7 +951,7 @@ Desktop separates history inspection from runtime restoration. `pi_read_thread` 
 existing live snapshot or projects saved native history in a blocking task, without constructing a
 generation, invoking plugins, subscribing to events or repairing the journal. ID discovery and
 isolated-parent lookup read only JSONL headers. Ordinary saved conversations use native
-`SessionStore::read_transcript`: JSON syntax, headers, mutation envelopes, sequence and tree/lane
+`pi_session_jsonl::read_jsonl_transcript` (backed by `pi_session_store::decode_jsonl_transcript_bytes`): JSON syntax, headers, mutation envelopes, sequence and tree/lane
 references pass through the shared reader and validator, while opaque `custom.data` is scanned
 without materializing its JSON tree. Native isolated-context/origin data, displayed custom messages,
 message wire extensions, context edits and compaction data remain available to the built-in context
@@ -953,7 +980,7 @@ the v4 header timestamp; activity order uses the file modification time. This ch
 format or persistence rule. Superseded frontend requests are discarded, and older pages merge with
 current state so concurrent new sessions survive pagination.
 The model selector reads the generation-local catalogue from `pi-coding` and sends the exact
-provider/model identity back to `AgentSession`; thinking selection is constrained by that model's
+provider/model identity back to `Session` (`config().set_model(...)`); thinking selection is constrained by that model's
 declared levels and persisted through the session configuration entries. The Adapter exposes no
 synthetic read-only, on-request, or full-access mode because filesystem and shell tools follow Pi's
 operating-system permission boundary.
@@ -961,28 +988,28 @@ AI commit-message generation runs through a disposable Pi session and removes th
 collecting the response. The desktop has no account-login, hosted-usage, approval, review,
 remote-daemon, or external agent-configuration compatibility layer. Its only application-level
 infrastructure integrations are the app-owned updater/release-notes flow and Sentry.
-Desktop thread snapshots include `command_specs()` from the selected `PiSession::current()`;
+Desktop thread snapshots include `command_specs()` from the selected `Session::catalog()`;
 command/skill discovery never constructs a throwaway session. On entering a workspace without a
 selected thread, Desktop prepares one managed in-memory draft via `pi_start_thread(prepareOnly)`.
-`SessionStore` serializes preparation per workspace and reuses that handle for command, skill,
+Desktop serializes draft preparation per workspace and reuses that handle for command, skill,
 and model discovery. Preparation returns a snapshot without publishing `thread/started` or
 selecting a visible thread. The first normal `pi_start_thread` claims the prepared handle, so
 completion and execution use the same generation; background prompt sessions remain separate.
 Both the workspace home input and the conversation composer receive its registered commands
-and skills. The existing first-assistant-response persistence rule keeps an unused draft out of
+and skills. The existing first-conversation persistence rule keeps an unused draft out of
 resume history. Closing/reopening the app rebuilds drafts through the normal runtime factory;
 no new runtime lifecycle or command registry is introduced. The Desktop Adapter retains
 case-insensitive exact-name priority for `/compact` and `/reload` and reserves `/prompts:*` for
 custom-prompt expansion. Completion and dispatch share that priority, hiding conflicting runtime
 names while the composer displays a visible collision warning. The imported Fast toggle and its
 unused service-tier state have been removed.
-All other runtime commands pass through `AgentSession.prompt` once, including transformation and
+All other runtime commands pass through `Session::prompt` once, including transformation and
 input hooks; Tauri returns the real handled/queued/completed receipt rather than fabricating an
 in-progress turn. Product events continue streaming while the IPC call awaits completion. Handled
 receipts do not require AgentStart/Settled and cannot stall local queue draining. Plugin notices
 are transient severity-bearing Desktop transcript entries, not persisted/provider messages.
-Long-lived Desktop forwarders use the existing `PiSession::subscribe()` latest-value watch.
-After a replacement they subscribe to the latest `AgentSession` and publish `thread/replaced`
+Long-lived Desktop forwarders use `Session::observe()`.
+After a replacement they observe the reset snapshot and publish `thread/replaced`
 with that subscription's snapshot and the same session's command catalog. The frontend refreshes
 history, status, commands, and selected identity together, including reloads that preserve the
 JSONL ID. Initial create/resume snapshots also carry commands; no separate catalog IPC or
@@ -1048,7 +1075,7 @@ content block, including `type: "toolCall"` and its optional metadata, rather th
 by serializing only the inner `ToolCall` value.
 
 Rust RPC also exposes `navigate_tree` and `set_label` as deliberate product commands for headless
-session management. They delegate to `AgentSession` checkout, summarized checkout and label
+session management. They delegate to `Session::navigation()` checkout, summarized checkout and label
 mutation, preserving the existing operation gate, plugin hooks, v4 journal writes and product
 events. Current-format conformance drives the Legacy product through its extension command context
 and both Rust frontends through these native commands. Each endpoint opens and mutates its own
@@ -1126,7 +1153,7 @@ native fingerprint requires plugins to be rebuilt for the extended UI capability
 
 `pi-acp` is a sibling external adapter rather than an RPC submodule. It uses the official ACP SDK's
 stable-v1 schema and maps ACP connection/session capability negotiation onto
-`MultiSessionManager`/`PiSession`. Its multi-session ownership, asynchronous prompt responders,
+`SessionManager`/`Session`. Its multi-session ownership, asynchronous prompt responders,
 cancel notifications, transcript replay, and model/thinking configuration stay independent of Pi
 RPC commands and wire types. `pi-plugin-mcp` owns MCP as one feature crate. Its private client
 module owns stdio process lifetime, Streamable HTTP (JSON/SSE responses), discovery, qualified tool
@@ -1158,7 +1185,7 @@ surface. Process integrations use the supported Pi stdin/stdout RPC or ACP adapt
 second proprietary multi-session transport with no CLI entry point.
 
 The TUI startup card reads immutable `SessionRuntimeInventory` metadata from the prepared
-`AgentSession`. `pi-js-package-manager::Resolution` retains the source identity already attached to
+`Session` (`session.runtime_inventory()`). `pi-js-package-manager::Resolution` retains the source identity already attached to
 each resolved entry: effective package entries use their original `settings.json` source, while
 explicit files and automatic extensions retain their resolved path identity. `ProductSessionFactory`
 turns those identities into stable labels only after the Node generation prepares successfully, so
@@ -1293,7 +1320,7 @@ Use `plugin_factory` / `try_plugin_factory` for reloadable agent plugins and `pr
 Whole-session product reload preserves the current selected model, including explicitly selected
 models absent from the catalog, instead of reapplying startup CLI model arguments. Restored tool
 selections normally intersect the candidate registry. A product may additionally classify exact
-selection candidates through `AgentSessionOptions::tool_selection_availability`: `Denied`,
+selection candidates through `SessionOptions::tool_selection_availability`: `Denied`,
 `TemporarilyUnavailable`, or `UnresolvedUntilInventory`. The convenience
 `temporarily_unavailable_tools` allowance is subordinate to an explicit classification. Desired
 selection remains in the existing v4 selection entries/header baseline; effective selection is
@@ -1307,10 +1334,10 @@ explicit deselection, including an empty selection while pending, replaces that 
 the header, selection records across branches/lanes, and accepted recovery writes. It creates no
 wire fields or files and never selects a historical name on the current lane. It lets products
 prepare allowances for in-generation tree checkout. Only the selected lane is desired intent.
-`AgentSession::desired_active_tools` exposes this live distinction to Rust hosts; plugin
+`Session::config().desired_active_tools` (and `GenerationHandle::desired_active_tools`) exposes this live distinction to Rust hosts; plugin
 `active_tools` remains effective-only. `pi-coding` supplies non-first-party plugin tools (plus reload
 feature and incremental `defaultTools` additions) to activate for user sessions through
-`AgentSessionOptions::additional_active_tools`; `pi-session` only merges and deduplicates these names.
+`SessionOptions::additional_active_tools`; `pi-session` only merges and deduplicates these names.
 Managed subagents receive no such additions, preserving their tool capability ceiling. MCP can
 reactivate an already permitted entry point on startup.
 This follows current Pi's reload extension-tool and incremental `defaultTools` activation while keeping
@@ -1321,15 +1348,18 @@ adaptation keeps subsequent reload and context replay consistent without materia
 session. Ordinary resume still gives an explicit model request priority over the saved model.
 
 Product wiring installs one unified Plugin set and an independent ProviderPlugin set through
-the runtime generation builder. AgentSession retains the exact same PluginDriver and supplies
-Session identity and generation through `SessionDispatchContext` on each dispatch. It has no separate
-driver, plugin registration or construction surface. Each `PiSession` uses `SessionSlot` for cross-system atomicity. The injected
-`SessionGenerationFactory` receives only resolved generation context—cwd, journal path, start reason,
-reload model, optional fresh-session state, and the transient overlay—and returns a
-`PreparedSessionGeneration` containing `PiRuntime`, session options, and staged product activation.
-`SessionSlot` alone resolves Create/Open/Reuse targets, opens or reuses the `SessionStore`,
-applies fresh-session state, injects parent/session identity, and constructs the `AgentSession`.
-Adapters therefore do not duplicate storage and recovery branches. The resulting session carries
+the runtime generation builder. Crate-private `Generation` retains the exact same `PluginDriver`
+and supplies Session identity and generation through `SessionDispatchContext` on each dispatch. It
+has no separate driver, plugin registration or construction surface. Each `Session` uses
+crate-private `SessionSlot` for cross-system atomicity. The injected `SessionGenerationFactory`
+receives `SessionGenerationRequest`—runtime scope, storage key, optional session file, start
+reason, reload model, optional `SessionInitialState`, restored configuration, header metadata/wire
+fields, and the transient overlay—and returns a `PreparedSessionGeneration` containing `PiRuntime`,
+`SessionOptions`, plugin context bindings (`bind_plugin_context`), read-only observer bindings
+(`bind_generation`), and staged product activation (`with_activation`).
+`SessionSlot` alone resolves Create/Open/Reuse targets, attaches or reuses the `SessionLog`,
+applies fresh-session state, injects parent/session identity, and constructs the `Generation`.
+Adapters therefore do not duplicate storage and recovery branches. The resulting generation carries
 registration inventory as generation-local metadata; it is not persisted into Pi v4 session data
 and does not introduce another plugin lifecycle. Product state outside the session object, including
 prepared package activation and dynamic-provider overlays, remains owned by the prepared generation's
@@ -1337,13 +1367,13 @@ activation transaction. Dropping an unactivated candidate rolls that state back 
 guards; activation commits it immediately before the new generation's `session_start`. Preparation
 therefore has no published product-state commit of its own.
 
-`MultiSessionManager` adds the manager-owned activation boundary around that lower-level transaction.
+`SessionManager` adds the manager-owned activation boundary around that lower-level transaction.
 Initial acquisition cancelled while waiting for the lifecycle gate starts no work. Once the gate is
 acquired, generation preparation, `session_start`, and manager registration run as one owned operation;
 dropping the requester detaches the unfinished operation so committed external state cannot be
-stranded without a managed session. `PiSession` uses the same rule for replacement:
+stranded without a managed session. `Session` uses the same rule for replacement:
 `ManagedSessionReplacement` owns the operation and its write guard through preparation, ordered
-old-session shutdown, new-session start, and watch publication, detaching that remainder only if the
+old-generation shutdown, new-generation start, and watch publication, detaching that remainder only if the
 requester is dropped. Manager shutdown is the stronger lifetime authority: it marks the manager
 closed and cancels an in-flight replacement before waiting for the lifecycle write guard. Dropping
 that unpublished candidate retires its plugin generation (including active `session_start` callbacks),
@@ -1355,13 +1385,14 @@ walks the tree again so a child acquisition that was already in flight is still 
 an owner-close/descendant-reload cycle while leaving the manager and unrelated sibling trees open.
 Cancellation also covers an activated candidate blocked in `session_start` before publication: the
 candidate is retired, the old closed generation is not replaced, and tree shutdown completes under
-the same guard. Its unresolved `SessionReplacementRequest` owns manager policy such as active-path
+the same guard. Its unresolved `SessionReplacementRequest` owns manager policy such as active-key
 checks, then resolves to one
-`ResolvedSessionTransition`. The internal runtime exposes only `transition`; the manager write guard
-serializes that call through publication, while `AgentSession::begin_replacement` excludes mutations
-of the captured session. The runtime therefore needs no second transition mutex: it captures the
-current session once and checks its liveness before dispatching to private lifecycle implementations.
-The captured `AgentSession` lifecycle is also the sole source of open/closed state; the runtime does
+`ResolvedSessionTransition`. The internal slot exposes only `transition`; the manager write guard
+serializes that call through publication, while `Generation::begin_replacement` excludes mutations
+of the captured generation. The slot therefore needs no second transition mutex: it captures the
+current generation once and checks its liveness before dispatching to private lifecycle implementations.
+The captured `Generation`'s typed `SessionLifecycle` (`LifecyclePhase::{Open, Transitioning, Closed,
+ShuttingDown}`) is also the sole source of open/closed state; the slot does
 not maintain a parallel closed flag.
 Runtime preparation and lifecycle failures use `SessionError` directly; manager `Closed` and
 `UnknownSession` policy is decided before crossing this seam. Dropping the requesting future after
@@ -1399,7 +1430,7 @@ Plugin driver, without another plugin lifecycle. Parent agent/session hooks do n
 Agent entry does not run the product `input` pipeline or emit `agent_settled` or Session
 lifecycle events. This is a capability boundary, not a sandbox for trusted native code.
 
-The fork has no SessionStore, managed handle, frontend forwarding, or external worker. Completion,
+The fork has no `SessionLog`, managed handle, frontend forwarding, or external worker. Completion,
 timeout, cancellation, and dropping the future release its private plugin instances and abort its
 provider/tool signal. Stateful attachments are fresh per invocation, not shared through request clones.
 Cleanup uses plugin-owned RAII, since cancellation or dropping the future can bypass `agent_end`.
@@ -1450,7 +1481,7 @@ typed capabilities, and `PluginContextEpoch`. `SessionContextAccess`, `ModelsCon
 `UiContextAccess` keep the internal seam aligned with the public capability fields;
 `PluginContext` is only their aggregate marker. `PluginContextHandle` enforces generation and
 command scope but does not duplicate the domain method surface. `pi-session::PiPluginContext`
-implements those interfaces against the actual `AgentSession`, `PiSession`, and generation-local
+implements those interfaces against the actual crate-private `Generation`, `Session`, and generation-local
 `PiRuntime`. It hides weak session links, command scope checks, queue policy, replacement
 transactions, semantic UI notices, and the injected frontend confirmation bridge. Retained
 contexts fail with `Retired` after their generation is replaced. `SessionContext` exposes typed
@@ -1465,7 +1496,7 @@ capability. ABI 4 added
 hook-interest contract, and ABI 2 added the `AgentContext`/`added_tool_names` surface. The native
 agent export macro derives its contract from the callback methods in the annotated impl, so authors
 do not maintain a second hook list. The loader reads the stable C descriptor first and rejects older
-ABIs before resolving any v16 Rust constructor symbol, preventing a stale in-process plugin from
+ABIs before resolving any versioned Rust constructor symbol (currently ABI 47), preventing a stale in-process plugin from
 crossing the changed trait boundary.
 
 Callback metadata is read-only and exposed through accessors such as `plugin_id()`, `run_id()`,
@@ -1697,7 +1728,10 @@ The callback boundary uses nine generation-scoped operations encoded as JSON: `p
 `releaseStream`, `cancel`, and `retireGeneration`. Every invocation also receives a NAPI class instance named
 `NativeExtensionContext`; it is a direct native capability rather than another process-global
 callback broker. Its deliberately small JavaScript Interface has three methods: `query` for
-synchronous reads, `notify` for non-blocking commands, and `request` for awaited commands. Those
+synchronous reads, `notify` for synchronous-API notifications (bridging async
+`execute_context_notification` via `napi::bindgen_prelude::block_on` on Node's main thread so
+`packages/pi`'s JavaScript extension API remains synchronously compatible with Pi while awaiting
+durable async `SessionLog` commits), and `request` for awaited commands. Those
 operation tags live only in `pi-js-plugin` and the NAPI Adapter translates them into typed Rust
 context calls. Native Rust plugins never pass through this JSON protocol. The capability object
 itself is passed as the second threadsafe-function argument. Before `prepareGeneration`, `ProductSessionFactory`
@@ -1752,12 +1786,12 @@ remaining work and drops every callback for that generation. The native context 
 same generation epoch, so a context retained by extension code fails with a retired-context error
 after its generation is gone. `JsPluginGeneration` does not construct or own another context epoch:
 every JS invocation receives the handle already attached to its Rust callback.
-`PluginContextBinding` connects each prepared generation to its concrete `AgentSession` before
-`session_start`, then to the stable outer `PiSession` after initial
-startup. Reads therefore remain generation-correct during activation and follow successful
-new/resume/fork/reload replacements afterward. Both links are non-owning (`Weak<AgentSession>` and
-`WeakPiSession`), because the concrete session owns the plugin generation; a strong context-to-
-session edge would form a cycle and prevent generation retirement. The weak TSFN lets Node exit
+`PluginContextBinding` and `PiPluginContext` connect each prepared generation to its crate-private
+`Generation` before `session_start` (via `PreparedSessionGeneration::bind_plugin_context`), then to
+the stable outer `Session` after initial startup. Reads therefore remain generation-correct during
+activation and follow successful new/resume/fork/reload replacements afterward. Both links are
+non-owning (`Weak<Generation>` and `WeakSession`), because the concrete generation owns the plugin
+generation; a strong context-to-session edge would form a cycle and prevent generation retirement. The weak TSFN lets Node exit
 once the exported `runPi` Promise settles.
 
 Session-replacing requests are an explicit capability transition rather than an exception to
@@ -1769,7 +1803,7 @@ with `Retired`.
 
 The callback contract and generation epoch live in `pi-plugin`; the real product implementation lives
 in `pi-session`. `PiPluginContext` is constructed by the app composition root for native-only
-and JavaScript-enabled runs alike, and invokes `AgentSession`, `PiSession`, and `PiRuntime` directly.
+and JavaScript-enabled runs alike, and invokes `Generation`, `Session`, and `PiRuntime` directly.
 Rust callbacks call its typed interface.
 Only the NAPI Adapter projects JavaScript's `query`/`notify`/`request` wire operations onto that
 same interface. Both paths therefore observe the same session selection, trust decision, model
@@ -1788,20 +1822,20 @@ receive `getSystemPromptOptions`, `waitForIdle`, and session replacement/navigat
 The native side returns typed v4 records; the Node compatibility facade removes journal-only
 sequence fields, converts millisecond timestamps to Pi extension timestamps, and projects the
 header into the current read-only `SessionManager` shape. Durable storage itself remains v4.
-Command dispatch occurs before acquiring the old `AgentSession` operation gate; a command can
+Command dispatch occurs before acquiring the old `Generation` operation gate; a command can
 therefore await `newSession`, `fork`, `switchSession`, or `reload` without deadlocking on the
-submission that invoked it. The native generation context falls back to `PiSession::current()` once
-its prepared `AgentSession` closes, which lets Pi-compatible `withSession` callbacks observe the
+submission that invoked it. The native generation context falls back to `Session`'s current
+generation once its prepared `Generation` closes, which lets Pi-compatible `withSession` callbacks observe the
 replacement before the old JavaScript command returns. There is no `JsContextBroker`: lifetime and
 authority are explicit in the callback argument, while orchestration remains in
-`MultiSessionManager` / `PiSession`.
+`SessionManager` / `Session`.
 
 The top-level JavaScript `pi` object retains a small generation-local `ExtensionRuntime` Adapter.
 Each callback rebinds that Adapter to the latest native context handle; the handle remains valid for
-the generation but resolves the current `PiSession` after new/resume/fork/reload. Process execution
+the generation but resolves the current `Session` after new/resume/fork/reload. Process execution
 stays Node-owned because it is a process primitive, while messages, durable custom entries,
 metadata, tool/model/thinking selection, and replacement setup flow through typed native
-operations into `AgentSession`. Node never edits a session file or reconstructs queue policy.
+operations into `Session`. Node never edits a session file or reconstructs queue policy.
 
 Configuration-form `pi.registerProvider(name, config)` and `pi.unregisterProvider(name)` cross the
 same native capability without mutating a published registry. Load-time registrations are validated
@@ -1810,7 +1844,7 @@ as part of the JavaScript manifest. Runtime calls stage ordered mutations in the
 mutations and prepares the complete replacement product generation. `SessionSlot` binds
 that generation to the session log and commits the overlay only on activation. It is an internal
 implementation detail; JavaScript and other frontend Adapters request replacement through
-`PiSession`. Failure drops the staged batch and preserves the current generation. Calls made during
+`Session`. Failure drops the staged batch and preserves the current generation. Calls made during
 an active run take effect at the next whole-run safe point, while a command's immediately following
 `setModel` acts as a flush barrier. Extension provider state is
 executable runtime state and is never serialized into Pi v4 JSONL.
@@ -1972,7 +2006,7 @@ order. The extended file format and shared transport policy remain intentional R
 
 The independent `pi-plugin-anthropic` provider owns Anthropic Messages projection/SSE parsing, mid-conversation effort/tool deltas and Message Threads (`message-threads-2026-08-12` with automatic stateless fallback), credential precedence, standard configurable routing, Claude Code request mode, browser PKCE authorization-code exchange/refresh, and its Claude catalog as one deep vendor Module. `ModelsPlugin` reuses its standard route for Anthropic-compatible custom providers without importing built-in Anthropic credential or OAuth policy. Claude Code mode preserves thinking signatures and applies OAuth identity headers, the required system identity, and bidirectional canonical tool-name mapping. Explicit `ProviderRequest.metadata_user_id` forwards as `metadata.user_id`; deriving `metadata.user_id` from `session_id` is disabled by default (matching current Pi) and requires opt-in `compat.sendSessionMetadataUserId: true`, while `compat.sessionAffinityFormat: "openrouter"` emits `x-session-id`. `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and Pi-compatible `<agent-dir>/auth.json` credentials are supported; explicit CLI credentials win, followed by environment credentials and stored credentials. Coding owns the shared credential store used by `pi auth login/logout/status` and provider requests: writes use a sibling lock, atomic replacement, and Unix mode `0600`, while status never emits secrets.
 
-The built-in `openai-codex` plugin is installed in every product generation rather than only when Codex is initially selected. It owns the explicit Pi-compatible model catalog, Codex Device OAuth/refresh, and a Codex Responses Adapter. Reusable OpenAI Responses message/tool projection and SSE adaptation live directly in `pi-plugin-openai::responses`; the separate `pi-plugin-xai` provider depends on that plugin crate while retaining its own lifecycle, credentials, headers, payload policy, OAuth device flow, refresh, and Grok catalog. xAI exposes the current Grok 4.5/4.6 Responses models, resolves `XAI_API_KEY` or Pi-compatible stored credentials when rebuilding a generation, supports explicit xAI Device OAuth through `pi auth login xai --oauth`, and resolves stored xAI OAuth credentials immediately before requests. The built-in `pi-plugin-google` provider owns the Google Generative AI projection and current Gemini catalog, resolves `GEMINI_API_KEY` before Pi-compatible stored credentials, and exposes API-key login as `pi auth login google`; Google OAuth identities are not part of this provider. Anthropic, OpenAI, OpenAI Codex, GitHub Copilot, Kimi Coding, Meta, Radius (including custom `oauth: "radius"` gateways), and xAI stored OAuth credentials use the shared request-time refresh transaction. `pi auth login` without a provider builds its selector from built-ins, validated JSONC `models.json` provider IDs, and existing stored credentials; unknown third-party providers receive API-key auth unless `oauth: "radius"` or a provider-owned OAuth capability declares otherwise. Device authorization validates HTTPS verification URLs before invoking the platform browser Adapter; token polling and refresh remain provider-owned while locked atomic `auth.json` persistence remains Coding-owned. At generation construction the Codex plugin credential-blindly probes Codex CLI credentials from `~/.codex/auth.json` and `~/.config/codex/auth.json`; a valid access-token JWT with `chatgpt_account_id` makes the provider selectable. Requests use the ChatGPT Codex Responses endpoint and its required bearer, account, beta, originator, and user-agent headers. Its generation-local transport policy supports SSE, WebSocket, cached WebSocket continuation, and Pi's automatic preference: a WebSocket is reused by session/account, `previous_response_id` sends only a verified context suffix, and a transport failure before the first provider event activates SSE fallback for that session. Connect and per-frame idle waits remain abortable. An explicit HTTP proxy forces the proxied SSE path because the Rust WebSocket client has no proxy-tunnelling Adapter and must not bypass product proxy policy. This reuse does not write or refresh Codex CLI credentials and is not Pi's `/login` flow. The catalog supplies context windows, output limits, input modalities, reasoning support, and costs; it is not remote discovery. `ModelRuntime` keeps the complete registered catalog distinct from its credential-blind available view and exposes provider availability diagnostics. Providers report whether the current immutable generation has enough configuration to be selectable without resolving secret values. Initial selection and `/model` consume the available view, while restore and diagnostics can still inspect registered models. `AgentSession` derives compaction limits from the active generation's current `ModelSpec`, so model switches immediately change threshold and overflow decisions. An explicit session context-window option remains an embedding override.
+The built-in `openai-codex` plugin is installed in every product generation rather than only when Codex is initially selected. It owns the explicit Pi-compatible model catalog, Codex Device OAuth/refresh, and a Codex Responses Adapter. Reusable OpenAI Responses message/tool projection and SSE adaptation live directly in `pi-plugin-openai::responses`; the separate `pi-plugin-xai` provider depends on that plugin crate while retaining its own lifecycle, credentials, headers, payload policy, OAuth device flow, refresh, and Grok catalog. xAI exposes the current Grok 4.5/4.6 Responses models, resolves `XAI_API_KEY` or Pi-compatible stored credentials when rebuilding a generation, supports explicit xAI Device OAuth through `pi auth login xai --oauth`, and resolves stored xAI OAuth credentials immediately before requests. The built-in `pi-plugin-google` provider owns the Google Generative AI projection and current Gemini catalog, resolves `GEMINI_API_KEY` before Pi-compatible stored credentials, and exposes API-key login as `pi auth login google`; Google OAuth identities are not part of this provider. Anthropic, OpenAI, OpenAI Codex, GitHub Copilot, Kimi Coding, Meta, Radius (including custom `oauth: "radius"` gateways), and xAI stored OAuth credentials use the shared request-time refresh transaction. `pi auth login` without a provider builds its selector from built-ins, validated JSONC `models.json` provider IDs, and existing stored credentials; unknown third-party providers receive API-key auth unless `oauth: "radius"` or a provider-owned OAuth capability declares otherwise. Device authorization validates HTTPS verification URLs before invoking the platform browser Adapter; token polling and refresh remain provider-owned while locked atomic `auth.json` persistence remains Coding-owned. At generation construction the Codex plugin credential-blindly probes Codex CLI credentials from `~/.codex/auth.json` and `~/.config/codex/auth.json`; a valid access-token JWT with `chatgpt_account_id` makes the provider selectable. Requests use the ChatGPT Codex Responses endpoint and its required bearer, account, beta, originator, and user-agent headers. Its generation-local transport policy supports SSE, WebSocket, cached WebSocket continuation, and Pi's automatic preference: a WebSocket is reused by session/account, `previous_response_id` sends only a verified context suffix, and a transport failure before the first provider event activates SSE fallback for that session. Connect and per-frame idle waits remain abortable. An explicit HTTP proxy forces the proxied SSE path because the Rust WebSocket client has no proxy-tunnelling Adapter and must not bypass product proxy policy. This reuse does not write or refresh Codex CLI credentials and is not Pi's `/login` flow. The catalog supplies context windows, output limits, input modalities, reasoning support, and costs; it is not remote discovery. `ModelRuntime` keeps the complete registered catalog distinct from its credential-blind available view and exposes provider availability diagnostics. Providers report whether the current immutable generation has enough configuration to be selectable without resolving secret values. Initial selection and `/model` consume the available view, while restore and diagnostics can still inspect registered models. `Session` derives compaction limits from the active generation's current `ModelSpec`, so model switches immediately change threshold and overflow decisions. An explicit session context-window option remains an embedding override.
 
 The built-in Codex catalog includes Pi-derived thinking maps. Every current Codex model exposes
 `xhigh`; GPT-5.6 maps semantic `minimal` to provider effort `low` and additionally exposes `max`.
@@ -2098,14 +2132,14 @@ Rejected/missing catalog endpoints keep the shipped catalog; other refresh failu
 resource diagnostics and leave the baseline usable. This is a generation-scoped snapshot rather
 than Pi's mutable live catalog. It does not persist an account catalog across processes.
 
-Initial selection is part of the `AgentSessionOptions` interface in `pi-session`.
+Initial selection is part of the `SessionOptions` interface in `pi-session`.
 `InitialModelRequest` resolves an explicit request, a restorable session model, the configured
 settings model, the catalog default, or the runtime fallback in that order. Its resolver is a
-private implementation detail of `session_options`; it never reads `models.json`, resolves
+private implementation detail of `runtime/options`; it never reads `models.json`, resolves
 credentials, or registers providers. This keeps file/routing mechanics inside `ModelsPlugin`,
 immutable catalog lookup inside `ModelRuntime`, and new/resumed session policy above both. A removed
 session model falls back to the current catalog with a diagnostic instead of silently restoring an
-unregistered route. The final selection carries that warning into `AgentSession`; its first frontend
+unregistered route. The final selection carries that warning into `Session`; its first frontend
 subscription receives a transient product notice, while Pi v4 storage remains unchanged.
 The same module owns `validate_initial_model_scope`: product composition supplies an isolated
 session's model, selection source, optional configured patterns and available catalog. Inherited
@@ -2716,7 +2750,7 @@ Ordinary Reload with unchanged connection/trust/auth inputs reuses the transport
 immutable tool/metadata/instructions snapshot; it does not run initialize or list tools merely to
 refresh them. Explicit `/mcp reconnect` or a changed connection fingerprint replaces the transport
 and refreshes both tools and initialize-only instructions. This is an approved Rust divergence from
-legacy `AgentSession.reload` plus MCP `session_shutdown`, which close the old connections.
+upstream Pi's TypeScript session reload plus MCP `session_shutdown`, which close the old connections.
 
 `tools/list_changed` refreshes tools through the existing peer. Stable notifications and modern SDK
 subscriptions are established before initial discovery; a monotonic event baseline prevents a race
@@ -2739,7 +2773,7 @@ relevant inventory is pending or failed; they are never guessed or prematurely f
 visible/granted inventory resolves them; completed inventories with no exact match prune them with
 a bounded diagnostic. Any already-named alias whose identity remains ambiguous is quarantined from
 the executable projection after naming, without renaming peers or altering raw transport inventory.
-A generation-local reader captures only a weak `AgentSession`, bound before startup hooks, so MCP
+A generation-local reader captures only a `WeakGenerationHandle`, bound before startup hooks via `bind_generation`, so MCP
 entrypoint activation merges live desired intent and cannot resurrect an earlier hook's explicit
 clear. The supervisor retains none of this executable selection policy.
 
@@ -3199,7 +3233,7 @@ Accounting reads metadata without cloning the entire undeclared schema catalog o
 
 Snapshots live in Agent state and are never written to Pi v4 journals. New runs, explicit model/tool
 configuration, context replacement, reset, restore and generation replacement clear the old snapshot.
-`AgentSession::context_budget` adds the active session window and the model-resolved enabled
+`Session::context_budget` adds the active session window and the model-resolved enabled
 compaction reserve with saturating free-space subtraction. Missing windows remain unknown; disabled
 auto-compaction reserves zero. Invalid selected-model settings leave this optional budget unavailable;
 actual compaction preparation reports the settings error instead of silently using a fallback. Desktop exposes a localized expandable panel from the composer context indicator; CLI `/session`
@@ -3253,11 +3287,12 @@ for examples and the standalone-Agent boundary.
 
 ## Agent layering
 
-`Agent` is the stateful façade. It owns transcript state, active-run cancellation, steering/follow-up queues, subscriptions, and low-level run idleness. It is an `Arc`-backed cloneable handle so another task can call `abort`, `steer`, or `follow_up` while a prompt is running. Continuing from an assistant tail first consumes one steering batch as the new prompt and suppresses only the loop's initial duplicate steering poll; later steering remains queued until the first response completes. Follow-up is consumed only when no steering is available.
+`Agent` is the stateful façade. It owns transcript state, active-run cancellation, steering/follow-up queues (serialized against concurrent async edits through an async `queue_edit_gate` across `drain_steering`, `drain_follow_up`, `replace_identified_queue`, and `clear_identified_queues`), async `ToolIntentSink` hooks, subscriptions, and low-level run idleness. It is an `Arc`-backed cloneable handle so another task can call `abort`, `steer`, or `follow_up` while a prompt is running. Continuing from an assistant tail first consumes one steering batch as the new prompt and suppresses only the loop's initial duplicate steering poll; later steering remains queued until the first response completes. Follow-up is consumed only when no steering is available.
 
-`AgentSession` owns the complete product activity in a private Activity Module: operation admission,
+`Session` (backed by crate-private `Generation`) owns the complete product activity in a private Activity Module: operation admission,
 phase, durable run identity, pending delivery, cancellation handles, and idle notification. Its
-Open/Transitioning/Closed lifecycle remains independent. `prompt` accepts user text and images,
+typed `SessionLifecycle` (`LifecyclePhase::{Open, Transitioning, Closed, ShuttingDown}` in
+`runtime/state.rs`, alongside `RunFlags` and `SessionConfigState`) remains independent. `prompt` accepts user text and images,
 returning `PromptOutcome::Agent`, `Handled`, or `Queued`; it uses steering when a durable run is
 accepting live messages. `run_messages` accepts structured messages and waits for a complete
 `AgentLoopOutcome`. Both share preparation, run records, retry/compaction, settlement, and telemetry.
@@ -3288,17 +3323,21 @@ sessions, `recovery` prepares interrupted journal repair, and `bridge` translate
 observations into persistence acknowledgements and product events. These are private Modules,
 not additional runtime layers or plugin lifecycles.
 
-Managed frontend callers use `PiSession::observe()`; generation-pinned callers query
-`AgentSession::snapshot()/subscribe()`, `catalog()`, and `history()`. The concrete catalog
-and history views expose immutable queries without `Deref`, mutable owners, or a raw runtime/log
-escape. Configuration, execution, and history changes go through Session; whole-session reload
-goes through `PiSession`. Current tool selection comes from `snapshot().agent.active_tools`;
-`catalog().tool_specs()` describes registered tools. Callers use `set_name()` and `shutdown()`;
-the synchronous name adapter and manager-selected shutdown reasons stay crate-private. The Manager
-reuses in-memory logs with its prepared recovery plan. Adapters obtain generation-scoped plugin
-capabilities explicitly through `plugin_context(scope)`. Independent `Agent`, `PiRuntime`, and
-`SessionStore` embeddings remain supported. This is a Rust Interface change; native plugin contracts
-and JS/RPC wire formats are unchanged.
+Managed frontend callers use `Session::observe()`; generation-pinned callers query
+`Session::snapshot()` / `Session::subscribe_run()`, `catalog()`, and `history()`, or register
+synchronous zero-lag observers via `Session::observe_events` / `GenerationHandle::observe_events`.
+The concrete catalog and history views expose immutable queries without `Deref`, mutable owners, or
+a raw runtime/log escape. Configuration, queue, navigation, compaction, and isolated-child
+operations go through `Session` and its grouped borrow handles (`config()`, `queue()`,
+`navigation()`, `compaction()`, `children()`); whole-session reload goes through `Session::reload()`.
+Current tool selection comes from `snapshot().agent.active_tools`; `catalog().tool_specs()`
+describes registered tools. Callers use `config().set_name()` and `close()` (or
+`SessionManager::shutdown()`); the detached name adapter (`set_name_detached`) and manager-selected
+shutdown reasons stay explicit. The Manager reuses in-memory `SessionLog` instances with its
+prepared recovery plan. Adapters obtain generation-scoped plugin capabilities explicitly through
+`plugin_context(scope)`. Independent `Agent`, `PiRuntime`, `SessionState`, and `SessionLog`
+embeddings remain supported. This is a Rust Interface change; native plugin contracts and JS/RPC
+wire formats are unchanged.
 
 Agent and runtime configuration use prepared values. Preparation validates the whole patch,
 resolves tools and provider selection, and renders any dynamic prompt before publishing changes.
@@ -3477,7 +3516,7 @@ Parent-session ancestry is represented only by `parentSessionId`. The optional
 unknown header fields are ignored, and new headers never serialize it. Pi-compatible new-session
 APIs still accept a parent file path, but the manager resolves it to an active session's ID (including
 an unsaved session) or reads the saved v4 parent without modifying its file before generation
-preparation. An unreadable or invalid parent fails the replacement. `AgentSessionOptions` carries
+preparation. An unreadable or invalid parent fails the replacement. `SessionOptions` carries
 only `parent_session_id`. Pi v3 JSON/JS header projections omit the path-based `parentSession`
 property. This is a deliberate Rust storage/API divergence from the upstream v3 path representation;
 ordinary forks continue to record their source session ID.
@@ -3507,12 +3546,15 @@ session tree rather than only the selected branch, so resume and navigation do n
 was already billed. The signed v4 usage ledger remains the storage-level statistics contract for
 operation-attributed usage and adjustments.
 
-`SessionStore` is the concrete durable storage Adapter. It owns validated, durable mutation batches,
-branch/tree fork semantics, and shares `SessionState` projection and payload/query validation inside
-the private `journal` Module. A branch fork copies only the selected message path and applicable
-facts; a tree fork copies all entries, lanes, and applicable facts. Neither copies operation
-records. There is deliberately no public generic `SessionStorage` / `SessionView` seam: no product
-caller varies by backend.
+`SessionState` (`pi-session-store`) owns pure, synchronous, zero-I/O v4 state, two-phase
+`validate` → `ValidatedBatch` → `apply` mutation semantics, and branch/tree fork mutation builders.
+`SessionLog` (`pi-session`) wraps `SessionState` with an optional async `Box<dyn SessionJournal>`
+to provide cancel-safe, write-ahead commits and non-blocking `RwLock` reads. `SessionJournal` and
+`SessionRepository` (`pi-session-store`) define the async storage port implemented by
+`InMemorySessionRepository` (zero-disk) and `pi-session-jsonl::{JsonlJournal, JsonlSessionRepo}`
+(local `.jsonl` files via `tokio::task::spawn_blocking`). A branch fork copies only the selected
+message path and applicable facts; a tree fork copies all entries, lanes, and applicable facts.
+Neither copies operation records.
 
 Fork publication builds and validates its destination state once, encodes the same v4 mutations
 through a 64 KiB `BufWriter`, explicitly flushes and `sync_all`s the temporary file, closes it and
@@ -3539,21 +3581,26 @@ non-entry records directly to their generic decoder and size replay indexes by o
 record counts; alternate valid JSON ordering keeps the compatibility decoder and balanced capacity
 fallback.
 
-Live journal commits use a prepare/validate/persist/apply boundary. Validation reads the current
-state plus a transaction-local overlay of new IDs and lane tips; it does not clone the materialized
-session. After the complete encoded batch is durably appended, the already-validated mutations are
-applied in place through an infallible path. This preserves the rule that a rejected or failed
-append cannot advance live state while keeping incremental commit work independent of accumulated
-message payload size. The read model also retains open-operation indexes by lane, so admission and
-recovery queries scale with currently open operations rather than rescanning the complete record
-history. These are internal JSONL implementation details and do not change the existing v4 wire
-shape.
+Live journal commits in `SessionLog` use a cancel-safe prepare/validate/persist/apply boundary.
+Under the async writer mutex, `SessionState::validate` reads current state under a brief `RwLock`
+read guard (plus a transaction-local overlay of new IDs and lane tips, without cloning the
+materialized session) and returns a `ValidatedBatch`, then drops the read guard before async I/O.
+Write-ahead persistence (`SessionJournal::materialize` or `append`) runs inside a spawned task on
+the log's Tokio executor, so dropping the caller's future mid-`.await` still finishes applying any
+acknowledged write to memory without disk/memory drift; a rejected or failed write leaves in-memory
+state unchanged and retryable. After durable persistence succeeds, `SessionState::apply` commits
+the validated batch in place under a brief write guard through an infallible path, while synchronous
+readers never wait on journal I/O. The read model also retains open-operation indexes by lane, so
+admission and recovery queries scale with currently open operations rather than rescanning the
+complete record history. These are internal persistence details and do not change the existing v4
+wire shape.
 
-The private journal persistence owner shares one lazy append writer through the existing store
-mutex. On Unix, `create` and first materialization retain their append descriptor; read-only open
-does not acquire write access, and the first later commit opens it once. Store clones and generation
-reloads reuse that owner, and the last owner drops the descriptor. Non-Unix builds keep reopening
-on each append until an equivalent inexpensive file-identity check is available there.
+In `pi-session-jsonl`, `JsonlJournal` owns one lazy `JournalWriter` behind a mutex and executes all
+blocking filesystem I/O inside `tokio::task::spawn_blocking`. On Unix, `create` and first
+materialization retain their append descriptor; read-only open does not acquire write access, and
+the first later commit opens it once. `SessionLog` clones and generation reloads share that same
+`JsonlJournal`, and the last owner drops the descriptor. Non-Unix builds keep reopening on each
+append until an equivalent inexpensive file-identity check is available there.
 Each commit still writes the encoded batch and calls `sync_data` before applying live mutations.
 Path metadata is checked before the write and against descriptor metadata after synchronization:
 identity, length, modification time, permissions and Unix ownership must remain consistent. These
@@ -3573,10 +3620,11 @@ Run start, message ends, tool/results and run finish keep their existing separat
 
 Native queue snapshots additionally expose `QueuedMessageSnapshot { entry_id, kind, text }`;
 Pi-compatible JSON continues exposing only `steering` and `followUp`. IDs identify input even
-when two items have identical text and timestamps. `cancel_queued` and `move_queued` belong to
-Session activity. Live Agent queues retain these IDs and exclude consumption while the owner
-commits a queue edit; a stale/consumed identity rejects the edit before persistence. Clear uses
-the same exclusion for both live queues. No frontend clears and reconstructs queues itself.
+when two items have identical text and timestamps. `Session::queue().cancel` and `Session::queue().move_item` belong to Session activity. Live Agent
+queues retain these IDs and serialize `replace_identified_queue` / `clear_identified_queues`
+against `drain_steering` / `drain_follow_up` through `pi-agent`'s async `queue_edit_gate` across
+async `SessionLog` commits; a stale/consumed identity rejects the edit before persistence. Clear
+uses the same exclusion for both live queues. No frontend clears and reconstructs queues itself.
 Internal park/bind operations publish full native snapshots with transient
 `QueueUpdateOrigin::Retimed`, preserving new editable identities. RPC omits a wire frame for this
 scheduling-only operation while still acknowledging the observer/writer fence. Explicit enqueue,
@@ -3612,8 +3660,7 @@ metadata. Otherwise it materializes a new document, leaving every retained snaps
 Writers neither copy nor refresh the document. The cached view lives until replacement or store
 drop, so a read followed by writes can retain one previous revision's document in memory.
 This is an internal Rust read-cache optimization; v4 persistence, mutation validation, and Pi's
-append-only tree behavior are unchanged. The owning `SessionStore::load` API remains as a
-compatibility adapter for callers that require an independently owned document; runtime and plugin
+append-only tree behavior are unchanged. The owning `SessionLog::load` / `SessionLog::document` API remains for callers that require an independently owned document; runtime and plugin
 read paths should use the shared view so repeated context, usage, and branch queries do not clone
 the full session.
 
@@ -3629,10 +3676,10 @@ operations without projecting a document; only an actually interrupted operation
 full tree/record view required by the reducer.
 
 Interrupted v4 operations use two-phase opt-in safe replay rather than eager mutation on open:
-- **Phase 1 (zero-I/O open):** `open_session` / `open_store` performs zero provider requests, zero
+- **Phase 1 (zero-I/O open):** `SessionManager::open_session` / `Session::open_standalone` / `Session::open_log` performs zero provider requests, zero
   tool executions, and zero journal writes for an interrupted operation. Instead, it exposes an
   immutable `PendingSessionRecovery` view (`ModelStep`, `DeferredPoll`, `ToolBatch`, `Compaction`,
-  or `BranchSummary`) across native `AgentSession`, TUIpending-recovery banners, and RPC
+  or `BranchSummary`) across native `Session`, TUI pending-recovery banners, and RPC
   `get_state.pendingRecovery` (omitted when `None` for v3 wire conformance). `/reload` and `/quit`
   preserve that pending state untouched.
 - **Abandon gate:** `abandon_interrupted()`—also invoked automatically before mutating session
@@ -3644,7 +3691,7 @@ Interrupted v4 operations use two-phase opt-in safe replay rather than eager mut
   `DeferredHandle` is present, and appends `OperationFinished { outcome: Aborted }`.
 - **Phase 2 (`resume_interrupted`):** Opted into explicitly via CLI `--continue --resume-run`, TUI
   `/continue`, RPC `resume_interrupted`, or `pi-daemon` `recovered_from_crash` continuation. Live
-  runs record pre-provisioned `StepAttempt` and `ToolStarted` (`ToolIntentSink`) records before
+  runs record pre-provisioned `StepAttempt` and `ToolStarted` (via async `ToolIntentSink`) records before
   provider/tool dispatch. On resume, already-persisted `ToolResult` entries are reused verbatim;
   unresolved tool calls re-execute only when both `ToolStarted.replay` and the current generation's
   `Tool::replay_policy()` are `ToolReplay::Safe` (re-checking current `tool_call` hooks strictly for
@@ -3660,7 +3707,7 @@ Interrupted v4 operations use two-phase opt-in safe replay rather than eager mut
   the user (`Esc` / `abort`, settling with `OperationFinished { outcome: Aborted }` and a trailing
   `StopReason::Aborted` assistant message) or halts on a `StopReason::Error` response without
   leaving an open crash record, `/continue`, `--continue --resume-run`, and RPC `resume_interrupted`
-  fall through to `AgentSession::continue_stopped()`, which omits trailing `Aborted`/`Error`
+  fall through to `Session::continue_stopped()`, which omits trailing `Aborted`/`Error`
   assistant entries via durable `ContextEdit` records and invokes `Agent::continue_run()` from the
   preserved prompt or aborted `ToolResult` tail without blindly re-executing aborted tools.
 Newest-first branch queries traverse ancestors lazily and stop at the requested limit or bound.
@@ -3676,7 +3723,7 @@ flat files remain discoverable by `/resume`, which filters by the session header
 `JsonlSessionRepo::resolve_exact_id` owns the CLI's project-scoped session identity lookup and uses
 the same directory/filename layout. Resolution is read-only: an existing ID yields its metadata, while a
 missing ID yields a timestamped `..._<id>.jsonl` target without creating a directory. The chosen ID
-then enters `MultiSessionManager::create_session` through `CreateSessionOptions::session_id`;
+then enters `SessionManager::create_session` through `CreateSessionOptions::session_id`;
 its internal runtime target injects the ID into the new session header after generation preparation.
 The product factory never sees the
 storage target, keeping the adapter thin and deferred persistence intact.
@@ -3733,20 +3780,22 @@ JSONL loading repairs only a syntactically torn final append, using a sibling te
 atomic rename. A complete schema-invalid final line and every malformed middle line are hard errors.
 A valid final line missing its newline receives the newline before further appends.
 
-New agent sessions use a deferred `SessionStore`: the header and exact encoded mutations accumulate
-in memory until the first assistant `message_end`, then are written together as one JSONL file.
+New persistent sessions use a deferred `SessionLog` backed by an unmaterialized `SessionJournal`:
+the header and validated mutations accumulate in pure `SessionState` until the first user or
+assistant `message_end` (`SessionState::has_conversation` / `ValidatedBatch::contains_conversation`),
+when `SessionLog` passes the header and complete backlog to `journal.materialize(&header, &backlog)`.
 Startup followed by quit, interruption before that event, and shell-only use therefore leave no
 empty session in the resume list. Existing/opened logs remain immediately durable, and an unsaved
-log cannot be forked. Whole-session reload reuses the in-memory log so reloading plugins and
-resources does not accidentally create or discard an unsaved session.
-The same shared `SessionStore` is reused for already-materialized sessions: candidate preparation and
+log cannot be forked. Whole-session reload reuses the in-memory `SessionLog` so reloading plugins
+and resources does not accidentally create or discard an unsaved session.
+The same shared `SessionLog` is reused for already-materialized sessions: candidate preparation and
 old-plugin shutdown must share one mutation sequence. Final shutdown checkpoints and usage records
 therefore remain visible to the next generation instead of being overwritten by an independently
-opened journal with an older sequence. Resuming the already-active file, including a canonical path
-alias, follows the same ownership rule.
-The CLI also retains the fully validated `SessionStore` used to recover the persisted cwd and hands
-that handle to `MultiSessionManager`; generation construction does not replay the same JSONL file a
-second time. Settled sessions keep recovery query-first: the header is read directly, queue and
+opened journal with an older sequence. Resuming the already-active storage key, including a
+canonical path alias, follows the same ownership rule.
+The CLI also retains the fully validated `SessionLog` used to recover the persisted cwd and hands
+that handle to `SessionManager` (via `SessionSource::Log`); generation construction does not replay
+the same JSONL file a second time. Settled sessions keep recovery query-first: the header is read directly, queue and
 operation state come from indexed entries plus the record ledger, and runtime context walks only
 the active branch. Interrupted-operation reduction may materialize a revision-scoped document, but
 subsequent repairs advance the journal revision and context restoration still reads current indexed
@@ -3781,16 +3830,18 @@ same-ID deferred-target correction before appending it. Recovery validation reso
 target, so resume reconstructs the transformed user, assistant, or tool-result message rather than
 the pre-hook value while ordinary display-text metadata remains intact.
 
-`AgentSession::create(runtime, path, options)` and `AgentSession::open(runtime, path, options)`
-adapt the v4 tree to `PiRuntime` and return the activated session's stable `Arc<AgentSession>`
-identity. Configuration changes are v4 entries and completed
+`Session::ephemeral`, `Session::create_standalone`, `Session::open_standalone`, and
+`Session::open_log` adapt the v4 tree to `PiRuntime` and return activated `Session` handles.
+Configuration changes are v4 entries and completed
 messages are persisted on `message_end`; generation-local prompts and resource diagnostics are not
 duplicated into session storage. Opening restores data state only; executable plugins and resources
 always come from the supplied runtime. Checkout, branch summaries, and compaction rebuild runtime
 context immediately.
-Preparation and `PreparedAgentSession` are crate-private. The Manager binds capabilities during
-preparation and activates the new session after old-session shutdown. Generation factories provide
-bindings through `PreparedSessionGeneration::bind_session`; callers do not activate sessions.
+Preparation and `PreparedGeneration` are crate-private. `SessionManager` binds capabilities during
+preparation and activates the new generation after old-generation shutdown. Generation factories
+provide plugin context bindings through `PreparedSessionGeneration::bind_plugin_context(Arc<PiPluginContext>)`
+and read-only observer bindings through `PreparedSessionGeneration::bind_generation(FnOnce(GenerationHandle))`;
+callers do not activate generations directly.
 
 The internal `pi-session` compaction Module separates computation from its two Adapters.
 `runtime/compaction/algorithm.rs` owns deterministic token estimates, cuts over already-projected
@@ -3801,7 +3852,7 @@ cut computation, and enriches the completed preparation through the selected pol
 normalizes each summary message through the existing history converter and sequences normal or
 split-turn summaries through the injected completer. Normalization does not use provider-context
 repair, so serialization never synthesizes missing tool results. `runtime_adapter.rs` binds the
-completer to `PiRuntime` and converts requests and responses. `AgentSession` retains model pinning,
+completer to `PiRuntime` and converts requests and responses. Crate-private `Generation` retains model pinning,
 retry progress, cancellation, hooks, checkpoint persistence, and context activation. The crate-root
 Interface, Coding policy, branch-summary reuse, and separate ephemeral retention policy are unchanged.
 
@@ -3814,7 +3865,7 @@ use provider usage plus trailing heuristics; edits and compactions invalidate us
 source identity, not by arbitrary ordering of message timestamps. Heuristic fallback counts only the
 effective system prompt. Product usage remains unknown until a new applicable assistant checkpoint.
 
-`AgentSession::compact` aborts and awaits an active run before manual compaction. Automatic compaction
+`Session::compaction().compact` aborts and awaits an active run before manual compaction. Automatic compaction
 runs before/after requests and between a completed tool result and the next request in the same run.
 Text input interception and resource expansion precede the pre-prompt check, so handled input does
 not compact or edit the previous turn. The prepared input keeps its generation lease through both.
@@ -3829,7 +3880,13 @@ again before persistence. Cancelling a summary does not erase queued input or al
 
 Overflow classification follows current Pi's provider patterns, including HTTP 413, provider-specific
 bodyless errors, non-overflow exclusions, successful input overflow, and zero-output near-window
-length stops. Rust's typed provider-error wrapper is removed before matching anchored error text.
+length stops. Explicit provider error-text classification (`ProviderErrorClass::{ContextOverflow,
+Transient, Other}`) is owned by `Provider::classify_error` (defaulting to Pi's provider-neutral
+tables in `pi-plugin`, with vendor overrides such as Cerebras's bodyless 400/413 rule in the
+owning provider plugin and wrapper delegation across credential/gateway/routing overlays); Rust's
+typed provider-error wrapper is removed before matching anchored error text. Window-based implicit
+overflow (`usage > context_window` and zero-output near-window length stops) and recovery policy
+remain in Session.
 An early length stop below the selected model's original output limit can recover independently of
 the context threshold. Only the selected model's applicable response can trigger recovery. Failed
 attempts and associated tool results are durably omitted with ordinary v4 `context_edit` entries
@@ -3894,7 +3951,7 @@ generation. Callback contexts remain domain-specific. Session observer failures 
 `PluginDiagnostic`; before-hook results chain in registration order, the last non-empty
 result wins, and the first cancellation short-circuits, matching Pi's extension runner.
 
-`AgentSession` retains the runtime's `Arc<PluginDriver>` and directly invokes its `session_*`
+`Generation` retains the runtime's `Arc<PluginDriver>` and directly invokes its `session_*`
 methods. Session identity and generation are immutable data supplied through `SessionDispatchContext`;
 the driver builds callback contexts from that metadata and its generation-bound capability epoch.
 Agent and Session failures share one ordered `PluginDiagnostic` sink, exposed through
@@ -3906,7 +3963,7 @@ the contextual diagnostic display string. RPC projects the raw message, not nest
 This does not change hook classification: Pi's `tool_call` propagates without an extra diagnostic,
 whereas `user_bash` reports once and fails closed; ordinary observer failures allow later hooks to run.
 There is no separate Session driver or dispatch wrapper.
-`AgentSessionOptions` configures session policy, not plugin sources.
+`SessionOptions` configures session policy, not plugin sources.
 The complete replacement generation is prepared before the old generation receives
 `session_shutdown(reload)`. Preparation failure leaves the old generation running; successful
 activation emits shutdown on the old instances, start on the new instances, then publishes the
@@ -3917,26 +3974,27 @@ append their final custom state entries and usage. Context retirement happens af
 including on cancellation; repeated shutdown cannot run those hooks again. This matches current
 Pi's shutdown-before-extension-invalidation order while retaining Rust's transactional preparation.
 
-Plugin-context scalar and point queries use narrow reads owned by `Agent`, `AgentSession`, and
-`SessionStore`: current model/thinking/running state does not clone the transcript, activity checks do
+Plugin-context scalar and point queries use narrow reads owned by `Agent`, `Generation`, and
+`SessionLog`: current model/thinking/running state does not clone the transcript, activity checks do
 not clone the frontend snapshot, and session id/name/label/entry/header reads do not reconstruct a
 `SessionDocument`. Coherent multi-entry inspection remains the explicit `SessionSnapshot` path.
 
-`MultiSessionManager` is the multi-session product Module above `AgentSession`. It owns the injected
-`SessionGenerationFactory` and keeps its active-session map private. Its public acquisition Interface
-is `create_session(CreateSessionOptions)` and `open_session(source, OpenSessionOptions)`.
-Creation options combine workspace, path, optional ID/header metadata, and generation overlay;
-opening accepts a path or `SessionSource::Store` without replaying an already-loaded journal.
-Open options apply only to a newly acquired handle, preserving reuse of already-active paths.
-Ordinary acquisition,
-replacement, close, and shutdown operations remain exclusive. UUID-addressed isolated-session
-preparations share the read side of that lifecycle gate, so parallel tool calls can build children
-concurrently while still excluding replacement, close, and shutdown. Opening an already-active
-path reuses its `PiSession`; creating or switching to a path owned by another handle fails before
-any session lifecycle transition starts. Acquisition and replacement operations retain their
-lifecycle guard through registration or replacement publication even if their original caller is
-cancelled, so a competing operation cannot claim a candidate path mid-transition. Manager shutdown
-waits behind that guard, then drains and closes every managed handle.
+`SessionManager` is the multi-session product module above crate-private `Generation`. It owns the
+injected `SessionGenerationFactory` and keeps its active-session map private. Its public acquisition
+interface is `create_session(CreateSessionOptions)` and `open_session(source, OpenSessionOptions)`.
+Creation options combine `SessionPersistenceConfig::{Ephemeral, Journal, Repository}`, optional
+ID/header metadata/wire fields, and generation overlay; opening accepts a locator,
+`SessionSource::Opened(OpenedJournal)`, or `SessionSource::Log(SessionLog)` without replaying an
+already-loaded journal.
+Open options apply only to a newly acquired handle, preserving reuse of already-active keys.
+Ordinary acquisition, replacement, close, and shutdown operations remain exclusive. UUID-addressed
+isolated-session preparations share the read side of that lifecycle gate, so parallel tool calls can
+build children concurrently while still excluding replacement, close, and shutdown. Opening an
+already-active storage key reuses its `Session`; creating or switching to a key owned by another
+handle fails before any session lifecycle transition starts. Acquisition and replacement operations
+retain their lifecycle guard through registration or replacement publication even if their original
+caller is cancelled, so a competing operation cannot claim a candidate key mid-transition. Manager
+shutdown waits behind that guard, then drains and closes every managed handle.
 
 ## Memory systems
 
@@ -4325,19 +4383,19 @@ are preserved. Provider-neutral storage, retrieval and record contracts remain a
 memory implementations can use ordinary plugin factories without adding a new lifecycle.
 
 The plugin-facing custom-entry capability permits an atomic extension-state append while the Agent
-itself owns the prompt operation. `SessionStore` still assigns the shared mutation sequence; busy
+itself owns the prompt operation. `SessionLog` still assigns the shared mutation sequence; busy
 compaction, switch, fork, and tree operations remain rejected. This preserves Pi extension-state
 semantics without weakening other session mutation gates. The ordinary capability continues to
-return only success, while the concrete first-party `AgentSession::append_custom_record` Interface
+return only success, while the concrete first-party `Session::navigation().append_custom_record` interface
 returns the committed `SessionRecord` when a product feature needs its assigned id and sequence for
 a durable cursor.
 
 `SessionContext::launch_isolated_session` is a deliberate Rust product extension seam rather than
-Pi core workflow policy. It creates a fresh `PiSession` through the same
+Pi core workflow policy. It creates a fresh `Session` through the same
 `SessionGenerationFactory`, starts one user-message run, and returns a generation-bound opaque
 handle with `wait` and `abort`. Optional initial active tools, model, and thinking level inherit
-from the caller when omitted. `MultiSessionManager` resolves those values into one complete
-`AgentSessionInitialState`, rejects any tool selection outside the caller's active-tool ceiling,
+from the caller when omitted. `SessionManager` resolves those values into one complete
+`SessionInitialState`, rejects any tool selection outside the caller's active-tool ceiling,
 and passes it through the generation request for product-policy validation. `SessionSlot`
 applies that state before session construction, so the first provider request, initial model/thinking
 records and header tool selection agree. The generation
@@ -4354,30 +4412,30 @@ selection (or the first `ActiveToolsChange` in older v4 logs), and admits deferr
 current parent's visible catalog. Later selection changes do not replace that original grant.
 Plugin activation, including MCP auto-enabling, then follows the
 same policy for user and child sessions within these catalogs. The caller's
-`PiSession` is never replaced. The manager registers
-the isolated handle like every other active session so path ownership, plugin-context binding, and
-shutdown remain centralized; frontends retain their explicitly returned primary `PiSession` rather
+`Session` is never replaced. The manager registers
+the isolated handle like every other active session so key ownership, plugin-context binding, and
+shutdown remain centralized; frontends retain their explicitly returned primary `Session` rather
 than deriving presentation ownership from the manager inventory. An owner-scoped
-`IsolatedSessionObservation` exposes only the child's id, cwd, snapshot, ordered event subscription,
+`IsolatedSessionObservation` exposes only the child's id, location, snapshot, ordered event subscription,
 and observation of its own isolated descendants. This lets product frontends display live child
 activity without exposing prompt, abort, replacement, or other control operations and without
-promoting the child to a frontend-owned `PiSession`. Isolated files live below the
+promoting the child to a frontend-owned `Session`. Isolated files live below the
 owning session's sibling directory and therefore do not enter the top-level resume listing. Closing
 an owner closes its registered isolated descendants. Completed child logs remain outside top-level
 resume discovery; a frontend may resolve one through its parent link as a read-only snapshot without
 registering or resuming it as a primary session. For an explicit Desktop stop action, the Adapter
-uses its observed child-to-parent metadata to resolve the directly owning managed `PiSession` and
-invoke that owner's isolated-session abort; the observation capability itself remains read-only,
+uses its observed child-to-parent metadata to resolve the directly owning managed `Session` and
+invoke that owner's isolated-session abort (`children().abort(...)`); the observation capability itself remains read-only,
 and the child is not promoted into frontend ownership. This also preserves immediate ownership for
 nested children instead of routing every cancellation through the root. Persistent turn handles,
 agent-tree ownership and message routing are feature-owned layers over this interface. Persisted
 direct-child reattachment is the same manager-owned operation described below. Parallel isolated
 launches prepare their complete runtime generations concurrently;
 the manager's lifecycle gate prevents an owner replacement, close, or shutdown from racing those
-preparations, and the UUID-derived paths avoid active-path collisions. Once the child and its initial
+preparations, and the UUID-derived keys avoid active-key collisions. Once the child and its initial
 turn are registered in the isolated-session table, launch releases that shared gate before awaiting
 live-turn admission so an idle freshness refresh on the child can acquire the exclusive gate without
-deadlocking, and live-turn readiness follows `PiSession` generation replacements.
+deadlocking, and live-turn readiness follows `Session` generation replacements.
 
 Isolated turn tasks have manager-owned, abort-on-drop supervisor handles. A prompt panic becomes
 an explicit retained terminal failure rather than an unobserved task exit. Launch cancellation and
@@ -4484,7 +4542,7 @@ type or subagent-specific revision exists. Delivery then projects the event into
 typed `agent_message` carrying `sourceRecordId`/`sourceRecordSeq`.
 
 `wait_agent` observes the runtime's change watch for agent-state and collaboration-message updates
-before reading the authoritative root and recipient snapshots; there is no direct `PiSession`
+before reading the authoritative root and recipient snapshots; there is no direct `Session`
 handle or session-runtime crate dependency inside `pi-plugin-subagents`. A wait result
 claims matching unconsumed event records and returns their content. Before the next provider
 request, the context hook recognizes those event ids in the persisted `wait_agent` result and
@@ -4562,7 +4620,7 @@ The generic isolated-session capability now owns a persistent child session with
 turn handles. It supports non-starting message delivery (including typed custom messages via
 `IsolatedSessionHandle::send_custom_message`), idle mailbox retention, queued follow-ups,
 turn-specific wait, turn-specific abort, and idle child reattachment
-(`SessionContext::restore_isolated_session`) while keeping concrete `AgentSession` and `PiSession`
+(`SessionContext::restore_isolated_session`) while keeping concrete `Session` and internal `Generation`
 values hidden from plugins. Native ABI 38 exposes custom-entry receipts, intended session paths,
 custom isolated-message delivery, and isolated-session reattachment on `SessionContext`; ABI 20 and
 ABI 21 added persistent turn handles and bounded fork turns. They add no Pi v4 record variant: messages, queue
@@ -4600,12 +4658,12 @@ design, not parity with Pi's subprocess-based example extension.
 The other five tools use ordinary tool presentation. There is no
 workflow-item or legacy-tool projection. Isolated child files remain outside top-level resume
 discovery; live control remains with the owning session.
-Each `PiSession` has one replaceable current `AgentSession`. Its internal `SessionSlot`
+Each `Session` has one replaceable current `Generation`. Its internal `SessionSlot`
 accepts one validated `ResolvedSessionTransition` under the manager lifecycle write guard, dispatches
 `session_before_switch` or `session_before_fork`, settles the active agent, prepares the complete
-next product generation, binds it to the target session log, completes any fallible publication
+next product generation, binds it to the target `SessionLog`, completes any fallible publication
 validation, emits old `session_shutdown`, emits
-new `session_start`, and only then publishes the new session through a Tokio watch channel.
+new `session_start`, and only then publishes the new generation through a Tokio watch channel.
 Cancellation before the manager lifecycle gate is acquired performs no preparation. After
 acquisition, ordinary caller cancellation drops only the caller's result while the guarded
 replacement finishes publication, including prepared import publication. Direct internal transition
@@ -4614,25 +4672,28 @@ candidate and rolls back any owned stage. Manager shutdown is different: its man
 and rolls back an unpublished replacement before shutdown waits for that same gate, preventing an
 active replacement-generation startup hook from deadlocking process exit. Explicit per-session close
 uses a slot-local signal with the same pre-gate ordering and cannot be bypassed by a replacement that
-has just acquired the gate. Preparation failure leaves the current session open, while a successful replacement
-closes stale `AgentSession` handles so they reject later mutations. New,
+has just acquired the gate. Preparation failure leaves the current generation open, while a successful replacement
+closes stale `Generation` handles so they reject later mutations. New,
 resume, reload, and fork use this transaction. Fork creates a Pi v4 branch copy before
 preparation and removes it if candidate preparation fails. Publication validation is the last
-fallible step before lifecycle transition. `AgentSessionShutdownGuard` closes the current session
+fallible step before lifecycle transition. `GenerationShutdownGuard` closes the current generation
 when shutdown returns or is cancelled, while candidate activation commits generation-external
 state before awaiting `session_start`. The lifecycle APIs expose only forward execution for those
 effects. A validation error
-therefore drops the prepared candidate and its publication guard while the current session remains
+therefore drops the prepared candidate and its publication guard while the current generation remains
 open. Successful replacement keeps the Pi order `old session_shutdown → new session_start → watch
 publication → publication commit`.
 
-Session History owns v4 storage and exposes `SessionStore::main_branch_snapshot`, a read-only projection
-of the active branch, lane pointer, name, and labels into consistently sequenced mutations. Its native
-v4 import stage copies exact bytes into a create-only destination with destination-owned writable
-permissions, including a complete final line without a newline or an ignored torn tail. Validation
-records required tail repair without changing staged bytes, and the shared writer applies that repair
-immediately before its first append. Rollback permanently retires the staged writer so retained
-`SessionStore` clones cannot reopen a discarded path. Cleanup moves the destination to a
+`SessionLog` / `SessionHistory` expose `main_branch_snapshot` (backed by
+`SessionState::create_main_branch_snapshot_mutations`), a read-only projection
+of the active branch, lane pointer, name, and labels into consistently sequenced mutations.
+`pi-session-jsonl`'s native v4 import stage (`stage_session_import`) copies exact bytes into a
+create-only destination with destination-owned writable permissions, including a complete final line
+without a newline or an ignored torn tail, and returns a `pi_session_store::StagedJournal`.
+Validation records required tail repair without changing staged bytes, and the shared `JsonlJournal`
+writer applies that repair immediately before its first append. Rollback (dropping the uncommitted
+`StagedJournal` or `StagedPublicationGuard`) permanently retires the staged writer so retained
+`SessionLog` clones cannot reopen a discarded path. Cleanup moves the destination to a
 transaction-unique same-directory quarantine name before comparing file identity, removes only the
 owned object, and preserves an object installed at the public path.
 
@@ -4640,31 +4701,33 @@ The first-party `SessionTransferPlugin` owns `/export`, `/import`, and `/share` 
 including safe self-contained HTML serialization, path expansion, confirmation, and GitHub
 CLI/viewer-URL behavior. JSONL export omits abandoned branches and runtime records and clears
 parent-session provenance from the exported header without changing the source log. `/import`
-uses Session History's `StagedSessionImport` rather than a duplicate codec. A thin plugin-owned
-`PreparedSessionSwitch` wrapper transfers the stage and its erased prepared-store resource into the
-managed replacement transaction. The transaction downcasts and validates that resource, reuses the
-exact shared `SessionStore`, retains the publication guard when caller cancellation detaches ongoing
-work, validates its owned identity after preparation and before the irreversible lifecycle sequence,
-drops it on switch cancellation, preparation failure, or validation failure, and commits it
-synchronously after the new session is published. That validation is the final portable pathname
-identity observation. An external writer with parent-directory mutation rights can replace the path
-during later lifecycle hooks because the operating systems provide no conditional pathname-to-watch
-publication primitive. The exact shared writer identity remains pinned, so later appends reject a
-mismatched public path without deleting its replacement. The generic session runtime still opens only validated v4 storage, and the CLI renders
-the generic confirmation without switching on transfer command names.
+uses `pi_session_jsonl::stage_session_import` (returning `StagedJournal`) rather than a duplicate
+codec. A thin plugin-owned `PreparedImport` (`PreparedSessionSwitch`) wrapper splits
+`staged.into_parts()` into `(OpenedJournal, StagedPublicationGuard)`, builds a `SessionLog`, and
+transfers the log and publication guard into the managed replacement transaction (with zero
+`as_any` backend downcasting). The transaction reuses the exact shared `SessionLog`, retains the
+publication guard when caller cancellation detaches ongoing work, validates its owned identity after
+preparation and before the irreversible lifecycle sequence, drops it on switch cancellation,
+preparation failure, or validation failure, and commits it synchronously after the new generation is
+published. That validation is the final portable pathname identity observation. An external writer
+with parent-directory mutation rights can replace the path during later lifecycle hooks because the
+operating systems provide no conditional pathname-to-watch publication primitive. The exact shared
+writer identity remains pinned, so later appends reject a mismatched public path without deleting
+its replacement. The generic session runtime still opens only validated v4 storage, and the CLI
+renders the generic confirmation without switching on transfer command names.
 
 Ordinary managed resume opens the selected native v4 path directly after `session_before_switch`
 permits the transition. It does not create a derived destination or replacement-specific notice.
 Explicit `/import` validates and stages a native v4 source, retains the publication guard when caller
 cancellation detaches ongoing work, validates the owned identity after preparation, and commits only
-after the new session is published. Close, shutdown, cancellation, preparation failure, and
+after the new generation is published. Close, shutdown, cancellation, preparation failure, and
 publication validation failure discard the unpublished destination while leaving the source unchanged.
 
 
 This ownership is a deliberate Rust plugin-first decomposition of Pi's
 `core/session-export.ts` and `core/agent-session-runtime.ts::importFromJsonl`. It preserves the
 existing Rust v4 wire format, lazy session materialization, and resume event ordering. Rust callers
-use `pi_session::stage_session_import` for the shared staging transaction and
+use `pi_session_jsonl::stage_session_import` for the shared staging transaction and
 `pi_plugin_session_transfer::export::export_branch` for transfer presentation; interactive imports
 remain `/import` commands.
 
@@ -4758,7 +4821,7 @@ agent_end
 agent_settled                     session-owned; after all automatic continuation
 ```
 
-Listeners execute and settle in subscription order. Low-level Agent idle state is published only after `agent_end` listeners finish. Product settled state is published only after every `agent_settled` plugin callback finishes; callback failures are diagnostic and do not suppress that event.
+Listeners execute and settle in subscription order. Low-level Agent idle state is published only after `agent_end` listeners finish. Product settled state is published only after every `agent_settled` plugin callback finishes; callback failures are diagnostic and do not suppress that event. Durable journal commits (`SessionLog` write-ahead `materialize`/`append`, including `ToolIntentSink` pre-execution `StepAttempt`/`ToolStarted` records) complete before `SessionState::apply` and product event publication.
 
 ## Current validation
 
@@ -4773,8 +4836,8 @@ The workspace includes an end-to-end test where two delay tools complete in reve
 Runtime fault isolation, transport resilience, and diagnostic observability are additionally enforced across layers:
 
 - **Panic containment and terminal recovery:** `pi-plugin` wraps synchronous and polled asynchronous Agent, Session, Boundary, and Provider callbacks in `catch_unwind` (`PluginDiagnostic`), `ToolScheduler` converts panics in `prepare_arguments`, `validate_arguments`, and `execute` into structured `ToolResult` errors while preserving `tool_call`/`tool_result` pairing, `pi-runtime` isolates panicking slash commands as `RuntimeError::Command`, and `apps/pi-cli` installs a process-wide atomic panic hook that restores raw/alternate-screen terminal state before delegating to the panic printer.
-- **Transport timeouts and generative invariants:** `ReqwestTransportConfig` separates TCP connect timeout (default 30s), OS TCP keepalive (default 30s), initial header timeout, and per-chunk `stream_idle_timeout` (`PI_HTTP_STREAM_IDLE_TIMEOUT_SECS`, default 90s remote when `timeout` is unset). Property-based (`proptest`) suites verify arbitrary chunk splits in `SseDecoder`, interrupted/malformed tool-argument events in `StreamAssembler`, and arbitrary torn-tail/branch/compact/fork sequences in `SessionStore` and `AgentSession`, alongside a 1,000-turn `MultiSessionManager` soak and file-descriptor leak gate (`soak_stability`).
-- **Flight-recorder telemetry and `pi doctor`:** `pi-telemetry` keeps its default feature set strictly zero-disk; opting into the `flight-recorder` feature (enabled by `pi-coding` and `pi-cli`) adds `FlightRecorderSink`, which maintains a bounded in-memory ring buffer and lazily writes size-rotated, credential-scrubbed JSONL spans below `<agent-dir>/logs/telemetry.jsonl`. `ProductSessionFactory` gates the recorder off until `bind_session` confirms `session.history().is_persistent()` (unless overridden by `PI_TELEMETRY_LOG=1`), keeping `--no-session` runs strictly disk-free. `pi doctor [--json]` inspects host native ABI/build fingerprints, storage locks, installed native plugins, offline auth readiness, workspace session integrity, and recent error spans without network calls or secret exposure.
+- **Transport timeouts and generative invariants:** `ReqwestTransportConfig` separates TCP connect timeout (default 30s), OS TCP keepalive (default 30s), initial header timeout, and per-chunk `stream_idle_timeout` (`PI_HTTP_STREAM_IDLE_TIMEOUT_SECS`, default 90s remote when `timeout` is unset). Property-based (`proptest`) suites verify arbitrary chunk splits in `SseDecoder`, interrupted/malformed tool-argument events in `StreamAssembler`, and arbitrary torn-tail/branch/compact/fork sequences in `SessionState`, `SessionLog`, and `Session`, alongside a 1,000-turn `SessionManager` soak and file-descriptor leak gate (`soak_stability`).
+- **Flight-recorder telemetry and `pi doctor`:** `pi-telemetry` keeps its default feature set strictly zero-disk; opting into the `flight-recorder` feature (enabled by `pi-coding` and `pi-cli`) adds `FlightRecorderSink`, which maintains a bounded in-memory ring buffer and lazily writes size-rotated, credential-scrubbed JSONL spans below `<agent-dir>/logs/telemetry.jsonl`. `ProductSessionFactory` gates the recorder off until `bind_generation` confirms `generation.history().is_persistent()` (unless overridden by `PI_TELEMETRY_LOG=1`), keeping `--no-session` runs strictly disk-free. `pi doctor [--json]` inspects host native ABI/build fingerprints, storage locks, installed native plugins, offline auth readiness, workspace session integrity, and recent error spans without network calls or secret exposure.
 
 ## Next milestones
 
@@ -5060,10 +5123,10 @@ from first-class Rust Ratatui TUI plugins:
   (`ratatui` feature) and standalone `cdylib` builds both attach file-backed stores persisting to
   `<agent_dir>/{tidy,starline}.json` and trusted `<cwd>/.pi/{tidy,starline}.json` without leaking
   settings concepts into `pi-plugin` or `pi-settings`.
-- **Native `cdylib` Ratatui Plugins (ABI 45 / Ratatui ABI 3):** External dynamic-library plugins enable
+- **Native `cdylib` Ratatui Plugins (ABI 47 / Ratatui ABI 3):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v45` (headless fallback)
-  and `pi_plugin_create_tui_v45` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v47` (headless fallback)
+  and `pi_plugin_create_tui_v47` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
   (`RATATUI_PLUGIN_ABI_VERSION = 3`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
   from `RATATUI_PLUGIN_ABI_VERSION`, `ratatui-core`/`ratatui-widgets` versions, and target/rustc
@@ -5080,10 +5143,10 @@ from first-class Rust Ratatui TUI plugins:
   cached across spinner ticks while live activity-backed cards update smoothly.
 - **Generic `Activity` push channel (`pi-plugin::activity`):** Feature plugins publish and clear
   domain-neutral `ActivitySnapshot` records through `SessionContext::publish_activity` /
-  `clear_activity`. `AgentSession` stores the current activity table in `AgentSessionSnapshot::activities`
+  `clear_activity`. `Session` (via internal `Generation`) stores the current activity table in `AgentSessionSnapshot::activities`
   and broadcasts `AgentSessionEvent::ActivityUpdated` / `ActivityRemoved` to every attached frontend.
   For managed child sessions, `IsolatedSessionHandle::subscribe_progress()` exposes a read-only
-  `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakPiSession`) so background
+  `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakSession`) so background
   progress bridges never create shutdown/drop reference cycles.
 - **User display & composer preferences (`pi-settings` & `/settings`):** `presentationDensity`
   (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), and
@@ -5146,7 +5209,7 @@ from first-class Rust Ratatui TUI plugins:
   text }` without domain-specific coupling in `apps/pi-cli`.
 - **Self-contained spend budget gate (`plugins/features/pi-plugin-budget`):** Protects paid API
   allowances across interactive sessions, subagents, compactions, and unattended daemon wakes using
-  only existing ABI 45 `Plugin` hooks (`input`, `turn_start` + `session.abort()`, `turn_end` +
+  only standard `Plugin` hooks (ABI 47: `input`, `turn_start` + `session.abort()`, `turn_end` +
   `continue_run: Some(false)`, `message_end`, `session_start`, `session_before_compact` /
   `session_compact`, `session_before_tree` / `session_tree`) and `/budget`, with zero changes to
   `pi-plugin` ABI or `pi-settings`. Configuration lives in `<agent_dir>/budget.json` (`0600` on
@@ -5195,7 +5258,7 @@ idle session RAM between discrete wakes:
   `host::DaemonSessionRunner` (preserving `CodingDaemonSessionRunner` as a compatibility alias),
   starting Owner sessions in `<agent_dir>/daemon/home`, running strictly native-Rust-only (skipping
   configured JavaScript extensions with a one-time diagnostic warning rather than failing background
-  wakes), and evicting idle `PiSession`s from memory after a 5-minute `idle_ttl`
+  wakes), and evicting idle `Session`s from memory after a 5-minute `idle_ttl`
   (`DEFAULT_DAEMON_SESSION_IDLE_TTL`) while preserving their Pi v4 `.jsonl` journals and
   `.thread.json` / `.workspace.json` sidecars on disk for seamless rehydration. `apps/pi-cli`
   composes `DaemonEngine`, `DaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`), and
@@ -5370,7 +5433,7 @@ idle session RAM between discrete wakes:
   "guest"` route non-owner `@Bot` prompts solely into the zero-private ephemeral Guest sandbox
   (Owner `@Bot` in the same group retains full interactive Owner routing, and 6-digit pairing codes
   continue to pair).
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 5):** Touchpoint adapters
+- **`ChannelPlugin` & `ChannelPluginDriver` (Native ABI 47 / Channel ABI 5):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/signals/{source}`
   alongside backward-compatible `POST /v1/inbox/{source}`, first-party `pi-plugin-feishu`, and
   external native `cdylib` plugins such as Slack/Telegram) implement `pi_plugin::channel::ChannelPlugin`
@@ -5378,7 +5441,7 @@ idle session RAM between discrete wakes:
   `InboundKind::ObservedSignal` and per-channel `watch_groups` support on top of ABI 4 `ControlPanel`
   IR, `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`, `OutboundDelivery::control_panel`,
   `ChannelCapabilities::control_panel`, and `ChannelLogSink` / `ChannelRuntimeContext::log`, ABI 3
-  `ApproveForSession`, ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v45`,
+  `ApproveForSession`, ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v47`,
   `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
   active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete

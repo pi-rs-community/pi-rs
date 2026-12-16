@@ -20,10 +20,10 @@ use pi_plugin::{
 use pi_plugin_mcp::{McpLibrary, McpSupervisor};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionEvent, AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions,
-    ForkPosition, MultiSessionManager, NewSessionAllocationRequest, PiSession,
-    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest, SessionHeader, SessionStore,
+    AgentSessionEvent, AllocatedSessionTarget, CreateSessionOptions, ForkPosition,
+    GenerationHandle, NewSessionAllocationRequest, PreparedSessionGeneration, Session,
+    SessionError, SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
+    SessionHeader, SessionLog, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -327,15 +327,15 @@ impl ProductFixture {
         }
     }
 
-    fn manager(&self) -> MultiSessionManager {
-        MultiSessionManager::new(SharedProductFactory(self.factory.clone()))
+    fn manager(&self) -> SessionManager {
+        SessionManager::new(SharedProductFactory(self.factory.clone()))
     }
 
-    async fn create(&self, manager: &MultiSessionManager, name: &str) -> PiSession {
+    async fn create(&self, manager: &SessionManager, name: &str) -> Session {
         manager
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(self.agent.join(name)),
+                    pi_coding::jsonl_session_options(self.agent.join(name)).unwrap(),
                     &self.project,
                 )
                 .unwrap(),
@@ -358,6 +358,10 @@ impl SessionGenerationFactory for SharedProductFactory {
         self.0.prepare_generation(request).await
     }
 
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        self.0.session_repository()
+    }
+
     async fn allocate_new_session(
         &self,
         request: NewSessionAllocationRequest<'_>,
@@ -365,26 +369,25 @@ impl SessionGenerationFactory for SharedProductFactory {
         self.0.allocate_new_session(request).await
     }
 
-    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
-        self.0.open_session_store(locator)
+    async fn open_session_log(&self, locator: &str) -> Result<SessionLog, SessionError> {
+        self.0.open_session_log(locator).await
     }
 
     fn normalize_storage_key(&self, locator: &str) -> String {
         self.0.normalize_storage_key(locator)
     }
 
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
-        self.0.resolve_parent_session_id(locator)
+    async fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        self.0.resolve_parent_session_id(locator).await
     }
 
-    fn session_registered(&self, session: &PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.0.session_registered(session);
     }
 }
 
-async fn invoke(session: &PiSession, expected_connection: &str) {
-    let current = session.current();
-    let context = ContextParts::new(current.plugin_context(PluginContextScope::Base));
+async fn invoke(session: &Session, expected_connection: &str) {
+    let context = ContextParts::new(session.plugin_context(PluginContextScope::Base));
     let outcome = context
         .session
         .run_ephemeral(
@@ -434,14 +437,16 @@ async fn invoke(session: &PiSession, expected_connection: &str) {
 async fn shared_product_factory_same_saved_path_has_independent_connections_and_shutdown() {
     let fixture = ProductFixture::new(false).await;
     let path = fixture.agent.join("shared.jsonl");
-    pi_coding::session_jsonl::create_jsonl(
+    pi_coding::session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("shared"),
             &fixture.project,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
     let first_manager = fixture.manager();
     let second_manager = fixture.manager();
@@ -477,12 +482,12 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
     let fixture = ProductFixture::new(false).await;
     let manager = fixture.manager();
     let session = fixture.create(&manager, "draft.jsonl").await;
-    let retained_original = session.current();
+    let retained_original = session.current_generation();
     session.reload().await.unwrap();
-    assert!(!Arc::ptr_eq(&retained_original, &session.current()));
+    assert!(!retained_original.ptr_eq(&session.current_generation()));
     invoke(&session, "connection-1").await;
     assert!(
-        !session.session_file().unwrap().exists(),
+        !session.location().file_path().unwrap().exists(),
         "ephemeral invocation must not materialize the journal"
     );
     assert!(fixture.http.snapshot().deleted.is_empty());
@@ -491,7 +496,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
     session
         .replace_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&second_path),
+                pi_coding::jsonl_session_options(&second_path).unwrap(),
                 &fixture.project,
             )
             .unwrap(),
@@ -510,13 +515,8 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
         .await;
     invoke(&session, "connection-3").await;
 
-    session
-        .current()
-        .prompt("persist a fork point")
-        .await
-        .unwrap();
+    session.prompt("persist a fork point").await.unwrap();
     let user_id = session
-        .current()
         .history()
         .load()
         .unwrap()
@@ -532,7 +532,10 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
         .fork_session(user_id, ForkPosition::At)
         .await
         .unwrap();
-    assert_ne!(session.session_file().unwrap(), second_path);
+    assert_ne!(
+        session.location().file_path().unwrap(),
+        second_path.as_path()
+    );
     fixture
         .http
         .deleted(&["connection-1", "connection-2", "connection-3"])
@@ -576,14 +579,14 @@ async fn late_registration_failure_preserves_published_owner_and_prior_tool() {
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 &fixture.project,
             )
             .unwrap()
         })
         .await
         .unwrap();
-    let active = session.current();
+    let active = session.current_generation();
     invoke(&session, "connection-1").await;
     fail.store(true, Ordering::Release);
     let error = session.reload().await.unwrap_err().to_string();
@@ -592,7 +595,7 @@ async fn late_registration_failure_preserves_published_owner_and_prior_tool() {
         "{error}"
     );
     fail.store(false, Ordering::Release);
-    assert!(Arc::ptr_eq(&active, &session.current()));
+    assert!(active.ptr_eq(&session.current_generation()));
     assert!(fixture.http.snapshot().deleted.is_empty());
     invoke(&session, "connection-1").await;
     // A failed staged lease must not hide the still-published cache entry.
@@ -618,14 +621,15 @@ async fn changed_connection_candidate_failure_keeps_the_original_transport_usabl
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(fixture.agent.join("connection-rollback.jsonl")),
+                pi_coding::jsonl_session_options(fixture.agent.join("connection-rollback.jsonl"))
+                    .unwrap(),
                 &fixture.project,
             )
             .unwrap()
         })
         .await
         .unwrap();
-    let active = session.current();
+    let active = session.current_generation();
     invoke(&session, "connection-1").await;
     // Replace the input *before* the late registry failure. Reusing the exact old
     // input would only exercise lease bookkeeping, not transport transactionality.
@@ -644,7 +648,7 @@ async fn changed_connection_candidate_failure_keeps_the_original_transport_usabl
         error.contains("duplicate") && error.contains("mcp"),
         "{error}"
     );
-    assert!(Arc::ptr_eq(&active, &session.current()));
+    assert!(active.ptr_eq(&session.current_generation()));
     assert_eq!(
         replacement_server.snapshot().initialized.len(),
         1,
@@ -683,10 +687,10 @@ async fn dropping_unsaved_product_manager_releases_owner_with_factory_and_contex
     let fixture = ProductFixture::new(false).await;
     let manager = fixture.manager();
     let session = fixture.create(&manager, "unsaved.jsonl").await;
-    let path = session.session_file().unwrap();
-    let current = session.current();
-    let weak_session = Arc::downgrade(&current);
-    let context = current.plugin_context(PluginContextScope::Base);
+    let path = session.location().file_path().unwrap().to_path_buf();
+    let current = session.current_generation();
+    let weak_session = current.downgrade();
+    let context = session.plugin_context(PluginContextScope::Base);
     drop(current);
     drop(session);
     drop(manager);
@@ -714,7 +718,7 @@ async fn auth_only_fault_keeps_generation_and_control_plane_available() {
     let fixture = ProductFixture::new(true).await;
     let manager = fixture.manager();
     let session = fixture.create(&manager, "auth-only.jsonl").await;
-    let current = session.current();
+    let current = session.current_generation();
     assert!(
         current
             .catalog()
@@ -729,8 +733,8 @@ async fn auth_only_fault_keeps_generation_and_control_plane_available() {
             .iter()
             .any(|tool| tool.name.starts_with("mcp__"))
     );
-    let mut events = current.subscribe().events;
-    current.prompt("/mcp status").await.unwrap();
+    let mut events = session.subscribe_run().events;
+    session.prompt("/mcp status").await.unwrap();
     let mut notices = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let AgentSessionEvent::PluginNotice { message, .. } = event.event {
@@ -742,9 +746,9 @@ async fn auth_only_fault_keeps_generation_and_control_plane_available() {
         status.contains("locked") && status.contains("needs sign-in"),
         "{status}"
     );
-    assert!(Arc::ptr_eq(&current, &session.current()));
+    assert!(current.ptr_eq(&session.current_generation()));
     assert_eq!(fixture.http.snapshot().provider_requests, 0);
-    assert!(!session.session_file().unwrap().exists());
+    assert!(!session.location().file_path().unwrap().exists());
     manager.shutdown().await.unwrap();
 }
 
@@ -755,7 +759,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     let fixture = ProductFixture::new(false).await;
     let library = McpLibrary::new(&fixture.agent, Some(&fixture.project), false);
     let retained = Arc::new(Mutex::new(None));
-    let manager = MultiSessionManager::new({
+    let manager = SessionManager::new({
         let retained = retained.clone();
         move |_request: SessionGenerationRequest| {
             let library = library.clone();
@@ -795,7 +799,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
                 ));
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default()
+                    SessionOptions::default()
                         .generation_freshness(Arc::new(move || Ok(readiness.changed()))),
                 ))
             }
@@ -805,7 +809,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(&path),
+                pi_coding::jsonl_session_options(&path).unwrap(),
                 &fixture.project,
             )
             .unwrap(),
@@ -844,7 +848,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
 
 const SLOW_TOOL: &str = "mcp__slow__echo";
 
-fn has_slow_tool(session: &pi_session::AgentSession) -> bool {
+fn has_slow_tool(session: &GenerationHandle) -> bool {
     session
         .catalog()
         .tool_specs()
@@ -873,11 +877,11 @@ async fn slow_product_inventory_stays_frozen_midturn_and_publishes_at_idle_admis
     let manager = fixture.manager();
     let session = fixture.create(&manager, "slow-product.jsonl").await;
     fixture.http.until(|trace| trace.slow_listing).await;
-    assert!(!has_slow_tool(&session.current()));
+    assert!(!has_slow_tool(&session.current_generation()));
     assert_eq!(fixture.http.snapshot().initialized.len(), 2);
     // Reload must reuse the pending indirect attempt as well as the ready direct connection.
     session.reload().await.unwrap();
-    let active = session.current();
+    let active = session.current_generation();
     let tools = active.catalog().tool_specs();
     assert!(!has_slow_tool(&active));
     assert_eq!(fixture.http.snapshot().initialized.len(), 2);
@@ -886,17 +890,17 @@ async fn slow_product_inventory_stays_frozen_midturn_and_publishes_at_idle_admis
     *fixture.http.provider_gate.lock().unwrap() = Some(provider_gate.clone());
     let before_requests = fixture.http.snapshot().provider_requests;
     let turn = tokio::spawn({
-        let active = active.clone();
-        async move { active.prompt("hold this turn while MCP completes").await }
+        let session = session.clone();
+        async move { session.prompt("hold this turn while MCP completes").await }
     });
     fixture
         .http
         .until(|trace| trace.provider_requests > before_requests)
         .await;
-    assert!(!active.is_idle());
+    assert!(!session.is_idle());
     fixture.http.slow_gate.add_permits(1);
     fixture.http.until(|trace| trace.slow_replied).await;
-    assert!(Arc::ptr_eq(&active, &session.current()));
+    assert!(active.ptr_eq(&session.current_generation()));
     assert_eq!(active.catalog().tool_specs(), tools);
     provider_gate.add_permits(1);
     tokio::time::timeout(TIMEOUT, turn)
@@ -904,9 +908,9 @@ async fn slow_product_inventory_stays_frozen_midturn_and_publishes_at_idle_admis
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(active.is_idle());
+    assert!(session.is_idle());
     assert!(
-        Arc::ptr_eq(&active, &session.current()),
+        active.ptr_eq(&session.current_generation()),
         "completion itself must not publish a registry"
     );
     assert_eq!(active.catalog().tool_specs(), tools);
@@ -915,17 +919,13 @@ async fn slow_product_inventory_stays_frozen_midturn_and_publishes_at_idle_admis
     // client has committed it, so drive bounded *semantic idle admissions*, not
     // sleeps or a guessed number of scheduler yields, until the tool is published.
     tokio::time::timeout(TIMEOUT, async {
-        while !has_slow_tool(&session.current()) {
-            session
-                .current()
-                .prompt("next idle admission")
-                .await
-                .unwrap();
+        while !has_slow_tool(&session.current_generation()) {
+            session.prompt("next idle admission").await.unwrap();
         }
     })
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(&active, &session.current()));
+    assert!(!active.ptr_eq(&session.current_generation()));
     assert_eq!(
         active.catalog().tool_specs(),
         tools,
@@ -949,7 +949,7 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     let library = McpLibrary::new(&fixture.agent, Some(&fixture.project), false);
     let owner = Arc::new(Mutex::new(None::<pi_plugin_mcp::WeakMcpSupervisor>));
     let generations = Arc::new(AtomicUsize::new(0));
-    let manager = MultiSessionManager::new({
+    let manager = SessionManager::new({
         let owner = owner.clone();
         let generations = generations.clone();
         move |_request: SessionGenerationRequest| {
@@ -986,7 +986,7 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
                 generations.fetch_add(1, Ordering::AcqRel);
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default()
+                    SessionOptions::default()
                         .generation_freshness(Arc::new(move || Ok(readiness.changed()))),
                 ))
             }
@@ -995,14 +995,14 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(fixture.agent.join("precise-idle.jsonl")),
+                pi_coding::jsonl_session_options(fixture.agent.join("precise-idle.jsonl")).unwrap(),
                 &fixture.project,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let active = session.current();
+    let active = session.current_generation();
     fixture.http.until(|trace| trace.slow_listing).await;
     assert!(!has_slow_tool(&active));
     let weak = owner.lock().unwrap().as_ref().unwrap().clone();
@@ -1017,20 +1017,20 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     })
     .await
     .unwrap();
-    assert!(Arc::ptr_eq(&active, &session.current()));
+    assert!(active.ptr_eq(&session.current_generation()));
     assert!(!has_slow_tool(&active));
     assert_eq!(generations.load(Ordering::Acquire), 1);
-    active.prompt("first next idle submission").await.unwrap();
-    assert!(!Arc::ptr_eq(&active, &session.current()));
-    assert!(has_slow_tool(&session.current()));
+    session.prompt("first next idle submission").await.unwrap();
+    assert!(!active.ptr_eq(&session.current_generation()));
+    assert!(has_slow_tool(&session.current_generation()));
     assert!(!has_slow_tool(&active));
     assert_eq!(generations.load(Ordering::Acquire), 2);
-    let published = session.current();
-    published
+    let published = session.current_generation();
+    session
         .prompt("no additional readiness change")
         .await
         .unwrap();
-    assert!(Arc::ptr_eq(&published, &session.current()));
+    assert!(published.ptr_eq(&session.current_generation()));
     assert_eq!(
         generations.load(Ordering::Acquire),
         2,

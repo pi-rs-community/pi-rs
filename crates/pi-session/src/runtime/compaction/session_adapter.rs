@@ -1,7 +1,7 @@
 //! Session-history adaptation and summary execution through an injected completer.
 //!
 //! Projection and normalization happen here; the algorithm receives plain values.
-//! Returned checkpoint values are persisted by the owning AgentSession operation.
+//! Returned checkpoint values are persisted by the owning Generation operation.
 
 use pi_core::session::{
     AgentMessage, CompactionEntry, CompactionPreparation, CompactionSettings,

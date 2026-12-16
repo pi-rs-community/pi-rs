@@ -6,13 +6,13 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
     let manager = fixture.manager();
     let session = fixture.create(&manager, "terminal-auth.jsonl").await;
     let other = fixture.create(&manager, "healthy-auth.jsonl").await;
-    let current = session.current();
-    let other_current = other.current();
+    let current = session.current_generation();
+    let other_current = other.current_generation();
     fixture
         .http
         .trace
         .send_modify(|trace| trace.rejected_sessions.push("connection-1".into()));
-    let context = ContextParts::new(current.plugin_context(PluginContextScope::Base));
+    let context = ContextParts::new(session.plugin_context(PluginContextScope::Base));
     let outcome = context
         .session
         .run_ephemeral(
@@ -61,7 +61,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
     assert!(result.contains("pi mcp login fixture"), "{result}");
     assert!(!result.contains("private-scope-marker"));
     assert_eq!(fixture.http.snapshot().calls, ["connection-1"]);
-    assert!(Arc::ptr_eq(&current, &session.current()));
+    assert!(current.ptr_eq(&session.current_generation()));
     assert!(
         current
             .catalog()
@@ -70,26 +70,26 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
             .any(|tool| tool.name == TOOL)
     );
     assert!(
-        !session.session_file().unwrap().exists(),
+        !session.location().file_path().unwrap().exists(),
         "ephemeral failure must not materialize the parent's journal"
     );
 
     // Registered commands intentionally run before activity/freshness admission.
     // They must remain callable without materializing the parent session.
-    current.prompt("/mcp status").await.unwrap();
-    assert!(Arc::ptr_eq(&current, &session.current()));
-    assert!(!session.session_file().unwrap().exists());
-    current
+    session.prompt("/mcp status").await.unwrap();
+    assert!(current.ptr_eq(&session.current_generation()));
+    assert!(!session.location().file_path().unwrap().exists());
+    session
         .prompt("continue after rejected MCP call")
         .await
         .unwrap();
-    let published = session.current();
-    assert!(!Arc::ptr_eq(&current, &published));
+    let published = session.current_generation();
+    assert!(!current.ptr_eq(&published));
     // Raw subscriptions belong to one generation. Observe the newly published command
     // explicitly rather than pretending the retired runtime forwards its notices.
-    let mut events = published.subscribe().events;
-    published.prompt("/mcp status").await.unwrap();
-    assert!(Arc::ptr_eq(&published, &session.current()));
+    let mut events = session.subscribe_run().events;
+    session.prompt("/mcp status").await.unwrap();
+    assert!(published.ptr_eq(&session.current_generation()));
     let status = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event.event {
             AgentSessionEvent::PluginNotice { message, .. } => Some(message),
@@ -125,10 +125,10 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
             .any(|command| command.name == "mcp")
     );
     assert!(
-        session.session_file().unwrap().exists(),
+        session.location().file_path().unwrap().exists(),
         "the first parent assistant response materializes its journal"
     );
-    let journal = std::fs::read_to_string(session.session_file().unwrap()).unwrap();
+    let journal = std::fs::read_to_string(session.location().file_path().unwrap()).unwrap();
     assert!(
         !journal.contains("fixture-call"),
         "ephemeral tool calls do not enter the parent journal"
@@ -155,13 +155,13 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
         "no eager sign-in/reconnection"
     );
 
-    assert!(Arc::ptr_eq(&other_current, &other.current()));
+    assert!(other_current.ptr_eq(&other.current_generation()));
     invoke(&other, "connection-2").await;
     assert_eq!(
         fixture.http.snapshot().calls,
         ["connection-1", "connection-2"]
     );
-    assert!(!other.session_file().unwrap().exists());
+    assert!(!other.location().file_path().unwrap().exists());
     manager.shutdown().await.unwrap();
     fixture
         .http

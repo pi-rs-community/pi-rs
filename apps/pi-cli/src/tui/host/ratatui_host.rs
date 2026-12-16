@@ -19,7 +19,7 @@ use pi_plugin::ratatui::{
     TuiOverlayLauncher, TuiRegionPlacement, TuiTheme, parse_hex_rgb,
 };
 use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
-use pi_session::{AgentSession, PiSession, SessionEntry, SharedSessionRecord};
+use pi_session::{Session, SessionEntry, SharedSessionRecord};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -948,26 +948,71 @@ pub(in crate::tui) fn session_record_to_entry_view(
 
 /// Executes one [`TuiEffect`] against `App`, clipboard, and session handles.
 /// Returns `true` if the host should trigger a generation `/reload`.
-pub(in crate::tui) fn execute_tui_effect(
+pub(in crate::tui) async fn execute_tui_effect(
     effect: TuiEffect,
     app: &mut App,
     mut clipboard: Option<&mut dyn ClipboardWriter>,
-    session: Option<&Arc<AgentSession>>,
+    session: Option<&Session>,
 ) -> bool {
     let mut needs_reload = false;
-    execute_tui_effect_inner(effect, app, &mut clipboard, session, &mut needs_reload);
+    let mut stack = vec![effect];
+    while let Some(item) = stack.pop() {
+        match item {
+            TuiEffect::Batch(effects) => {
+                stack.extend(effects.into_iter().rev());
+            }
+            TuiEffect::PersistCustomEntry { custom_type, data } => {
+                if let Some(session) = session
+                    && let Ok(raw) = serde_json::value::to_raw_value(&data)
+                {
+                    let _ = session
+                        .navigation()
+                        .append_custom_entry(&custom_type, Some(Arc::from(raw)))
+                        .await;
+                }
+            }
+            other => {
+                apply_sync_tui_effect(other, app, &mut clipboard, &mut needs_reload);
+            }
+        }
+    }
     needs_reload
 }
 
-fn execute_tui_effect_inner(
+/// Synchronously executes non-session [`TuiEffect`] variants (used by mouse dispatch before
+/// the async effect drain). Any [`TuiEffect::PersistCustomEntry`] is re-queued for the
+/// session-bound async drain.
+pub(in crate::tui) fn execute_tui_effect_without_session(
+    effect: TuiEffect,
+    app: &mut App,
+    mut clipboard: Option<&mut dyn ClipboardWriter>,
+) -> bool {
+    let mut needs_reload = false;
+    let mut stack = vec![effect];
+    while let Some(item) = stack.pop() {
+        match item {
+            TuiEffect::Batch(effects) => {
+                stack.extend(effects.into_iter().rev());
+            }
+            persist @ TuiEffect::PersistCustomEntry { .. } => {
+                app.host.pending_tui_effects.push(persist);
+            }
+            other => {
+                apply_sync_tui_effect(other, app, &mut clipboard, &mut needs_reload);
+            }
+        }
+    }
+    needs_reload
+}
+
+fn apply_sync_tui_effect(
     effect: TuiEffect,
     app: &mut App,
     clipboard: &mut Option<&mut dyn ClipboardWriter>,
-    session: Option<&Arc<AgentSession>>,
     needs_reload: &mut bool,
 ) {
     match effect {
-        TuiEffect::None => {}
+        TuiEffect::None | TuiEffect::Batch(_) | TuiEffect::PersistCustomEntry { .. } => {}
         TuiEffect::Handled => {
             app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
         }
@@ -988,13 +1033,6 @@ fn execute_tui_effect_inner(
         TuiEffect::ToggleItem { transcript_index } => {
             app.toggle_item_expansion(transcript_index);
             app.host.transcript_ui_revision = app.host.transcript_ui_revision.wrapping_add(1);
-        }
-        TuiEffect::PersistCustomEntry { custom_type, data } => {
-            if let Some(session) = session
-                && let Ok(raw) = serde_json::value::to_raw_value(&data)
-            {
-                let _ = session.append_custom_entry(&custom_type, Some(Arc::from(raw)));
-            }
         }
         TuiEffect::RequestReload => {
             *needs_reload = true;
@@ -1020,11 +1058,6 @@ fn execute_tui_effect_inner(
                     .map_or(deadline, |existing| existing.min(deadline)),
             );
         }
-        TuiEffect::Batch(effects) => {
-            for item in effects {
-                execute_tui_effect_inner(item, app, clipboard, session, needs_reload);
-            }
-        }
     }
 }
 
@@ -1032,11 +1065,10 @@ fn execute_tui_effect_inner(
 /// overlay or spot click.
 pub(in crate::tui) fn spawn_tui_reload(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     effect_sender: &mpsc::UnboundedSender<crate::tui::slash_commands::EffectDone>,
 ) {
-    crate::tui::slash_commands::spawn_reload_effect(app, session, session_handle, effect_sender);
+    crate::tui::slash_commands::spawn_reload_effect(app, session, effect_sender);
 }
 
 fn with_host_env<R>(

@@ -12,8 +12,8 @@ use pi_core::{
     ToolResult,
 };
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionEvent, CompactionEntry, SessionDocument, SessionEntry,
-    SessionHeader, SessionRecord,
+    AgentMessage, AgentSessionEvent, CompactionEntry, GenerationHandle, SessionDocument,
+    SessionEntry, SessionHeader, SessionRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -53,7 +53,7 @@ pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
 /// no `Debug` strings or catch-all `unknown` records cross the wire.
 pub fn session_event_json(
     event: AgentSessionEvent,
-    session: &AgentSession,
+    generation: &GenerationHandle,
 ) -> Result<Option<Value>, String> {
     let value = match event {
         AgentSessionEvent::Agent(event) => {
@@ -97,7 +97,7 @@ pub fn session_event_json(
             object.insert("aborted".to_string(), json!(aborted));
             object.insert("willRetry".to_string(), json!(will_retry));
             if let Some(record) = result {
-                let document = session
+                let document = generation
                     .history()
                     .load()
                     .map_err(|error| error.to_string())?;
@@ -158,7 +158,7 @@ pub fn session_event_json(
             if origin != pi_session::EntryAppendOrigin::Explicit {
                 return Ok(None);
             }
-            let document = session
+            let document = generation
                 .history()
                 .load()
                 .map_err(|error| error.to_string())?;
@@ -639,7 +639,7 @@ mod tests {
     use pi_core::{
         AssistantMessage, AssistantStreamId, AssistantStreamView, TextContent, ToolCall, Usage,
     };
-    use pi_session::SessionStore;
+    use pi_session::SessionState;
     use pi_test_support::raw_json_value as raw_fixture;
 
     use super::*;
@@ -830,17 +830,19 @@ mod tests {
 
     #[test]
     fn session_entry_wire_keeps_v3_tree_identity_and_iso_timestamp() {
-        let log = SessionStore::ephemeral(SessionHeader::new("session")).unwrap();
+        let header = SessionHeader::new("session");
+        let mut state = SessionState::new();
         let message: AgentMessage = serde_json::from_value(json!({
             "role": "user",
             "content": [{"type": "text", "text": "hello"}],
             "timestamp": 1
         }))
         .unwrap();
-        let record = log
-            .append_session_record(SessionEntry::message(message))
+        let (record, batch) = state
+            .prepare_append_session_record(SessionEntry::message(message), pi_session::MAIN_LANE)
             .unwrap();
-        let document = log.load().unwrap();
+        state.apply(batch);
+        let document = state.document(&header);
 
         let value = session_entry_json(&record, &document).unwrap();
 

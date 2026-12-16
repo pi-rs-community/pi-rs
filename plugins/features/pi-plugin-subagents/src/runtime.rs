@@ -59,6 +59,7 @@ impl WeakSubagentRuntime {
 struct RuntimeInner {
     limits: RuntimeLimits,
     checkpointing: bool,
+    checkpoint_gate: tokio::sync::Mutex<()>,
     state: Mutex<RuntimeState>,
     changed: watch::Sender<u64>,
     monitors: Mutex<HashMap<String, (String, Arc<MonitorTask>)>>,
@@ -487,6 +488,7 @@ impl SubagentRuntime {
             inner: Arc::new(RuntimeInner {
                 limits,
                 checkpointing,
+                checkpoint_gate: tokio::sync::Mutex::new(()),
                 state: Mutex::new(RuntimeState::default()),
                 changed: watch::channel(0).0,
                 monitors: Mutex::new(HashMap::new()),
@@ -519,11 +521,12 @@ impl SubagentRuntime {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    fn checkpoint_agent(&self, id: &str) -> Result<(), String> {
+    async fn checkpoint_agent(&self, id: &str) -> Result<(), String> {
         self.publish_agent_activity(id);
         if !self.inner.checkpointing {
             return Ok(());
         }
+        let _checkpoint_gate = self.inner.checkpoint_gate.lock().await;
         let (context, checkpoint, sent_init, sent_task) = {
             let state = self.lock();
             let agent = state
@@ -592,6 +595,7 @@ impl SubagentRuntime {
         let data = serde_json::to_value(checkpoint).map_err(|error| error.to_string())?;
         context
             .append_entry(RECOVERY_ENTRY_TYPE, Some(raw_json(&data)))
+            .await
             .map_err(|error| error.to_string())?;
         if sent_init || sent_task {
             let mut state = self.lock();
@@ -851,7 +855,7 @@ impl SubagentRuntime {
             .map(agent_view)
     }
 
-    fn checkpoint_tombstone(
+    async fn checkpoint_tombstone(
         &self,
         context: SessionContext,
         root_session_id: String,
@@ -860,6 +864,7 @@ impl SubagentRuntime {
         if !self.inner.checkpointing {
             return Ok(());
         }
+        let _checkpoint_gate = self.inner.checkpoint_gate.lock().await;
         let data = serde_json::to_value(AgentCheckpointV2 {
             version: RECOVERY_VERSION,
             root_session_id,
@@ -869,10 +874,11 @@ impl SubagentRuntime {
         .map_err(|error| error.to_string())?;
         context
             .append_entry(RECOVERY_ENTRY_TYPE, Some(raw_json(&data)))
+            .await
             .map_err(|error| error.to_string())
     }
 
-    fn install_recovery_state(&self, root_session_id: &str) -> Result<bool, String> {
+    async fn install_recovery_state(&self, root_session_id: &str) -> Result<bool, String> {
         let snapshot = {
             let state = self.lock();
             if state.recovering_roots.contains(root_session_id)
@@ -902,76 +908,78 @@ impl SubagentRuntime {
         reconcile_recovered_agents(&mut recovered);
         validate_recovered_agents(root_session_id, &recovered)?;
 
-        let mut state = self.lock();
-        if state.recovering_roots.contains(root_session_id)
-            || state
+        let recovered_ids = {
+            let mut state = self.lock();
+            if state.recovering_roots.contains(root_session_id)
+                || state
+                    .agents
+                    .values()
+                    .any(|agent| agent.root_session_id == root_session_id)
+            {
+                return Ok(false);
+            }
+            let mut next_submission_seq = state.next_submission_seq;
+            for persisted in recovered {
+                next_submission_seq =
+                    next_submission_seq.max(persisted.submission_seq.wrapping_add(1));
+                if persisted.child_path.is_some()
+                    && let Some(child_session_id) = &persisted.child_session_id
+                {
+                    state
+                        .assignments
+                        .insert(child_session_id.clone(), persisted.id.clone());
+                }
+                state.agents.insert(
+                    persisted.id.clone(),
+                    AgentRecord {
+                        id: persisted.id,
+                        parent_session_id: persisted.parent_session_id,
+                        parent_agent_id: persisted.parent_agent_id,
+                        root_session_id: persisted.root_session_id,
+                        child_session_id: persisted.child_session_id,
+                        child_path: persisted.child_path,
+                        depth: persisted.depth,
+                        max_depth: persisted.max_depth,
+                        profile: persisted.profile,
+                        task_checkpointed: persisted.task.is_some(),
+                        task: persisted.task,
+                        init_checkpointed: true,
+                        pending_request: persisted.pending_request,
+                        detached: persisted.detached,
+                        handle: None,
+                        current_turn: None,
+                        state: persisted.state,
+                        last_report: persisted.last_report,
+                        usage: persisted.usage,
+                        warnings: persisted.warnings,
+                        submission_seq: persisted.submission_seq,
+                        created_at: persisted.created_at,
+                        updated_at: persisted.updated_at,
+                        spawn_tool_call_id: None,
+                        live: AgentLiveProgress::default(),
+                    },
+                );
+            }
+            state.next_submission_seq = next_submission_seq;
+            state
+                .roots
+                .entry(root_session_id.to_string())
+                .or_default()
+                .spawns = state
                 .agents
                 .values()
-                .any(|agent| agent.root_session_id == root_session_id)
-        {
-            return Ok(false);
-        }
-        let mut next_submission_seq = state.next_submission_seq;
-        for persisted in recovered {
-            next_submission_seq = next_submission_seq.max(persisted.submission_seq.wrapping_add(1));
-            if persisted.child_path.is_some()
-                && let Some(child_session_id) = &persisted.child_session_id
-            {
-                state
-                    .assignments
-                    .insert(child_session_id.clone(), persisted.id.clone());
-            }
-            state.agents.insert(
-                persisted.id.clone(),
-                AgentRecord {
-                    id: persisted.id,
-                    parent_session_id: persisted.parent_session_id,
-                    parent_agent_id: persisted.parent_agent_id,
-                    root_session_id: persisted.root_session_id,
-                    child_session_id: persisted.child_session_id,
-                    child_path: persisted.child_path,
-                    depth: persisted.depth,
-                    max_depth: persisted.max_depth,
-                    profile: persisted.profile,
-                    task_checkpointed: persisted.task.is_some(),
-                    task: persisted.task,
-                    init_checkpointed: true,
-                    pending_request: persisted.pending_request,
-                    detached: persisted.detached,
-                    handle: None,
-                    current_turn: None,
-                    state: persisted.state,
-                    last_report: persisted.last_report,
-                    usage: persisted.usage,
-                    warnings: persisted.warnings,
-                    submission_seq: persisted.submission_seq,
-                    created_at: persisted.created_at,
-                    updated_at: persisted.updated_at,
-                    spawn_tool_call_id: None,
-                    live: AgentLiveProgress::default(),
-                },
-            );
-        }
-        state.next_submission_seq = next_submission_seq;
-        state
-            .roots
-            .entry(root_session_id.to_string())
-            .or_default()
-            .spawns = state
-            .agents
-            .values()
-            .filter(|agent| agent.root_session_id == root_session_id)
-            .count();
-        state.recovering_roots.insert(root_session_id.to_string());
-        let recovered_ids = state
-            .agents
-            .values()
-            .filter(|agent| agent.root_session_id == root_session_id)
-            .map(|agent| agent.id.clone())
-            .collect::<Vec<_>>();
-        drop(state);
+                .filter(|agent| agent.root_session_id == root_session_id)
+                .count();
+            state.recovering_roots.insert(root_session_id.to_string());
+            state
+                .agents
+                .values()
+                .filter(|agent| agent.root_session_id == root_session_id)
+                .map(|agent| agent.id.clone())
+                .collect::<Vec<_>>()
+        };
         for id in recovered_ids {
-            let _ = self.checkpoint_agent(&id);
+            let _ = self.checkpoint_agent(&id).await;
         }
         self.wake();
         Ok(true)
@@ -1033,7 +1041,7 @@ impl SubagentRuntime {
                     }
                 }
             }
-            let _ = self.checkpoint_agent(&agent_id);
+            let _ = self.checkpoint_agent(&agent_id).await;
             self.wake();
         }
 
@@ -1065,8 +1073,9 @@ impl SubagentRuntime {
                 .map(|registered| registered.session.clone());
             match (session, request) {
                 (Some(session), Some(request)) => {
-                    if let Err(error) =
-                        self.spawn_queued_launch(owner, agent_id.clone(), session, request, timeout)
+                    if let Err(error) = self
+                        .spawn_queued_launch(owner, agent_id.clone(), session, request, timeout)
+                        .await
                     {
                         if let Some(agent) = self.lock().agents.get_mut(&agent_id) {
                             reconcile_as_interrupted(
@@ -1074,7 +1083,7 @@ impl SubagentRuntime {
                                 &format!("Queued agent recovery failed before launch: {error}"),
                             );
                         }
-                        let _ = self.checkpoint_agent(&agent_id);
+                        let _ = self.checkpoint_agent(&agent_id).await;
                     }
                 }
                 _ => {
@@ -1084,7 +1093,7 @@ impl SubagentRuntime {
                             "Queued agent could not be restored because its owner or request was unavailable.",
                         );
                     }
-                    let _ = self.checkpoint_agent(&agent_id);
+                    let _ = self.checkpoint_agent(&agent_id).await;
                 }
             }
         }
@@ -1130,8 +1139,8 @@ impl SubagentRuntime {
 
     /// Installs durable recovery state from the root journal and spawns an
     /// owned task to reattach materialized child sessions and queued launches.
-    pub(crate) fn begin_recovery(&self, session_id: &str) -> Result<(), String> {
-        if self.install_recovery_state(session_id)? {
+    pub(crate) async fn begin_recovery(&self, session_id: &str) -> Result<(), String> {
+        if self.install_recovery_state(session_id).await? {
             let weak = self.downgrade();
             let root_id = session_id.to_string();
             let monitor_id = format!("recovery:{root_id}");
@@ -1146,112 +1155,136 @@ impl SubagentRuntime {
         Ok(())
     }
 
-    pub(crate) fn set_task(&self, id: &str, task: &str) -> Result<(), LaunchError> {
+    pub(crate) async fn set_task(&self, id: &str, task: &str) -> Result<(), LaunchError> {
         if let Some(agent) = self.lock().agents.get_mut(id) {
             agent.task = Some(task.to_string());
         } else {
             return Err(LaunchError::UnknownAgent(id.to_string()));
         }
         self.checkpoint_agent(id)
+            .await
             .map_err(LaunchError::Persistence)?;
         self.wake();
         Ok(())
     }
 
-    pub(crate) fn begin_launch(
+    pub(crate) async fn begin_launch(
         &self,
         parent_session_id: &str,
         profile: SubagentProfile,
         configured_max_depth: usize,
         detached: bool,
     ) -> Result<LaunchTicket, LaunchError> {
-        let mut state = self.lock();
-        let (root_session_id, parent_agent_id, parent_depth, inherited_max_depth) =
-            if let Some(parent_id) = state.assignments.get(parent_session_id).cloned() {
-                let parent = state
-                    .agents
-                    .get(&parent_id)
-                    .ok_or_else(|| LaunchError::UnknownAgent(parent_id.clone()))?;
-                if !parent.profile.allow_nested_subagents {
-                    return Err(LaunchError::NestedDelegationDisabled {
-                        profile: parent.profile.name.clone(),
-                    });
-                }
-                (
-                    parent.root_session_id.clone(),
-                    Some(parent.id.clone()),
-                    parent.depth,
-                    parent.max_depth,
-                )
-            } else {
-                (parent_session_id.to_string(), None, 0, configured_max_depth)
-            };
-        if parent_depth >= inherited_max_depth {
-            return Err(LaunchError::Depth {
-                depth: parent_depth,
-                maximum: inherited_max_depth,
-            });
-        }
-        let active = active_agents_for_root(&state, &root_session_id);
-        let budget = state.roots.entry(root_session_id.clone()).or_default();
-        if budget.spawns >= self.inner.limits.max_spawns_per_root {
-            return Err(LaunchError::SpawnBudget {
-                used: budget.spawns,
-                maximum: self.inner.limits.max_spawns_per_root,
-            });
-        }
-        budget.spawns += 1;
+        let (id, depth, initial_state) = {
+            let mut state = self.lock();
+            let (root_session_id, parent_agent_id, parent_depth, inherited_max_depth) =
+                if let Some(parent_id) = state.assignments.get(parent_session_id).cloned() {
+                    let parent = state
+                        .agents
+                        .get(&parent_id)
+                        .ok_or_else(|| LaunchError::UnknownAgent(parent_id.clone()))?;
+                    if !parent.profile.allow_nested_subagents {
+                        return Err(LaunchError::NestedDelegationDisabled {
+                            profile: parent.profile.name.clone(),
+                        });
+                    }
+                    (
+                        parent.root_session_id.clone(),
+                        Some(parent.id.clone()),
+                        parent.depth,
+                        parent.max_depth,
+                    )
+                } else {
+                    (parent_session_id.to_string(), None, 0, configured_max_depth)
+                };
+            if parent_depth >= inherited_max_depth {
+                return Err(LaunchError::Depth {
+                    depth: parent_depth,
+                    maximum: inherited_max_depth,
+                });
+            }
+            let active = active_agents_for_root(&state, &root_session_id);
+            let budget = state.roots.entry(root_session_id.clone()).or_default();
+            if budget.spawns >= self.inner.limits.max_spawns_per_root {
+                return Err(LaunchError::SpawnBudget {
+                    used: budget.spawns,
+                    maximum: self.inner.limits.max_spawns_per_root,
+                });
+            }
+            budget.spawns += 1;
 
-        let id = Uuid::now_v7().to_string();
-        let submission_seq = state.next_submission_seq;
-        state.next_submission_seq = state.next_submission_seq.wrapping_add(1);
-        let depth = parent_depth + 1;
-        let max_depth = profile
-            .max_subagent_depth
-            .map_or(inherited_max_depth, |maximum| {
-                inherited_max_depth.min(maximum)
-            });
-        let now = now_ms();
-        let initial_state = if active < self.inner.limits.max_active_agents {
-            AgentState::Starting
-        } else {
-            AgentState::Queued
+            let id = Uuid::now_v7().to_string();
+            let submission_seq = state.next_submission_seq;
+            state.next_submission_seq = state.next_submission_seq.wrapping_add(1);
+            let depth = parent_depth + 1;
+            let max_depth = profile
+                .max_subagent_depth
+                .map_or(inherited_max_depth, |maximum| {
+                    inherited_max_depth.min(maximum)
+                });
+            let now = now_ms();
+            let initial_state = if active < self.inner.limits.max_active_agents {
+                AgentState::Starting
+            } else {
+                AgentState::Queued
+            };
+            state.agents.insert(
+                id.clone(),
+                AgentRecord {
+                    id: id.clone(),
+                    parent_session_id: parent_session_id.to_string(),
+                    parent_agent_id,
+                    root_session_id,
+                    child_session_id: None,
+                    child_path: None,
+                    depth,
+                    max_depth,
+                    profile,
+                    task: None,
+                    init_checkpointed: false,
+                    task_checkpointed: false,
+                    pending_request: None,
+                    detached,
+                    handle: None,
+                    current_turn: None,
+                    state: initial_state,
+                    last_report: None,
+                    usage: Usage::default(),
+                    warnings: Vec::new(),
+                    submission_seq,
+                    created_at: now,
+                    updated_at: now,
+                    spawn_tool_call_id: None,
+                    live: AgentLiveProgress::default(),
+                },
+            );
+            (id, depth, initial_state)
         };
-        state.agents.insert(
-            id.clone(),
-            AgentRecord {
-                id: id.clone(),
-                parent_session_id: parent_session_id.to_string(),
-                parent_agent_id,
-                root_session_id,
-                child_session_id: None,
-                child_path: None,
-                depth,
-                max_depth,
-                profile,
-                task: None,
-                init_checkpointed: false,
-                task_checkpointed: false,
-                pending_request: None,
-                detached,
-                handle: None,
-                current_turn: None,
-                state: initial_state,
-                last_report: None,
-                usage: Usage::default(),
-                warnings: Vec::new(),
-                submission_seq,
-                created_at: now,
-                updated_at: now,
-                spawn_tool_call_id: None,
-                live: AgentLiveProgress::default(),
-            },
-        );
-        drop(state);
-        if let Err(error) = self.checkpoint_agent(&id) {
-            self.cancel_launch(&id);
+        struct BeginLaunchGuard<'a> {
+            runtime: &'a SubagentRuntime,
+            id: String,
+            armed: bool,
+        }
+
+        impl Drop for BeginLaunchGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.runtime.cancel_launch_in_drop(&self.id);
+                }
+            }
+        }
+
+        let mut guard = BeginLaunchGuard {
+            runtime: self,
+            id: id.clone(),
+            armed: true,
+        };
+        if let Err(error) = self.checkpoint_agent(&id).await {
+            guard.armed = false;
+            self.cancel_launch(&id).await;
             return Err(LaunchError::Persistence(error));
         }
+        guard.armed = false;
         self.wake();
         Ok(LaunchTicket {
             id,
@@ -1260,11 +1293,9 @@ impl SubagentRuntime {
         })
     }
 
-    pub(crate) fn cancel_launch(&self, id: &str) {
+    fn cancel_launch_sync(&self, id: &str) -> Option<(SessionContext, String, String)> {
         let mut state = self.lock();
-        let Some(agent) = state.agents.remove(id) else {
-            return;
-        };
+        let agent = state.agents.remove(id)?;
         let checkpoint = state
             .sessions
             .get(&agent.root_session_id)
@@ -1295,40 +1326,64 @@ impl SubagentRuntime {
         if let Some(parent_session) = parent_clear {
             let _ = parent_session.clear_activity(activity_id.clone());
         }
-        if let Some((context, root_session_id, agent_id)) = checkpoint {
+        if let Some((context, _, _)) = &checkpoint {
             let _ = context.clear_activity(activity_id);
-            let _ = self.checkpoint_tombstone(context, root_session_id, agent_id);
         }
         self.wake();
+        checkpoint
     }
 
-    pub(crate) fn attach_handle(
+    pub(crate) async fn cancel_launch(&self, id: &str) {
+        if let Some((context, root_session_id, agent_id)) = self.cancel_launch_sync(id) {
+            let _ = self
+                .checkpoint_tombstone(context, root_session_id, agent_id)
+                .await;
+        }
+    }
+
+    pub(crate) fn cancel_launch_in_drop(&self, id: &str) {
+        if let Some((context, root_session_id, agent_id)) = self.cancel_launch_sync(id)
+            && self.inner.checkpointing
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let runtime = self.clone();
+            handle.spawn(async move {
+                let _ = runtime
+                    .checkpoint_tombstone(context, root_session_id, agent_id)
+                    .await;
+            });
+        }
+    }
+
+    pub(crate) async fn attach_handle(
         &self,
         owner: &str,
         id: &str,
         handle: IsolatedSessionHandle,
     ) -> Result<IsolatedSessionTurnHandle, LaunchError> {
         let turn = handle.initial_turn();
-        let mut state = self.lock();
-        let agent = state
-            .agents
-            .get_mut(id)
-            .filter(|agent| agent.parent_session_id == owner)
-            .ok_or_else(|| LaunchError::NotOwned(id.to_string()))?;
-        if agent.state != AgentState::Starting {
-            return Err(LaunchError::LaunchCancelled(id.to_string()));
+        {
+            let mut state = self.lock();
+            let agent = state
+                .agents
+                .get_mut(id)
+                .filter(|agent| agent.parent_session_id == owner)
+                .ok_or_else(|| LaunchError::NotOwned(id.to_string()))?;
+            if agent.state != AgentState::Starting {
+                return Err(LaunchError::LaunchCancelled(id.to_string()));
+            }
+            agent.handle = Some(handle.clone());
+            agent.current_turn = Some(turn.clone());
+            agent.pending_request = None;
+            agent.state = AgentState::Running;
+            let now = now_ms();
+            agent.updated_at = now;
+            if agent.live.started_at_ms.is_none() {
+                agent.live.started_at_ms = Some(now);
+            }
         }
-        agent.handle = Some(handle.clone());
-        agent.current_turn = Some(turn.clone());
-        agent.pending_request = None;
-        agent.state = AgentState::Running;
-        let now = now_ms();
-        agent.updated_at = now;
-        if agent.live.started_at_ms.is_none() {
-            agent.live.started_at_ms = Some(now);
-        }
-        drop(state);
         self.checkpoint_agent(id)
+            .await
             .map_err(LaunchError::Persistence)?;
         self.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
         self.wake();
@@ -1349,50 +1404,53 @@ impl SubagentRuntime {
         Ok(agent.child_session_id.clone())
     }
 
-    pub(crate) fn bind_child(
+    pub(crate) async fn bind_child(
         &self,
         id: &str,
         child_session_id: &str,
     ) -> Result<SubagentProfile, LaunchError> {
-        let mut state = self.lock();
-        let child_path = state.sessions.get(child_session_id).and_then(|registered| {
-            registered
-                .path
-                .clone()
-                .or_else(|| {
-                    registered
-                        .session
-                        .path()
-                        .ok()
-                        .filter(|path| !path.as_os_str().is_empty())
-                })
-                .or_else(|| {
-                    registered
-                        .session
-                        .snapshot()
-                        .ok()
-                        .and_then(|snapshot| snapshot.file().map(Path::to_path_buf))
-                })
-        });
-        let agent = state
-            .agents
-            .get_mut(id)
-            .ok_or_else(|| LaunchError::UnknownAgent(id.to_string()))?;
-        if agent
-            .child_session_id
-            .as_deref()
-            .is_some_and(|bound| bound != child_session_id)
-        {
-            return Err(LaunchError::AlreadyBound(id.to_string()));
-        }
-        agent.child_session_id = Some(child_session_id.to_string());
-        agent.child_path = child_path;
-        let profile = agent.profile.clone();
-        state
-            .assignments
-            .insert(child_session_id.to_string(), id.to_string());
-        drop(state);
+        let profile = {
+            let mut state = self.lock();
+            let child_path = state.sessions.get(child_session_id).and_then(|registered| {
+                registered
+                    .path
+                    .clone()
+                    .or_else(|| {
+                        registered
+                            .session
+                            .path()
+                            .ok()
+                            .filter(|path| !path.as_os_str().is_empty())
+                    })
+                    .or_else(|| {
+                        registered
+                            .session
+                            .snapshot()
+                            .ok()
+                            .and_then(|snapshot| snapshot.file().map(Path::to_path_buf))
+                    })
+            });
+            let agent = state
+                .agents
+                .get_mut(id)
+                .ok_or_else(|| LaunchError::UnknownAgent(id.to_string()))?;
+            if agent
+                .child_session_id
+                .as_deref()
+                .is_some_and(|bound| bound != child_session_id)
+            {
+                return Err(LaunchError::AlreadyBound(id.to_string()));
+            }
+            agent.child_session_id = Some(child_session_id.to_string());
+            agent.child_path = child_path;
+            let profile = agent.profile.clone();
+            state
+                .assignments
+                .insert(child_session_id.to_string(), id.to_string());
+            profile
+        };
         self.checkpoint_agent(id)
+            .await
             .map_err(LaunchError::Persistence)?;
         self.wake();
         Ok(profile)
@@ -1416,11 +1474,27 @@ impl SubagentRuntime {
     }
 
     pub(crate) fn record_warnings(&self, id: &str, warnings: Vec<String>) {
-        if let Some(agent) = self.lock().agents.get_mut(id) {
-            agent.warnings = warnings;
-        }
-        let _ = self.checkpoint_agent(id);
+        let changed = {
+            let mut state = self.lock();
+            if let Some(agent) = state.agents.get_mut(id) {
+                let changed = agent.warnings != warnings;
+                agent.warnings = warnings;
+                changed
+            } else {
+                false
+            }
+        };
         self.wake();
+        if changed
+            && self.inner.checkpointing
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let runtime = self.clone();
+            let id = id.to_string();
+            handle.spawn(async move {
+                let _ = runtime.checkpoint_agent(&id).await;
+            });
+        }
     }
 
     pub(crate) fn spawn_monitor(
@@ -1440,13 +1514,15 @@ impl SubagentRuntime {
                 .await
                 .unwrap_or_else(|_| Err("agent monitor panicked".to_string()));
             if let Some(runtime) = weak.upgrade() {
-                runtime.complete_turn(&monitor_agent_id, &turn_id, result);
+                runtime
+                    .complete_turn(&monitor_agent_id, &turn_id, result)
+                    .await;
             }
         });
         self.register_monitor(monitor_id, owner, task);
     }
 
-    pub(crate) fn spawn_queued_launch(
+    pub(crate) async fn spawn_queued_launch(
         &self,
         owner: String,
         agent_id: String,
@@ -1454,18 +1530,20 @@ impl SubagentRuntime {
         request: IsolatedSessionRequest,
         timeout: Option<Duration>,
     ) -> Result<(), LaunchError> {
-        let mut state = self.lock();
-        let agent = state
-            .agents
-            .get_mut(&agent_id)
-            .ok_or_else(|| LaunchError::UnknownAgent(agent_id.clone()))?;
-        if agent.state != AgentState::Queued {
-            return Err(LaunchError::LaunchCancelled(agent_id));
+        {
+            let mut state = self.lock();
+            let agent = state
+                .agents
+                .get_mut(&agent_id)
+                .ok_or_else(|| LaunchError::UnknownAgent(agent_id.clone()))?;
+            if agent.state != AgentState::Queued {
+                return Err(LaunchError::LaunchCancelled(agent_id));
+            }
+            agent.pending_request = Some(request.clone());
+            agent.updated_at = now_ms();
         }
-        agent.pending_request = Some(request.clone());
-        agent.updated_at = now_ms();
-        drop(state);
         self.checkpoint_agent(&agent_id)
+            .await
             .map_err(LaunchError::Persistence)?;
         self.wake();
 
@@ -1483,16 +1561,22 @@ impl SubagentRuntime {
             let handle = match session.launch_isolated_session(request).await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    runtime.fail_launch(&launch_agent_id, error.to_string());
+                    runtime
+                        .fail_launch(&launch_agent_id, error.to_string())
+                        .await;
                     return;
                 }
             };
-            let turn = match runtime.attach_handle(&launch_owner, &launch_agent_id, handle.clone())
+            let turn = match runtime
+                .attach_handle(&launch_owner, &launch_agent_id, handle.clone())
+                .await
             {
                 Ok(turn) => turn,
                 Err(error) => {
                     let _ = handle.initial_turn().abort();
-                    runtime.fail_launch(&launch_agent_id, error.to_string());
+                    runtime
+                        .fail_launch(&launch_agent_id, error.to_string())
+                        .await;
                     return;
                 }
             };
@@ -1501,7 +1585,9 @@ impl SubagentRuntime {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err("agent monitor panicked".to_string()));
-            runtime.complete_turn(&launch_agent_id, &turn_id, result);
+            runtime
+                .complete_turn(&launch_agent_id, &turn_id, result)
+                .await;
         });
         self.register_monitor(monitor_id, owner, task);
         Ok(())
@@ -1568,11 +1654,12 @@ impl SubagentRuntime {
                 }
             };
             if admitted {
-                if let Err(error) = self.checkpoint_agent(id) {
+                if let Err(error) = self.checkpoint_agent(id).await {
                     self.fail_launch(
                         id,
                         format!("could not persist queued-agent admission: {error}"),
-                    );
+                    )
+                    .await;
                     return false;
                 }
                 self.wake();
@@ -1584,31 +1671,32 @@ impl SubagentRuntime {
         }
     }
 
-    fn fail_launch(&self, id: &str, error: String) {
-        let mut state = self.lock();
-        let Some(agent) = state.agents.get_mut(id) else {
-            return;
-        };
-        if agent.state == AgentState::Interrupted {
-            return;
+    async fn fail_launch(&self, id: &str, error: String) {
+        {
+            let mut state = self.lock();
+            let Some(agent) = state.agents.get_mut(id) else {
+                return;
+            };
+            if agent.state == AgentState::Interrupted {
+                return;
+            }
+            let (summary, truncated) = bounded_task_summary(&error);
+            agent.state = AgentState::Failed;
+            agent.updated_at = now_ms();
+            agent.live.active_tool = None;
+            agent.live.streaming_preview = None;
+            agent.last_report = Some(AgentTaskReport {
+                turn_id: None,
+                outcome: TaskOutcome::Failed,
+                summary,
+                truncated,
+                usage: Usage::default(),
+            });
         }
-        let (summary, truncated) = bounded_task_summary(&error);
-        agent.state = AgentState::Failed;
-        agent.updated_at = now_ms();
-        agent.live.active_tool = None;
-        agent.live.streaming_preview = None;
-        agent.last_report = Some(AgentTaskReport {
-            turn_id: None,
-            outcome: TaskOutcome::Failed,
-            summary,
-            truncated,
-            usage: Usage::default(),
-        });
-        drop(state);
         self.abort_progress_monitor(id);
-        let _ = self.checkpoint_agent(id);
+        let _ = self.checkpoint_agent(id).await;
+        self.notify_parent_if_joined(id).await;
         self.wake();
-        self.notify_parent_if_joined(id);
     }
 
     pub(crate) async fn follow_up(
@@ -1647,14 +1735,62 @@ impl SubagentRuntime {
             }
             (handle, profile_timeout, reserved_state)
         };
+        struct FollowUpReservationGuard<'a> {
+            runtime: &'a SubagentRuntime,
+            owner: String,
+            id: String,
+            previous: Option<AgentState>,
+        }
+
+        impl Drop for FollowUpReservationGuard<'_> {
+            fn drop(&mut self) {
+                let Some(previous) = self.previous.take() else {
+                    return;
+                };
+                let restored = {
+                    let mut state = self.runtime.lock();
+                    if let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id)
+                        && agent.state == AgentState::Starting
+                        && agent.current_turn.is_none()
+                    {
+                        agent.state = previous;
+                        agent.updated_at = now_ms();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    self.runtime.wake();
+                }
+            }
+        }
+
+        let mut reservation_guard = FollowUpReservationGuard {
+            runtime: self,
+            owner: owner.to_string(),
+            id: id.to_string(),
+            previous: reserved_state,
+        };
         if reserved_state.is_some() {
-            if let Err(error) = self.checkpoint_agent(id) {
-                let mut state = self.lock();
-                if let Some(previous) = reserved_state
-                    && let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                {
-                    agent.state = previous;
-                    agent.updated_at = now_ms();
+            if let Err(error) = self.checkpoint_agent(id).await {
+                let previous = reservation_guard.previous.take();
+                let restored = {
+                    let mut state = self.lock();
+                    if let Some(previous) = previous
+                        && let Ok(agent) = owned_agent_mut(&mut state, owner, id)
+                        && agent.state == AgentState::Starting
+                        && agent.current_turn.is_none()
+                    {
+                        agent.state = previous;
+                        agent.updated_at = now_ms();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    self.wake();
                 }
                 return Err(format!("could not persist follow-up admission: {error}"));
             }
@@ -1663,17 +1799,18 @@ impl SubagentRuntime {
         let follow_up = match handle.follow_up(CustomMessageContent::Text(task)).await {
             Ok(follow_up) => follow_up,
             Err(error) => {
-                if let Some(previous) = reserved_state {
-                    let mut state = self.lock();
-                    if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                        && agent.state == AgentState::Starting
-                        && agent.current_turn.is_none()
+                if let Some(previous) = reservation_guard.previous.take() {
                     {
-                        agent.state = previous;
-                        agent.updated_at = now_ms();
+                        let mut state = self.lock();
+                        if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
+                            && agent.state == AgentState::Starting
+                            && agent.current_turn.is_none()
+                        {
+                            agent.state = previous;
+                            agent.updated_at = now_ms();
+                        }
                     }
-                    drop(state);
-                    let _ = self.checkpoint_agent(id);
+                    let _ = self.checkpoint_agent(id).await;
                     self.wake();
                 }
                 return Err(error.to_string());
@@ -1681,18 +1818,20 @@ impl SubagentRuntime {
         };
         let turn_id = follow_up.receipt.turn_id.as_str().to_string();
         if follow_up.receipt.started || reserved_state.is_some() {
-            let mut state = self.lock();
-            let agent = owned_agent_mut(&mut state, owner, id)?;
-            agent.current_turn = Some(follow_up.turn.clone());
-            agent.state = AgentState::Running;
-            let now = now_ms();
-            agent.updated_at = now;
-            agent.live.active_tool = None;
-            agent.live.streaming_text.clear();
-            agent.live.streaming_preview = None;
-            agent.live.started_at_ms = Some(now);
-            drop(state);
-            if let Err(error) = self.checkpoint_agent(id) {
+            {
+                let mut state = self.lock();
+                let agent = owned_agent_mut(&mut state, owner, id)?;
+                agent.current_turn = Some(follow_up.turn.clone());
+                agent.state = AgentState::Running;
+                let now = now_ms();
+                agent.updated_at = now;
+                agent.live.active_tool = None;
+                agent.live.streaming_text.clear();
+                agent.live.streaming_preview = None;
+                agent.live.started_at_ms = Some(now);
+            }
+            reservation_guard.previous = None;
+            if let Err(error) = self.checkpoint_agent(id).await {
                 let _ = follow_up.turn.abort();
                 return Err(format!("could not persist active follow-up: {error}"));
             }
@@ -1704,6 +1843,8 @@ impl SubagentRuntime {
                 follow_up.turn,
                 profile_timeout,
             );
+        } else {
+            reservation_guard.previous = None;
         }
         Ok((follow_up.receipt.started, turn_id))
     }
@@ -1728,14 +1869,14 @@ impl SubagentRuntime {
         }
     }
 
-    pub(crate) fn send_message(
+    pub(crate) async fn send_message(
         &self,
         sender_session_id: &str,
         target: &str,
         message: String,
     ) -> Result<Value, String> {
         if target == "parent" {
-            return self.send_to_parent(sender_session_id, message);
+            return self.send_to_parent(sender_session_id, message).await;
         }
         let (handle, child_session_id, agent_id, root_session_id, root) = {
             let state = self.lock();
@@ -1763,7 +1904,8 @@ impl SubagentRuntime {
             &child_session_id,
             "parent",
             &message,
-        )?;
+        )
+        .await?;
         let receipt = handle
             .send_custom_message(CustomMessageInput {
                 custom_type: "agent_message".into(),
@@ -1771,6 +1913,7 @@ impl SubagentRuntime {
                 display: true,
                 details: Some(projection_details(&event, &child_session_id)),
             })
+            .await
             .map_err(|error| format!("could not project collaboration message: {error}"))?;
         self.wake();
         Ok(json!({
@@ -1785,7 +1928,11 @@ impl SubagentRuntime {
         }))
     }
 
-    fn send_to_parent(&self, sender_session_id: &str, message: String) -> Result<Value, String> {
+    async fn send_to_parent(
+        &self,
+        sender_session_id: &str,
+        message: String,
+    ) -> Result<Value, String> {
         let (agent_id, parent_session_id, root_session_id, root, parent) = {
             let state = self.lock();
             let agent_id = state.assignments.get(sender_session_id).ok_or_else(|| {
@@ -1816,7 +1963,8 @@ impl SubagentRuntime {
             &parent_session_id,
             &agent_id,
             &message,
-        )?;
+        )
+        .await?;
         let parent = parent.ok_or_else(|| "parent session is no longer available".to_string())?;
         parent
             .send_message(
@@ -1833,6 +1981,7 @@ impl SubagentRuntime {
                     deliver_as: Some(MessageDelivery::Steer),
                 },
             )
+            .await
             .map_err(|error| format!("could not project collaboration message: {error}"))?;
         self.wake();
         Ok(json!({
@@ -1843,7 +1992,7 @@ impl SubagentRuntime {
         }))
     }
 
-    pub(crate) fn interrupt(&self, owner: &str, id: &str) -> Result<AgentSnapshot, String> {
+    pub(crate) async fn interrupt(&self, owner: &str, id: &str) -> Result<AgentSnapshot, String> {
         let (turn, abort_launch, immediate) = {
             let mut state = self.lock();
             let agent = owned_agent_mut(&mut state, owner, id)?;
@@ -1886,11 +2035,11 @@ impl SubagentRuntime {
         if let Some(turn) = turn {
             turn.abort().map_err(|error| error.to_string())?;
         }
-        self.checkpoint_agent(id)?;
-        self.wake();
+        self.checkpoint_agent(id).await?;
         if immediate.is_some() {
-            self.notify_parent_if_joined(id);
+            self.notify_parent_if_joined(id).await;
         }
+        self.wake();
         if let Some(snapshot) = immediate {
             return Ok(snapshot);
         }
@@ -2136,7 +2285,7 @@ impl SubagentRuntime {
         WeakSubagentRuntime(Arc::downgrade(&self.inner))
     }
 
-    fn complete_turn(&self, id: &str, turn_id: &str, result: Result<TurnCompletion, String>) {
+    async fn complete_turn(&self, id: &str, turn_id: &str, result: Result<TurnCompletion, String>) {
         let (parent_handle, usage) = {
             let mut state = self.lock();
             let Some(agent) = state.agents.get_mut(id) else {
@@ -2179,22 +2328,24 @@ impl SubagentRuntime {
             )
         };
         self.abort_progress_monitor(id);
-        let _ = self.checkpoint_agent(id);
-        self.wake();
+        let _ = self.checkpoint_agent(id).await;
         if usage != Usage::default()
             && let Some(session) = parent_handle.as_ref()
         {
-            let _ = session.record_usage(
-                usage,
-                Some(raw_json(
-                    &json!({"source":"agent","agentId":id,"turnId":turn_id}),
-                )),
-            );
+            let _ = session
+                .record_usage(
+                    usage,
+                    Some(raw_json(
+                        &json!({"source":"agent","agentId":id,"turnId":turn_id}),
+                    )),
+                )
+                .await;
         }
-        self.notify_parent_if_joined(id);
+        self.notify_parent_if_joined(id).await;
+        self.wake();
     }
 
-    fn notify_parent_if_joined(&self, id: &str) {
+    async fn notify_parent_if_joined(&self, id: &str) {
         let notification = {
             let state = self.lock();
             let Some(agent) = state.agents.get(id) else {
@@ -2219,30 +2370,33 @@ impl SubagentRuntime {
             (parent.session.clone(), agent.profile.name.clone(), report)
         };
         let (parent_session, agent_name, report) = notification;
-        if let Err(error) = parent_session.send_message(
-            CustomMessageInput {
-                custom_type: "agent_settled".into(),
-                content: CustomMessageContent::Text(format!(
-                    "Agent {id} ({agent_name}) finished with outcome {}.\n\n{}",
-                    task_outcome_name(report.outcome),
-                    report.summary
-                )),
-                display: true,
-                details: Some(raw_json(
-                    &json!({"agentId":id,"agent":agent_name,"report":report}),
-                )),
-            },
-            SendMessageOptions {
-                trigger_turn: Some(true),
-                deliver_as: None,
-            },
-        ) {
+        if let Err(error) = parent_session
+            .send_message(
+                CustomMessageInput {
+                    custom_type: "agent_settled".into(),
+                    content: CustomMessageContent::Text(format!(
+                        "Agent {id} ({agent_name}) finished with outcome {}.\n\n{}",
+                        task_outcome_name(report.outcome),
+                        report.summary
+                    )),
+                    display: true,
+                    details: Some(raw_json(
+                        &json!({"agentId":id,"agent":agent_name,"report":report}),
+                    )),
+                },
+                SendMessageOptions {
+                    trigger_turn: Some(true),
+                    deliver_as: None,
+                },
+            )
+            .await
+        {
             if let Some(agent) = self.lock().agents.get_mut(id) {
                 agent
                     .warnings
                     .push(format!("automatic task report delivery failed: {error}"));
             }
-            let _ = self.checkpoint_agent(id);
+            let _ = self.checkpoint_agent(id).await;
             self.wake();
         }
     }
@@ -2494,7 +2648,7 @@ fn push_live_step(steps: &mut Vec<LiveToolStep>, step: LiveToolStep) {
     }
 }
 
-fn persist_message_event(
+async fn persist_message_event(
     root: &SessionContext,
     root_session_id: &str,
     recipient_session_id: &str,
@@ -2511,6 +2665,7 @@ fn persist_message_event(
                 message,
             )),
         )
+        .await
         .map_err(|error| format!("could not persist collaboration event: {error}"))?;
     Ok(CollaborationMessage {
         id: receipt.id,
@@ -2908,36 +3063,43 @@ mod tests {
         )
     }
 
-    #[test]
-    fn admission_enforces_depth_spawn_and_active_limits() {
+    #[tokio::test]
+    async fn admission_enforces_depth_spawn_and_active_limits() {
         let runtime = runtime(2, 2, 1);
         let first = runtime
             .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
             .unwrap();
         let queued = runtime
             .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
             .unwrap();
         assert_eq!(first.state(), AgentState::Starting);
         assert_eq!(queued.state(), AgentState::Queued);
         assert!(matches!(
-            runtime.begin_launch("root", builtin_profile("delegate"), 2, false),
+            runtime
+                .begin_launch("root", builtin_profile("delegate"), 2, false)
+                .await,
             Err(LaunchError::SpawnBudget { .. })
         ));
-        runtime.cancel_launch(first.id());
-        runtime.cancel_launch(queued.id());
+        runtime.cancel_launch(first.id()).await;
+        runtime.cancel_launch(queued.id()).await;
     }
 
-    #[test]
-    fn active_capacity_is_isolated_per_root() {
+    #[tokio::test]
+    async fn active_capacity_is_isolated_per_root() {
         let runtime = runtime(2, 4, 1);
         let root_a = runtime
             .begin_launch("root-a", builtin_profile("delegate"), 2, false)
+            .await
             .unwrap();
         let root_b = runtime
             .begin_launch("root-b", builtin_profile("delegate"), 2, false)
+            .await
             .unwrap();
         let queued_a = runtime
             .begin_launch("root-a", builtin_profile("delegate"), 2, false)
+            .await
             .unwrap();
         assert_eq!(root_a.state(), AgentState::Starting);
         assert_eq!(root_b.state(), AgentState::Starting);
@@ -2971,5 +3133,439 @@ mod tests {
 
         assert_eq!(projected, vec![projection]);
         assert!(!runtime.lock().observed_messages.contains_key("root"));
+    }
+
+    #[tokio::test]
+    async fn dropping_begin_launch_during_checkpoint_releases_budget_and_writes_tombstone() {
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, ModelsContextAccess, PluginContextEpoch, PluginContextResult,
+            SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedInitAccess {
+            writer_gate: Arc<tokio::sync::Mutex<()>>,
+            init_entered: Arc<Notify>,
+            init_release: Arc<Notify>,
+            tombstone_written: Arc<Notify>,
+            recorded_kinds: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ModelsContextAccess for DelayedInitAccess {}
+        impl UiContextAccess for DelayedInitAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedInitAccess {
+            async fn append_entries(
+                &self,
+                entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                let data: Value =
+                    serde_json::from_str(entries[0].data.as_ref().unwrap().get()).unwrap();
+                let kind = data["kind"].as_str().unwrap_or_default().to_string();
+                let writer_gate = Arc::clone(&self.writer_gate);
+                let init_entered = Arc::clone(&self.init_entered);
+                let init_release = Arc::clone(&self.init_release);
+                let tombstone_written = Arc::clone(&self.tombstone_written);
+                let recorded_kinds = Arc::clone(&self.recorded_kinds);
+                // Match SessionLog::commit_with's cancel-safe spawned commit behavior.
+                let task = tokio::spawn(async move {
+                    let _writer = writer_gate.lock().await;
+                    if kind == "init" {
+                        init_entered.notify_one();
+                        init_release.notified().await;
+                    }
+                    recorded_kinds.lock().unwrap().push(kind.clone());
+                    if kind == "tombstone" {
+                        tombstone_written.notify_one();
+                    }
+                    Ok(vec!["entry-1".to_string()])
+                });
+                task.await.unwrap()
+            }
+        }
+
+        let access = Arc::new(DelayedInitAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let runtime = SubagentRuntime::with_limits(RuntimeLimits {
+            max_depth: 2,
+            max_spawns_per_root: 1,
+            max_active_agents: 1,
+        });
+        runtime.bind_session("root".to_string(), epoch.context().session);
+
+        {
+            let mut launch =
+                Box::pin(runtime.begin_launch("root", builtin_profile("delegate"), 2, false));
+            tokio::select! {
+                _ = &mut launch => panic!("begin_launch must pause while init checkpoint is blocked"),
+                () = access.init_entered.notified() => {}
+            }
+            // Simulate ToolScheduler cancellation dropping `begin_launch` before `SpawnGuard` exists.
+            drop(launch);
+        }
+
+        assert!(
+            runtime.lock().agents.is_empty(),
+            "cancelled begin_launch must remove leaked AgentRecord immediately on drop"
+        );
+        assert_eq!(
+            runtime.lock().roots.get("root").map(|budget| budget.spawns),
+            Some(0),
+            "cancelled begin_launch must release spawn budget immediately on drop"
+        );
+
+        access.init_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), access.tombstone_written.notified())
+            .await
+            .expect(
+                "cancelled begin_launch must write a tombstone after the in-flight init commits",
+            );
+
+        assert_eq!(
+            *access.recorded_kinds.lock().unwrap(),
+            vec!["init".to_string(), "tombstone".to_string()],
+            "tombstone must follow the cancel-safe init checkpoint in journal order"
+        );
+
+        // Subsequent launch succeeds with full budget and active capacity restored.
+        access.init_release.notify_one();
+        let next = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .expect(
+                "spawn budget and concurrency slot must be reusable after cancelled begin_launch",
+            );
+        assert_eq!(next.state(), AgentState::Starting);
+    }
+
+    #[tokio::test]
+    async fn complete_turn_with_usage_does_not_wake_waiter_before_notify_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
+            PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedUsageAccess {
+            usage_entered: Arc<Notify>,
+            usage_release: Arc<Notify>,
+            usage_recorded: Arc<Mutex<Vec<Usage>>>,
+            sent_messages: Arc<Mutex<Vec<CustomMessageInput>>>,
+        }
+
+        impl ModelsContextAccess for DelayedUsageAccess {}
+        impl UiContextAccess for DelayedUsageAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedUsageAccess {
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new("isolated-child-1"))
+            }
+
+            async fn record_usage(
+                &self,
+                usage: Usage,
+                _details: Option<Arc<serde_json::value::RawValue>>,
+            ) -> PluginContextResult<()> {
+                self.usage_entered.notify_one();
+                self.usage_release.notified().await;
+                self.usage_recorded.lock().unwrap().push(usage);
+                Ok(())
+            }
+
+            async fn send_message(
+                &self,
+                message: CustomMessageInput,
+                _options: SendMessageOptions,
+            ) -> PluginContextResult<()> {
+                self.sent_messages.lock().unwrap().push(message);
+                Ok(())
+            }
+        }
+
+        let access = Arc::new(DelayedUsageAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::default();
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        let turn_id = turn.id().as_str().to_string();
+
+        // Simulate an active `wait_agent` caller holding `WaitRegistration`.
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let waiter_ready = Arc::new(Notify::new());
+        let waiter_task = {
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            let waiter_done = Arc::clone(&waiter_done);
+            let waiter_ready = Arc::clone(&waiter_ready);
+            tokio::spawn(async move {
+                let _registration = runtime.register_wait("root").unwrap();
+                let mut changed = runtime.subscribe();
+                waiter_ready.notify_one();
+                loop {
+                    match runtime
+                        .evaluate_wait("root", std::slice::from_ref(&agent_id), WaitMode::All)
+                        .unwrap()
+                    {
+                        WaitEvaluation::Ready { .. } => {
+                            waiter_done.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        WaitEvaluation::Pending => {
+                            changed.changed().await.unwrap();
+                        }
+                    }
+                }
+            })
+        };
+        waiter_ready.notified().await;
+
+        let completion = TurnCompletion {
+            outcome: Some(IsolatedSessionOutcome {
+                session_id: "child-session".into(),
+                messages: Vec::new(),
+                aborted: false,
+                usage: Usage {
+                    input: 10,
+                    output: 5,
+                    total_tokens: 15,
+                    ..Usage::default()
+                },
+            }),
+            state: AgentState::Idle,
+            text: "finished".into(),
+        };
+        let complete_task = {
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            tokio::spawn(async move {
+                runtime
+                    .complete_turn(&agent_id, &turn_id, Ok(completion))
+                    .await;
+            })
+        };
+
+        // Wait until `complete_turn` is suspended inside `record_usage(...).await`.
+        access.usage_entered.notified().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter_done.load(Ordering::SeqCst),
+            "wait_agent must not wake and drop WaitRegistration before record_usage and notify_parent_if_joined complete"
+        );
+        assert_eq!(runtime.lock().active_waits.get("root").copied(), Some(1));
+
+        access.usage_release.notify_one();
+        complete_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiter_task)
+            .await
+            .expect("wait_agent must wake once complete_turn finishes")
+            .unwrap();
+
+        assert_eq!(access.usage_recorded.lock().unwrap().len(), 1);
+        assert!(
+            access.sent_messages.lock().unwrap().is_empty(),
+            "complete_turn must not emit a duplicate agent_settled steering message when wait_agent was actively waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_follow_up_during_checkpoint_restores_state_and_frees_concurrency_slot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
+            PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedFollowUpAccess {
+            pause_next_checkpoint: Arc<AtomicBool>,
+            checkpoint_entered: Arc<Notify>,
+            checkpoint_release: Arc<Notify>,
+        }
+
+        impl ModelsContextAccess for DelayedFollowUpAccess {}
+        impl UiContextAccess for DelayedFollowUpAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedFollowUpAccess {
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                if self.pause_next_checkpoint.swap(false, Ordering::AcqRel) {
+                    self.checkpoint_entered.notify_one();
+                    self.checkpoint_release.notified().await;
+                }
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new("isolated-child-1"))
+            }
+        }
+
+        let access = Arc::new(DelayedFollowUpAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::with_limits(RuntimeLimits {
+            max_depth: 2,
+            max_spawns_per_root: 2,
+            max_active_agents: 1,
+        });
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "initial work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        runtime
+            .complete_turn(
+                &agent_id,
+                turn.id().as_str(),
+                Ok(TurnCompletion {
+                    outcome: None,
+                    state: AgentState::Idle,
+                    text: "done".into(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            runtime.lock().agents.get(&agent_id).unwrap().state,
+            AgentState::Idle
+        );
+        assert_eq!(active_agents_for_root(&runtime.lock(), "root"), 0);
+
+        // Pause `follow_up`'s admission checkpoint after `AgentState::Starting` is reserved.
+        access.pause_next_checkpoint.store(true, Ordering::Release);
+        let mut changed = runtime.subscribe();
+        {
+            let mut follow_up = Box::pin(runtime.follow_up("root", &agent_id, "next task".into()));
+            tokio::select! {
+                _ = &mut follow_up => panic!("follow_up must pause while admission checkpoint is blocked"),
+                () = access.checkpoint_entered.notified() => {}
+            }
+            assert_eq!(
+                runtime.lock().agents.get(&agent_id).unwrap().state,
+                AgentState::Starting
+            );
+            assert_eq!(active_agents_for_root(&runtime.lock(), "root"), 1);
+            // Acknowledge any earlier change notifications before testing drop wake.
+            let _ = changed.borrow_and_update();
+            drop(follow_up);
+        }
+
+        assert_eq!(
+            runtime.lock().agents.get(&agent_id).unwrap().state,
+            AgentState::Idle,
+            "dropping follow_up mid-checkpoint must restore previous settled state"
+        );
+        assert_eq!(
+            active_agents_for_root(&runtime.lock(), "root"),
+            0,
+            "dropping follow_up mid-checkpoint must free the active concurrency slot"
+        );
+        assert!(
+            changed.has_changed().unwrap(),
+            "dropping follow_up mid-checkpoint must wake runtime waiters"
+        );
+
+        access.checkpoint_release.notify_one();
+
+        // A new launch immediately takes the freed concurrency slot as Starting (not Queued).
+        let next = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(next.state(), AgentState::Starting);
     }
 }

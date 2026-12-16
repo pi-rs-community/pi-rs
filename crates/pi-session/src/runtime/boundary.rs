@@ -6,7 +6,7 @@ use pi_plugin::{
     SessionBoundaryDraftView, TurnEndEvent,
 };
 
-use super::AgentSession;
+use super::Generation;
 use super::context::ContextActivation;
 use crate::{
     AgentMessage, CompactionEntry, ContextEditEntry, ContextEditReplacement, ProjectedSessionEntry,
@@ -41,9 +41,9 @@ struct PreparedBoundary {
     entries: Vec<(SharedSessionEntry, i64)>,
 }
 
-impl AgentSession {
+impl Generation {
     /// Append a branch-local content edit without changing the stored original message.
-    pub fn edit_context(
+    pub(crate) async fn edit_context(
         &self,
         target_id: impl Into<String>,
         replacement: Option<ContextEditReplacement>,
@@ -53,12 +53,15 @@ impl AgentSession {
             target_id: target_id.into(),
             replacement,
         };
-        let path = self.store.branch_entries()?;
+        let path = self.log.branch_entries()?;
         crate::history::validate_context_edit(&edit, &path)?;
-        let committed = self.context_updates.append(
-            SessionEntry::ContextEdit(edit),
-            ContextActivation::KeepConfiguration,
-        )?;
+        let committed = self
+            .context_updates
+            .append(
+                SessionEntry::ContextEdit(edit),
+                ContextActivation::KeepConfiguration,
+            )
+            .await?;
         Ok(committed.record.id.clone())
     }
 
@@ -66,7 +69,7 @@ impl AgentSession {
         &self,
         drafts: &[SessionBoundaryDraft],
     ) -> Result<PreparedBoundaryParts, SessionError> {
-        let mut path = self.store.branch_entries()?;
+        let mut path = self.log.branch_entries()?;
         let mut prepared = Vec::with_capacity(drafts.len());
         for draft in drafts {
             let timestamp_ms = now_ms();
@@ -151,7 +154,7 @@ impl AgentSession {
         drafts: &[SessionBoundaryDraft],
         cache: &mut BoundaryPreviewCache,
     ) -> Result<PreparedBoundaryParts, SessionError> {
-        let base_leaf_id = self.store.leaf_id();
+        let base_leaf_id = self.log.leaf_id();
         if let Some(prepared) = &cache.prepared
             && prepared.base_leaf_id == base_leaf_id
             && prepared.drafts.len() == drafts.len()
@@ -215,7 +218,7 @@ impl AgentSession {
     ) -> Result<BoundaryContextPreview, String> {
         let cached = if drafts.is_empty() {
             let leaf = self
-                .store
+                .log
                 .leaf_id_for_lane(crate::MAIN_LANE)
                 .map_err(|error| error.to_string())?;
             cache
@@ -283,7 +286,7 @@ impl AgentSession {
             );
         }
         if let Some(turn) = &mut turn {
-            let branch = self.store.branch_entries()?;
+            let branch = self.log.branch_entries()?;
             turn.message_entry_id = None;
             for entry in branch.iter().rev() {
                 let SessionEntry::Message(message) = entry.entry.as_ref() else {
@@ -343,7 +346,8 @@ impl AgentSession {
                 _ => ContextActivation::KeepConfiguration,
             };
             self.context_updates
-                .append_normalized_batch(entries, activation)?;
+                .append_normalized_batch(entries, activation)
+                .await?;
         }
         let requested = result.continue_run.unwrap_or(false)
             || (hook == AgentHook::AgentBeforeSettle && self.runtime.agent().has_queued_messages());

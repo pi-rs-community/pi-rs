@@ -92,6 +92,11 @@ impl Provider for GatewayProvider {
     fn name(&self) -> String {
         self.name.clone()
     }
+    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+        // The registered gateway id (for example `cerebras`) is the message provider;
+        // Pi's vendor rules are keyed on it regardless of the per-model wire API.
+        pi_plugin_openai::classify_openai_compatible_error(self.id.as_str(), error)
+    }
     fn availability(&self) -> ProviderAvailability {
         if self.available {
             ProviderAvailability::Available
@@ -372,6 +377,25 @@ mod tests {
                 serde_json::from_slice(body.get().as_bytes()).unwrap(),
             ));
             Err(TransportError::Request("captured".into()))
+        }
+    }
+    #[test]
+    fn cerebras_gateway_classifies_bodyless_400_as_overflow() {
+        let transport = Arc::new(Capture::default());
+        for (id, expected) in [
+            ("cerebras", pi_plugin::ProviderErrorClass::ContextOverflow),
+            ("groq", pi_plugin::ProviderErrorClass::Other),
+        ] {
+            let definition = gateway_definitions()
+                .iter()
+                .find(|definition| definition.id == id)
+                .unwrap();
+            let plugin = GatewayPlugin::new(definition, Arc::new(Key), true, transport.clone());
+            assert_eq!(
+                plugin.provider.classify_error("400 status code (no body)"),
+                expected,
+                "{id}"
+            );
         }
     }
     #[tokio::test]

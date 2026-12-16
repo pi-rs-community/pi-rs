@@ -172,8 +172,8 @@ async fn session(
     plugin: Arc<HermesMemoryPlugin>,
     turns: Vec<ScriptedTurn>,
 ) -> (
-    pi_session::MultiSessionManager,
-    Arc<pi_session::AgentSession>,
+    pi_session::SessionManager,
+    pi_session::Session,
     Arc<pi_test_support::ScriptedProvider>,
 ) {
     session_with_setup(
@@ -208,13 +208,13 @@ async fn session_with_setup(
     origin: pi_plugin::SessionExecutionOrigin,
     model: Option<pi_core::ModelSpec>,
 ) -> (
-    pi_session::MultiSessionManager,
-    Arc<pi_session::AgentSession>,
+    pi_session::SessionManager,
+    pi_session::Session,
     Arc<pi_test_support::ScriptedProvider>,
 ) {
     use pi_session::{
-        AgentSessionOptions, MultiSessionManager, PiPluginContext, PluginContextBinding,
-        PreparedSessionGeneration, SessionGenerationRequest,
+        PiPluginContext, PluginContextBinding, PreparedSessionGeneration, SessionGenerationRequest,
+        SessionManager, SessionOptions,
     };
     let scripted = ScriptedProviderPlugin::scripted(turns);
     let provider = scripted.provider();
@@ -251,31 +251,28 @@ async fn session_with_setup(
         builder
     };
     let runtime = builder.build().unwrap();
-    let manager = MultiSessionManager::new(move |_: SessionGenerationRequest| {
+    let manager = SessionManager::new(move |_: SessionGenerationRequest| {
         let runtime = runtime.clone();
         let access = access.clone();
         async move {
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| access.bind_generation_session(session)),
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(access),
             )
         }
     });
     let session = manager
         .create_session(
             pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::backend_spec(
-                    pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-                        root.join("session.jsonl"),
-                    ),
-                ),
+                pi_session::CreateSessionOptions::journal(Box::new(
+                    pi_session_jsonl::JsonlJournal::deferred(root.join("session.jsonl")).unwrap(),
+                )),
                 root,
             )
             .unwrap(),
         )
         .await
-        .unwrap()
-        .current();
+        .unwrap();
     (manager, session, provider)
 }
 
@@ -410,7 +407,7 @@ async fn automatic_review_compacts_long_history_and_only_adds_parent_usage_accou
         !parent_journal.contains("Private context summary"),
         "private compaction text must not leak into the parent journal"
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -489,7 +486,7 @@ async fn consolidation_failure_cap_spans_tool_iterations_and_resets_for_a_new_re
     let next_failure = json_value(next_failure);
     assert!(next_failure.get("done") != Some(&json!(true)));
     assert!(next_failure.get("current_entries").is_some());
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -575,7 +572,7 @@ async fn subagents_receive_read_only_memory_context_without_autonomous_reviews()
             .iter()
             .any(|block| matches!(block, pi_core::ContentBlock::Text(text) if text.text.contains("must be performed by the parent session")))
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
     assert_eq!(
         provider.requests().len(),
         7,
@@ -684,7 +681,7 @@ async fn memory_failure_budget_is_shared_across_targets_but_not_between_invocati
             .unwrap()
             .is_empty()
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -848,7 +845,7 @@ async fn manual_refine_bypasses_automatic_gate_records_usage_and_reports_verbose
     assert_eq!(provider.requests().len(), 1, "automatic review is disabled");
     let parent_messages = session.snapshot().agent.messages;
     let parent_entries = session.history().load().unwrap().entries;
-    let mut subscription = session.subscribe();
+    let mut subscription = session.subscribe_run();
 
     assert!(matches!(
         session
@@ -912,7 +909,7 @@ async fn manual_refine_bypasses_automatic_gate_records_usage_and_reports_verbose
         notice.contains("Self-improvement review")
             && notice.contains("Memory ➕ User prefers terse replies")
     }));
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -944,7 +941,7 @@ async fn bare_manual_refine_runs_with_reviews_disabled_and_honors_notifications_
     session.prompt("Finish the implementation.").await.unwrap();
     settled(&plugin).await;
     assert_eq!(provider.requests().len(), 1);
-    let mut subscription = session.subscribe();
+    let mut subscription = session.subscribe_run();
 
     assert!(matches!(
         session.prompt("/refine").await.unwrap(),
@@ -980,7 +977,7 @@ async fn bare_manual_refine_runs_with_reviews_disabled_and_honors_notifications_
             .all(|notice| !notice.contains("Self-improvement review")),
         "off suppresses successful action notifications"
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1022,7 +1019,7 @@ async fn manual_refine_records_completed_usage_when_a_later_review_call_fails() 
     )
     .await;
     session.prompt("Remember this lesson.").await.unwrap();
-    let mut subscription = session.subscribe();
+    let mut subscription = session.subscribe_run();
 
     assert!(matches!(
         session.prompt("/refine").await.unwrap(),
@@ -1069,7 +1066,7 @@ async fn manual_refine_records_completed_usage_when_a_later_review_call_fails() 
             .iter()
             .any(|notice| notice.contains("review provider failed"))
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

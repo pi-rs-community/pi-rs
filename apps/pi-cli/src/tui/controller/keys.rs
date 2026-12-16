@@ -1,11 +1,10 @@
 //! Keyboard event routing, transcript navigation, incremental search, and trust-prompt reducer.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_coding::ProjectTrustService;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 
 use super::actions::{
     ensure_resume_choices_if_needed, handle_app_action_key, handle_plugin_popover_key,
@@ -30,27 +29,18 @@ pub(in crate::tui) struct KeyUi<'a, C> {
     pub(in crate::tui) transcript_viewport_height: u16,
 }
 
-pub(in crate::tui) fn handle_key<C: ClipboardWriter>(
+pub(in crate::tui) async fn handle_key<C: ClipboardWriter>(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     ui: &mut KeyUi<'_, C>,
 ) {
-    if handle_bottom_pane_view_key(
-        key,
-        app,
-        session,
-        session_handle,
-        project_trust,
-        sender,
-        ui.clipboard,
-    ) {
+    if handle_bottom_pane_view_key(key, app, session, project_trust, sender, ui.clipboard).await {
         return;
     }
-    if handle_plugin_popover_key(key, app, session, session_handle, sender, ui.clipboard) {
+    if handle_plugin_popover_key(key, app, session, sender, ui.clipboard).await {
         return;
     }
     if handle_trust_prompt_key(key, app, project_trust) {
@@ -62,15 +52,7 @@ pub(in crate::tui) fn handle_key<C: ClipboardWriter>(
     if handle_tool_output_key(key, app) {
         return;
     }
-    if handle_app_action_key(
-        key,
-        app,
-        session,
-        session_handle,
-        project_trust,
-        sender,
-        ui.clipboard,
-    ) {
+    if handle_app_action_key(key, app, session, project_trust, sender, ui.clipboard).await {
         return;
     }
     if handle_transcript_navigation(key, app, ui.transcript_viewport_height) {
@@ -87,7 +69,6 @@ pub(in crate::tui) fn handle_key<C: ClipboardWriter>(
         submit_editor(
             app,
             session,
-            session_handle,
             project_trust,
             sender,
             ui.clipboard,
@@ -138,7 +119,7 @@ pub(in crate::tui) fn handle_key<C: ClipboardWriter>(
             app.transcript.awaiting_assistant = false;
             session.abort();
             session.abort_shell();
-            if let Ok(queue) = session.clear_queue() {
+            if let Ok(queue) = session.queue().clear().await {
                 let restored = queue
                     .steering
                     .into_iter()
@@ -194,7 +175,6 @@ pub(in crate::tui) fn handle_key<C: ClipboardWriter>(
                 submit_editor(
                     app,
                     session,
-                    session_handle,
                     project_trust,
                     sender,
                     ui.clipboard,

@@ -1396,6 +1396,7 @@ mod codemode_replay_tests {
         }
     }
 
+    #[async_trait]
     impl SessionContextAccess for MockReplaySession {
         fn session_id(&self) -> PluginContextResult<String> {
             Ok(self.session_id.clone())
@@ -1427,7 +1428,7 @@ mod codemode_replay_tests {
             ))
         }
 
-        fn append_entry(
+        async fn append_entry(
             &self,
             custom_type: String,
             data: Option<Arc<RawValue>>,

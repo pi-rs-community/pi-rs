@@ -1,36 +1,36 @@
 #![forbid(unsafe_code)]
 
-//! Domain-neutral, zero-disk Pi v4 session store, context projection, recovery
-//! reduction, pure JSONL codec, and pluggable storage backend abstractions.
+//! Domain-neutral, zero-disk, zero-tokio Pi v4 session state, context projection,
+//! recovery reduction, pure JSONL codec, and async storage ports.
 //!
-//! This crate performs zero filesystem I/O. Hosts that store sessions in local
-//! `.jsonl` files (such as `pi-session-jsonl`), SQLite, Postgres, Redis, S3, or
-//! memory implement [`SessionJournalBackend`] and optionally [`SessionRepository`].
+//! This crate performs zero filesystem I/O and has no runtime dependency on Tokio.
+//! Hosts that store sessions in local `.jsonl` files (such as `pi-session-jsonl`),
+//! SQLite, Postgres, Redis, S3, or memory implement [`SessionJournal`] and
+//! [`SessionRepository`].
 
-mod backend;
 mod codec;
+mod journal;
 mod projection;
 mod provenance;
 mod raw_json;
 mod reducer;
 mod repository;
 mod state;
-mod store;
 mod system_snapshot;
 mod transcript;
 mod types;
 mod usage;
 mod validation;
 
-pub use backend::{
-    ForkRollbackGuard, LoadedSessionJournal, SessionBackendFactory, SessionBackendSpec,
-    SessionJournalBackend, StagedSessionFork,
-};
 pub use codec::{
     DecodedJsonl, DecodedSessionState, JsonlTailRepair, decode_header_line, decode_jsonl_bytes,
     decode_jsonl_transcript_bytes, decode_mutation_raw, decode_session_record, encode_header_line,
     encode_mutation_line, encode_mutations_jsonl, encode_session_jsonl, normalize_entry_for_commit,
     validate_header, write_json_line,
+};
+pub use journal::{
+    LoadedSessionJournal, OpenedJournal, SessionJournal, SessionLocation, StagedJournal,
+    StagedPublicationGuard,
 };
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,
@@ -53,7 +53,7 @@ pub use reducer::{
     validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
-pub use store::{IntoJournalMessage, SessionStore};
+pub use state::{IntoJournalMessage, SessionState, ValidatedBatch};
 pub use system_snapshot::current_system_snapshot;
 pub use types::*;
 pub use usage::{aggregate_document_usage, aggregate_session_usage, session_entry_usage};
@@ -87,4 +87,33 @@ pub(crate) fn test_raw_json(
     value: serde_json::Value,
 ) -> std::sync::Arc<serde_json::value::RawValue> {
     raw_json::document(&value).expect("test JSON serializes")
+}
+
+#[cfg(test)]
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
 }

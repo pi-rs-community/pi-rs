@@ -1,4 +1,4 @@
-//! Execution frontends (`tui`, `print`, `json`, `rpc`, `acp`) over `MultiSessionManager` / `PiSession`.
+//! Execution frontends (`tui`, `print`, `json`, `rpc`, `acp`) over `SessionManager` / `Session`.
 
 pub(crate) mod acp;
 pub(crate) mod attach;
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use pi_coding::{ProjectTrustPromptRequest, ProjectTrustService};
 use pi_core::{ContentBlock, Message};
 use pi_plugin::PresentationMode;
-use pi_session::{PiSession, PluginContextBinding, SessionInput};
+use pi_session::{PluginContextBinding, Session, SessionInput, SessionObservation, SessionUpdate};
 use tokio::sync::mpsc;
 
 use crate::cli::{Cli, OutputMode};
@@ -24,6 +24,7 @@ pub(crate) struct InteractiveRequestReceivers {
     pub(crate) tui_overlays: tui::ratatui_host::TuiOverlayReceiver,
     pub(crate) tui_repaint: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
+    pub(crate) json_events: Option<json::JsonEventStream>,
 }
 
 pub(crate) struct CliShutdown<'a> {
@@ -128,7 +129,7 @@ impl CliMode {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_mode_with_shutdown(
     mode: CliMode,
-    session: PiSession,
+    session: Session,
     fullscreen: bool,
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
@@ -201,14 +202,16 @@ impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
 #[allow(clippy::too_many_arguments)]
 async fn run_mode(
     mode: CliMode,
-    session: PiSession,
+    session: Session,
     fullscreen: bool,
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
 ) -> Result<(), String> {
     match mode {
-        CliMode::Json { input, resume_run } => json::run_json(session, input, resume_run).await,
+        CliMode::Json { input, resume_run } => {
+            json::run_json(session, input, resume_run, interactive_requests.json_events).await
+        }
         CliMode::Rpc => {
             let connection = interactive_requests
                 .rpc_connection
@@ -237,6 +240,19 @@ async fn run_mode(
             .await
         }
     }
+}
+
+pub(super) async fn poll_observation_now(
+    observation: &mut SessionObservation,
+) -> Option<Option<SessionUpdate>> {
+    let mut next = std::pin::pin!(observation.recv());
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match std::future::Future::poll(next.as_mut(), cx) {
+            std::task::Poll::Ready(update) => Some(update),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
 }
 
 pub(crate) fn finish_run(

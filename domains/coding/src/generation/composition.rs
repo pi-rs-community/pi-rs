@@ -172,7 +172,6 @@ pub(super) struct GenerationComponents<'a> {
     pub subagents: &'a SubagentRuntime,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
-    pub extra_plugins: &'a [super::ExtraPluginFactory],
 }
 
 pub(super) struct RuntimeBuildInput<'a> {
@@ -577,10 +576,6 @@ impl GenerationComponents<'_> {
         if let Some(plugin) = self.mcp {
             let plugin = Arc::clone(plugin);
             builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));
-        }
-        for factory in self.extra_plugins {
-            let factory = Arc::clone(factory);
-            builder = builder.try_plugin_arc(move || Ok::<_, String>(factory()));
         }
         if let Some(js_generation) = self.javascript {
             for plugin in js_generation.plugins() {

@@ -4,7 +4,7 @@ use pi_agent::AgentOptions;
 use pi_core::{AgentEvent, ToolResult};
 use pi_rpc::json_wire::session_event_json;
 use pi_runtime::PiRuntime;
-use pi_session::{AgentSession, AgentSessionEvent, AgentSessionOptions};
+use pi_session::{AgentSessionEvent, Session, SessionOptions};
 use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::Value;
 
@@ -20,10 +20,9 @@ async fn tool_event_results_preserve_legacy_structured_content() {
         })
         .build()
         .unwrap();
-    let options = AgentSessionOptions::default();
-    let session = AgentSession::create_ephemeral(runtime, options)
-        .await
-        .unwrap();
+    let options = SessionOptions::default();
+    let session = Session::ephemeral(runtime, options).await.unwrap();
+    let generation = session.current_generation();
     let corpus: Value =
         serde_json::from_str(include_str!("fixtures/rpc-tool-events.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
@@ -53,7 +52,7 @@ async fn tool_event_results_preserve_legacy_structured_content() {
             }
         };
         assert_eq!(
-            session_event_json(AgentSessionEvent::Agent(Box::new(event)), &session)
+            session_event_json(AgentSessionEvent::Agent(Box::new(event)), &generation)
                 .unwrap()
                 .unwrap(),
             case["expected"],

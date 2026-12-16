@@ -19,8 +19,8 @@ impl UiContextAccess for RecordingUi {
     }
 }
 
-#[test]
-fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
+#[tokio::test]
+async fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../pi-plugin/tests/fixtures/ui-commands.json"
     ))
@@ -35,7 +35,9 @@ fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
         let decoded: ExtensionContextNotification =
             serde_json::from_value(notification.clone()).unwrap();
         assert_eq!(serde_json::to_value(&decoded).unwrap(), notification);
-        execute_context_notification(&handle, decoded).unwrap();
+        execute_context_notification(&handle, decoded)
+            .await
+            .unwrap();
         let (owner, command) = access.0.lock().unwrap().pop().unwrap();
         assert_eq!(owner, "js-generation");
         assert_eq!(serde_json::to_value(command).unwrap(), case["value"]);
@@ -47,7 +49,7 @@ fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
         }))
         .unwrap();
         assert!(matches!(
-            execute_context_notification(&handle, decoded),
+            execute_context_notification(&handle, decoded).await,
             Err(PluginContextError::Retired)
         ));
     }

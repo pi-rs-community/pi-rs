@@ -16,8 +16,8 @@ pub(super) struct Trace {
 
 pub(super) struct Fixture {
     _directory: tempfile::TempDir,
-    pub manager: MultiSessionManager,
-    pub session: pi_session::PiSession,
+    pub manager: SessionManager,
+    pub session: pi_session::Session,
     pub generations: Arc<AtomicUsize>,
     pub trace: watch::Sender<Trace>,
     pub expire: Arc<Semaphore>,
@@ -95,17 +95,17 @@ impl Fixture {
         // Use the complete product factory, including its own registered-session
         // binding, context, MCP ownership cache and next-idle admission policy.
         let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent))
-            .with_session_binding({
+            .with_generation_binding({
                 let generations = generations.clone();
                 move |_| {
                     generations.fetch_add(1, Ordering::AcqRel);
                 }
             });
-        let manager = MultiSessionManager::new(factory);
+        let manager = SessionManager::new(factory);
         let session = manager
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("recovery.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("recovery.jsonl")).unwrap(),
                     &project,
                 )
                 .unwrap(),
@@ -125,7 +125,7 @@ impl Fixture {
         assert_eq!(fixture.snapshot().initializes, 1);
         assert_eq!(fixture.snapshot().lists, ["connection-1"]);
         assert!(
-            !fixture.session.session_file().unwrap().exists(),
+            !fixture.session.location().file_path().unwrap().exists(),
             "startup must remain lazy"
         );
         fixture

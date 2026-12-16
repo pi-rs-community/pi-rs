@@ -13,7 +13,7 @@ use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_session::{AgentMessage, AgentSession, PiSession, SessionGenerationOverlay};
+use pi_session::{AgentMessage, Session, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};
 
 #[derive(Clone)]
@@ -118,6 +118,7 @@ impl Tool for HistoryTool {
         context
             .session
             .append_entry("history-fixture.state", Some(Arc::clone(&details)))
+            .await
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         Ok(ToolResult {
             structured_content: None,
@@ -282,7 +283,7 @@ impl Drop for HistoryFixture {
     }
 }
 
-fn stored_entries(session: &AgentSession) -> BTreeMap<String, Value> {
+fn stored_entries(session: &Session) -> BTreeMap<String, Value> {
     session
         .history()
         .load()
@@ -299,18 +300,19 @@ fn stored_entries(session: &AgentSession) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn assert_stored_history(session: &PiSession, original: &BTreeMap<String, Value>) {
-    let actual = stored_entries(&session.current());
+fn assert_stored_history(session: &Session, original: &BTreeMap<String, Value>) {
+    let actual = stored_entries(session);
     for (id, entry) in original {
         assert_eq!(actual.get(id), Some(entry), "history entry {id} changed");
     }
 }
 
-fn add_unknown_history(log: &pi_session::SessionStore) {
+async fn add_unknown_history(log: &pi_session::SessionLog) {
     let mut user =
         serde_json::to_value(Message::User(UserMessage::text("historical annotation", 2))).unwrap();
     user["extensionMetadata"] = json!({"nested": ["preserve", 7]});
     log.append_message(AgentMessage::custom(raw_json(&user)).unwrap())
+        .await
         .unwrap();
     log.append_message(
         AgentMessage::custom(raw_json(&json!({
@@ -318,6 +320,7 @@ fn add_unknown_history(log: &pi_session::SessionStore) {
         })))
         .unwrap(),
     )
+    .await
     .unwrap();
 }
 
@@ -325,16 +328,20 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     let fixture = HistoryFixture::new().await;
     let host = fixture.host();
     let path = fixture.root.path().join("history.jsonl");
-    let log = pi_coding::session_jsonl::create_jsonl(
+    let opened = pi_coding::session_jsonl::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("history-fixture"),
             fixture.root.path(),
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    add_unknown_history(&log);
+    let log =
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    add_unknown_history(&log).await;
     drop(log);
     let session = host
         .sessions()
@@ -347,13 +354,14 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
         .await
         .unwrap();
     session
-        .current()
+        .config()
         .set_active_tools(["read", "history_tool"])
+        .await
         .unwrap();
-    session.current().prompt("use the plugin").await.unwrap();
+    session.prompt("use the plugin").await.unwrap();
     assert!(path.exists());
     fixture.assert_provider_history();
-    let original = stored_entries(&session.current());
+    let original = stored_entries(&session);
     assert!(
         original
             .values()
@@ -370,11 +378,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     if reload_first {
         session.reload().await.unwrap();
         assert_stored_history(&session, &original);
-        session
-            .current()
-            .prompt("continue after reload")
-            .await
-            .unwrap();
+        session.prompt("continue after reload").await.unwrap();
         fixture.assert_provider_history();
     }
     host.sessions().shutdown().await.unwrap();
@@ -401,7 +405,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
             .unwrap()
     };
     assert_stored_history(&reopened, &original);
-    let tools = reopened.current().catalog().tool_specs();
+    let tools = reopened.catalog().tool_specs();
     match version.tool_name {
         Some(name) => {
             assert!(tools.iter().any(|tool| tool.name == name
@@ -413,7 +417,6 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
                     }])));
             assert!(
                 reopened
-                    .current()
                     .snapshot()
                     .agent
                     .active_tools
@@ -424,7 +427,6 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
         None => assert!(tools.iter().all(|tool| tool.name != "history_tool")),
     }
     reopened
-        .current()
         .prompt("continue after process restart")
         .await
         .unwrap();

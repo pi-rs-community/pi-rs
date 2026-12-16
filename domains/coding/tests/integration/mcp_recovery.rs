@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::json_value;
 use pi_core::{AgentEvent, ContentBlock, Message, ToolSpec};
-use pi_session::{AgentSessionEvent, MultiSessionManager, SessionEntry};
+use pi_session::{AgentSessionEvent, GenerationHandle, SessionEntry, SessionManager};
 use serde_json::{Value, json};
 
 mod fixture;
@@ -20,7 +20,7 @@ const CALL_ID: &str = "original-recovery-call";
 const OLD_GUIDANCE: &str = "Recovery fixture initial instructions.";
 const NEW_GUIDANCE: &str = "Recovery fixture replacement instructions.";
 
-fn tool_spec(session: &pi_session::AgentSession) -> ToolSpec {
+fn tool_spec(session: &GenerationHandle) -> ToolSpec {
     session
         .catalog()
         .tool_specs()
@@ -42,7 +42,7 @@ fn assert_spec(spec: &ToolSpec, changed: bool) {
     assert_eq!(spec.description, remote["description"].as_str().unwrap());
 }
 
-fn assert_guidance(session: &pi_session::AgentSession, request: &Value, replaced: bool) {
+fn assert_guidance(session: &GenerationHandle, request: &Value, replaced: bool) {
     let prompt = request["messages"]
         .as_array()
         .unwrap()
@@ -117,9 +117,7 @@ fn assert_single_pair(messages: &[Message], stale: bool) {
 fn assert_disk_pair(fixture: &Fixture, stale: bool) {
     // Reopen the actual JSONL, rather than inspecting only the runtime's memory.
     let document =
-        pi_coding::session_jsonl::open_jsonl_handle(fixture.session.session_file().unwrap())
-            .unwrap()
-            .load()
+        pi_coding::session_jsonl::read_jsonl(fixture.session.location().file_path().unwrap())
             .unwrap();
     let messages = document
         .entries
@@ -134,18 +132,18 @@ fn assert_disk_pair(fixture: &Fixture, stale: bool) {
 
 async fn recovery_case(changed: bool) {
     let fixture = Fixture::new(changed).await;
-    let active = fixture.session.current();
+    let active = fixture.session.current_generation();
     let specs = active.catalog().tool_specs();
     let original = tool_spec(&active);
     assert_spec(&original, false);
-    let mut events = active.subscribe().events;
+    let mut events = fixture.session.subscribe_run().events;
     let turn = tokio::spawn({
-        let active = active.clone();
-        async move { active.prompt("call the fixture exactly once").await }
+        let session = fixture.session.clone();
+        async move { session.prompt("call the fixture exactly once").await }
     });
     fixture.until(|trace| trace.attempts.len() == 1).await;
-    assert!(!active.is_idle());
-    assert!(Arc::ptr_eq(&active, &fixture.session.current()));
+    assert!(!fixture.session.is_idle());
+    assert!(active.ptr_eq(&fixture.session.current_generation()));
     assert_eq!(fixture.generations.load(Ordering::Acquire), 1);
     assert!(fixture.snapshot().executions.is_empty());
     assert_guidance(&active, &fixture.snapshot().requests[0], false);
@@ -208,9 +206,9 @@ async fn recovery_case(changed: bool) {
         "active provider declaration stays frozen through recovery"
     );
     assert_guidance(&active, &trace.requests[1], false);
-    assert!(!active.is_idle());
+    assert!(!fixture.session.is_idle());
     assert_eq!(active.catalog().tool_specs(), specs);
-    assert!(Arc::ptr_eq(&active, &fixture.session.current()));
+    assert!(active.ptr_eq(&fixture.session.current_generation()));
     assert_eq!(fixture.generations.load(Ordering::Acquire), 1);
     fixture.finish_turn.add_permits(1);
     tokio::time::timeout(TIMEOUT, turn)
@@ -218,9 +216,9 @@ async fn recovery_case(changed: bool) {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(active.is_idle());
+    assert!(fixture.session.is_idle());
     assert!(
-        Arc::ptr_eq(&active, &fixture.session.current()),
+        active.ptr_eq(&fixture.session.current_generation()),
         "turn completion must not replace the active generation"
     );
 
@@ -268,12 +266,12 @@ async fn recovery_case(changed: bool) {
     );
     assert_single_pair(&emitted, changed);
 
-    tokio::time::timeout(TIMEOUT, active.prompt("next idle: describe only"))
+    tokio::time::timeout(TIMEOUT, fixture.session.prompt("next idle: describe only"))
         .await
         .unwrap()
         .unwrap();
-    let replacement = fixture.session.current();
-    assert!(!Arc::ptr_eq(&active, &replacement));
+    let replacement = fixture.session.current_generation();
+    assert!(!active.ptr_eq(&replacement));
     assert_eq!(fixture.generations.load(Ordering::Acquire), 2);
     assert_spec(&tool_spec(&replacement), changed);
     assert_eq!(
@@ -282,11 +280,14 @@ async fn recovery_case(changed: bool) {
         "retained generation remains frozen"
     );
     assert_guidance(&replacement, &fixture.snapshot().requests[2], true);
-    tokio::time::timeout(TIMEOUT, replacement.prompt("second idle: describe only"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(Arc::ptr_eq(&replacement, &fixture.session.current()));
+    tokio::time::timeout(
+        TIMEOUT,
+        fixture.session.prompt("second idle: describe only"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(replacement.ptr_eq(&fixture.session.current_generation()));
     assert_eq!(
         fixture.generations.load(Ordering::Acquire),
         2,

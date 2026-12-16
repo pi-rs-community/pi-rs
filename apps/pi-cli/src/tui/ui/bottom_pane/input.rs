@@ -1,10 +1,8 @@
 //! Modal activation, key handling, and paste routing for bottom-pane views.
 
-use std::sync::Arc;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_coding::ProjectTrustService;
-use pi_session::{AgentSession, PiSession};
+use pi_session::Session;
 use pi_settings::TreeFilterModeSetting;
 
 use super::filter::{
@@ -161,11 +159,10 @@ pub(in crate::tui) fn activate_bottom_view_for_command(app: &mut App, input: &st
     }
 }
 
-pub(in crate::tui) fn handle_bottom_pane_view_key(
+pub(in crate::tui) async fn handle_bottom_pane_view_key(
     key: KeyEvent,
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     project_trust: &ProjectTrustService,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     clipboard: &mut impl ClipboardWriter,
@@ -197,11 +194,11 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             key,
             app,
             session,
-            session_handle,
             sender,
             clipboard,
             crate::tui::controller::PluginOverlaySlot::BottomPane,
-        );
+        )
+        .await;
     }
 
     // 1. Handle inline text-editing sub-modes (`/resume` rename, `/tree` label edit) first.
@@ -215,7 +212,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             (KeyCode::Enter, _) => {
                 let trimmed = draft.trim().to_string();
                 let next_name = (!trimmed.is_empty()).then_some(trimmed);
-                match rename_session_file(&path, next_name) {
+                match rename_session_file(&path, next_name).await {
                     Ok(()) => {
                         app.refresh_session_choices(app.modal.selector().resume_all_folders);
                         app.status = "Session renamed".to_string();
@@ -254,7 +251,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             (KeyCode::Enter, _) => {
                 let trimmed = draft.trim().to_string();
                 let next_label = (!trimmed.is_empty()).then_some(trimmed);
-                match session.set_label(&entry_id, next_label) {
+                match session.navigation().set_label(&entry_id, next_label).await {
                     Ok(()) => {
                         let (tree, forks) = session_entry_choices(session);
                         app.session.tree_choices = tree;
@@ -303,7 +300,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
         match (key.code, key.modifiers) {
             (KeyCode::Enter, _) => {
                 app.modal.selector_mut().resume_confirm_delete = None;
-                match delete_session_file(&target_path) {
+                match delete_session_file(&target_path).await {
                     Ok(()) => {
                         app.refresh_session_choices(app.modal.selector().resume_all_folders);
                         let count = filtered_sessions(app).len();
@@ -758,15 +755,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
             };
             if let Some(command) = command {
                 app.pop_bottom_view();
-                dispatch_picker_command(
-                    app,
-                    session,
-                    session_handle,
-                    project_trust,
-                    sender,
-                    clipboard,
-                    command,
-                );
+                dispatch_picker_command(app, session, project_trust, sender, clipboard, command);
             }
         }
         (KeyCode::Char(' '), KeyModifiers::NONE)

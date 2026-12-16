@@ -1,6 +1,7 @@
 //! Session initialization options and model-selection policy.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use globset::GlobBuilder;
@@ -11,11 +12,59 @@ use serde_json::value::RawValue;
 
 use crate::{
     CompactionSettings, SessionCompactionPolicy, SessionContextBuildOptions, SessionError,
-    SessionModel, SessionShellExecutor,
+    SessionJournal, SessionLocation, SessionModel, SessionShellExecutor,
 };
 
+/// Persistence target for a newly created session.
+///
+/// By default ([`Self::Ephemeral`]), sessions run purely in memory without external
+/// storage or filesystem I/O. Hosts attach a pre-allocated [`SessionJournal`] via
+/// [`Self::Journal`] or delegate journal creation to the owning manager's
+/// [`crate::SessionRepository`] via [`Self::Repository`].
+#[derive(Default)]
+pub enum SessionPersistenceConfig {
+    /// Pure programmable session: history lives in memory with zero external I/O.
+    #[default]
+    Ephemeral,
+    /// Caller-supplied persistence journal.
+    Journal(Box<dyn SessionJournal>),
+    /// Allocate a new deferred journal through the owning manager's repository.
+    Repository,
+}
+
+impl std::fmt::Debug for SessionPersistenceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ephemeral => formatter.write_str("Ephemeral"),
+            Self::Journal(journal) => formatter
+                .debug_struct("Journal")
+                .field("location", journal.location())
+                .field("materialized", &journal.is_materialized())
+                .finish(),
+            Self::Repository => formatter.write_str("Repository"),
+        }
+    }
+}
+
+impl SessionPersistenceConfig {
+    pub fn location(&self) -> Option<&SessionLocation> {
+        match self {
+            Self::Journal(journal) => Some(journal.location()),
+            Self::Ephemeral | Self::Repository => None,
+        }
+    }
+
+    pub fn storage_key(&self) -> Option<&str> {
+        self.location().and_then(SessionLocation::storage_key)
+    }
+
+    pub fn session_file(&self) -> Option<&Path> {
+        self.location().and_then(SessionLocation::file_path)
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct AgentSessionOptions {
+pub struct SessionOptions {
     pub context: SessionContextBuildOptions,
     pub compaction: CompactionSettings,
     /// Optional product token policy, resolved against the selected model at use
@@ -132,7 +181,7 @@ impl Default for AutoRetrySettings {
     }
 }
 
-impl AgentSessionOptions {
+impl SessionOptions {
     pub fn generation_freshness(mut self, freshness: Arc<dyn GenerationFreshness>) -> Self {
         self.generation_freshness = Some(freshness);
         self
@@ -352,7 +401,7 @@ impl SessionRuntimeInventory {
     }
 }
 
-/// A model selected before an `AgentSession` restores the rest of its context.
+/// A model selected before a session generation restores the rest of its context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitialModelSelection {
     pub model: SessionModel,
@@ -637,11 +686,11 @@ impl InitialModelResolver {
 /// unrestricted; a configured empty scope admits no explicit selection.
 pub fn validate_initial_model_scope(
     model: &ModelSelection,
-    source: AgentSessionInitialModelSource,
+    source: SessionInitialModelSource,
     patterns: Option<&[String]>,
     models: &[ModelSpec],
 ) -> Result<(), SessionError> {
-    if source == AgentSessionInitialModelSource::Inherited {
+    if source == SessionInitialModelSource::Inherited {
         return Ok(());
     }
     let Some(patterns) = patterns else {
@@ -779,22 +828,22 @@ fn eq_ignore_case(left: &str, right: &str) -> bool {
 /// capability ceilings are resolved by the owning session manager before
 /// the runtime factory receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentSessionInitialState {
+pub struct SessionInitialState {
     pub model: ModelSelection,
     /// Allows product policy to distinguish an explicit child selection from
     /// faithful inheritance of a model already accepted by the parent.
-    pub model_source: AgentSessionInitialModelSource,
+    pub model_source: SessionInitialModelSource,
     pub thinking_level: ThinkingLevel,
     pub active_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSessionInitialModelSource {
+pub enum SessionInitialModelSource {
     Inherited,
     Requested,
 }
 
-impl AgentSessionInitialState {
+impl SessionInitialState {
     /// Applies the complete state to a built runtime before session creation.
     pub(crate) fn apply_to(&self, runtime: &PiRuntime) -> Result<(), SessionError> {
         if let Some(model) = runtime.model(&self.model.provider, &self.model.model_id)
@@ -891,7 +940,7 @@ mod tests {
         for scope in [None, Some(patterns.as_slice()), Some([].as_slice())] {
             validate_initial_model_scope(
                 &inherited,
-                AgentSessionInitialModelSource::Inherited,
+                SessionInitialModelSource::Inherited,
                 scope,
                 &models,
             )
@@ -909,7 +958,7 @@ mod tests {
         for pattern in ["catalog/listed", "catalog/*:high"] {
             validate_initial_model_scope(
                 &requested,
-                AgentSessionInitialModelSource::Requested,
+                SessionInitialModelSource::Requested,
                 Some(&[pattern.to_string()]),
                 &models,
             )
@@ -930,7 +979,7 @@ mod tests {
 
         let error = validate_initial_model_scope(
             &requested,
-            AgentSessionInitialModelSource::Requested,
+            SessionInitialModelSource::Requested,
             Some(&["catalog/*".to_string()]),
             &models,
         )
@@ -950,7 +999,7 @@ mod tests {
                 provider: ProviderId::new("custom"),
                 model_id: ModelId::new("unlisted"),
             },
-            AgentSessionInitialModelSource::Requested,
+            SessionInitialModelSource::Requested,
             None,
             &[],
         )
@@ -972,7 +1021,7 @@ mod tests {
             assert!(
                 validate_initial_model_scope(
                     &requested,
-                    AgentSessionInitialModelSource::Requested,
+                    SessionInitialModelSource::Requested,
                     Some(patterns),
                     catalog,
                 )

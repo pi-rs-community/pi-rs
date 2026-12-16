@@ -83,16 +83,18 @@ impl Command for ExportCommand {
         let export_jsonl = destination
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"));
-        let exported = tokio::task::spawn_blocking(move || {
-            if export_jsonl {
-                export_jsonl_file(&source, &destination)
-            } else {
-                export_html_file(&source, &destination)
-            }
-        })
-        .await
-        .map_err(|error| CommandError::Execution(format!("session export task failed: {error}")))?
-        .map_err(CommandError::Execution)?;
+        let exported = if export_jsonl {
+            export_jsonl_file(&source, &destination)
+                .await
+                .map_err(CommandError::Execution)?
+        } else {
+            tokio::task::spawn_blocking(move || export_html_file(&source, &destination))
+                .await
+                .map_err(|error| {
+                    CommandError::Execution(format!("session export task failed: {error}"))
+                })?
+                .map_err(CommandError::Execution)?
+        };
         ensure_not_aborted(&context)?;
         context.ui.notify(
             NoticeLevel::Info,
@@ -146,26 +148,18 @@ impl Command for ImportCommand {
         ensure_not_aborted(&context)?;
 
         let destination = import_destination(&context.session.directory()?, &source);
-        let staged_source = source.clone();
-        let staged_destination = destination.clone();
-        let staged = tokio::task::spawn_blocking(move || {
-            let staged = stage_session_import(&staged_source, &staged_destination)?;
-            staged
-                .store()
-                .header()
-                .workspace()
-                .map_err(|error| pi_session::SessionError::Runtime(error.to_string()))?;
-            Ok::<_, pi_session::SessionError>(staged)
-        })
-        .await
-        .map_err(|error| CommandError::Execution(format!("session import task failed: {error}")))?
-        .map_err(|error| CommandError::Execution(error.to_string()))?;
-
-        match context
-            .session
-            .switch_prepared(Box::new(PreparedImport::new(staged)))
+        let staged = stage_session_import(&source, &destination)
             .await
-        {
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        staged
+            .loaded()
+            .header
+            .workspace()
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        let prepared = PreparedImport::from_staged(staged, tokio::runtime::Handle::current())
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+
+        match context.session.switch_prepared(Box::new(prepared)).await {
             Ok(SessionReplacement::Replaced(replacement)) => {
                 replacement.ui.notify(
                     NoticeLevel::Info,
@@ -374,10 +368,11 @@ mod tests {
     use pi_plugin::{PluginContext, PresentationMode};
     use pi_runtime::{PiRuntime, SystemPrompt};
     use pi_session::{
-        AgentSessionOptions, MultiSessionManager, PiPluginContext, PiSession, PluginContextBinding,
-        PluginUiBridge, PreparedSessionGeneration, PromptOutcome, SessionBeforeSwitchEvent,
+        GenerationHandle, PiPluginContext, PluginContextBinding, PluginUiBridge,
+        PreparedSessionGeneration, PromptOutcome, Session, SessionBeforeSwitchEvent,
         SessionBeforeSwitchResult, SessionError, SessionGenerationFactory,
-        SessionGenerationRequest, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
+        SessionGenerationRequest, SessionManager, SessionOptions, SessionPluginContext,
+        SessionResetReason, SessionShutdownEvent, SessionStartEvent, SessionUpdate,
     };
     use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 
@@ -475,7 +470,7 @@ mod tests {
         prepare_release: tokio::sync::Notify,
         shutdown_entered: tokio::sync::Notify,
         shutdown_release: tokio::sync::Notify,
-        prepared_candidate: Mutex<Option<Arc<pi_session::AgentSession>>>,
+        prepared_candidate: Mutex<Option<(GenerationHandle, Arc<PiPluginContext>)>>,
     }
 
     impl RecordingLifecycle {
@@ -530,15 +525,17 @@ mod tests {
 
     #[async_trait]
     impl SessionGenerationFactory for TestFactory {
-        fn session_registered(&self, session: &PiSession) {
+        fn session_registered(&self, session: &Session) {
             self.binding.bind(session.clone());
         }
 
-        fn open_session_store(
+        async fn open_session_log(
             &self,
             locator: &str,
-        ) -> Result<pi_session::SessionStore, SessionError> {
-            pi_session_jsonl::open_jsonl_handle(locator).map_err(SessionError::from)
+        ) -> Result<pi_session::SessionLog, SessionError> {
+            let opened = pi_session_jsonl::open_jsonl_journal(locator).await?;
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                .map_err(SessionError::from)
         }
 
         fn normalize_storage_key(&self, locator: &str) -> String {
@@ -589,14 +586,15 @@ mod tests {
                 .system_prompt(SystemPrompt::Final("test".to_string()))
                 .build()?;
             let lifecycle = Arc::clone(&self.lifecycle);
+            let candidate_context = Arc::clone(&plugin_context);
             Ok(
-                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| {
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(plugin_context)
+                    .bind_generation(move |generation| {
                         if capture_prepared_candidate {
                             *lifecycle.prepared_candidate.lock().unwrap() =
-                                Some(Arc::clone(&session));
+                                Some((generation, candidate_context));
                         }
-                        plugin_context.bind_generation_session(session);
                     }),
             )
         }
@@ -642,31 +640,37 @@ mod tests {
         let ui = Arc::new(RecordingUi::default());
         let uploader = Arc::new(RecordingUploader::default());
         let lifecycle = Arc::new(RecordingLifecycle::default());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding,
             ui: ui.clone(),
             uploader: uploader.clone(),
             lifecycle: lifecycle.clone(),
         });
         let initial_path = session_directory.join("current.jsonl");
-        let initial_log = pi_session_jsonl::create_jsonl(
+        let initial_opened = pi_session_jsonl::create_jsonl_journal(
             &initial_path,
             pi_session::SessionHeader::new("transfer-fixture")
                 .with_cwd(&workspace)
                 .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let initial_log =
+            pi_session::SessionLog::from_opened(initial_opened, tokio::runtime::Handle::current())
+                .unwrap();
         initial_log
             .append_message(Message::User(UserMessage::text("portable conversation", 1)))
+            .await
             .unwrap();
         drop(initial_log);
         let handle = sessions
             .open_session(&initial_path, Default::default())
             .await
             .unwrap();
-        let current = handle.current();
+        let initial_generation = handle.current_generation();
         assert_eq!(
-            current
+            handle
                 .catalog()
                 .command_specs()
                 .into_iter()
@@ -678,14 +682,14 @@ mod tests {
         let jsonl = export_directory.join("portable session.jsonl");
         let html = export_directory.join("portable session.html");
         assert!(matches!(
-            current
+            handle
                 .prompt(format!("/export \"{}\"", jsonl.display()))
                 .await
                 .unwrap(),
             PromptOutcome::Handled
         ));
         assert!(matches!(
-            current
+            handle
                 .prompt(format!("/export \"{}\"", html.display()))
                 .await
                 .unwrap(),
@@ -698,7 +702,7 @@ mod tests {
         );
 
         assert!(matches!(
-            current.prompt("/share").await.unwrap(),
+            handle.prompt("/share").await.unwrap(),
             PromptOutcome::Handled
         ));
         assert!(
@@ -711,24 +715,21 @@ mod tests {
                 .contains("portable conversation")
         );
 
-        let previous_path = handle.session_file().unwrap();
+        let previous_path = handle.location().file_path().unwrap().to_path_buf();
         let import = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            current.prompt(format!("/import \"{}\"", jsonl.display())),
+            handle.prompt(format!("/import \"{}\"", jsonl.display())),
         )
         .await
         .expect("plugin import should not deadlock")
         .unwrap();
         assert!(matches!(import, PromptOutcome::Handled));
-        let imported_path = handle.session_file().unwrap();
+        let imported_path = handle.location().file_path().unwrap().to_path_buf();
         assert_ne!(imported_path, previous_path);
         assert!(imported_path.starts_with(&session_directory));
         assert!(jsonl.exists(), "import keeps the portable source file");
-        assert_eq!(
-            handle.current().history().load().unwrap().messages().len(),
-            1
-        );
-        assert!(current.is_closed());
+        assert_eq!(handle.history().load().unwrap().messages().len(), 1);
+        assert!(initial_generation.is_closed());
         assert_eq!(
             *lifecycle.events.lock().unwrap(),
             [
@@ -768,19 +769,24 @@ mod tests {
                 )
                 .unwrap();
             } else {
-                pi_session_jsonl::create_jsonl(
+                let opened = pi_session_jsonl::create_jsonl_journal(
                     &source,
                     pi_session::SessionHeader::new("portable")
                         .with_cwd(directory.path())
                         .unwrap(),
+                    &[],
                 )
-                .unwrap()
-                .append_message(Message::User(UserMessage::text("keep me", 1)))
+                .await
                 .unwrap();
+                pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                    .unwrap()
+                    .append_message(Message::User(UserMessage::text("keep me", 1)))
+                    .await
+                    .unwrap();
             }
             let original_source = std::fs::read(&source).unwrap();
             let lifecycle = Arc::new(RecordingLifecycle::default());
-            let sessions = MultiSessionManager::new(TestFactory {
+            let sessions = SessionManager::new(TestFactory {
                 binding: PluginContextBinding::new(),
                 ui: Arc::new(RecordingUi::default()),
                 uploader: Arc::new(RecordingUploader::default()),
@@ -789,18 +795,19 @@ mod tests {
             let handle = sessions
                 .create_session(
                     pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                        pi_session::CreateSessionOptions::backend_spec(
-                            pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                        pi_session::CreateSessionOptions::journal(Box::new(
+                            pi_session_jsonl::JsonlJournal::deferred(
                                 session_directory.join("current.jsonl"),
-                            ),
-                        ),
+                            )
+                            .unwrap(),
+                        )),
                         directory.path(),
                     )
                     .unwrap(),
                 )
                 .await
                 .unwrap();
-            let current = handle.current();
+            let current = handle.current_generation();
             lifecycle
                 .cancel_switch
                 .store(cancel_switch, Ordering::Release);
@@ -808,16 +815,14 @@ mod tests {
                 .fail_prepare
                 .store(fail_prepare, Ordering::Release);
 
-            let result = current
-                .prompt(format!("/import {}", source.display()))
-                .await;
+            let result = handle.prompt(format!("/import {}", source.display())).await;
 
             if cancel_switch {
                 assert!(matches!(result.unwrap(), PromptOutcome::Handled));
             } else {
                 assert!(result.is_err());
             }
-            assert!(Arc::ptr_eq(&current, &handle.current()));
+            assert!(current.ptr_eq(&handle.current_generation()));
             assert!(!current.is_closed());
             assert_eq!(std::fs::read(&source).unwrap(), original_source);
             assert_eq!(std::fs::read_dir(&session_directory).unwrap().count(), 0);
@@ -831,19 +836,24 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
-        .unwrap()
-        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .await
         .unwrap();
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap()
+            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .await
+            .unwrap();
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_prepare.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -852,26 +862,23 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::backend_spec(
-                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                    pi_session::CreateSessionOptions::journal(Box::new(
+                        pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
-                        ),
-                    ),
+                        )
+                        .unwrap(),
+                    )),
                     directory.path(),
                 )
                 .unwrap(),
             )
             .await
             .unwrap();
-        let mut replacements = handle.subscribe();
+        let mut observation = handle.observe();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
 
         tokio::time::timeout(
@@ -897,18 +904,31 @@ mod tests {
         );
 
         lifecycle.prepare_release.notify_waiters();
-        tokio::time::timeout(std::time::Duration::from_secs(5), replacements.changed())
-            .await
-            .expect("detached replacement did not publish")
-            .unwrap();
-        assert_eq!(
-            handle.session_file().as_deref(),
-            Some(staged_path.as_path())
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(update) = observation.recv().await {
+                if matches!(
+                    update,
+                    SessionUpdate::Reset {
+                        reason: SessionResetReason::Replacement,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+            }
+            panic!("observation closed before detached replacement published");
+        })
+        .await
+        .expect("detached replacement did not publish");
+        assert_eq!(handle.location().file_path(), Some(staged_path.as_path()));
         assert!(staged_path.exists());
-        pi_session_jsonl::open_jsonl_handle(&staged_path)
+        let reopened = pi_session_jsonl::open_jsonl_journal(&staged_path)
+            .await
+            .unwrap();
+        pi_session::SessionLog::from_opened(reopened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("still writable", 2)))
+            .await
             .unwrap();
 
         sessions.shutdown().await.unwrap();
@@ -920,22 +940,27 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
-        .unwrap()
-        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .await
         .unwrap();
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap()
+            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .await
+            .unwrap();
         let mut original = std::fs::read(&source).unwrap();
         assert_eq!(original.pop(), Some(b'\n'));
         std::fs::write(&source, &original).unwrap();
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_prepare.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -944,11 +969,12 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::backend_spec(
-                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                    pi_session::CreateSessionOptions::journal(Box::new(
+                        pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
-                        ),
-                    ),
+                        )
+                        .unwrap(),
+                    )),
                     directory.path(),
                 )
                 .unwrap(),
@@ -956,13 +982,9 @@ mod tests {
             .await
             .unwrap();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -986,7 +1008,7 @@ mod tests {
             PromptOutcome::Handled
         ));
         handle
-            .current()
+            .config()
             .set_name(Some("continued".to_string()))
             .await
             .unwrap();
@@ -1008,21 +1030,26 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
-        .unwrap()
-        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .await
         .unwrap();
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap()
+            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .await
+            .unwrap();
         let mut original = std::fs::read(&source).unwrap();
         original.extend_from_slice(b"{\"kind\":\"entry\"");
         std::fs::write(&source, &original).unwrap();
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1031,11 +1058,12 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::backend_spec(
-                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                    pi_session::CreateSessionOptions::journal(Box::new(
+                        pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
-                        ),
-                    ),
+                        )
+                        .unwrap(),
+                    )),
                     directory.path(),
                 )
                 .unwrap(),
@@ -1046,7 +1074,6 @@ mod tests {
 
         assert!(
             handle
-                .current()
                 .prompt(format!("/import {}", source.display()))
                 .await
                 .is_err()
@@ -1062,19 +1089,24 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session_jsonl::create_jsonl(
+        let opened = pi_session_jsonl::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
                 .unwrap(),
+            &[],
         )
-        .unwrap()
-        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .await
         .unwrap();
+        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap()
+            .append_message(Message::User(UserMessage::text("keep me", 1)))
+            .await
+            .unwrap();
 
         let lifecycle = Arc::new(RecordingLifecycle::default());
         lifecycle.pause_shutdown.store(true, Ordering::Release);
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding: PluginContextBinding::new(),
             ui: Arc::new(RecordingUi::default()),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1083,11 +1115,12 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::backend_spec(
-                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                    pi_session::CreateSessionOptions::journal(Box::new(
+                        pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
-                        ),
-                    ),
+                        )
+                        .unwrap(),
+                    )),
                     directory.path(),
                 )
                 .unwrap(),
@@ -1095,13 +1128,9 @@ mod tests {
             .await
             .unwrap();
         let command = tokio::spawn({
-            let current = handle.current();
+            let handle = handle.clone();
             let source = source.clone();
-            async move {
-                current
-                    .prompt(format!("/import {}", source.display()))
-                    .await
-            }
+            async move { handle.prompt(format!("/import {}", source.display())).await }
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1129,18 +1158,24 @@ mod tests {
         .unwrap();
         assert!(!staged_path.exists());
         std::fs::rename(&preserved_inode, &staged_path).unwrap();
-        let candidate = lifecycle
+        let (_candidate, candidate_context) = lifecycle
             .prepared_candidate
             .lock()
             .unwrap()
             .take()
             .expect("resume candidate was not retained by the generation binding");
-        let error = candidate
-            .set_name(Some("must stay retired".to_string()))
-            .await
-            .unwrap_err();
+        let error = pi_plugin::SessionContextAccess::set_session_name(
+            candidate_context.as_ref(),
+            "must stay retired".to_string(),
+        )
+        .await
+        .unwrap_err();
         assert!(
-            matches!(&error, pi_session::SessionError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe),
+            matches!(
+                &error,
+                pi_plugin::PluginContextError::Failed(message)
+                    if message.contains("session journal writer is permanently closed")
+            ),
             "restoring the prepared inode must not revive its retained candidate: {error:?}"
         );
         assert!(command.await.unwrap().is_err());
@@ -1160,7 +1195,7 @@ mod tests {
 
         let binding = PluginContextBinding::new();
         let ui = Arc::new(RecordingUi::rejecting());
-        let sessions = MultiSessionManager::new(TestFactory {
+        let sessions = SessionManager::new(TestFactory {
             binding,
             ui: ui.clone(),
             uploader: Arc::new(RecordingUploader::default()),
@@ -1169,28 +1204,28 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::backend_spec(
-                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                    pi_session::CreateSessionOptions::journal(Box::new(
+                        pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
-                        ),
-                    ),
+                        )
+                        .unwrap(),
+                    )),
                     &workspace,
                 )
                 .unwrap(),
             )
             .await
             .unwrap();
-        let original = handle.session_file();
+        let original = handle.location();
 
         assert!(matches!(
             handle
-                .current()
                 .prompt(format!("/import {}", source.display()))
                 .await
                 .unwrap(),
             PromptOutcome::Handled
         ));
-        assert_eq!(handle.session_file(), original);
+        assert_eq!(handle.location(), original);
         assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
         assert_eq!(
             std::fs::read_dir(&session_directory)

@@ -1,11 +1,11 @@
 //! Generation-bound synchronous projection into the connection's one ordered writer.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use pi_core::AbortSignal;
 use pi_session::{
-    AgentSession, AgentSessionEvent, RevisionedAgentSessionEvent, SessionEventObserver,
-    SessionEventObserverGuard,
+    AgentSessionEvent, GenerationHandle, RevisionedAgentSessionEvent, SessionEventObserver,
+    SessionEventObserverGuard, WeakGenerationHandle,
 };
 use serde_json::json;
 
@@ -15,7 +15,7 @@ use crate::output::RpcOutput;
 pub(crate) struct RpcEventStream {
     output: RpcOutput,
     closed: Arc<AtomicBool>,
-    subscriptions: Mutex<Vec<(Weak<AgentSession>, Option<SessionEventObserverGuard>)>>,
+    subscriptions: Mutex<Vec<(WeakGenerationHandle, Option<SessionEventObserverGuard>)>>,
 }
 
 impl RpcEventStream {
@@ -29,8 +29,8 @@ impl RpcEventStream {
 
     /// Bind during generation preparation, before session_start can publish.
     /// Rebinding the same generation is harmless; closed generations are released.
-    pub(crate) fn bind(&self, session: &Arc<AgentSession>) {
-        let weak = Arc::downgrade(session);
+    pub(crate) fn bind(&self, generation: &GenerationHandle) {
+        let weak = generation.downgrade();
         let mut removed = Vec::new();
         {
             let mut subscriptions = self
@@ -49,7 +49,7 @@ impl RpcEventStream {
             subscriptions.retain_mut(|(current, guard)| {
                 let live = current
                     .upgrade()
-                    .is_some_and(|session| !session.is_closed());
+                    .is_some_and(|generation| !generation.is_closed());
                 if !live {
                     removed.push(guard.take());
                 }
@@ -60,11 +60,11 @@ impl RpcEventStream {
         }
         drop(removed);
         let observer = Arc::new(RpcSessionObserver {
-            session: weak.clone(),
+            generation: weak.clone(),
             output: self.output.clone(),
             closed: self.closed.clone(),
         });
-        let mut guard = Some(session.observe_events(observer));
+        let mut guard = Some(generation.observe_events(observer));
         {
             let mut subscriptions = self
                 .subscriptions
@@ -82,8 +82,9 @@ impl RpcEventStream {
 
     pub(crate) async fn publication_barrier(
         &self,
-        session: &Arc<AgentSession>,
+        generation: &GenerationHandle,
     ) -> Result<(), String> {
+        let weak = generation.downgrade();
         let barrier = {
             let subscriptions = self
                 .subscriptions
@@ -91,7 +92,7 @@ impl RpcEventStream {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             subscriptions
                 .iter()
-                .find(|(current, _)| current.ptr_eq(&Arc::downgrade(session)))
+                .find(|(current, _)| current.ptr_eq(&weak))
                 .and_then(|(_, guard)| guard.as_ref())
                 .map(SessionEventObserverGuard::publication_barrier)
         };
@@ -121,7 +122,7 @@ impl Drop for RpcEventStream {
 }
 
 struct RpcSessionObserver {
-    session: Weak<AgentSession>,
+    generation: WeakGenerationHandle,
     output: RpcOutput,
     closed: Arc<AtomicBool>,
 }
@@ -132,7 +133,7 @@ impl SessionEventObserver for RpcSessionObserver {
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let Some(session) = self.session.upgrade() else {
+        let Some(generation) = self.generation.upgrade() else {
             return Ok(());
         };
         let value = match &event.event {
@@ -140,7 +141,7 @@ impl SessionEventObserver for RpcSessionObserver {
                 "type":"extension_ui_request", "id":uuid::Uuid::now_v7().to_string(),
                 "method":"notify", "message":message, "notifyType":level,
             })),
-            event => match session_event_json(event.clone(), &session) {
+            event => match session_event_json(event.clone(), &generation) {
                 Ok(value) => value,
                 Err(error) => Some(json!({
                     "type":"extension_error", "extensionPath":"pi-rs/json-wire",
