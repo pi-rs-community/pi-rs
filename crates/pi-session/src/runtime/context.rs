@@ -20,7 +20,7 @@ use super::selection_intent::ToolSelection;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     BranchSummaryEntry, SessionContext, SessionContextBuildOptions, SessionEntry, SessionError,
-    SessionLog, SessionModel, SharedSessionEntry, SharedSessionRecord,
+    SessionModel, SessionStore, SharedSessionEntry, SharedSessionRecord,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub(super) struct ContextCommit {
 pub(super) struct ContextUpdates {
     tool_selection: Arc<ToolSelection>,
     runtime: PiRuntime,
-    log: SessionLog,
+    log: SessionStore,
     options: SessionContextBuildOptions,
     events: Arc<AgentSessionEventHub>,
     pending: AtomicBool,
@@ -51,7 +51,7 @@ pub(super) struct ContextUpdates {
 impl ContextUpdates {
     pub(super) fn new(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionContextBuildOptions,
         events: Arc<AgentSessionEventHub>,
         tool_selection: Arc<ToolSelection>,
@@ -513,7 +513,7 @@ impl Generation {
         self.ensure_open()?;
         // Agent/tool callbacks run inside the prompt operation and need to
         // journal extension state before returning their tool result. The
-        // SessionLog owns atomic mutation sequencing, so this one entry type
+        // SessionStore owns atomic mutation sequencing, so this one entry type
         // may append while a real agent run holds the outer operation gate.
         // Other busy operations (compaction, replacement, tree navigation)
         // remain excluded because they have no active run.

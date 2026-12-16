@@ -497,7 +497,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
         .await
         .unwrap();
     let owner_id = owner.id();
-    let owner_leaf = owner.current().log().leaf_id();
+    let owner_leaf = owner.current().store().leaf_id();
 
     let isolated_id = owner
         .children()
@@ -510,7 +510,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
 
     assert_eq!(owner.id(), owner_id);
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
-    assert_eq!(owner.current().log().leaf_id(), owner_leaf);
+    assert_eq!(owner.current().store().leaf_id(), owner_leaf);
     assert!(!owner.current().runtime().agent().is_running());
     assert!(!outcome.aborted);
     assert_eq!(outcome.usage.total_tokens, 37);
@@ -659,7 +659,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().log().load().unwrap();
+    let document = child.current().store().load().unwrap();
     let context = document.context().unwrap();
     assert!(format!("{:?}", context.messages).contains("mailbox context"));
     let context = format!("{:?}", context.messages);
@@ -705,7 +705,7 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
     assert_eq!(child_state.model_id, ModelId::new("child-model"));
     assert_eq!(child_state.thinking_level, pi_core::ThinkingLevel::High);
     assert!(child_state.active_tools.is_empty());
-    let child_context = child.current().log().load().unwrap().context().unwrap();
+    let child_context = child.current().store().load().unwrap().context().unwrap();
     assert_eq!(
         child_context.model,
         Some(crate::SessionModel {
@@ -802,7 +802,7 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         .unwrap();
     let inherited = child
         .current()
-        .log()
+        .store()
         .load()
         .unwrap()
         .inherited_context()
@@ -861,7 +861,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     let fork_point = owner.current().isolated_fork_point().unwrap().unwrap();
     let expected = owner
         .current()
-        .log()
+        .store()
         .load()
         .unwrap()
         .context()
@@ -869,7 +869,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         .messages;
     owner
         .current()
-        .log()
+        .store()
         .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
@@ -902,7 +902,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().log().load().unwrap();
+    let document = child.current().store().load().unwrap();
     let inherited = document.inherited_context().unwrap().unwrap();
     assert_eq!(inherited.parent_session_id, owner.id());
     assert_eq!(
@@ -978,7 +978,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     .unwrap();
     owner
         .current()
-        .log()
+        .store()
         .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
@@ -992,7 +992,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         }))
         .await
         .unwrap();
-    let before = owner.current().log().load().unwrap();
+    let before = owner.current().store().load().unwrap();
     let expected = before.context().unwrap().messages;
     let id = owner
         .children()
@@ -1014,7 +1014,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         .into_iter()
         .find(|session| session.registration_id() == id.as_str())
         .unwrap();
-    let document = child.current().log().load().unwrap();
+    let document = child.current().store().load().unwrap();
     assert_eq!(
         serde_json::to_value(&document.context().unwrap().messages[..expected.len()]).unwrap(),
         serde_json::to_value(&expected).unwrap()
@@ -1038,7 +1038,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
             .is_empty()
     );
     assert_eq!(
-        owner.current().log().load().unwrap().entries,
+        owner.current().store().load().unwrap().entries,
         before.entries
     );
     manager.shutdown().await.unwrap();
@@ -1286,7 +1286,7 @@ async fn opening_an_active_path_reuses_its_handle() {
         ))
         .await
         .unwrap();
-    created.current().log().materialize().await.unwrap();
+    created.current().store().materialize().await.unwrap();
 
     let opened = manager
         .open_session(&key, Default::default())
@@ -1304,7 +1304,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     let header = crate::SessionHeader::new("preloaded-session");
     let journal = repo.create(&header).await.unwrap();
     let log =
-        crate::SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+        crate::SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let key = log.storage_key().unwrap().to_owned();
     let entry_id = log
         .append_custom_entry(
@@ -1316,7 +1316,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     log.materialize().await.unwrap();
     drop(log);
 
-    let replayed = crate::SessionLog::from_opened(
+    let replayed = crate::SessionStore::from_opened(
         repo.open(&key).await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -1324,7 +1324,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     let manager = test_manager(&repo);
     let opened = manager
         .open_session(
-            SessionSource::Log(replayed),
+            SessionSource::Store(replayed),
             OpenSessionOptions {
                 generation_overlay: SessionGenerationOverlay::new()
                     .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
@@ -1339,7 +1339,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
         opened.current().catalog().execution_origin(),
         pi_plugin::SessionExecutionOrigin::Subagent
     );
-    let document = opened.current().log().load().unwrap();
+    let document = opened.current().store().load().unwrap();
     assert!(document.entries.iter().any(|entry| entry.id == entry_id));
     manager.shutdown().await.unwrap();
 }

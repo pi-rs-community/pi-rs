@@ -16,7 +16,7 @@ use super::{CompactionActivation, Generation};
 use crate::{
     AgentMessage, CompactionReason, EntryOrder, LaneOperationState, LaneRecordEntry, MAIN_LANE,
     NewLaneRecord, OperationError, OperationIntent, OperationKind, OperationOutcome,
-    ProvisionedEntry, RecordQuery, SessionEntry, SessionError, SessionLog, StepKind,
+    ProvisionedEntry, RecordQuery, SessionEntry, SessionError, SessionStore, StepKind,
     next_unique_id, now_ms,
 };
 
@@ -93,7 +93,7 @@ pub(crate) struct SessionRecoveryPlan {
 }
 
 impl SessionRecoveryPlan {
-    pub(crate) fn prepare(log: &SessionLog) -> Result<Self, SessionError> {
+    pub(crate) fn prepare(log: &SessionStore) -> Result<Self, SessionError> {
         let open_operations = log.find_open_operations(MAIN_LANE, None)?;
         let Some(started) = open_operations.first() else {
             return Ok(Self::default());
@@ -141,7 +141,7 @@ impl SessionRecoveryPlan {
 
     pub(crate) fn configuration(
         &self,
-        log: &SessionLog,
+        log: &SessionStore,
     ) -> Result<crate::RestoredSessionConfiguration, SessionError> {
         let mut active_tools = log.selected_active_tools()?;
         let header = log.header();
@@ -174,7 +174,7 @@ impl SessionRecoveryPlan {
 }
 
 pub(crate) fn compute_recovery_anchor_seq(
-    log: &SessionLog,
+    log: &SessionStore,
     started_seq: u64,
 ) -> Result<u64, SessionError> {
     let max_entry_seq = log
@@ -274,7 +274,7 @@ fn summarize_operation(
 /// or tool I/O. If an open operation exists, preserves it on disk and returns its
 /// read-only [`PendingSessionRecovery`] summary instead of writing `OperationFinished`.
 pub(super) async fn prepare_phase_one_recovery(
-    log: &SessionLog,
+    log: &SessionStore,
     runtime: &PiRuntime,
     plan: SessionRecoveryPlan,
 ) -> Result<(RecoveredQueue, Option<PendingSessionRecovery>), SessionError> {

@@ -8,8 +8,8 @@ use pi_core::{
 };
 use pi_session::{
     AgentMessage, EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent,
-    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionLog, SessionMutation,
-    SessionState,
+    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionState,
+    SessionStore,
 };
 use pi_test_support::raw_json_value;
 use tempfile::TempDir;
@@ -94,7 +94,7 @@ impl SessionFixture {
             SessionHeader::new(format!("bench-{name}")),
             &[],
         ))?;
-        let log = SessionLog::from_opened(opened, executor.handle().clone())?;
+        let log = SessionStore::from_opened(opened, executor.handle().clone())?;
         let payload = "x".repeat(payload_bytes);
         let mut entries = Vec::with_capacity(turns * 3);
         for turn in 0..turns {
@@ -167,7 +167,7 @@ impl SessionFixture {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
         let journal = pi_session_jsonl::JsonlJournal::deferred(&path)?;
-        let log = SessionLog::deferred(
+        let log = SessionStore::deferred(
             SessionHeader::new(format!("bench-{name}")),
             Box::new(journal),
             executor.handle().clone(),
@@ -319,7 +319,7 @@ impl SessionFixture {
                 let opened = executor
                     .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
                     .map_err(|error| error.to_string())?;
-                let log = SessionLog::from_opened(opened, executor.handle().clone())
+                let log = SessionStore::from_opened(opened, executor.handle().clone())
                     .map_err(|error| error.to_string())?;
                 black_box(log);
                 Ok::<(), String>(())
@@ -347,7 +347,7 @@ impl SessionFixture {
         let opened = executor
             .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
-        let log = SessionLog::from_opened(opened, executor.handle().clone())
+        let log = SessionStore::from_opened(opened, executor.handle().clone())
             .map_err(|error| error.to_string())?;
         self.measure_settled_recovery_scan(
             executor,
@@ -458,7 +458,7 @@ impl SessionFixture {
         let opened = executor
             .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
-        let log = SessionLog::from_opened(opened, executor.handle().clone())
+        let log = SessionStore::from_opened(opened, executor.handle().clone())
             .map_err(|error| error.to_string())?;
         report.push(measure(
             name,

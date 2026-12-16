@@ -133,7 +133,7 @@ pub enum ToolSelectionAvailability {
     UnresolvedUntilInventory,
 }
 
-/// Checks external inputs without mutating a published generation or session log.
+/// Checks external inputs without mutating a published generation or session store.
 /// A new generation captures a new baseline; failed preparation leaves the old
 /// predicate intact so a later submission can retry.
 pub trait GenerationFreshness: Send + Sync {

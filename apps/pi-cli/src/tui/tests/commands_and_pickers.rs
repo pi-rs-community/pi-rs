@@ -1207,7 +1207,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     .await
     .unwrap();
     let log =
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let assistant = Message::assistant(pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -1380,7 +1380,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     .await
     .unwrap();
     let current =
-        pi_session::SessionLog::from_opened(current_opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(current_opened, tokio::runtime::Handle::current())
             .unwrap();
     current
         .append_message(Message::User(pi_core::UserMessage::text(
@@ -1403,7 +1403,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     .await
     .unwrap();
     let previous =
-        pi_session::SessionLog::from_opened(previous_opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(previous_opened, tokio::runtime::Handle::current())
             .unwrap();
     previous
         .append_message(Message::User(pi_core::UserMessage::text(
@@ -1820,8 +1820,8 @@ async fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
         )
         .await
         .unwrap();
-        let log =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap();
         let prefix = "a".repeat(pad);
         let cjk_prompt = format!("{prefix}tui 这部分的功能OK吗？diff信息为啥不在tui中展示呢？");
         log.append_message(Message::System(pi_core::SystemMessage::text(
@@ -2688,7 +2688,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     use pi_runtime::PiRuntime;
     use pi_session::{
         InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
-        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionLog, StepKind,
+        OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionStore, StepKind,
     };
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use serde_json::json;
@@ -2779,7 +2779,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }
 
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("tui-interrupted"),
         tokio::runtime::Handle::current(),
     )
@@ -2910,7 +2910,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
     ));
     let session = manager
         .open_session(
-            pi_session::SessionSource::Log(log),
+            pi_session::SessionSource::Store(log),
             OpenSessionOptions::default(),
         )
         .await

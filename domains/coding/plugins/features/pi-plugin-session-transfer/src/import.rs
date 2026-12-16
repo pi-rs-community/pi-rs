@@ -6,12 +6,12 @@
 use std::path::{Path, PathBuf};
 
 pub use pi_session::StagedJournal;
-use pi_session::{HistoryError, SessionLog, StagedPublicationGuard};
+use pi_session::{HistoryError, SessionStore, StagedPublicationGuard};
 pub use pi_session_jsonl::stage_session_import;
 
 pub(crate) struct PreparedImport {
     path: PathBuf,
-    log: SessionLog,
+    log: SessionStore,
     guard: StagedPublicationGuard,
 }
 
@@ -28,7 +28,7 @@ impl PreparedImport {
             })?
             .to_path_buf();
         let (opened, guard) = staged.into_parts();
-        let log = SessionLog::from_opened(opened, executor)?;
+        let log = SessionStore::from_opened(opened, executor)?;
         Ok(Self { path, log, guard })
     }
 }

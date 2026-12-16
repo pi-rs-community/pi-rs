@@ -26,7 +26,7 @@ use crate::runtime::Generation;
 use crate::{
     BranchSummaryEntry, CompactionEntry, ContextEditReplacement, ModelCycleResult, PromptOutcome,
     QueueKind, QueueSnapshot, SessionCompactionResult, SessionContext, SessionError, SessionHeader,
-    SessionInitialModelSource, SessionInitialState, SessionLog, SessionSetting,
+    SessionInitialModelSource, SessionInitialState, SessionSetting, SessionStore,
     SharedSessionRecord,
 };
 
@@ -377,7 +377,7 @@ impl<'a> IsolatedSessions<'a> {
                         "fork turn limit must be positive".into(),
                     ));
                 }
-                if !parent.log().is_materialized() {
+                if !parent.store().is_materialized() {
                     return Err(SessionManagerError::InvalidIsolatedRequest(
                         "cannot fork an unsaved session; wait for the first assistant response or use fresh context".to_string(),
                     ));
@@ -396,9 +396,9 @@ impl<'a> IsolatedSessions<'a> {
         let fresh_context = initial_context.is_none();
         let initial_state = resolve_isolated_initial_state(&parent, request.options)?;
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
-        let parent_header = parent.log().header();
-        let parent_session_id = parent.log().id().to_owned();
-        let parent_location = parent.log().location();
+        let parent_header = parent.store().header();
+        let parent_session_id = parent.store().id().to_owned();
+        let parent_location = parent.store().location();
         let child_session_id = uuid::Uuid::now_v7().to_string();
         let (persistence, created_at) = if parent_location.is_persistent()
             && let Some(repo) = manager.factory.session_repository()
@@ -449,7 +449,7 @@ impl<'a> IsolatedSessions<'a> {
                     .map_err(SessionManagerError::InvalidIsolatedRequest)?,
                 ),
             });
-            if let Err(error) = child.current().log().append_session_record(origin).await {
+            if let Err(error) = child.current().store().append_session_record(origin).await {
                 manager.close_session_tree_locked(&child).await?;
                 return Err(SessionManagerError::InvalidIsolatedRequest(
                     error.to_string(),
@@ -492,7 +492,7 @@ impl<'a> IsolatedSessions<'a> {
         manager.ensure_open()?;
         manager.ensure_managed(self.session)?;
         let parent_generation = self.session.current();
-        let parent_location = parent_generation.log().location();
+        let parent_location = parent_generation.store().location();
         let Some(repo) = manager.factory.session_repository() else {
             return Err(SessionManagerError::InvalidIsolatedRequest(
                 "isolated child restore requires a configured session repository".to_string(),
@@ -502,7 +502,7 @@ impl<'a> IsolatedSessions<'a> {
             .validate_child_locator(&parent_location, &locator)
             .await
             .map_err(|error| SessionManagerError::InvalidIsolatedRequest(error.to_string()))?;
-        let parent_session_id = parent_generation.log().id().to_owned();
+        let parent_session_id = parent_generation.store().id().to_owned();
 
         if let Some(active) = manager.session_by_storage_key(&storage_key) {
             if let Some(expected) = expected_session_id
@@ -525,7 +525,7 @@ impl<'a> IsolatedSessions<'a> {
             .open_child(&parent_location, &locator)
             .await
             .map_err(SessionError::from)?;
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .map_err(SessionError::from)?;
         if let Some(expected) = expected_session_id
             && log.id() != expected
@@ -830,7 +830,7 @@ fn validate_isolated_parent(
 ) -> Result<(), SessionManagerError> {
     let actual = child
         .current()
-        .log()
+        .store()
         .shared_document()
         .map_err(SessionError::from)?
         .isolated_parent_session_id()

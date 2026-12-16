@@ -122,7 +122,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
     assert_eq!(state.messages.len(), 4);
     assert_eq!(state.model_id.as_str(), "next");
     assert_eq!(state.thinking_level, ThinkingLevel::High);
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     let context = document.context().unwrap();
     assert_eq!(context.messages.len(), 4);
     assert_eq!(context.model.unwrap().model_id.as_str(), "next");

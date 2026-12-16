@@ -187,7 +187,7 @@ impl crate::SessionJournal for VirtualFileJournal {
 
 struct PreparedSwitchProbe {
     path: PathBuf,
-    log: crate::SessionLog,
+    log: crate::SessionStore,
     committed: Arc<AtomicBool>,
     rolled_back: Arc<AtomicBool>,
     publication_error: Option<&'static str>,
@@ -218,7 +218,7 @@ impl PreparedSwitchProbe {
             key: path.to_string_lossy().into_owned(),
             path: path.clone(),
         };
-        let log = crate::SessionLog::deferred(
+        let log = crate::SessionStore::deferred(
             SessionHeader::new("prepared"),
             Box::new(VirtualFileJournal {
                 location,
@@ -642,7 +642,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         .unwrap();
     let mut changes = session.subscribe();
     let first = session.current();
-    first.log().materialize().await.unwrap();
+    first.store().materialize().await.unwrap();
 
     let outcome = session
         .replace_session(pi_session::CreateSessionOptions::journal(
@@ -660,7 +660,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         first.set_name(Some("stale".to_string())).await,
         Err(SessionError::Closed)
     ));
-    assert_eq!(second.log().storage_key(), Some(second_key.as_str()));
+    assert_eq!(second.store().storage_key(), Some(second_key.as_str()));
     assert_eq!(
         factory.events(),
         vec![
@@ -694,7 +694,7 @@ async fn current_resume_uses_the_selected_source_directly() {
     let repo = InMemorySessionRepository::new();
     let source_header = SessionHeader::new("native-resume");
     let source_journal = repo.create(&source_header).await.unwrap();
-    let source_log = crate::SessionLog::deferred(
+    let source_log = crate::SessionStore::deferred(
         source_header,
         source_journal,
         tokio::runtime::Handle::current(),
@@ -755,12 +755,12 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
     session.reload().await.unwrap();
 
     assert_eq!(
-        session.current().log().header().parent_session_id,
+        session.current().store().header().parent_session_id,
         Some(parent_id.clone())
     );
     assert!(repo.read_document(&parent_key).await.is_err());
     assert!(repo.read_document(&child_key).await.is_err());
-    session.current().log().materialize().await.unwrap();
+    session.current().store().materialize().await.unwrap();
     assert_eq!(
         repo.read_document(&child_key)
             .await
@@ -777,7 +777,7 @@ async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     let repo = InMemorySessionRepository::new();
     let parent_header = SessionHeader::new("saved-parent-id");
     let parent_journal = repo.create(&parent_header).await.unwrap();
-    let parent_log = crate::SessionLog::deferred(
+    let parent_log = crate::SessionStore::deferred(
         parent_header,
         parent_journal,
         tokio::runtime::Handle::current(),
@@ -811,14 +811,14 @@ async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     assert_eq!(
         session
             .current()
-            .log()
+            .store()
             .header()
             .parent_session_id
             .as_deref(),
         Some("saved-parent-id")
     );
     assert_eq!(
-        crate::SessionLog::from_opened(
+        crate::SessionStore::from_opened(
             repo.open(&parent_key).await.unwrap(),
             tokio::runtime::Handle::current(),
         )
@@ -877,11 +877,11 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
         .unwrap();
     let first = session.current();
     let user = first
-        .log()
+        .store()
         .append_message(Message::User(UserMessage::text("fork here", 1)))
         .await
         .unwrap();
-    first.log().materialize().await.unwrap();
+    first.store().materialize().await.unwrap();
 
     let outcome = session
         .fork_session(&user, ForkPosition::Before)
@@ -891,13 +891,13 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     assert_eq!(outcome, SessionReplacement::Replaced);
     assert!(first.is_closed());
     let fork = session.current();
-    assert!(fork.log().storage_key().is_some());
-    assert_ne!(fork.log().storage_key(), Some(first_key.as_str()));
+    assert!(fork.store().storage_key().is_some());
+    assert_ne!(fork.store().storage_key(), Some(first_key.as_str()));
     assert_eq!(
-        fork.log().header().parent_session_id.as_deref(),
-        Some(first.log().header().id.as_str())
+        fork.store().header().parent_session_id.as_deref(),
+        Some(first.store().header().id.as_str())
     );
-    assert!(fork.log().get_entry(&user).is_none());
+    assert!(fork.store().get_entry(&user).is_none());
     assert_eq!(
         &factory.events()[2..],
         ["prepare:Fork", "shutdown:Fork", "start:Fork"]
@@ -1340,7 +1340,7 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     assert!(!Arc::ptr_eq(&first, &session.current()));
     assert_eq!(session.location().storage_key(), Some(key.as_str()));
     assert!(repo.read_document(&key).await.is_err());
-    assert!(!session.current().log().is_materialized());
+    assert!(!session.current().store().is_materialized());
     assert_eq!(
         factory.events(),
         vec![

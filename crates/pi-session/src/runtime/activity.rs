@@ -9,7 +9,7 @@ use super::state::RunFlags;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     AgentMessage, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationIntent,
-    OperationOutcome, SessionEntry, SessionLog, SharedLaneRecord, SharedSessionEntry,
+    OperationOutcome, SessionEntry, SessionStore, SharedLaneRecord, SharedSessionEntry,
     SharedSessionRecord, next_unique_id, now_ms,
 };
 use pi_runtime::QueuedTextOutcome;
@@ -122,7 +122,7 @@ impl Cancellation {
 /// separate fact: a settling activity is busy but no longer accepts run input.
 pub(super) struct SessionActivity {
     pub(super) tool_selection: Arc<ToolSelection>,
-    log: SessionLog,
+    log: SessionStore,
     events: Arc<AgentSessionEventHub>,
     gate: tokio::sync::Mutex<()>,
     queue_gate: tokio::sync::Mutex<()>,
@@ -134,7 +134,7 @@ pub(super) struct SessionActivity {
 
 impl SessionActivity {
     pub(super) fn new(
-        log: SessionLog,
+        log: SessionStore,
         events: Arc<AgentSessionEventHub>,
         recovered_queue: RecoveredQueue,
         tool_selection: Arc<ToolSelection>,
@@ -1408,7 +1408,7 @@ impl RecoveredQueue {
     }
 
     pub(super) async fn recover(
-        log: &SessionLog,
+        log: &SessionStore,
         records: &[SharedLaneRecord],
         missing: Vec<ProvisionedEntry>,
     ) -> Result<Self, SessionError> {
@@ -1434,7 +1434,7 @@ impl RecoveredQueue {
     /// an open operation's live `Steer`/`FollowUp` and `missing_initial_messages`
     /// untouched on disk for Phase 2 (`resume_interrupted` or `abandon_interrupted`).
     pub(super) fn recover_idle_next_run(
-        log: &SessionLog,
+        log: &SessionStore,
         records: &[SharedLaneRecord],
         open_operation: &crate::LaneOperationState,
     ) -> Result<Self, SessionError> {
@@ -1550,7 +1550,7 @@ fn pending_message_equivalent(pending: &PendingSessionMessage, message: &Message
 }
 
 async fn append_queue_enqueued(
-    log: &SessionLog,
+    log: &SessionStore,
     kind: QueueKind,
     run_id: Option<String>,
     target: &ProvisionedEntry,
@@ -1569,7 +1569,7 @@ async fn append_queue_enqueued(
 }
 
 async fn requeue_for_next_run(
-    log: &SessionLog,
+    log: &SessionStore,
     item: &mut PendingSessionMessage,
 ) -> Result<(), SessionError> {
     let cancel = NewLaneRecord {
@@ -1638,7 +1638,7 @@ fn pending_session_message(
 }
 
 fn recover_pending_queue(
-    log: &SessionLog,
+    log: &SessionStore,
     records: &[SharedLaneRecord],
 ) -> Result<Vec<PendingSessionMessage>, SessionError> {
     let cancelled = records

@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{Message, UserMessage};
-use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionLog};
+use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionStore};
 use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
@@ -79,7 +79,7 @@ fn main() -> BenchResult<()> {
 struct DeferredCommitFixture<'a> {
     executor: &'a tokio::runtime::Runtime,
     _directory: TempDir,
-    log: SessionLog,
+    log: SessionStore,
     initial_entries: usize,
     appended_entries: usize,
     payload: String,
@@ -95,7 +95,7 @@ impl<'a> DeferredCommitFixture<'a> {
         let directory = tempfile::tempdir()?;
         let journal =
             pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))?;
-        let log = SessionLog::deferred(
+        let log = SessionStore::deferred(
             SessionHeader::new("bench-commit"),
             Box::new(journal),
             executor.handle().clone(),

@@ -16,7 +16,7 @@ use super::options::SessionPersistenceConfig;
 use crate::runtime::RestoredSessionConfiguration;
 use crate::{
     GenerationHandle, PiPluginContext, Session, SessionError, SessionHeader, SessionInitialState,
-    SessionLocation, SessionLog, SessionOptions, SessionRepository, SessionStartReason,
+    SessionLocation, SessionOptions, SessionRepository, SessionStartReason, SessionStore,
 };
 
 type OverlayPluginFactory = Arc<dyn Fn() -> Arc<dyn Plugin> + Send + Sync>;
@@ -139,7 +139,7 @@ pub enum SessionPersistenceSnapshot {
 /// live session transitions to a fresh session via [`Session::new_session`].
 #[derive(Debug, Clone)]
 pub struct NewSessionAllocationRequest<'a> {
-    pub current_log: &'a SessionLog,
+    pub current_store: &'a SessionStore,
     pub current_header: &'a SessionHeader,
     pub current_env: &'a Environment,
     pub current_persistence: SessionPersistenceSnapshot,
@@ -255,14 +255,14 @@ pub trait SessionGenerationFactory: Send + Sync {
     ///
     /// Called by [`crate::SessionManager::open_session`] for locator sources
     /// and by [`Session::resume_session`].
-    async fn open_session_log(&self, locator: &str) -> Result<SessionLog, SessionError> {
+    async fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
         let Some(repository) = self.session_repository() else {
             return Err(SessionError::Runtime(format!(
                 "no session storage opener configured for locator: {locator}"
             )));
         };
         let opened = repository.open(locator).await?;
-        Ok(SessionLog::from_opened(
+        Ok(SessionStore::from_opened(
             opened,
             tokio::runtime::Handle::current(),
         )?)
@@ -281,7 +281,7 @@ pub trait SessionGenerationFactory: Send + Sync {
         if let Some(repository) = self.session_repository() {
             return Ok(repository.read_document(locator).await?.header.id);
         }
-        Ok(self.open_session_log(locator).await?.id().to_owned())
+        Ok(self.open_session_store(locator).await?.id().to_owned())
     }
 
     /// Observe a stable frontend handle after the session manager has
@@ -302,7 +302,7 @@ fn default_allocate_new_session_inner(
     request: NewSessionAllocationRequest<'_>,
     has_repository: bool,
 ) -> Result<AllocatedSessionTarget, SessionError> {
-    let persistence = if request.current_log.is_persistent() && has_repository {
+    let persistence = if request.current_store.is_persistent() && has_repository {
         SessionPersistenceConfig::Repository
     } else {
         SessionPersistenceConfig::Ephemeral

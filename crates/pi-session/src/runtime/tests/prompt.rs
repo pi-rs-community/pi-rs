@@ -152,9 +152,9 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         if matches!(&assistant.content[0], ContentBlock::Text(text)
             if text.text == "persisted assistant")));
 
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "session").await,
+        open_repo_store(&repo, "session").await,
         Default::default(),
     )
     .await
@@ -247,7 +247,7 @@ async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_mo
     assert!(session.history().is_materialized());
     assert!(repo.open("session").await.is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     let user = document
         .messages()
         .into_iter()
@@ -338,7 +338,7 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
         !matches!(message, Message::Assistant(assistant) if assistant.stop_reason == StopReason::Error)
     }));
     let messages = session
-        .log()
+        .store()
         .load()
         .unwrap()
         .entries
@@ -518,7 +518,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     struct SafeInspectTool {
         observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
-        shared_log: Arc<Mutex<Option<SessionLog>>>,
+        shared_log: Arc<Mutex<Option<SessionStore>>>,
     }
 
     #[async_trait::async_trait]
@@ -610,7 +610,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     struct IntentProbePlugin {
         observed_in_flight: Arc<Mutex<Vec<(String, String, ToolReplay)>>>,
-        shared_log: Arc<Mutex<Option<SessionLog>>>,
+        shared_log: Arc<Mutex<Option<SessionStore>>>,
     }
 
     #[pi_plugin::plugin]
@@ -708,7 +708,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
     )
     .await
     .unwrap();
-    *shared_log.lock().unwrap() = Some(session.log().clone());
+    *shared_log.lock().unwrap() = Some(session.store().clone());
 
     session.prompt("run tools").await.unwrap();
 
@@ -721,7 +721,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         )]
     );
 
-    let document = session.log().shared_document().unwrap();
+    let document = session.store().shared_document().unwrap();
     let step_attempts: Vec<_> = document
         .records
         .iter()
@@ -740,7 +740,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         assert_eq!(*step, crate::StepKind::Assistant);
         assert_eq!(*attempt, 1);
         let assistant_entry = session
-            .log()
+            .store()
             .get_entry(result_entry_id)
             .expect("StepAttempt result_entry_id must commit as an entry");
         assert!(
@@ -788,7 +788,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
 
     for (start_seq, _, tool_call_id, _, _, result_entry_id, _) in &tool_starts {
         let result_entry = session
-            .log()
+            .store()
             .get_entry(result_entry_id)
             .expect("ToolStarted result_entry_id must commit as a ToolResult entry");
         assert!(
@@ -819,7 +819,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         .await
         .unwrap();
 
-    let document = session.log().shared_document().unwrap();
+    let document = session.store().shared_document().unwrap();
     assert!(
         document.records.iter().any(|record| matches!(
             record.record.as_ref(),
@@ -827,7 +827,7 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
                 step: crate::StepKind::Compaction,
                 result_entry_id,
                 ..
-            } if session.log().get_entry(result_entry_id).is_some()
+            } if session.store().get_entry(result_entry_id).is_some()
         )),
         "standalone compaction must record StepAttempt matching committed CompactionEntry"
     );
@@ -838,13 +838,13 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
                 step: crate::StepKind::BranchSummary,
                 result_entry_id,
                 ..
-            } if session.log().get_entry(result_entry_id).is_some()
+            } if session.store().get_entry(result_entry_id).is_some()
         )),
         "branch summarization must record StepAttempt matching committed BranchSummaryEntry"
     );
 
     // Verify validate_record_log passes at EVERY prefix cut point of the session mutation log!
-    let max_seq = session.log().sequence();
+    let max_seq = session.store().sequence();
     for cut_seq in 1..=max_seq {
         let prefix_records: Vec<_> = document
             .records

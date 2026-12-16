@@ -16,8 +16,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, CompactionSettings, CreateSessionOptions, InMemorySessionRepository,
     ModelSwitchPolicy, OpenSessionOptions, PreparedSessionGeneration, RepositorySessionFactory,
-    Session, SessionEntry, SessionGenerationRequest, SessionHeader, SessionLog, SessionManager,
-    SessionOptions, SessionRepository, SessionSetting, SessionSettingsWriter,
+    Session, SessionEntry, SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions,
+    SessionRepository, SessionSetting, SessionSettingsWriter, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
@@ -364,7 +364,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
         append(&log, assistant("second answer", "stop")).await;
         let session = manager
             .open_session(
-                pi_session::SessionSource::Log(log),
+                pi_session::SessionSource::Store(log),
                 OpenSessionOptions::default(),
             )
             .await
@@ -706,7 +706,7 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
 
 #[tokio::test]
 async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("rpc-tree"),
         tokio::runtime::Handle::current(),
     )
@@ -731,7 +731,7 @@ async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
     );
     let session = manager
         .open_session(
-            pi_session::SessionSource::Log(log),
+            pi_session::SessionSource::Store(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -834,15 +834,15 @@ fn assistant(text: &str, reason: &str) -> Value {
     json!({"role":"assistant","content":[{"type":"text","text":text}],"api":"scripted","provider":"scripted","model":"a","usage":pi_core::Usage::default(),"stopReason":reason,"timestamp":2})
 }
 
-async fn create_materialized_log(repo: &InMemorySessionRepository, id: &str) -> SessionLog {
+async fn create_materialized_log(repo: &InMemorySessionRepository, id: &str) -> SessionStore {
     let header = SessionHeader::new(id);
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.materialize().await.unwrap();
     log
 }
 
-async fn append(log: &SessionLog, message: Value) -> String {
+async fn append(log: &SessionStore, message: Value) -> String {
     let message: AgentMessage = serde_json::from_value(message).unwrap();
     log.append_session_record(SessionEntry::message(message))
         .await
@@ -853,7 +853,7 @@ async fn append(log: &SessionLog, message: Value) -> String {
 
 #[tokio::test]
 async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("rpc-history"),
         tokio::runtime::Handle::current(),
     )
@@ -879,7 +879,7 @@ async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
     let session = manager
         .open_session(
-            pi_session::SessionSource::Log(log),
+            pi_session::SessionSource::Store(log),
             OpenSessionOptions::default(),
         )
         .await
@@ -1338,7 +1338,7 @@ async fn all_model_response_surfaces_preserve_optional_catalog_metadata() {
 async fn last_assistant_text_matches_executed_legacy_oracle() {
     let corpus: Value = serde_json::from_str(include_str!("fixtures/rpc-last-text.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
-        let log = SessionLog::ephemeral(
+        let log = SessionStore::ephemeral(
             SessionHeader::new("last-text"),
             tokio::runtime::Handle::current(),
         )
@@ -1351,7 +1351,7 @@ async fn last_assistant_text_matches_executed_legacy_oracle() {
         let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
         let session = manager
             .open_session(
-                pi_session::SessionSource::Log(log),
+                pi_session::SessionSource::Store(log),
                 OpenSessionOptions::default(),
             )
             .await
@@ -1470,7 +1470,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     manager.shutdown().await.unwrap();
 
     // 2. Build an interrupted v4 log with a `ToolReplay::Safe` in-flight tool call.
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("rpc-interrupted"),
         tokio::runtime::Handle::current(),
     )
@@ -1600,7 +1600,7 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     ));
     let resumed = manager2
         .open_session(
-            pi_session::SessionSource::Log(log.clone()),
+            pi_session::SessionSource::Store(log.clone()),
             OpenSessionOptions::default(),
         )
         .await

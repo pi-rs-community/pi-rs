@@ -14,13 +14,13 @@ pub use async_trait::async_trait as __plugin_async_trait;
 
 mod error;
 mod history;
-mod log;
 mod management;
 mod raw_json;
 mod runtime;
+mod store;
 pub use error::SessionError;
 pub use history::*;
-pub use log::{CommitReceipt, SessionLog};
+pub use store::{CommitReceipt, SessionStore};
 pub mod plugin;
 
 pub use runtime::{

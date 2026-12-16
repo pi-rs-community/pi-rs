@@ -1657,7 +1657,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     .await
     .unwrap();
     let previous =
-        pi_session::SessionLog::from_opened(previous_opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(previous_opened, tokio::runtime::Handle::current())
             .unwrap();
     previous
         .append_message(Message::User(pi_core::UserMessage::text(

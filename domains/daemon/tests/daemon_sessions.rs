@@ -2563,7 +2563,8 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
             .await
             .unwrap();
         let handle =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+            pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+                .unwrap();
         let leaf = handle.leaf_id();
         let user_entry: SessionEntry = serde_json::from_value(json!({
             "type": "message",
@@ -2739,7 +2740,8 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
             .await
             .unwrap();
         let handle =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+            pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+                .unwrap();
         let leaf = handle.leaf_id();
         let user_entry: SessionEntry = serde_json::from_value(json!({
             "type": "message",

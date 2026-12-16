@@ -35,7 +35,7 @@ use std::task::{Context, Poll};
 
 use crate::SessionHeader;
 
-use crate::{ForkPosition, SessionError, SessionInitialState, SessionLog};
+use crate::{ForkPosition, SessionError, SessionInitialState, SessionStore};
 use isolated::IsolatedSessionRegistry;
 use pi_core::{AbortHandle, AbortSignal};
 use replacement::{
@@ -115,7 +115,7 @@ enum SessionReplacementRequest {
     },
     Resume {
         locator: String,
-        log: Option<SessionLog>,
+        log: Option<SessionStore>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
@@ -135,11 +135,11 @@ impl SessionReplacementRequest {
         match self {
             Self::New { options } => {
                 let current = owner.current();
-                let header = current.log().header();
+                let header = current.store().header();
                 let allocated = manager
                     .factory
                     .allocate_new_session(NewSessionAllocationRequest {
-                        current_log: current.log(),
+                        current_store: current.store(),
                         current_header: &header,
                         current_env: current.runtime().env(),
                         current_persistence: owner.slot.persistence_snapshot(),
@@ -367,9 +367,9 @@ impl SessionManager {
                 let storage_key = self.inner.factory.normalize_storage_key(&locator);
                 SessionTarget::open(locator, storage_key)
             }
-            SessionSource::Log(log) => SessionTarget::Reuse { log },
+            SessionSource::Store(log) => SessionTarget::Reuse { log },
             SessionSource::Opened(opened) => {
-                let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())
                     .map_err(SessionError::from)?;
                 SessionTarget::Reuse { log }
             }

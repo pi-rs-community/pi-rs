@@ -51,7 +51,7 @@ use pi_runtime::{
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;
-use crate::{QueueKind, SessionContext, SessionLog};
+use crate::{QueueKind, SessionContext, SessionStore};
 
 #[derive(Debug, Clone)]
 pub struct ShellExecutionOptions {
@@ -156,7 +156,7 @@ impl From<&str> for SessionInput {
 
 pub(crate) struct Generation {
     runtime: PiRuntime,
-    log: SessionLog,
+    log: SessionStore,
     runtime_inventory: SessionRuntimeInventory,
     config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
@@ -287,7 +287,7 @@ impl Generation {
         })
     }
 
-    pub(crate) fn log(&self) -> &SessionLog {
+    pub(crate) fn store(&self) -> &SessionStore {
         &self.log
     }
 
@@ -372,7 +372,7 @@ impl Generation {
 
     /// Publishes a transient, presentation-neutral notice from an extension.
     /// The notice is delivered to active frontend subscribers and is not
-    /// written into the session log.
+    /// written into the session store.
     pub fn notify_plugin(&self, message: String, level: crate::NoticeLevel) {
         self.publish_plugin_notice(message, level);
     }

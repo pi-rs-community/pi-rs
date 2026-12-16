@@ -21,7 +21,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         .await
         .unwrap();
     session.prompt("root").await.unwrap();
-    let target = session.log().leaf_id().unwrap();
+    let target = session.store().leaf_id().unwrap();
     session.prompt("branch work").await.unwrap();
 
     let summary_id = session
@@ -40,7 +40,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         if matches!(&user.content[..], [ContentBlock::Text(text)]
             if text.text.starts_with("<conversation>\n[User]: branch work\n\n[Assistant]: branch answer\n</conversation>\n\n")
                 && text.text.ends_with("Additional focus: Focus on decisions"))));
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     assert_eq!(
         document.labels.get(&summary_id).map(String::as_str),
         Some("abandoned work")
@@ -75,9 +75,9 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
     .await
     .unwrap();
     session.prompt("root").await.unwrap();
-    let target = session.log().leaf_id().unwrap();
+    let target = session.store().leaf_id().unwrap();
     session.prompt("branch work").await.unwrap();
-    let previous_leaf = session.log().leaf_id();
+    let previous_leaf = session.store().leaf_id();
     let error = session
         .summarize_branch_and_checkout(&target, None, false, None)
         .await
@@ -85,10 +85,10 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
     assert!(error.to_string().contains(
         "Branch summarization failed: generation hit the token cap and the summary is incomplete"
     ));
-    assert_eq!(session.log().leaf_id(), previous_leaf);
+    assert_eq!(session.store().leaf_id(), previous_leaf);
     assert!(
         !session
-            .log()
+            .store()
             .load()
             .unwrap()
             .entries
@@ -100,7 +100,7 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
 #[tokio::test]
 async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() {
     let repo = InMemorySessionRepository::new();
-    let log = create_repo_log(&repo, SessionHeader::new("session")).await;
+    let log = create_repo_store(&repo, SessionHeader::new("session")).await;
     let root = log
         .append_message(Message::User(UserMessage::text("root", 1)))
         .await
@@ -147,7 +147,7 @@ async fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_or
     );
     assert!(preparation.user_wants_summary);
 
-    let empty_log = create_repo_log(&repo, SessionHeader::new("empty")).await;
+    let empty_log = create_repo_store(&repo, SessionHeader::new("empty")).await;
     empty_log.create_lane("target", None).await.unwrap();
     let only_target = empty_log
         .append_to_lane(
@@ -204,7 +204,7 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
     .unwrap();
     session.prompt("first").await.unwrap();
     let first_assistant = session
-        .log()
+        .store()
         .find_entries(&EntryQuery {
             entry_type: Some(SessionEntryType::Message),
             order: EntryOrder::OldestFirst,
@@ -247,16 +247,16 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         runtime,
-        open_repo_log(&repo, "session").await,
+        open_repo_store(&repo, "session").await,
         Default::default(),
     )
     .await
     .unwrap();
     assert_eq!(reopened.runtime().agent().state().messages.len(), 3);
     assert_eq!(
-        reopened.log().leaf_id().as_deref(),
+        reopened.store().leaf_id().as_deref(),
         Some(first_assistant.as_str())
     );
 }

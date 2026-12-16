@@ -24,8 +24,8 @@ use crate::{
     AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, ForkPosition, GenerationHandle,
     NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition, PromptOutcome,
     ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver,
-    SessionEventObserverGuard, SessionHistory, SessionInput, SessionLocation, SessionLog,
-    SessionOptions, SessionRuntimeInventory, ShellExecutionOptions,
+    SessionEventObserverGuard, SessionHistory, SessionInput, SessionLocation, SessionOptions,
+    SessionRuntimeInventory, SessionStore, ShellExecutionOptions,
 };
 
 impl Session {
@@ -57,13 +57,13 @@ impl Session {
         Ok(Self::from_standalone_slot(slot))
     }
 
-    /// Opens a standalone session from a preconstructed [`SessionLog`].
-    pub async fn open_log(
+    /// Opens a standalone session from a preconstructed [`SessionStore`].
+    pub async fn open_store(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
-        let slot = SessionSlot::open_log(runtime, log, options).await?;
+        let slot = SessionSlot::open_store(runtime, log, options).await?;
         Ok(Self::from_standalone_slot(slot))
     }
 
@@ -132,12 +132,12 @@ impl Session {
     }
 
     pub fn id(&self) -> String {
-        self.current().log().id().to_owned()
+        self.current().store().id().to_owned()
     }
 
     /// Typed storage location of the current generation's journal.
     pub fn location(&self) -> SessionLocation {
-        self.current().log().location()
+        self.current().store().location()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -693,16 +693,16 @@ impl Session {
         let path = publication.path().to_path_buf();
         let log = publication
             .prepared_session_resource()
-            .downcast_ref::<SessionLog>()
+            .downcast_ref::<SessionStore>()
             .ok_or_else(|| {
                 SessionError::Runtime(
-                    "prepared session switch did not provide a SessionLog".to_string(),
+                    "prepared session switch did not provide a SessionStore".to_string(),
                 )
             })?
             .clone();
         if log.session_file() != Some(path.as_path()) {
             return Err(SessionError::Runtime(
-                "prepared session switch path does not match its SessionLog".to_string(),
+                "prepared session switch path does not match its SessionStore".to_string(),
             )
             .into());
         }

@@ -4,7 +4,7 @@ use pi_core::{CustomMessageContent, Message, Usage, UserMessage};
 use pi_session::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CustomMessageEntry, ForkOptions, ForkPosition,
     ISOLATED_CONTEXT_TYPE, InMemorySessionRepository, MAIN_LANE, SessionContextBuildOptions,
-    SessionEntry, SessionHeader, SessionLog, SessionRepository, aggregate_document_usage,
+    SessionEntry, SessionHeader, SessionRepository, SessionStore, aggregate_document_usage,
     decode_jsonl_bytes, decode_jsonl_transcript_bytes,
 };
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ fn assert_projection_matches_bytes(bytes: &[u8]) {
     );
 }
 
-fn assert_projection_matches(log: &SessionLog) {
+fn assert_projection_matches(log: &SessionStore) {
     let encoded = log.encode_jsonl().unwrap();
     assert_projection_matches_bytes(encoded.as_bytes());
 }
@@ -58,7 +58,7 @@ async fn initial_tools_preserve_absence_empty_and_selection_across_projection_an
             })));
         }
         let journal = repo.create(&header).await.unwrap();
-        let log = SessionLog::deferred(header, journal, handle.clone()).unwrap();
+        let log = SessionStore::deferred(header, journal, handle.clone()).unwrap();
         let root = log
             .append_message(Message::User(UserMessage::text("hello", 1)))
             .await
@@ -128,7 +128,7 @@ async fn initial_tools_preserve_absence_empty_and_selection_across_projection_an
             let staged = repo.fork(&fork_header, &mutations).await.unwrap();
             let (opened, guard) = staged.into_parts();
             guard.commit();
-            let fork = SessionLog::from_opened(opened, handle.clone()).unwrap();
+            let fork = SessionStore::from_opened(opened, handle.clone()).unwrap();
             assert_eq!(fork.context().unwrap().active_tool_names, expected);
             assert_eq!(
                 fork.context_at_with_options(Some(&root), &SessionContextBuildOptions::default())
@@ -158,7 +158,7 @@ async fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journ
         header.metadata = Some(raw_json(json!({"pi-rs.initialToolSelection": value})));
         let bytes = format!("{}\n", serde_json::to_string(&header).unwrap());
         let raw: Arc<[u8]> = Arc::from(bytes.as_bytes());
-        assert!(SessionLog::ephemeral(header, handle.clone()).is_err());
+        assert!(SessionStore::ephemeral(header, handle.clone()).is_err());
         assert!(decode_jsonl_bytes(Arc::clone(&raw)).is_err());
         assert!(decode_jsonl_transcript_bytes(raw).is_err());
     }
@@ -166,7 +166,7 @@ async fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journ
 
 #[tokio::test]
 async fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_extensions() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("test"),
         tokio::runtime::Handle::current(),
     )
@@ -214,7 +214,7 @@ async fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire
 
 #[tokio::test]
 async fn transcript_preserves_branch_compaction_and_native_inherited_context() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("test"),
         tokio::runtime::Handle::current(),
     )
@@ -340,7 +340,7 @@ async fn transcript_preserves_context_edits_and_configuration_across_parallel_re
     let repo = InMemorySessionRepository::new();
     let header = SessionHeader::new("test");
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let target = log
         .append_message(Message::User(UserMessage::text("original", 1)))
         .await

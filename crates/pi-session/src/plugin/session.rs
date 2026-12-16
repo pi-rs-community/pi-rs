@@ -41,7 +41,7 @@ impl SessionContextAccess for PiPluginContext {
     fn session_snapshot(&self) -> Result<SessionSnapshot, PluginContextError> {
         let session = self.session()?;
         let document = session
-            .log()
+            .store()
             .shared_document()
             .map_err(|error| PluginContextError::Failed(error.to_string()))?;
         let leaf_id = document
@@ -77,12 +77,12 @@ impl SessionContextAccess for PiPluginContext {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let path = session.log().session_file();
+        let path = session.store().session_file();
         let directory = path
             .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_path_buf();
-        let file = session.log().materialized_file_path();
+        let file = session.store().materialized_file_path();
         let raw_header = value(&document.header)?;
 
         Ok(SessionSnapshot::new(
@@ -135,7 +135,7 @@ impl SessionContextAccess for PiPluginContext {
         let session = self.session()?;
         let runtime = session.runtime();
         runtime.prompt_options().map(Ok).unwrap_or_else(|| {
-            if let Some(cwd) = session.log().header().wire_field("cwd") {
+            if let Some(cwd) = session.store().header().wire_field("cwd") {
                 value(json!({ "cwd": cwd }))
             } else {
                 value(json!({}))
@@ -154,7 +154,7 @@ impl SessionContextAccess for PiPluginContext {
     fn session_dir(&self) -> Result<PathBuf, PluginContextError> {
         Ok(self
             .session()?
-            .log()
+            .store()
             .session_file()
             .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
@@ -162,17 +162,17 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_id(&self) -> Result<String, PluginContextError> {
-        Ok(self.session()?.log().id().to_owned())
+        Ok(self.session()?.store().id().to_owned())
     }
 
     fn session_file(&self) -> Result<Option<PathBuf>, PluginContextError> {
         let session = self.session()?;
-        Ok(session.log().materialized_file_path())
+        Ok(session.store().materialized_file_path())
     }
 
     fn session_path(&self) -> Result<PathBuf, PluginContextError> {
         let session = self.session()?;
-        let log = session.log();
+        let log = session.store();
         Ok(log
             .session_file()
             .map(std::path::Path::to_path_buf)
@@ -181,15 +181,15 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_leaf_id(&self) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.log().leaf_id())
+        Ok(self.session()?.store().leaf_id())
     }
 
     fn session_leaf_entry(&self) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         let session = self.session()?;
         session
-            .log()
+            .store()
             .leaf_id()
-            .and_then(|id| session.log().get_entry(&id))
+            .and_then(|id| session.store().get_entry(&id))
             .as_ref()
             .map(value)
             .transpose()
@@ -197,7 +197,7 @@ impl SessionContextAccess for PiPluginContext {
 
     fn session_entry(&self, id: &str) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         self.session()?
-            .log()
+            .store()
             .get_entry(id)
             .as_ref()
             .map(value)
@@ -205,7 +205,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_label(&self, id: &str) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.log().label(id))
+        Ok(self.session()?.store().label(id))
     }
 
     fn session_branch(
@@ -229,7 +229,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_header(&self) -> Result<Arc<RawValue>, PluginContextError> {
-        let header = self.session()?.log().header();
+        let header = self.session()?.store().header();
         value(header)
     }
 
@@ -244,7 +244,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_name(&self) -> Result<Option<String>, PluginContextError> {
-        Ok(self.session()?.log().name())
+        Ok(self.session()?.store().name())
     }
 
     fn active_tools(&self) -> Result<Vec<String>, PluginContextError> {

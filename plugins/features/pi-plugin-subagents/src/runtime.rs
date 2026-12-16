@@ -3170,7 +3170,7 @@ mod tests {
                 let init_release = Arc::clone(&self.init_release);
                 let tombstone_written = Arc::clone(&self.tombstone_written);
                 let recorded_kinds = Arc::clone(&self.recorded_kinds);
-                // Match SessionLog::commit_with's cancel-safe spawned commit behavior.
+                // Match SessionStore::commit_with's cancel-safe spawned commit behavior.
                 let task = tokio::spawn(async move {
                     let _writer = writer_gate.lock().await;
                     if kind == "init" {

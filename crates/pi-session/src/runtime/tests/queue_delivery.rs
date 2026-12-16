@@ -47,9 +47,9 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "queued-command").await,
+        open_repo_store(&repo, "queued-command").await,
         Default::default(),
     )
     .await
@@ -103,7 +103,7 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
         session.snapshot().queue.steering,
         vec!["keep this draft".to_string()]
     );
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     let queued_message = document.records.iter().find_map(|record| {
         let LaneRecordEntry::QueueEnqueued { target, .. } = record.record.as_ref() else {
             return None;
@@ -143,9 +143,9 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "queued-session").await,
+        open_repo_store(&repo, "queued-session").await,
         Default::default(),
     )
     .await
@@ -157,11 +157,11 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     let restored = reopened.clear_queue().await.unwrap();
     assert_eq!(restored.follow_up, vec!["keep this draft".to_string()]);
     assert!(reopened.snapshot().queue.follow_up.is_empty());
-    let document = reopened.log().load().unwrap();
+    let document = reopened.store().load().unwrap();
     crate::validate_record_log(&crate::RecordLogSlice {
         lane: MAIN_LANE.to_string(),
         open_operations: reopened
-            .log()
+            .store()
             .find_open_operations(MAIN_LANE, None)
             .unwrap(),
         records: document.records,
@@ -193,7 +193,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
                 .unwrap();
         }
         let before = session.snapshot().queue.clone();
-        let before_clear = session.log().encode_jsonl().unwrap().into_bytes();
+        let before_clear = session.store().encode_jsonl().unwrap().into_bytes();
         let mut updates = session.subscribe();
         if fail {
             fail_writes.store(true, Ordering::Release);
@@ -211,7 +211,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             assert!(session.snapshot().queue.follow_up.is_empty());
             assert_eq!(queue_updates, 1);
             let cancellations = session
-                .log()
+                .store()
                 .load()
                 .unwrap()
                 .records
@@ -231,7 +231,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             );
             // One write is not a filesystem transaction. Recovery must accept
             // only the complete records preceding a torn batch suffix.
-            let committed = session.log().encode_jsonl().unwrap().into_bytes();
+            let committed = session.store().encode_jsonl().unwrap().into_bytes();
             let mut prefix = before_clear;
             prefix.extend(
                 committed[prefix.len()..]
@@ -245,14 +245,14 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
                 decoded.tail_repair,
                 crate::JsonlTailRepair::TruncateTo(_)
             ));
-            let partial_log = SessionLog::from_ephemeral_state(
+            let partial_log = SessionStore::from_ephemeral_state(
                 decoded.header,
                 decoded.state.into_state(),
                 tokio::runtime::Handle::current(),
             )
             .unwrap();
             let partial =
-                Generation::open_log(scripted_runtime([]), partial_log, Default::default())
+                Generation::open_store(scripted_runtime([]), partial_log, Default::default())
                     .await
                     .unwrap();
             assert_eq!(partial.snapshot().queue.follow_up, before.follow_up[2..]);
@@ -262,9 +262,9 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             );
             partial.shutdown().await;
         }
-        let restored = Generation::open_log(
+        let restored = Generation::open_store(
             scripted_runtime([]),
-            open_repo_log(&repo, "queue").await,
+            open_repo_store(&repo, "queue").await,
             Default::default(),
         )
         .await

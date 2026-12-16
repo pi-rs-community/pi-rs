@@ -149,7 +149,7 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         session.runtime().agent().state().thinking_level,
         ThinkingLevel::Off
     );
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     let thinking_entries = document
         .entries
         .iter()

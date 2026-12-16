@@ -231,8 +231,8 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
         )
         .await
         .unwrap();
-        let log =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap();
         let completed_result: Message = serde_json::from_value(json!({
             "role": "toolResult", "toolCallId": "completed|fc_completed", "toolName": "lookup",
             "content": [{"type": "text", "text": "saved result"}], "isError": false, "timestamp": 3,

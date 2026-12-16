@@ -11,11 +11,11 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
     for availability in [TemporarilyUnavailable, UnresolvedUntilInventory, Denied] {
         let repo = InMemorySessionRepository::new();
         let key = saved(&repo, &["later", "known"]).await;
-        let original_leaf = open_log(&repo, &key).await.leaf_id().unwrap();
+        let original_leaf = open_store(&repo, &key).await.leaf_id().unwrap();
         let (generation, provider) = runtime(true);
-        let session = Generation::open_log(
+        let session = Generation::open_store(
             generation,
-            open_log(&repo, &key).await,
+            open_store(&repo, &key).await,
             classified(availability),
         )
         .await
@@ -83,10 +83,13 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
             expected_effective
         );
         session.shutdown().await;
-        let ready =
-            Generation::open_log(runtime(true).0, open_log(&repo, &key).await, options(false))
-                .await
-                .unwrap();
+        let ready = Generation::open_store(
+            runtime(true).0,
+            open_store(&repo, &key).await,
+            options(false),
+        )
+        .await
+        .unwrap();
         assert_eq!(ready.snapshot().agent.active_tools, expected_desired);
         ready.shutdown().await;
     }
@@ -126,9 +129,9 @@ async fn unresolved_registered_selection_stays_withheld_during_explicit_set_and_
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["known"]).await;
     let (generation, provider) = runtime(true);
-    let session = Generation::open_log(
+    let session = Generation::open_store(
         generation,
-        open_log(&repo, &key).await,
+        open_store(&repo, &key).await,
         classified(UnresolvedUntilInventory),
     )
     .await

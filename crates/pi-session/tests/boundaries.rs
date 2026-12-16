@@ -8,7 +8,7 @@ use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
     CompactionEntry, CompactionSettings, ContextEditEntry, ContextEditReplacement,
     CustomMessageEntry, InMemorySessionRepository, Session, SessionEntry, SessionHeader,
-    SessionLog, SessionOptions, SessionPersistenceConfig, SessionRepository, WeakSession,
+    SessionOptions, SessionPersistenceConfig, SessionRepository, SessionStore, WeakSession,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -668,7 +668,7 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
         session.snapshot().agent.messages,
         session.history().context().unwrap()
     );
-    let log = SessionLog::from_opened(
+    let log = SessionStore::from_opened(
         repo.open("s").await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -906,8 +906,8 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
 
 #[tokio::test]
 async fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
-    let log =
-        SessionLog::ephemeral(SessionHeader::new("s"), tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::ephemeral(SessionHeader::new("s"), tokio::runtime::Handle::current())
+        .unwrap();
     let original = pi_session::AgentMessage::custom(raw_json(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}}))).unwrap();
     let target = log
         .append_session_record(SessionEntry::Message(pi_session::MessageEntry {
@@ -957,7 +957,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
                 return Ok(BoundaryResult::default());
             }
             assert_eq!(event.tool_result_entry_ids.len(), 1);
-            let log = SessionLog::from_opened(
+            let log = SessionStore::from_opened(
                 self.0.open("tools").await.unwrap(),
                 tokio::runtime::Handle::current(),
             )

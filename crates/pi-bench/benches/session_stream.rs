@@ -7,8 +7,8 @@ use pi_core::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionLog,
-    SessionOptions,
+    AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionOptions,
+    SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -69,7 +69,7 @@ impl Fixture {
         let opened =
             pi_session_jsonl::create_jsonl_journal(&path, SessionHeader::new("bench-stream"), &[])
                 .await?;
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())?;
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())?;
         let payload = "x".repeat(PAYLOAD_BYTES);
         log.append_batch((0..history_messages).map(|index| {
             session_entry(Message::User(UserMessage::text(

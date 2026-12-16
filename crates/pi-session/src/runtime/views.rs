@@ -9,7 +9,7 @@ use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
     BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
-    SessionHeader, SessionLocation, SessionLog, SessionStats, SessionSummary, SharedLaneRecord,
+    SessionHeader, SessionLocation, SessionStats, SessionStore, SessionSummary, SharedLaneRecord,
     SharedSessionRecord, build_context_entries, current_session_context_tokens,
 };
 
@@ -203,8 +203,8 @@ impl SessionCatalog {
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_log(generation: &pi_session::GenerationHandle) -> &pi_session::SessionLog {
-///     generation.log()
+/// fn raw_log(generation: &pi_session::GenerationHandle) -> &pi_session::SessionStore {
+///     generation.store()
 /// }
 /// ```
 /// ```compile_fail
@@ -214,7 +214,7 @@ impl SessionCatalog {
 /// ```
 #[derive(Clone)]
 pub struct SessionHistory {
-    pub(crate) log: SessionLog,
+    pub(crate) log: SessionStore,
 }
 
 impl SessionHistory {

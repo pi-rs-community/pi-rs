@@ -16,8 +16,8 @@ use pi_plugin::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     HistoryError, PiPluginContext, PluginContextBinding, Session, SessionEntry, SessionHeader,
-    SessionJournal, SessionLocation, SessionLog, SessionMutation, SessionOptions,
-    SessionPersistenceConfig,
+    SessionJournal, SessionLocation, SessionMutation, SessionOptions, SessionPersistenceConfig,
+    SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::oneshot;
@@ -264,7 +264,7 @@ impl SessionJournal for DelayedJournal {
 #[tokio::test]
 async fn commit_survives_caller_cancellation() {
     let (journal, controller) = DelayedJournal::new("cancel-safe");
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("cancel-safe"),
         Box::new(journal),
         tokio::runtime::Handle::current(),
@@ -307,7 +307,7 @@ async fn commit_survives_caller_cancellation() {
 #[tokio::test]
 async fn reads_do_not_wait_for_journal_io() {
     let (journal, controller) = DelayedJournal::new("nonblocking-reads");
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("nonblocking-reads"),
         Box::new(journal),
         tokio::runtime::Handle::current(),
@@ -350,7 +350,7 @@ async fn reads_do_not_wait_for_journal_io() {
 #[tokio::test]
 async fn failed_append_leaves_state_unchanged_and_retryable() {
     let (journal, controller) = DelayedJournal::new("write-ahead-rollback");
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("write-ahead-rollback"),
         Box::new(journal),
         tokio::runtime::Handle::current(),
@@ -404,7 +404,7 @@ async fn failed_append_leaves_state_unchanged_and_retryable() {
 async fn concurrent_commits_are_serialized_in_order() {
     let (journal, controller) = DelayedJournal::new("concurrent");
     controller.set_yield_on_write(true);
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("concurrent"),
         Box::new(journal),
         tokio::runtime::Handle::current(),
@@ -888,7 +888,7 @@ async fn dropping_queue_mutation_futures_mid_journal_io_keeps_agent_and_activity
     .unwrap();
 
     // 1. Drop live `follow_up` caller future mid-journal-I/O; spawned task must finish
-    //    committing to SessionLog + ActivityState + Agent.
+    //    committing to SessionStore + ActivityState + Agent.
     let (enq_entered, enq_release) = controller.arm_gate();
     {
         let mut fut = Box::pin(session.follow_up("first-dropped-caller"));
@@ -915,7 +915,7 @@ async fn dropping_queue_mutation_futures_mid_journal_io_keeps_agent_and_activity
     let id2 = items[1].entry_id.clone();
 
     // 2. Drop live `move_item` caller future mid-journal-I/O; reorder must still commit
-    //    to SessionLog, Agent, and ActivityState.
+    //    to SessionStore, Agent, and ActivityState.
     let (move_entered, move_release) = controller.arm_gate();
     {
         let queue = session.queue();
@@ -966,13 +966,13 @@ async fn dropping_queue_mutation_futures_mid_journal_io_keeps_agent_and_activity
     // Replay the committed JSONL log and confirm zero pending queue items survive recovery.
     let encoded = session.history().encode_jsonl().unwrap();
     let decoded = pi_session::decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
-    let replayed_log = SessionLog::from_ephemeral_state(
+    let replayed_log = SessionStore::from_ephemeral_state(
         decoded.header,
         decoded.state.into_state(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let reopened = Session::open_log(
+    let reopened = Session::open_store(
         PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .build()
@@ -990,13 +990,14 @@ async fn materialize_fast_paths_ephemeral_and_already_materialized_logs_without_
 {
     let executor = tokio::runtime::Handle::current();
     let ephemeral =
-        SessionLog::ephemeral(SessionHeader::new("ephemeral-fast-path"), executor.clone()).unwrap();
+        SessionStore::ephemeral(SessionHeader::new("ephemeral-fast-path"), executor.clone())
+            .unwrap();
     assert!(!ephemeral.is_persistent());
     assert!(!ephemeral.materialize().await.unwrap());
     assert!(!ephemeral.is_materialized());
 
     let (journal, controller) = DelayedJournal::new("already-materialized-fast-path");
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("already-materialized-fast-path"),
         Box::new(journal),
         executor,
@@ -1030,7 +1031,7 @@ async fn materialize_fast_paths_ephemeral_and_already_materialized_logs_without_
 #[tokio::test]
 async fn abort_during_async_operation_start_append_skips_provider_and_finishes_aborted() {
     let (journal, controller) = DelayedJournal::new("abort-during-op-start");
-    let log = SessionLog::deferred(
+    let log = SessionStore::deferred(
         SessionHeader::new("abort-during-op-start"),
         Box::new(journal),
         tokio::runtime::Handle::current(),
@@ -1043,7 +1044,7 @@ async fn abort_during_async_operation_start_append_skips_provider_and_finishes_a
     )]);
     let requests = provider.provider();
     let runtime = PiRuntime::builder().provider(provider).build().unwrap();
-    let session = Session::open_log(runtime, log, SessionOptions::default())
+    let session = Session::open_store(runtime, log, SessionOptions::default())
         .await
         .unwrap();
 

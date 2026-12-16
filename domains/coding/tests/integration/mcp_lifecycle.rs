@@ -23,7 +23,7 @@ use pi_session::{
     AgentSessionEvent, AllocatedSessionTarget, CreateSessionOptions, ForkPosition,
     GenerationHandle, NewSessionAllocationRequest, PreparedSessionGeneration, Session,
     SessionError, SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
-    SessionHeader, SessionLog, SessionManager, SessionOptions, SessionRepository,
+    SessionHeader, SessionManager, SessionOptions, SessionRepository, SessionStore,
 };
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -369,8 +369,8 @@ impl SessionGenerationFactory for SharedProductFactory {
         self.0.allocate_new_session(request).await
     }
 
-    async fn open_session_log(&self, locator: &str) -> Result<SessionLog, SessionError> {
-        self.0.open_session_log(locator).await
+    async fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        self.0.open_session_store(locator).await
     }
 
     fn normalize_storage_key(&self, locator: &str) -> String {

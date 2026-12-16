@@ -10,7 +10,7 @@ async fn compaction_uses_persisted_retained_tail() {
         .await
         .unwrap();
     session
-        .log()
+        .store()
         .append_message(Message::User(UserMessage::text("old", 1)))
         .await
         .unwrap();
@@ -73,7 +73,7 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
     assert_eq!(requests[1].max_output_tokens, None);
     assert!(
         session
-            .log()
+            .store()
             .load()
             .unwrap()
             .entries
@@ -176,12 +176,20 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
 
     assert_eq!(outcome.stop, AgentLoopStop::Completed);
     assert_eq!(provider.requests().len(), 2);
-    assert!(session.log().load().unwrap().entries.iter().any(|record| {
-        matches!(
-            record.entry.as_ref(),
-            SessionEntry::Compaction(entry) if entry.summary.contains("threshold summary")
-        )
-    }));
+    assert!(
+        session
+            .store()
+            .load()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|record| {
+                matches!(
+                    record.entry.as_ref(),
+                    SessionEntry::Compaction(entry) if entry.summary.contains("threshold summary")
+                )
+            })
+    );
 }
 
 #[tokio::test]
@@ -235,7 +243,7 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
         matches!(outcome.final_context.messages.last(), Some(Message::Assistant(message))
         if matches!(&message.content[0], ContentBlock::Text(text) if text.text == "recovered answer"))
     );
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     let compaction = document
         .entries
         .iter()
@@ -295,7 +303,7 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
     ));
     assert!(
         !session
-            .log()
+            .store()
             .load()
             .unwrap()
             .entries
@@ -367,9 +375,9 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
         .unwrap();
     assert!(session.context_budget().is_none());
     session.shutdown().await;
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "context-budget").await,
+        open_repo_store(&repo, "context-budget").await,
         Default::default(),
     )
     .await
