@@ -2,8 +2,8 @@
 
 //! Local filesystem Pi v4 `.jsonl` session storage adapter for the Coding domain.
 //!
-//! Implements [`pi_session_store::SessionJournal`] and
-//! [`pi_session_store::SessionRepository`] on local `.jsonl` files using
+//! Implements [`pi_session_core::SessionJournal`] and
+//! [`pi_session_core::SessionRepository`] on local `.jsonl` files using
 //! `tokio::task::spawn_blocking` for all filesystem I/O, preserving lazy
 //! first-conversation materialization, `same_file` writer identity checks,
 //! torn-tail repair, atomic fork staging, and non-destructive staged imports.

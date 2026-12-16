@@ -13,11 +13,11 @@ const GENERIC_PACKAGES: &[&str] = &[
     "pi-plugin",
     "pi-agent",
     "pi-runtime",
-    "pi-session-store",
+    "pi-session-core",
     "pi-session",
     "pi-eval",
 ];
-const FORBIDDEN_SESSION_STORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
+const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
 const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-jsonl"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
 const DOMAIN_PRODUCTS: &[&str] = &[
@@ -331,13 +331,13 @@ fn workspace_respects_domain_dependency_boundaries() {
         domain_dependency_violations(&metadata)
             .expect("validate domain product boundaries for every crates/ workspace package"),
     );
-    let session_store_roots = named_workspace_packages(&metadata, &["pi-session-store"])
-        .expect("locate pi-session-store");
+    let session_core_roots =
+        named_workspace_packages(&metadata, &["pi-session-core"]).expect("locate pi-session-core");
     violations.extend(
-        trace_dependency_violations(&metadata, &session_store_roots, false, |package| {
-            FORBIDDEN_SESSION_STORE_DISK_DEPS.contains(&package.name.as_str())
+        trace_dependency_violations(&metadata, &session_core_roots, false, |package| {
+            FORBIDDEN_SESSION_CORE_DISK_DEPS.contains(&package.name.as_str())
         })
-        .expect("validate zero disk/JSONL dependencies in pi-session-store"),
+        .expect("validate zero disk/JSONL dependencies in pi-session-core"),
     );
     let session_runtime_roots =
         named_workspace_packages(&metadata, &["pi-session"]).expect("locate pi-session");

@@ -1,4 +1,4 @@
-//! Async local `.jsonl` implementation of [`pi_session_store::SessionJournal`]
+//! Async local `.jsonl` implementation of [`pi_session_core::SessionJournal`]
 //! and staged publication helpers.
 
 use std::fs::OpenOptions;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_session_store::{
+use pi_session_core::{
     HistoryError, LoadedSessionJournal, SessionHeader, SessionJournal, SessionLocation,
     SessionMutation, StagedJournal, encode_header_line, encode_mutations_jsonl, validate_header,
     write_json_line,
@@ -427,7 +427,7 @@ mod tests {
         );
         assert!(path.exists());
 
-        let mut state = pi_session_store::SessionState::new();
+        let mut state = pi_session_core::SessionState::new();
         let (_, batch) = state
             .prepare_append_custom_entry("after-drop".to_string(), None)
             .unwrap();
@@ -436,7 +436,7 @@ mod tests {
         journal.append(&mutations).await.unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
-        let decoded = pi_session_store::decode_jsonl_bytes(Arc::from(bytes)).unwrap();
+        let decoded = pi_session_core::decode_jsonl_bytes(Arc::from(bytes)).unwrap();
         let loaded = decoded.into_loaded(None);
         assert_eq!(loaded.header.id, "dropped-materialize");
         assert_eq!(loaded.mutations.len(), 1);

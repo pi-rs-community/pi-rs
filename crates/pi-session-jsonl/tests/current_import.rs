@@ -2,10 +2,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use pi_session_jsonl::{JsonlSessionRepo, create_jsonl_journal, read_jsonl, stage_session_import};
-use pi_session_store::{
+use pi_session_core::{
     AgentMessage, HistoryError, SessionHeader, SessionRepository, SessionState, StagedJournal,
 };
+use pi_session_jsonl::{JsonlSessionRepo, create_jsonl_journal, read_jsonl, stage_session_import};
 use serde_json::{Value, json};
 
 fn custom_message(value: Value) -> AgentMessage {

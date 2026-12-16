@@ -114,9 +114,9 @@ state and clears transient overlays so neither the next loadout render nor trail
 claim that optional Rust product extensions or every provider request are identical to Pi.
 
 `crates/pi/tests/dependency_graph.rs` enforces the production dependency boundary for
-`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session-store`, `pi-session`, `pi-eval`, and `pi` (verifying zero
+`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session-core`, `pi-session`, `pi-eval`, and `pi` (verifying zero
 `domains/apps/bindings/packages` edges under `--all-features`, zero `plugins/` edges under
-`--no-default-features`, zero `same-file`/`tempfile`/`pi-session-jsonl` edges in `pi-session-store`,
+`--no-default-features`, zero `same-file`/`tempfile`/`pi-session-jsonl` edges in `pi-session-core`,
 and zero `same-file`/`pi-session-jsonl` or direct `tempfile` edges in `pi-session`). It walks Cargo's
 resolved normal/build dependency graph with all features and targets, rejecting direct or
 transitive dependencies into repository `domains/`, `apps/`, `plugins/`, `bindings/`, or
@@ -128,7 +128,7 @@ guard runs in both the workspace suite and `scripts/test-core.sh` and reports th
 when an edge violates either rule.
 
 `pi-session` owns operation admission, cancellation, event ordering and persistence/compaction
-cut points; it delegates durable v4 history/reducer state to the zero-disk `pi-session-store` crate
+cut points; it delegates durable v4 history/reducer state to the zero-disk `pi-session-core` crate
 and re-exports its public history API at the `pi_session` crate root. Optional local `.jsonl` file
 persistence lives in its own adapter crate (`crates/pi-session-jsonl`, crate `pi-session-jsonl`).
 `EntryAppendOrigin` is transient event provenance: automatic agent persistence and configuration
@@ -161,7 +161,7 @@ Session persistence and execution are split across three crates so generic SDK h
 completely diskless or plug in arbitrary storage backends (SQLite, Postgres, S3, CBOR, in-memory)
 without pulling local `.jsonl` file I/O:
 
-1. **`crates/pi-session-store`** (`pi-session-store`): pure zero-disk, zero-tokio v4 `SessionState`
+1. **`crates/pi-session-core`** (`pi-session-core`): pure zero-disk, zero-tokio v4 `SessionState`
    (`validate` → `ValidatedBatch` → `apply`, `has_conversation`), `SessionDocument`,
    `SessionMutation`, pure v4 JSONL codec, context projection, recovery reducer, async
    `SessionJournal` (`materialize(&mut self, header, backlog)`, `append(&mut self, batch)`),
@@ -173,31 +173,31 @@ without pulling local `.jsonl` file I/O:
    `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles
    `SessionConfig` / `SessionQueue` / `SessionNavigation` / `SessionCompaction` /
    `IsolatedSessions`, `RepositorySessionFactory`, `PiPluginContext`), re-exporting
-   `pi-session-store` at the `pi_session` crate root. Zero `runtime/` → `management/` coupling
+   `pi-session-core` at the `pi_session` crate root. Zero `runtime/` → `management/` coupling
    (enforced by `tests/module_boundaries.rs`).
 3. **`crates/pi-session-jsonl`** (`pi-session-jsonl`): optional local `.jsonl` adapter crate
    owning async `JsonlJournal`, `JournalWriter`, async `JsonlSessionRepo` (implementing
    `SessionRepository` via `tokio::task::spawn_blocking`), async `stage_session_import` returning
-   `pi_session_store::StagedJournal`, and `same_file` handle verification (zero `as_any`).
+   `pi_session_core::StagedJournal`, and `same_file` handle verification (zero `as_any`).
 
 ```mermaid
 flowchart TD
     Frontends["CLI / TUI / RPC / ACP / Desktop / SDK"] --> Management
-    Jsonl["crates/pi-session-jsonl<br/>JsonlJournal / JsonlSessionRepo / stage_session_import"] --> Store
+    Jsonl["crates/pi-session-jsonl<br/>JsonlJournal / JsonlSessionRepo / stage_session_import"] --> SessionCore
     subgraph Session["pi-session (zero-disk)"]
         Adapter["Plugin Adapter<br/>PiPluginContext · plugin/"] --> Management
         Adapter --> Runtime
         Management["Session Management<br/>SessionManager / Session / Grouped Handles<br/>management/"] --> Runtime
-        Management --> Store
-        Runtime["Session Runtime<br/>SessionStore / Generation (pub(crate)) / GenerationHandle · runtime/"] --> Store
+        Management --> SessionCore
+        Runtime["Session Runtime<br/>SessionStore / Generation (pub(crate)) / GenerationHandle · runtime/"] --> SessionCore
     end
-    Store["pi-session-store (zero-disk, zero-tokio)<br/>SessionState / SessionJournal / SessionRepository / codec / reducer"] --> Core["pi-core / pi-utils"]
+    SessionCore["pi-session-core (zero-disk, zero-tokio)<br/>SessionState / SessionJournal / SessionRepository / codec / reducer"] --> Core["pi-core / pi-utils"]
     Runtime --> Agent["PiRuntime / Agent<br/>immutable generations and Agent loop"]
 ```
 
 | Crate / Module | Owns | Does not own |
 | --- | --- | --- |
-| `pi-session-store` | pure v4 `SessionState` / `ValidatedBatch` & codec, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction, async `SessionJournal` & `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard` ports, `SessionLocation`, `InMemorySessionRepository` | local `.jsonl` filesystem I/O, Tokio runtime, Agent execution, plugin capability contracts, shell execution |
+| `pi-session-core` | pure v4 `SessionState` / `ValidatedBatch` & codec, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction, async `SessionJournal` & `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard` ports, `SessionLocation`, `InMemorySessionRepository` | local `.jsonl` filesystem I/O, Tokio runtime, Agent execution, plugin capability contracts, shell execution |
 | `pi-session` Runtime | cancel-safe write-ahead async `SessionStore`, crate-private `Generation` (`LifecyclePhase`, `SessionLifecycle`, `RunFlags`, `SessionConfigState`), read-only `GenerationHandle` / `WeakGenerationHandle`, one generation's input, activity, queues, delivery, retry, provider-delegated error classification, compaction, context activation, configuration, semantic events | `management/` imports, generation replacement, managed child ownership, product discovery/defaults, `.jsonl` I/O |
 | `pi-session` Management | `SessionManager` / `Session` / `WeakSession`, grouped borrow handles (`SessionConfig`, `SessionQueue`, `SessionNavigation`, `SessionCompaction`, `IsolatedSessions`), unique active storage keys, generation preparation/publication, `RepositorySessionFactory`, isolated child lifetime, cross-generation observation | transcript reduction, input delivery policy, terminal/UI rendering, `.jsonl` path layout |
 | `pi-session` Plugin Adapter | generation-bound native/JS capabilities (`PiPluginContext`, `PluginContextBinding`), async journal/model write & read adaptation, typed/wire conversion | durable state, run admission and timing, a second runtime lifecycle |
@@ -215,18 +215,18 @@ seam, implemented by the generic SDK (`AgentHarnessBuilder`, optionally configur
 `runtime/options`, and `crates/pi-session/tests/module_boundaries.rs` enforces zero `runtime/` →
 `management/` coupling; Session Runtime dispatches only `pi-plugin` contracts.
 
-Pure history types and async storage ports live in `crates/pi-session-store`, which depends only on
+Pure history types and async storage ports live in `crates/pi-session-core`, which depends only on
 `pi-core` and `pi-utils` (zero `std::fs`, zero `same-file`, zero `tempfile`, zero `tokio`), and
 `pi-session` re-exports its public surface.
 
 Native v4 `.jsonl` import staging lives in `crates/pi-session-jsonl`. `stage_session_import`
 creates an exclusive destination, copies the source byte-for-byte, validates the created handle as
-v4 storage, and returns a `pi_session_store::StagedJournal` rollback owner (carrying a
+v4 storage, and returns a `pi_session_core::StagedJournal` rollback owner (carrying a
 `StagedPublicationGuard` with zero `as_any` downcasting). The source is opened read-only. Dropping
 an uncommitted stage or its `StagedPublicationGuard` retires the staged `JsonlJournal` writer,
 checks `same_file::Handle` identity, and removes only the filesystem identity created by that
 stage. The session-transfer plugin splits `staged.into_parts()` into `(OpenedJournal,
-StagedPublicationGuard)`, constructs `SessionStore::from_opened`, and wraps the log and guard as an
+StagedPublicationGuard)`, constructs `SessionStore::from_opened`, and wraps the store and guard as an
 erased `PreparedSessionSwitch`, so managed replacement reuses the exact validated `SessionStore`,
 performs the last fallible identity check before lifecycle transition, publishes, and commits
 afterward.
@@ -536,7 +536,7 @@ crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
 crates/pi-media                 multimodal byte processing; image detection, conversion and inline limits
 crates/pi-utils                 policy-free shared mechanics, namespaced by concept
-crates/pi-session-store         pure zero-disk, zero-tokio Pi v4 SessionState, codec, reducer, and async SessionJournal / SessionRepository ports
+crates/pi-session-core          pure zero-disk, zero-tokio Pi v4 SessionState, codec, reducer, and async SessionJournal / SessionRepository ports
 crates/pi-session               zero-disk async SessionStore, Session / SessionManager / grouped handles, and generation lifecycle
 crates/pi-session-jsonl         optional local .jsonl async JsonlJournal, JsonlSessionRepo, and stage_session_import adapter
 crates/pi-macros                #[pi::tool] typed JSON-schema tool proc-macro
@@ -608,9 +608,9 @@ pi-agent             -> pi-core + pi-plugin
 pi-provider          -> pi-core + pi-plugin
 pi-media             -> pi-core + image codecs
 pi-utils             -> standard library; serde + YAML decoding behind its `frontmatter` feature
-pi-session-store     -> pi-core + pi-utils (zero-disk, zero-tokio)
-pi-session           -> pi-core + pi-plugin + pi-runtime + pi-session-store
-pi-session-jsonl     -> pi-session-store + tokio + same-file + tempfile
+pi-session-core      -> pi-core + pi-utils (zero-disk, zero-tokio)
+pi-session           -> pi-core + pi-plugin + pi-runtime + pi-session-core
+pi-session-jsonl     -> pi-session-core + tokio + same-file + tempfile
 pi-daemon-kernel     -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
 pi-daemon            -> pi-daemon-kernel + pi + pi-coding + domains/coding/plugins/*
 pi-settings          -> serde JSON + filesystem persistence only
@@ -916,9 +916,9 @@ duplicate-key checks and handle bookkeeping are implementation details of `Sessi
 and replacement transaction inside each `Session`; frontend adapters cannot bypass the managed
 interface, and runtime failures use the shared public `SessionError` / `SessionManagerError`
 vocabulary.
-`pi-session-store` owns pure v4 state (`SessionState` / `ValidatedBatch`), shared mutation
+`pi-session-core` owns pure v4 state (`SessionState` / `ValidatedBatch`), shared mutation
 sequencing, validation, state projection, pure recovery reduction, and async `SessionJournal` /
-`SessionRepository` ports. `pi-session` re-exports `pi-session-store` at the `pi_session` crate
+`SessionRepository` ports. `pi-session` re-exports `pi-session-core` at the `pi_session` crate
 root alongside its async `SessionStore` owner. `SessionTransferPlugin` retains only
 command policy and a thin compatibility adapter around the codec and `pi-session-jsonl`.
 TUI, Desktop, print, NDJSON, and ACP use cross-generation `Session::observe()` to follow
@@ -951,7 +951,7 @@ Desktop separates history inspection from runtime restoration. `pi_read_thread` 
 existing live snapshot or projects saved native history in a blocking task, without constructing a
 generation, invoking plugins, subscribing to events or repairing the journal. ID discovery and
 isolated-parent lookup read only JSONL headers. Ordinary saved conversations use native
-`pi_session_jsonl::read_jsonl_transcript` (backed by `pi_session_store::decode_jsonl_transcript_bytes`): JSON syntax, headers, mutation envelopes, sequence and tree/lane
+`pi_session_jsonl::read_jsonl_transcript` (backed by `pi_session_core::decode_jsonl_transcript_bytes`): JSON syntax, headers, mutation envelopes, sequence and tree/lane
 references pass through the shared reader and validator, while opaque `custom.data` is scanned
 without materializing its JSON tree. Native isolated-context/origin data, displayed custom messages,
 message wire extensions, context edits and compaction data remain available to the built-in context
@@ -3546,11 +3546,11 @@ session tree rather than only the selected branch, so resume and navigation do n
 was already billed. The signed v4 usage ledger remains the storage-level statistics contract for
 operation-attributed usage and adjustments.
 
-`SessionState` (`pi-session-store`) owns pure, synchronous, zero-I/O v4 state, two-phase
+`SessionState` (`pi-session-core`) owns pure, synchronous, zero-I/O v4 state, two-phase
 `validate` → `ValidatedBatch` → `apply` mutation semantics, and branch/tree fork mutation builders.
 `SessionStore` (`pi-session`) wraps `SessionState` with an optional async `Box<dyn SessionJournal>`
 to provide cancel-safe, write-ahead commits and non-blocking `RwLock` reads. `SessionJournal` and
-`SessionRepository` (`pi-session-store`) define the async storage port implemented by
+`SessionRepository` (`pi-session-core`) define the async storage port implemented by
 `InMemorySessionRepository` (zero-disk) and `pi-session-jsonl::{JsonlJournal, JsonlSessionRepo}`
 (local `.jsonl` files via `tokio::task::spawn_blocking`). A branch fork copies only the selected
 message path and applicable facts; a tree fork copies all entries, lanes, and applicable facts.
@@ -4689,7 +4689,7 @@ publication → publication commit`.
 of the active branch, lane pointer, name, and labels into consistently sequenced mutations.
 `pi-session-jsonl`'s native v4 import stage (`stage_session_import`) copies exact bytes into a
 create-only destination with destination-owned writable permissions, including a complete final line
-without a newline or an ignored torn tail, and returns a `pi_session_store::StagedJournal`.
+without a newline or an ignored torn tail, and returns a `pi_session_core::StagedJournal`.
 Validation records required tail repair without changing staged bytes, and the shared `JsonlJournal`
 writer applies that repair immediately before its first append. Rollback (dropping the uncommitted
 `StagedJournal` or `StagedPublicationGuard`) permanently retires the staged writer so retained

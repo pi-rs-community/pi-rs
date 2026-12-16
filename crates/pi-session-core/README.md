@@ -1,8 +1,8 @@
-# pi-session-store
+# pi-session-core
 
 Pure, zero-disk, zero-tokio Pi v4 session state, context projection, recovery reduction, and async storage ports.
 
-`pi-session-store` has no `std::fs`, `same-file`, `tempfile`, or `tokio` dependencies in `[dependencies]`. It owns:
+`pi-session-core` has no `std::fs`, `same-file`, `tempfile`, or `tokio` dependencies in `[dependencies]`. It owns:
 
 - **Pure Session State & Codec:** `SessionHeader`, `SessionRecord`, `SessionEntry`, `SessionMutation`, `SessionDocument`, `SessionState`, `ValidatedBatch`, `IntoJournalMessage`, `decode_jsonl_bytes`, `decode_jsonl_transcript_bytes`, `encode_mutations_jsonl`, and `encode_session_jsonl`.
   - Mutations follow a pure two-phase contract: `SessionState::validate` (or `prepare_*` builders) validates payloads and state invariants into a `ValidatedBatch` pinned to `base_sequence` (tracking conversation presence via `SessionState::has_conversation` / `ValidatedBatch::contains_conversation`), and `SessionState::apply` infallibly applies that batch after async durable I/O completes.

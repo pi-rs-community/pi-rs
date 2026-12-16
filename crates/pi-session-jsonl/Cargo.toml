@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-session-store.workspace = true
+pi-session-core.workspace = true
 pi-utils.workspace = true
 same-file = "1.0.6"
 serde.workspace = true
