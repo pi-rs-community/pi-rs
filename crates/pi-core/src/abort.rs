@@ -32,6 +32,12 @@ impl AbortHandle {
     pub fn is_aborted(&self) -> bool {
         self.token.is_cancelled()
     }
+
+    pub fn signal(&self) -> AbortSignal {
+        AbortSignal {
+            token: self.token.clone(),
+        }
+    }
 }
 
 impl AbortSignal {

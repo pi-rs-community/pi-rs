@@ -552,6 +552,14 @@ impl Agent {
         &self,
         input: impl Into<PromptInput>,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.prompt_with_abort(input, AbortHandle::new().0).await
+    }
+
+    pub async fn prompt_with_abort(
+        &self,
+        input: impl Into<PromptInput>,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         let prompts = match input.into() {
             PromptInput::Text(text) => {
                 vec![Message::User(UserMessage::text(text, now_ms()))]
@@ -564,17 +572,35 @@ impl Agent {
                 skip_initial_steering_poll: false,
             },
             true,
+            abort,
         )
         .await
     }
 
     pub async fn continue_run(&self) -> Result<AgentLoopOutcome, AgentError> {
-        self.run(RunKind::Continue, true).await
+        self.continue_run_with_abort(AbortHandle::new().0).await
+    }
+
+    pub async fn continue_run_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(RunKind::Continue, true, abort).await
     }
 
     /// Continue a session-owned activity using its last effective prompt and input preparation.
     pub async fn continue_activity(&self) -> Result<AgentLoopOutcome, AgentError> {
-        self.run(RunKind::Continue, false).await
+        self.continue_activity_with_abort(AbortHandle::new().0)
+            .await
+    }
+
+    /// Continue a session-owned activity using a caller-owned abort handle so cancellation
+    /// cannot race ahead of `active_run` registration.
+    pub async fn continue_activity_with_abort(
+        &self,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
+        self.run(RunKind::Continue, false, abort).await
     }
 
     pub async fn resume_tool_batch(
@@ -582,12 +608,23 @@ impl Agent {
         assistant: AssistantMessage,
         plans: Vec<crate::ToolCallRecoveryPlan>,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.resume_tool_batch_with_abort(assistant, plans, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_tool_batch_with_abort(
+        &self,
+        assistant: AssistantMessage,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         self.run(
             RunKind::RecoverTools {
                 assistant: Box::new(assistant),
                 plans,
             },
             true,
+            abort,
         )
         .await
     }
@@ -596,11 +633,21 @@ impl Agent {
         &self,
         handle: pi_core::DeferredHandle,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        self.resume_deferred_with_abort(handle, AbortHandle::new().0)
+            .await
+    }
+
+    pub async fn resume_deferred_with_abort(
+        &self,
+        handle: pi_core::DeferredHandle,
+        abort: AbortHandle,
+    ) -> Result<AgentLoopOutcome, AgentError> {
         self.run(
             RunKind::RecoverDeferred {
                 handle: Box::new(handle),
             },
             true,
+            abort,
         )
         .await
     }
@@ -1123,7 +1170,9 @@ impl Agent {
         &self,
         kind: RunKind,
         prepare_input: bool,
+        abort_handle: AbortHandle,
     ) -> Result<AgentLoopOutcome, AgentError> {
+        let abort_signal = abort_handle.signal();
         let _run_guard = self
             .inner
             .run_gate
@@ -1170,7 +1219,6 @@ impl Agent {
         };
         let runtime = self.runtime();
         let run_id = RunId::next();
-        let (abort_handle, abort_signal) = AbortHandle::new();
         let (completion_sender, completion) = watch::channel(false);
         *self
             .inner
@@ -1214,7 +1262,7 @@ impl Agent {
                 Vec::new()
             }
         };
-        let hook = if prepare_input {
+        let hook = if prepare_input && !abort_signal.is_aborted() {
             match runtime
                 .plugins()
                 .before_agent_start(
@@ -1243,7 +1291,10 @@ impl Agent {
         } else {
             pi_plugin::BeforeAgentStartPatch {
                 prompt_contributions: Vec::new(),
-                system_prompt: Some(self.effective_system_prompt()),
+                system_prompt: prompt_state
+                    .as_ref()
+                    .map(|state| state.text().to_string())
+                    .or_else(|| Some(self.effective_system_prompt())),
                 prompt_state,
                 messages: Vec::new(),
             }
@@ -1792,6 +1843,22 @@ mod queue_edit_tests {
             provider.requests().len(),
             1,
             "cancelled items must never be drained or sent to provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_with_abort_respects_pre_aborted_handle_without_calling_provider() {
+        let (agent, provider) = scripted_continue_agent([pi_test_support::ScriptedTurn::Text(
+            "unexpected provider response".into(),
+        )]);
+        let (abort, _) = AbortHandle::new();
+        abort.abort();
+
+        let outcome = agent.prompt_with_abort("hello", abort).await.unwrap();
+        assert_eq!(outcome.stop, crate::AgentLoopStop::Aborted);
+        assert!(
+            provider.requests().is_empty(),
+            "pre-aborted run must never call the provider"
         );
     }
 }

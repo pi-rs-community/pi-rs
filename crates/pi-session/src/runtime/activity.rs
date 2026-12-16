@@ -91,6 +91,7 @@ pub(crate) enum ActivityPhase {
 
 #[derive(Clone, Copy)]
 pub(super) enum CancellationStage {
+    Agent,
     Retry,
     Compaction,
     Boundary,
@@ -98,6 +99,7 @@ pub(super) enum CancellationStage {
 
 #[derive(Default)]
 struct Cancellation {
+    agent: Option<AbortHandle>,
     retry: Option<AbortHandle>,
     compaction: Option<AbortHandle>,
     boundary: Option<AbortHandle>,
@@ -107,6 +109,7 @@ struct Cancellation {
 impl Cancellation {
     fn slot(&mut self, stage: CancellationStage) -> &mut Option<AbortHandle> {
         match stage {
+            CancellationStage::Agent => &mut self.agent,
             CancellationStage::Retry => &mut self.retry,
             CancellationStage::Compaction => &mut self.compaction,
             CancellationStage::Boundary => &mut self.boundary,
@@ -1213,6 +1216,7 @@ impl SessionActivity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in [
+            &cancellation.agent,
             &cancellation.retry,
             &cancellation.compaction,
             &cancellation.boundary,
@@ -1275,6 +1279,15 @@ impl SessionActivity {
             activity: self,
             stage,
         }
+    }
+
+    /// Allocates and registers an `AbortHandle` for an `Agent` run under the
+    /// cancellation lock, immediately aborting it if the session activity was
+    /// already aborted during async run admission or pre-run settlement.
+    pub(super) fn begin_agent_cancellation(&self) -> (AbortHandle, CancellationGuard<'_>) {
+        let (handle, _) = AbortHandle::new();
+        let guard = self.cancellation(CancellationStage::Agent, handle.clone());
+        (handle, guard)
     }
 
     pub(super) fn clear_cancellation(&self, stage: CancellationStage) {
