@@ -352,19 +352,29 @@ impl PiPluginContext {
         });
     }
 
-    fn bound_state(&self) -> (Option<Arc<Generation>>, Option<Arc<ManagedOwnerLatch>>) {
+    fn bound_state(
+        &self,
+    ) -> (
+        bool,
+        Option<Arc<Generation>>,
+        Option<Arc<ManagedOwnerLatch>>,
+    ) {
         let guard = self
             .generation_binding
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref() {
-            Some(binding) => (binding.generation.upgrade(), binding.owner_latch.clone()),
-            None => (None, None),
+            Some(binding) => (
+                true,
+                binding.generation.upgrade(),
+                binding.owner_latch.clone(),
+            ),
+            None => (false, None, None),
         }
     }
 
     pub(super) fn session(&self) -> Result<Arc<Generation>, PluginContextError> {
-        let (generation, owner_latch) = self.bound_state();
+        let (was_bound, generation, owner_latch) = self.bound_state();
         if let Some(session) = &generation
             && !session.is_closed()
         {
@@ -394,7 +404,7 @@ impl PiPluginContext {
                 Err(PluginContextError::Retired)
             };
         }
-        if generation.is_some() {
+        if was_bound {
             Err(PluginContextError::Retired)
         } else {
             Err(PluginContextError::Unbound)
@@ -402,7 +412,7 @@ impl PiPluginContext {
     }
 
     pub(super) fn managed_session(&self) -> Result<Session, PluginContextError> {
-        let (generation, owner_latch) = self.bound_state();
+        let (_, generation, owner_latch) = self.bound_state();
         if let Some(latch) = owner_latch {
             return latch.owner().ok_or(PluginContextError::Unbound);
         }
@@ -416,7 +426,7 @@ impl PiPluginContext {
         if let Ok(session) = self.managed_session() {
             return Ok(session);
         }
-        let (generation, owner_latch) = self.bound_state();
+        let (_, generation, owner_latch) = self.bound_state();
         let generation = generation
             .filter(|generation| !generation.is_closed())
             .ok_or(PluginContextError::Unbound)?;
@@ -580,4 +590,47 @@ where
 
 fn documents_equal(left: &RawValue, right: &RawValue) -> bool {
     left.get() == right.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionOptions;
+    use pi_runtime::PiRuntime;
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    #[tokio::test]
+    async fn dropped_bound_standalone_generation_returns_retired_while_never_bound_returns_unbound()
+    {
+        let never_bound =
+            PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new());
+        assert!(matches!(
+            never_bound.session(),
+            Err(PluginContextError::Unbound)
+        ));
+
+        let context = PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new());
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                "ok".into(),
+            )]))
+            .build()
+            .unwrap();
+        let generation = Generation::create_ephemeral(runtime, SessionOptions::default())
+            .await
+            .unwrap();
+        let weak = Arc::downgrade(&generation);
+        context.bind_generation(Arc::clone(&generation), None);
+        assert!(context.session().is_ok());
+
+        drop(generation);
+        assert!(
+            weak.upgrade().is_none(),
+            "standalone Generation must drop once caller releases the last Arc"
+        );
+        assert!(matches!(
+            context.session(),
+            Err(PluginContextError::Retired)
+        ));
+    }
 }

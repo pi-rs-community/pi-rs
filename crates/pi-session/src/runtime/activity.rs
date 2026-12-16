@@ -164,6 +164,9 @@ impl SessionActivity {
     }
 
     pub(super) fn delivery_target(&self) -> Result<LiveDelivery, SessionError> {
+        if *self.phase.borrow() == ActivityPhase::Settling {
+            return Err(SessionError::Busy);
+        }
         let state = self.lock();
         let run = state.active_run.as_ref().ok_or(SessionError::Busy)?;
         Ok(LiveDelivery {
@@ -872,73 +875,87 @@ impl SessionActivity {
     ) -> Result<(), SessionError> {
         self.phase.send_replace(ActivityPhase::Settling);
         let _queue = self.queue_gate.lock().await;
-        let (before, run) = {
-            let mut activity = self.lock();
+        let (before, restored_uncommitted_delivery, requeued_items, requeue_records) = {
+            let activity = self.lock();
             let before = activity.queue_snapshot();
-            let Some(run) = activity.active_run.take() else {
+            let Some(run) = activity.active_run.as_ref() else {
                 return Err(SessionError::Runtime(
                     "active session operation disappeared before completion".to_string(),
                 ));
             };
             if run.id != run_id {
-                activity.active_run = Some(run);
                 return Err(SessionError::Runtime(
                     "active session operation id changed before completion".to_string(),
                 ));
             }
-            agent.clear_all_queues();
-            (before, run)
+            let mut restored_uncommitted_delivery = false;
+            let mut requeued_items = Vec::new();
+            let mut requeue_records = Vec::new();
+            for item in run.pending.iter().filter(|item| item.kind.is_some()) {
+                restored_uncommitted_delivery |= item.started;
+                requeue_records.push(NewLaneRecord {
+                    id: next_unique_id("queue-cancel"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::QueueCancelled {
+                        run_id: item.run_id.clone(),
+                        entry_id: item.target.id.clone(),
+                    }),
+                });
+                let mut requeued = item.try_clone()?;
+                requeued.target.id = next_unique_id("entry");
+                requeued.run_id = None;
+                requeued.started = false;
+                requeue_records.push(NewLaneRecord {
+                    id: next_unique_id("queue"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::QueueEnqueued {
+                        queue: QueueKind::NextRun,
+                        run_id: None,
+                        target: requeued.target.clone(),
+                    }),
+                });
+                requeued_items.push(requeued);
+            }
+            (
+                before,
+                restored_uncommitted_delivery,
+                requeued_items,
+                requeue_records,
+            )
         };
 
-        let mut restored_uncommitted_delivery = false;
-        let mut requeued_items = Vec::new();
-        let mut requeue_records = Vec::new();
-        for mut item in run.pending.into_iter().filter(|item| item.kind.is_some()) {
-            restored_uncommitted_delivery |= item.started;
-            requeue_records.push(NewLaneRecord {
-                id: next_unique_id("queue-cancel"),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::QueueCancelled {
-                    run_id: item.run_id.clone(),
-                    entry_id: item.target.id.clone(),
-                }),
-            });
-            item.target.id = next_unique_id("entry");
-            item.run_id = None;
-            item.started = false;
-            requeue_records.push(NewLaneRecord {
-                id: next_unique_id("queue"),
-                lane: MAIN_LANE.to_string(),
-                record: Arc::new(LaneRecordEntry::QueueEnqueued {
-                    queue: QueueKind::NextRun,
-                    run_id: None,
-                    target: item.target.clone(),
-                }),
-            });
-            requeued_items.push(item);
-        }
+        let requeue_result = if !requeue_records.is_empty() {
+            self.log.append_records_batch(requeue_records).await
+        } else {
+            Ok(Vec::new())
+        };
 
-        if !requeue_records.is_empty() {
-            self.log.append_records_batch(requeue_records).await?;
-        }
-
-        let snapshot = {
+        {
+            let _dispatch = self.events.defer_observers();
             let mut activity = self.lock();
-            activity.recovered_queue.extend(requeued_items);
+            let run = activity
+                .active_run
+                .take()
+                .expect("queue_gate preserves active run during finish_run");
+            debug_assert_eq!(run.id, run_id);
+            agent.clear_all_queues();
+            if requeue_result.is_ok() {
+                activity.recovered_queue.extend(requeued_items);
+            }
             let after = activity.queue_snapshot();
-            let origin = if restored_uncommitted_delivery {
-                // A failed delivery becomes visible again; this is not only an
-                // identity rebind of an already visible pending suffix.
-                crate::QueueUpdateOrigin::Mutation
-            } else {
-                crate::QueueUpdateOrigin::Retimed
-            };
-            (after != before).then_some((after, origin))
-        };
-        if let Some((snapshot, origin)) = snapshot {
-            // Classify the operation, never equality of user payloads.
-            self.events.publish_queue_with_origin(snapshot, origin);
+            if after != before {
+                let origin = if requeue_result.is_ok() && !restored_uncommitted_delivery {
+                    crate::QueueUpdateOrigin::Retimed
+                } else {
+                    // A failed delivery becomes visible again, or a failed requeue
+                    // drops active-run items; either mutates the visible queue.
+                    crate::QueueUpdateOrigin::Mutation
+                };
+                // Classify the operation, never equality of user payloads.
+                self.events.publish_queue_with_origin(after, origin);
+            }
         }
+        requeue_result?;
 
         let (outcome, error) = match result {
             Ok(outcome) => match outcome.stop {
@@ -1177,7 +1194,7 @@ impl SessionActivity {
     }
 
     pub(super) fn accepts_live_messages(&self) -> bool {
-        self.lock().active_run.is_some()
+        *self.phase.borrow() != ActivityPhase::Settling && self.lock().active_run.is_some()
     }
 
     pub(super) fn has_pending_messages(&self) -> bool {

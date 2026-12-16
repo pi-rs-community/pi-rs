@@ -839,10 +839,10 @@ impl SessionSlot {
             })
             .await;
         let next = prepared.activate(start_event).await;
+        self.publish(next, runtime_scope, persistence);
         if let Some(guard) = publication_guard {
             guard.commit();
         }
-        self.publish(next, runtime_scope, persistence);
         Ok(SessionReplacement::Replaced)
     }
 

@@ -34,7 +34,7 @@ pub(crate) enum JsonlJournalState {
 pub struct JsonlJournal {
     location: SessionLocation,
     path: PathBuf,
-    materialized: AtomicBool,
+    materialized: Arc<AtomicBool>,
     state: SharedJournalState,
 }
 
@@ -62,7 +62,7 @@ impl JsonlJournal {
         Ok(Self {
             location,
             path,
-            materialized: AtomicBool::new(false),
+            materialized: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(JsonlJournalState::Deferred)),
         })
     }
@@ -77,7 +77,7 @@ impl JsonlJournal {
         Self {
             location,
             path,
-            materialized: AtomicBool::new(true),
+            materialized: Arc::new(AtomicBool::new(true)),
             state: Arc::new(Mutex::new(JsonlJournalState::Materialized(writer))),
         }
     }
@@ -133,11 +133,13 @@ impl SessionJournal for JsonlJournal {
 
         let path = self.path.clone();
         let state = Arc::clone(&self.state);
-        let newly_materialized = tokio::task::spawn_blocking(move || {
+        let materialized = Arc::clone(&self.materialized);
+        tokio::task::spawn_blocking(move || {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if matches!(*guard, JsonlJournalState::Materialized(_)) {
+                materialized.store(true, Ordering::Release);
                 return Ok(false);
             }
             if let Some(parent) = path.parent()
@@ -164,6 +166,7 @@ impl SessionJournal for JsonlJournal {
             match result {
                 Ok(writer) => {
                     *guard = JsonlJournalState::Materialized(writer);
+                    materialized.store(true, Ordering::Release);
                     Ok(true)
                 }
                 Err(error) => {
@@ -179,10 +182,7 @@ impl SessionJournal for JsonlJournal {
         .await
         .map_err(|error| {
             HistoryError::Storage(format!("JSONL materialization task failed: {error}"))
-        })??;
-
-        self.materialized.store(true, Ordering::Release);
-        Ok(newly_materialized)
+        })?
     }
 
     async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), HistoryError> {
@@ -391,5 +391,54 @@ mod tests {
 
         assert_send_sync::<JsonlJournal>();
         assert_send_sync::<JsonlSessionRepo>();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_materialize_future_updates_materialized_flag_for_subsequent_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dropped-materialize.jsonl");
+        let mut journal = JsonlJournal::deferred(&path).unwrap();
+        let header = SessionHeader::new("dropped-materialize");
+        let shared = journal.shared_state();
+
+        // Hold the shared journal mutex so the first poll of `materialize` schedules
+        // `spawn_blocking` and returns `Poll::Pending`, then drop the future before
+        // releasing the mutex so completion happens entirely after cancellation.
+        let guard = shared.lock().unwrap();
+        {
+            let mut fut = journal.materialize(&header, &[]);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        drop(guard);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(*shared.lock().unwrap(), JsonlJournalState::Materialized(_)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached materialize blocking task should finish"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            journal.is_materialized(),
+            "materialized flag must be updated inside spawn_blocking even when the caller drops the future"
+        );
+        assert!(path.exists());
+
+        let mut state = pi_session_store::SessionState::new();
+        let (_, batch) = state
+            .prepare_append_custom_entry("after-drop".to_string(), None)
+            .unwrap();
+        let mutations = batch.mutations().to_vec();
+        state.apply(batch);
+        journal.append(&mutations).await.unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let decoded = pi_session_store::decode_jsonl_bytes(Arc::from(bytes)).unwrap();
+        let loaded = decoded.into_loaded(None);
+        assert_eq!(loaded.header.id, "dropped-materialize");
+        assert_eq!(loaded.mutations.len(), 1);
     }
 }

@@ -129,7 +129,7 @@ when an edge violates either rule.
 
 `pi-session` owns operation admission, cancellation, event ordering and persistence/compaction
 cut points; it delegates durable v4 history/reducer state to the zero-disk `pi-session-store` crate
-and re-exports its public history API through `pi_session::history`. Optional local `.jsonl` file
+and re-exports its public history API at the `pi_session` crate root. Optional local `.jsonl` file
 persistence lives in its own adapter crate (`crates/pi-session-jsonl`, crate `pi-session-jsonl`).
 `EntryAppendOrigin` is transient event provenance: automatic agent persistence and configuration
 updates remain visible to native observers/history while the Pi RPC projector omits their redundant
@@ -173,7 +173,7 @@ without pulling local `.jsonl` file I/O:
    `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles
    `SessionConfig` / `SessionQueue` / `SessionNavigation` / `SessionCompaction` /
    `IsolatedSessions`, `RepositorySessionFactory`, `PiPluginContext`), re-exporting
-   `pi-session-store` via `pi_session::history`. Zero `runtime/` → `management/` coupling
+   `pi-session-store` at the `pi_session` crate root. Zero `runtime/` → `management/` coupling
    (enforced by `tests/module_boundaries.rs`).
 3. **`crates/pi-session-jsonl`** (`pi-session-jsonl`): optional local `.jsonl` adapter crate
    owning async `JsonlJournal`, `JournalWriter`, async `JsonlSessionRepo` (implementing
@@ -275,9 +275,9 @@ before closing leases; it does not await external stdout flush. Forced runtime c
 releases leases without pretending dropped publications were delivered. The existing manager's
 complete-on-drop replacement transaction remains distinct from cancelling a direct runtime shutdown. Desktop's own message refresh
 keeps the observation cursor unchanged: covered message deltas can be skipped while pending
-lifecycle, error and notice events are still projected. Run-scoped ACP/print subscriptions remain
-pinned to their original generation. Generation-pinned `Session::subscribe_run()` remains available
-for those callers.
+lifecycle, error and notice events are still projected. ACP and print (along with NDJSON) use
+cross-generation `Session::observe()` to follow stale-generation replacements, while
+`Session::subscribe_run()` remains available for generation-pinned consumers.
 
 Plugin message delivery is planned and admitted by Session Runtime. It distinguishes durable-run
 acceptance from activity idleness, queues before-settle continuations, carries image attachments
@@ -883,13 +883,14 @@ interface, and runtime failures use the shared public `SessionError` / `SessionM
 vocabulary.
 `pi-session-store` owns pure v4 state (`SessionState` / `ValidatedBatch`), shared mutation
 sequencing, validation, state projection, pure recovery reduction, and async `SessionJournal` /
-`SessionRepository` ports. The `pi-session` crate root re-exports `pi-session-store` via
-`pi_session::history` alongside its async `SessionLog` owner. `SessionTransferPlugin` retains only
+`SessionRepository` ports. `pi-session` re-exports `pi-session-store` at the `pi_session` crate
+root alongside its async `SessionLog` owner. `SessionTransferPlugin` retains only
 command policy and a thin compatibility adapter around the codec and `pi-session-jsonl`.
-The print, NDJSON and ACP run adapters pin `Session::subscribe_run()` (or `observe_events(...)`) for
-one invocation; TUI, RPC and Desktop use `Session::observe()` (or `GenerationHandle::observe_events`
-for zero-lag RPC) for managed events. This keeps generation changes behind one interface while
-preventing a single in-flight submission from crossing generations.
+TUI, Desktop, print, NDJSON, and ACP use cross-generation `Session::observe()` to follow
+stale-generation replacements, RPC uses `GenerationHandle::observe_events` for zero-lag synchronous
+projection, and `Session::subscribe_run()` remains available for generation-pinned consumers. This
+keeps generation changes behind one interface while preventing a single in-flight submission from
+crossing generations.
 
 `apps/pi-desktop` is an experimental desktop Adapter that provides workspace, thread, Git, file,
 terminal, and conversation presentation on top of the in-process `pi-coding` / `SessionManager`
@@ -5378,7 +5379,7 @@ idle session RAM between discrete wakes:
   "guest"` route non-owner `@Bot` prompts solely into the zero-private ephemeral Guest sandbox
   (Owner `@Bot` in the same group retains full interactive Owner routing, and 6-digit pairing codes
   continue to pair).
-- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45 / Channel ABI 5):** Touchpoint adapters
+- **`ChannelPlugin` & `ChannelPluginDriver` (Native ABI 47 / Channel ABI 5):** Touchpoint adapters
   (`LocalWebhookChannelPlugin` serving Bearer-authenticated loopback `POST /v1/signals/{source}`
   alongside backward-compatible `POST /v1/inbox/{source}`, first-party `pi-plugin-feishu`, and
   external native `cdylib` plugins such as Slack/Telegram) implement `pi_plugin::channel::ChannelPlugin`
@@ -5386,7 +5387,7 @@ idle session RAM between discrete wakes:
   `InboundKind::ObservedSignal` and per-channel `watch_groups` support on top of ABI 4 `ControlPanel`
   IR, `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`, `OutboundDelivery::control_panel`,
   `ChannelCapabilities::control_panel`, and `ChannelLogSink` / `ChannelRuntimeContext::log`, ABI 3
-  `ApproveForSession`, ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v45`,
+  `ApproveForSession`, ABI 2 `OutboundAttachment`, `pi_channel_plugin_create_v47`,
   `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
   active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
   and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete

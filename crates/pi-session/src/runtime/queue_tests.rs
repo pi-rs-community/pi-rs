@@ -1042,3 +1042,250 @@ async fn resume_existing_run_serializes_with_concurrent_clear_queue() {
     assert_eq!(snapshot.follow_up, ["resumed-follow"]);
     assert_eq!(session.runtime.agent().peek_queued_messages().len(), 2);
 }
+
+type ResultAppendGate = Arc<
+    Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<Result<(), crate::HistoryError>>,
+        )>,
+    >,
+>;
+
+struct ResultGatedJournal {
+    inner: Box<dyn SessionJournal>,
+    gate: ResultAppendGate,
+}
+
+#[async_trait]
+impl SessionJournal for ResultGatedJournal {
+    fn location(&self) -> &SessionLocation {
+        self.inner.location()
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    async fn materialize(
+        &mut self,
+        header: &SessionHeader,
+        backlog: &[SessionMutation],
+    ) -> Result<bool, crate::HistoryError> {
+        self.inner.materialize(header, backlog).await
+    }
+
+    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            if let Ok(result) = release.await {
+                result?;
+            }
+        }
+        self.inner.append(batch).await
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        self.inner.modified_at_ms().await
+    }
+}
+
+#[tokio::test]
+async fn finish_run_keeps_pending_messages_visible_during_slow_journal_io() {
+    let repo = InMemorySessionRepository::new();
+    let gate: ResultAppendGate = Arc::new(Mutex::new(None));
+    let journal = Box::new(ResultGatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("finish-run-slow-io"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let agent = session.runtime.agent();
+    let _guard = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let run_id = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    session
+        .activity
+        .message_started(&seed, &agent.downgrade())
+        .await;
+    session.activity.message_ended(&seed, None).await.unwrap();
+
+    let queued = Message::User(UserMessage::text("queued-during-finish", 2));
+    session
+        .activity
+        .enqueue_message(agent, queued, QueueKind::FollowUp)
+        .await
+        .unwrap();
+    assert!(session.has_pending_messages());
+    assert!(session.accepts_live_messages());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let finish_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let agent = agent.clone();
+        let run_id = run_id.clone();
+        async move {
+            activity
+                .finish_run(
+                    &agent,
+                    &run_id,
+                    &Err(SessionError::Runtime("interrupted".into())),
+                )
+                .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // While `finish_run` awaits slow journal requeue I/O, pending messages remain
+    // visible to readers while settling refuses new live messages.
+    assert!(
+        session.has_pending_messages(),
+        "has_pending_messages() must not transiently report false while finish_run awaits journal I/O"
+    );
+    assert!(
+        !session.accepts_live_messages(),
+        "settling run must not accept new live messages while finish_run awaits journal I/O"
+    );
+
+    release_tx.send(Ok(())).unwrap();
+    finish_task.await.unwrap().unwrap();
+
+    assert!(session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+    assert_eq!(session.snapshot().queue.follow_up, ["queued-during-finish"]);
+    assert!(agent.peek_queued_messages().is_empty());
+}
+
+#[tokio::test]
+async fn finish_run_publishes_cleared_queue_snapshot_when_requeue_write_fails() {
+    let repo = InMemorySessionRepository::new();
+    let gate: ResultAppendGate = Arc::new(Mutex::new(None));
+    let journal = Box::new(ResultGatedJournal {
+        inner: repo
+            .create(&SessionHeader::new("finish-run-fail-io"))
+            .await
+            .unwrap(),
+        gate: Arc::clone(&gate),
+    });
+    let session = Generation::create_with_journal(
+        scripted_runtime([ScriptedTurn::Text("seed".into())]),
+        journal,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.prompt("materialize").await.unwrap();
+
+    let agent = session.runtime.agent();
+    let _guard = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let run_id = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    session
+        .activity
+        .message_started(&seed, &agent.downgrade())
+        .await;
+    session.activity.message_ended(&seed, None).await.unwrap();
+
+    let queued = Message::User(UserMessage::text("queued-will-fail", 2));
+    session
+        .activity
+        .enqueue_message(agent, queued, QueueKind::FollowUp)
+        .await
+        .unwrap();
+    let mut events = session.subscribe();
+    assert_eq!(session.snapshot().queue.follow_up, ["queued-will-fail"]);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let finish_task = tokio::spawn({
+        let activity = Arc::clone(&session.activity);
+        let agent = agent.clone();
+        let run_id = run_id.clone();
+        async move {
+            activity
+                .finish_run(
+                    &agent,
+                    &run_id,
+                    &Err(SessionError::Runtime("interrupted".into())),
+                )
+                .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+
+    release_tx
+        .send(Err(crate::HistoryError::Storage(
+            "injected finish_run requeue failure".into(),
+        )))
+        .unwrap();
+    let err = finish_task.await.unwrap().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected finish_run requeue failure"),
+        "expected injected journal error, got: {err}"
+    );
+
+    assert!(!session.has_pending_messages());
+    assert!(!session.accepts_live_messages());
+    assert!(session.snapshot().queue.items.is_empty());
+    assert!(agent.peek_queued_messages().is_empty());
+
+    let mut published = None;
+    while let Ok(event) = events.events.try_recv() {
+        if let AgentSessionEvent::QueueUpdate {
+            origin,
+            items,
+            steering,
+            follow_up,
+        } = event.event
+        {
+            published = Some((origin, items, steering, follow_up));
+        }
+    }
+    let (origin, items, steering, follow_up) =
+        published.expect("finish_run failure must publish the cleared queue snapshot to frontends");
+    assert_eq!(origin, crate::QueueUpdateOrigin::Mutation);
+    assert!(items.is_empty());
+    assert!(steering.is_empty());
+    assert!(follow_up.is_empty());
+}

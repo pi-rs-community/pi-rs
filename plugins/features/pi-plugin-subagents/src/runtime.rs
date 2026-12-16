@@ -1735,14 +1735,62 @@ impl SubagentRuntime {
             }
             (handle, profile_timeout, reserved_state)
         };
+        struct FollowUpReservationGuard<'a> {
+            runtime: &'a SubagentRuntime,
+            owner: String,
+            id: String,
+            previous: Option<AgentState>,
+        }
+
+        impl Drop for FollowUpReservationGuard<'_> {
+            fn drop(&mut self) {
+                let Some(previous) = self.previous.take() else {
+                    return;
+                };
+                let restored = {
+                    let mut state = self.runtime.lock();
+                    if let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id)
+                        && agent.state == AgentState::Starting
+                        && agent.current_turn.is_none()
+                    {
+                        agent.state = previous;
+                        agent.updated_at = now_ms();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    self.runtime.wake();
+                }
+            }
+        }
+
+        let mut reservation_guard = FollowUpReservationGuard {
+            runtime: self,
+            owner: owner.to_string(),
+            id: id.to_string(),
+            previous: reserved_state,
+        };
         if reserved_state.is_some() {
             if let Err(error) = self.checkpoint_agent(id).await {
-                let mut state = self.lock();
-                if let Some(previous) = reserved_state
-                    && let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                {
-                    agent.state = previous;
-                    agent.updated_at = now_ms();
+                let previous = reservation_guard.previous.take();
+                let restored = {
+                    let mut state = self.lock();
+                    if let Some(previous) = previous
+                        && let Ok(agent) = owned_agent_mut(&mut state, owner, id)
+                        && agent.state == AgentState::Starting
+                        && agent.current_turn.is_none()
+                    {
+                        agent.state = previous;
+                        agent.updated_at = now_ms();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    self.wake();
                 }
                 return Err(format!("could not persist follow-up admission: {error}"));
             }
@@ -1751,7 +1799,7 @@ impl SubagentRuntime {
         let follow_up = match handle.follow_up(CustomMessageContent::Text(task)).await {
             Ok(follow_up) => follow_up,
             Err(error) => {
-                if let Some(previous) = reserved_state {
+                if let Some(previous) = reservation_guard.previous.take() {
                     {
                         let mut state = self.lock();
                         if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
@@ -1782,6 +1830,7 @@ impl SubagentRuntime {
                 agent.live.streaming_preview = None;
                 agent.live.started_at_ms = Some(now);
             }
+            reservation_guard.previous = None;
             if let Err(error) = self.checkpoint_agent(id).await {
                 let _ = follow_up.turn.abort();
                 return Err(format!("could not persist active follow-up: {error}"));
@@ -1794,6 +1843,8 @@ impl SubagentRuntime {
                 follow_up.turn,
                 profile_timeout,
             );
+        } else {
+            reservation_guard.previous = None;
         }
         Ok((follow_up.receipt.started, turn_id))
     }
@@ -3369,5 +3420,152 @@ mod tests {
             access.sent_messages.lock().unwrap().is_empty(),
             "complete_turn must not emit a duplicate agent_settled steering message when wait_agent was actively waiting"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_follow_up_during_checkpoint_restores_state_and_frees_concurrency_slot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
+            PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct DelayedFollowUpAccess {
+            pause_next_checkpoint: Arc<AtomicBool>,
+            checkpoint_entered: Arc<Notify>,
+            checkpoint_release: Arc<Notify>,
+        }
+
+        impl ModelsContextAccess for DelayedFollowUpAccess {}
+        impl UiContextAccess for DelayedFollowUpAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for DelayedFollowUpAccess {
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                if self.pause_next_checkpoint.swap(false, Ordering::AcqRel) {
+                    self.checkpoint_entered.notify_one();
+                    self.checkpoint_release.notified().await;
+                }
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new("isolated-child-1"))
+            }
+        }
+
+        let access = Arc::new(DelayedFollowUpAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::with_limits(RuntimeLimits {
+            max_depth: 2,
+            max_spawns_per_root: 2,
+            max_active_agents: 1,
+        });
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "initial work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        runtime
+            .complete_turn(
+                &agent_id,
+                turn.id().as_str(),
+                Ok(TurnCompletion {
+                    outcome: None,
+                    state: AgentState::Idle,
+                    text: "done".into(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            runtime.lock().agents.get(&agent_id).unwrap().state,
+            AgentState::Idle
+        );
+        assert_eq!(active_agents_for_root(&runtime.lock(), "root"), 0);
+
+        // Pause `follow_up`'s admission checkpoint after `AgentState::Starting` is reserved.
+        access.pause_next_checkpoint.store(true, Ordering::Release);
+        let mut changed = runtime.subscribe();
+        {
+            let mut follow_up = Box::pin(runtime.follow_up("root", &agent_id, "next task".into()));
+            tokio::select! {
+                _ = &mut follow_up => panic!("follow_up must pause while admission checkpoint is blocked"),
+                () = access.checkpoint_entered.notified() => {}
+            }
+            assert_eq!(
+                runtime.lock().agents.get(&agent_id).unwrap().state,
+                AgentState::Starting
+            );
+            assert_eq!(active_agents_for_root(&runtime.lock(), "root"), 1);
+            // Acknowledge any earlier change notifications before testing drop wake.
+            let _ = changed.borrow_and_update();
+            drop(follow_up);
+        }
+
+        assert_eq!(
+            runtime.lock().agents.get(&agent_id).unwrap().state,
+            AgentState::Idle,
+            "dropping follow_up mid-checkpoint must restore previous settled state"
+        );
+        assert_eq!(
+            active_agents_for_root(&runtime.lock(), "root"),
+            0,
+            "dropping follow_up mid-checkpoint must free the active concurrency slot"
+        );
+        assert!(
+            changed.has_changed().unwrap(),
+            "dropping follow_up mid-checkpoint must wake runtime waiters"
+        );
+
+        access.checkpoint_release.notify_one();
+
+        // A new launch immediately takes the freed concurrency slot as Starting (not Queued).
+        let next = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(next.state(), AgentState::Starting);
     }
 }
