@@ -13,8 +13,8 @@ use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
     LiveRuntimeScopeId, RestoredSessionConfiguration, SessionError, SessionGenerationOverlay,
 };
-use pi_plugin_mcp::{McpClientAuth, McpOAuthCredentialStore};
-use pi_plugin_mcp_session::{
+use pi_mcp::{McpClientAuth, McpOAuthCredentialStore};
+use pi_plugin_mcp::{
     McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, build_mcp_client_auth,
     filtered_restored_mcp_selection, supervise_mcp_library,
 };
@@ -236,7 +236,7 @@ pub(crate) struct CodingMcpInput<'a> {
     pub restored_configuration: Option<&'a RestoredSessionConfiguration>,
     pub extension_servers: Vec<pi_plugin_mcp::McpExtensionServerDefinition>,
     pub client_auth: &'a McpClientAuth,
-    pub oauth_host: Option<&'a Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
+    pub oauth_host: Option<&'a Arc<dyn pi_mcp::McpOAuthHost>>,
     pub session_cache: &'a McpSessionCache,
 }
 
@@ -932,7 +932,7 @@ fn resolve_offline_default_model(
 #[cfg(test)]
 mod tests {
     use pi::StoredCredential;
-    use pi_plugin_mcp_session::McpCredentialSnapshot;
+    use pi_plugin_mcp::McpCredentialSnapshot;
 
     use super::*;
     use crate::modify_credentials;

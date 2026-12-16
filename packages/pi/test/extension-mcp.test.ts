@@ -257,7 +257,7 @@ test('forwards runtime MCP mutations and replays them into the next generation',
 })
 
 test('matches shared Rust/TS extension MCP configuration validation vectors', async () => {
-  const fixtureUrl = new URL('../../../plugins/features/pi-plugin-mcp/tests/fixtures/extension-config-validation.json', import.meta.url)
+  const fixtureUrl = new URL('../../../crates/pi-mcp/tests/fixtures/extension-config-validation.json', import.meta.url)
   const cases = JSON.parse(await readFile(fixtureUrl, 'utf8')) as Array<{
     description: string
     name: string

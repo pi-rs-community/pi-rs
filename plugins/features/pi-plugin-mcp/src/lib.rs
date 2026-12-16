@@ -1,52 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! First-party MCP integration with explicit-server and local-library entry points.
+//! First-party MCP feature plugin and session/generation orchestration.
 //!
-//! [`McpToolSet`] connects caller-supplied configurations without reading local files
-//! or registering management commands. [`McpLibrary`] manages scoped local configuration
+//! Built on top of [`pi_mcp`], [`McpLibrary`] manages scoped local `mcp.json` configuration
 //! and prepares a plugin with discovered tools plus `/mcp`, using the caller's trust decision.
+//! The `session` subsystem binds MCP supervision, credential snapshots, tool-selection
+//! readers, and dynamic JS extension overlays to `pi-session` generations.
 
-mod auth;
-pub mod config;
-mod product;
-mod projection;
-mod runtime;
-mod supervisor;
+mod library;
+mod plugin;
+pub mod session;
 
-pub(crate) use auth::{credential_watch, login};
-pub(crate) use config::policy;
-pub(crate) use product::{directory, library, plugin};
-pub(crate) use projection::{client, naming, resources, result};
-pub(crate) use runtime::{
-    client_handler, diagnostics, discovery, http_client, peer, protocol, service, subscription,
-    transport, wire,
-};
-
-pub use supervisor::{
-    McpGenerationReadiness, McpSupervisor, WeakMcpGenerationReadiness, WeakMcpSupervisor,
-};
-
-pub use auth::{
-    FileMcpCredentialRepository, InMemoryMcpCredentialRepository, McpClientAuth,
-    McpCredentialRepository, McpCredentialTransaction, McpOAuthCredentialStore, McpOAuthError,
-    McpOAuthRedirect, McpOAuthSignIn, McpOAuthTokens, McpProviderTokenResolver,
-};
-pub use client::{
-    McpAuthorizationRequired, McpError, McpOAuthClientRegistration, McpOAuthConfig,
-    McpProviderAuth, McpServerConfig, McpToolDescriptor, McpToolSet, McpTransport,
-    validate_configs,
-};
-pub use credential_watch::McpCredentialWatch;
 pub use library::{
     McpDocument, McpExtensionServerDefinition, McpInspection, McpLibrary, McpScope,
     McpServerDefinition, McpServerReadiness, McpServerReport, McpServerRow, McpServerState,
     PreparedMcpGeneration,
 };
-pub use login::{McpOAuthHost, McpOAuthLoginRequest, McpOAuthPrompt};
-pub use policy::McpExposure;
-
-pub(crate) fn install_default_tls_provider() {
-    // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+pub use session::{
+    DynamicMcpCandidate, DynamicMcpPreparation, DynamicMcpRegistry, McpCredentialSnapshot,
+    McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, ProgrammaticMcpInput,
+    RadiusGatewayLookup, build_mcp_client_auth, filtered_restored_mcp_selection,
+    prepare_programmatic_mcp, programmatic_mcp_client_auth, supervise_mcp_library,
+};

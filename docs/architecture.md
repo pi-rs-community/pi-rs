@@ -74,7 +74,7 @@ the generic SDK does not import the Coding crate as a compatibility facade.
 Cross-domain providers and generic orchestration features remain independently reusable under `plugins/`. Pure
 programmable credential ports and single-flight OAuth orchestration (`crates/pi-provider`),
 data-driven built-in LLM catalog assembly and auth readiness (`plugins/providers/pi-provider-catalog`),
-trait-backed MCP session supervision (`plugins/features/pi-plugin-mcp-session`), multimodal
+trait-backed MCP plugin and session supervision (`plugins/features/pi-plugin-mcp`, backed by `crates/pi-mcp`), multimodal
 tool-result image normalization (`plugins/features/pi-plugin-tool-images`), and the single-crate
 Rig-style programmable SDK (`crates/pi` + `crates/pi-macros`) accept values and traits
 without filesystem paths, `memory`/`disk` mode flags, or implicit ambient environment reads.
@@ -563,6 +563,7 @@ crates/pi-eval                  domain-neutral eval cases, session execution, pl
 crates/pi-bench                 deterministic, test-only performance workloads and provenance-rich JSON reports
 crates/pi-rpc                   Pi JSON projector and stdin/stdout RPC adapter
 crates/pi-acp                   official stable-v1 ACP adapter and ACP session policy
+crates/pi-mcp                   domain-neutral MCP protocol, transports, OAuth, config, supervision, and `McpToolSet` projection
 apps/pi-desktop                experimental Tauri/React shell with a Pi-to-thread event Adapter
 apps/pi-cli/src/{cli,commands,modes} CLI schema/bootstrap, non-session subcommands (`pi memory` local-only, `pi daemon` IPC), and frontend mode runners (including interactive `modes/attach.rs`)
 apps/pi-cli/src/tui/{platform,model,ui,commands,controller,host,event_loop.rs}
@@ -586,9 +587,7 @@ plugins/providers/pi-plugin-google        Google Generative AI provider and Gemi
 plugins/providers/pi-plugin-models        models.json catalog, routing, and request-time config
 plugins/providers/pi-provider-catalog     domain-neutral built-in LLM catalog, live refresh, and auth check
 plugins/features/pi-plugin-mcp
-                                MCP client/transports, tool projection, local config management and /mcp
-plugins/features/pi-plugin-mcp-session
-                                session-scoped MCP supervision, credential snapshots, and dynamic overlays
+                                first-party MCP plugin (`McpLibrary`, `/mcp`, `tool_search` fallback) plus session-scoped supervision, credential snapshots, and dynamic JS overlays
 plugins/features/pi-plugin-tool-images
                                 multimodal tool-result image conversion and inline model-profile resizing
 plugins/features/pi-plugin-{prompts,skills}
@@ -621,8 +620,9 @@ pi-settings          -> serde JSON + filesystem persistence only
 pi                   -> pi-session + pi-runtime + pi-core + pi-plugin + pi-provider + optional generic plugins
 pi-coding            -> pi + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
 pi-rpc               -> pi-agent + pi-core + pi-session
-pi-plugin-mcp        -> pi-core + pi-plugin + Pi-owned MCP protocol/transports + rmcp OAuth + filesystem configuration persistence
-pi-acp               -> pi-agent + pi-core + pi-plugin + pi-plugin-mcp + pi-session + official ACP SDK
+pi-mcp               -> pi-core + pi-plugin (contracts) + pi-shell + Pi-owned MCP protocol/transports + rmcp OAuth
+pi-plugin-mcp        -> pi-mcp + pi-core + pi-plugin + pi-plugin-tool-search + pi-session + pi-provider + pi-provider-catalog + pi-js-plugin
+pi-acp               -> pi-agent + pi-core + pi-plugin + pi-mcp + pi-session + official ACP SDK
 pi-plugin-openai     -> pi-core + pi-plugin + pi-provider
 pi-plugin-anthropic  -> pi-core + pi-plugin + pi-provider
 pi-plugin-xai        -> pi-core + pi-plugin + pi-provider + pi-plugin-openai::responses
@@ -2328,18 +2328,24 @@ The post-auth parity ledger, approved generation-boundary divergences, and offic
 evidence are recorded in [the MCP parity ledger](mcp-post-auth-gap-matrix.md).
 Browser/loopback login is a host adapter, while asynchronous connection publication remains a deliberate
 generation-based difference.
-The complete Rust implementation lives in
-`plugins/features/pi-plugin-mcp` rather than a separate `pi-mcp` crate or an SDK implementation,
-organized internally into six cohesive subsystems behind an unchanged crate-root public surface:
-`runtime` (Pi-owned JSON-RPC codec, `wire` decoders, `peer`/`service`/`subscription`/`discovery`
-correlation, Streamable HTTP and stdio `transport`, bounded `http_client`, and redacted
-`diagnostics`), `projection` (`client` pool, `client/tools` Agent tool adaptation, `resources`,
-`result`, `naming`, and `output_schema`), `supervisor` (shared connection slots, lazy reconnect,
-and generation readiness leases), `auth` (provider tokens, `credential_watch`, interactive `login`,
-and `refresh`/`store`, isolating `rmcp` strictly to OAuth metadata discovery, client registration,
-and token exchange), `config` (document parsing, `values` expansion, and `policy`), and `product`
-(`library` with separated `LibraryContext`/`SelectionInputs`/`PreparedLibraryView`, `plugin` `/mcp`
-commands, and `directory` prompt rendering). `pi-plugin-mcp::config` owns document
+The Rust MCP stack is split cleanly into two inward-pointing crates:
+`crates/pi-mcp` owns the domain-neutral, session-agnostic MCP core organized into five cohesive
+subsystems: `runtime` (Pi-owned JSON-RPC codec, `wire` decoders,
+`peer`/`service`/`subscription`/`discovery` correlation, Streamable HTTP and stdio `transport`,
+bounded `http_client`, and redacted `diagnostics`), `projection` (`client` pool, `client/tools`
+Agent tool adaptation, `resources`, `result`, `naming`, `output_schema`, and `directory` prompt
+section rendering), `supervisor` (shared connection slots, lazy reconnect, and generation
+readiness leases), `auth` (provider tokens, `credential_watch`, interactive `login`, and
+`refresh`/`store`, isolating `rmcp` strictly to OAuth metadata discovery, client registration,
+and token exchange), and `config` (document parsing, `values` expansion, and `policy`).
+`crates/pi-mcp` has no dependency on `plugins/features/*` (including `pi-plugin-tool-search`),
+`pi-session`, `pi-provider`, `pi-js-plugin`, `pi-coding`, or `pi-acp`; `pi-acp` and `pi-daemon`
+depend directly on `pi-mcp`.
+`plugins/features/pi-plugin-mcp` builds on `pi-mcp` as the first-party MCP feature plugin,
+owning `library` (`McpLibrary` with separated `LibraryContext`/`SelectionInputs`/`PreparedLibraryView`),
+`plugin` (`/mcp` commands and `pi-plugin-tool-search` fallback registration), and `session`
+(generation-scoped `McpSessionCache`, `McpToolSelectionBinding`, `McpCredentialSnapshot`,
+`DynamicMcpRegistry`, and `prepare_programmatic_mcp`). `pi_mcp::config` owns document
 parsing, static transport validation, environment-reference syntax and connection-time path
 resolution behind validated entries and an explicit configuration-directory/default-cwd context.
 `pi_plugin_mcp::McpLibrary` owns independent `<agent-dir>/mcp.json` and `<cwd>/.pi/mcp.json` files,

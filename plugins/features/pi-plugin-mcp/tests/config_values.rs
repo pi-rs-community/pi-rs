@@ -147,7 +147,7 @@ async fn trusted_live_inspection_rereads_helpers_and_static_authorization_wins()
 #[tokio::test]
 async fn local_library_valid_token_inspection_never_resolves_its_oauth_secret() {
     use axum::response::IntoResponse;
-    use pi_plugin_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
+    use pi_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let url = format!("{origin}/mcp");

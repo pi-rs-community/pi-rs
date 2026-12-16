@@ -11,10 +11,10 @@ use pi_daemon::{
     DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox, ManagedWorktreeService,
     PairingService, PrivateDaemonDir,
 };
+use pi_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
 use pi_plugin::channel::{
     ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
 };
-use pi_plugin_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
 use pi_session::SessionManager;
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};

@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use axum::response::IntoResponse;
 use pi_core::{AbortHandle, ContentBlock, ToolExecutionMode, ToolResult};
+use pi_mcp::{McpServerConfig, McpToolSet};
 use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
-use pi_plugin_mcp::{McpLibrary, McpServerConfig, McpToolSet};
+use pi_plugin_mcp::McpLibrary;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Notify;
 
@@ -220,7 +221,7 @@ async fn inspection_reports_hidden_tools_and_inherited_policy_without_listing_re
     );
     assert_eq!(
         connected.tool_exposure.get("echo"),
-        Some(&pi_plugin_mcp::McpExposure::Hidden)
+        Some(&pi_mcp::McpExposure::Hidden)
     );
     assert!(connected.resources);
     assert_eq!(

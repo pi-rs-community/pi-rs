@@ -1,7 +1,8 @@
 //! Management must use actual OAuth state and preserve defining-scope/trust restrictions.
 use axum::response::IntoResponse;
 use pi_core::AbortHandle;
-use pi_plugin_mcp::{McpLibrary, McpOAuthError, McpScope};
+use pi_mcp::McpOAuthError;
+use pi_plugin_mcp::{McpLibrary, McpScope};
 use serde_json::json;
 
 #[tokio::test]
@@ -147,11 +148,9 @@ async fn authorization_challenges_are_visible_and_do_not_prevent_the_management_
         library.prepare().await.is_ok(),
         "The /mcp control plane must remain reachable before sign-in"
     );
-    let error = pi_plugin_mcp::McpToolSet::connect(vec![pi_plugin_mcp::McpServerConfig::http(
-        "account", url,
-    )])
-    .await
-    .unwrap_err();
+    let error = pi_mcp::McpToolSet::connect(vec![pi_mcp::McpServerConfig::http("account", url)])
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("requires authorization"));
     assert!(!format!("{error:?}").contains("must-not-log-challenge"));
     server.abort();

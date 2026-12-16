@@ -11,7 +11,7 @@ use pi::session::{LiveRuntimeScopeId, SessionError, SessionGenerationActivation}
 use pi_plugin_manager::install::{
     InstallScope, PluginManager, PluginManagerOptions, PreparedPluginReconcile,
 };
-use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpPreparation};
+use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpPreparation};
 
 /// Tracks each live session scope's last committed `defaultTools` base
 /// selection so `/reload` can activate newly added base tools without mutating

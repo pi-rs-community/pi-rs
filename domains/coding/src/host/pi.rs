@@ -24,7 +24,7 @@ pub struct PiBuilder {
     interactive_project_trust: bool,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     plugin_ui_bridge: Option<Arc<dyn PluginUiBridge>>,
-    mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
+    mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
 }
 
 impl Pi {
@@ -71,7 +71,7 @@ impl PiBuilder {
         self
     }
 
-    pub fn mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
+    pub fn mcp_oauth_host(mut self, host: Arc<dyn pi_mcp::McpOAuthHost>) -> Self {
         self.mcp_oauth_host = Some(host);
         self
     }
