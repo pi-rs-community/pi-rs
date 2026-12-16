@@ -1184,6 +1184,8 @@ fn load_skill_entries(
 }
 
 const PARALLEL_SKILL_LOAD_MIN_FILES: usize = 16;
+const PARALLEL_SKILL_DISCOVER_MIN_DIRS: usize = 4;
+const MAX_SKILL_DISCOVER_WORKERS: usize = 8;
 const MAX_SKILL_LOAD_WORKERS: usize = 8;
 const SKILL_LOAD_TILE_SIZE: usize = 8;
 
@@ -1427,20 +1429,26 @@ struct DiscoveredSkillFile {
 }
 
 fn load_dir_ignore(dir: &Path) -> Option<ignore::gitignore::Gitignore> {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
-    let mut added = false;
+    let mut probe = dir.to_path_buf();
+    let mut builder: Option<ignore::gitignore::GitignoreBuilder> = None;
     for filename in IGNORE_FILE_NAMES {
-        let path = dir.join(filename);
-        if path.is_file() {
-            let _ = builder.add(&path);
-            added = true;
+        probe.push(filename);
+        if probe.is_file() {
+            let b = builder.get_or_insert_with(|| ignore::gitignore::GitignoreBuilder::new(dir));
+            let _ = b.add(&probe);
         }
+        probe.pop();
     }
-    added.then(|| builder.build().ok()).flatten()
+    builder.and_then(|b| b.build().ok())
 }
 
-fn is_ignored_by_stack(stack: &[ignore::gitignore::Gitignore], path: &Path, is_dir: bool) -> bool {
-    for matcher in stack.iter().rev() {
+fn is_ignored_by_stacks(
+    base_stack: &[ignore::gitignore::Gitignore],
+    local_stack: &[ignore::gitignore::Gitignore],
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    for matcher in local_stack.iter().rev().chain(base_stack.iter().rev()) {
         match matcher.matched(path, is_dir) {
             ignore::Match::Ignore(_) => return true,
             ignore::Match::Whitelist(_) => return false,
@@ -1448,6 +1456,41 @@ fn is_ignored_by_stack(stack: &[ignore::gitignore::Gitignore], path: &Path, is_d
         }
     }
     false
+}
+
+fn dir_entry_is_ignore_file(name: &std::ffi::OsStr) -> bool {
+    IGNORE_FILE_NAMES
+        .iter()
+        .any(|candidate| name == std::ffi::OsStr::new(candidate))
+}
+
+fn resolve_declared_skill_entry(
+    entry: &std::fs::DirEntry,
+    canonical_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let declared = entry.path();
+    let canonical_path = match entry.file_type().ok() {
+        Some(ft) if ft.is_file() => Some(canonical_root.join("SKILL.md")),
+        Some(ft) if ft.is_symlink() => declared.is_file().then(|| {
+            std::fs::canonicalize(&declared)
+                .unwrap_or_else(|_| normalize_lexical(&absolute(&declared)))
+        }),
+        Some(ft) if ft.is_dir() => None,
+        _ => std::fs::symlink_metadata(&declared).ok().and_then(|meta| {
+            let file_type = meta.file_type();
+            if file_type.is_file() {
+                Some(canonical_root.join("SKILL.md"))
+            } else if file_type.is_symlink() && declared.is_file() {
+                Some(
+                    std::fs::canonicalize(&declared)
+                        .unwrap_or_else(|_| normalize_lexical(&absolute(&declared))),
+                )
+            } else {
+                None
+            }
+        }),
+    };
+    canonical_path.map(|canonical| (declared, canonical))
 }
 
 fn discover_skill_files(root: &Path, mode: SkillDiscoveryMode) -> Vec<DiscoveredSkillFile> {
@@ -1460,38 +1503,241 @@ fn discover_skill_files(root: &Path, mode: SkillDiscoveryMode) -> Vec<Discovered
     if !visited.insert(canonical_root.clone()) {
         return Vec::new();
     }
-    let mut ignore_stack = Vec::new();
-    let mut files = Vec::new();
-    discover_skill_files_inner(
-        root,
-        &canonical_root,
-        0,
-        mode,
-        &mut ignore_stack,
-        &mut visited,
-        &mut files,
-    );
+    let mut entries = std::fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+
+    let mut base_ignore = Vec::new();
+    if entries
+        .iter()
+        .any(|entry| dir_entry_is_ignore_file(&entry.file_name()))
+        && let Some(matcher) = load_dir_ignore(root)
+    {
+        base_ignore.push(matcher);
+    }
+
+    if let Some(skill_entry) = entries.iter().find(|entry| entry.file_name() == "SKILL.md")
+        && let Some((declared, canonical_path)) =
+            resolve_declared_skill_entry(skill_entry, &canonical_root)
+        && !is_ignored_by_stacks(&base_ignore, &[], &declared, false)
+    {
+        return vec![DiscoveredSkillFile {
+            path: declared,
+            canonical_path,
+            declared: true,
+        }];
+    }
+
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let include_markdown = matches!(mode, SkillDiscoveryMode::Pi);
+
+    enum TopLevelItem {
+        File(DiscoveredSkillFile),
+        Dir(usize),
+    }
+
+    let mut items = Vec::with_capacity(entries.len());
+    let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in entries {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') || name == "node_modules" || name == "SKILL.md" {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type().ok() {
+            Some(ft) if ft.is_dir() => {
+                if is_ignored_by_stacks(&base_ignore, &[], &path, true) {
+                    continue;
+                }
+                let child_canonical = canonical_root.join(&file_name);
+                if visited.insert(child_canonical.clone()) {
+                    let slot = subdirs.len();
+                    subdirs.push((path, child_canonical));
+                    items.push(TopLevelItem::Dir(slot));
+                }
+            }
+            Some(ft) if ft.is_file() => {
+                if include_markdown
+                    && path.extension().is_some_and(|ext| ext == "md")
+                    && !is_ignored_by_stacks(&base_ignore, &[], &path, false)
+                {
+                    items.push(TopLevelItem::File(DiscoveredSkillFile {
+                        path,
+                        canonical_path: canonical_root.join(&file_name),
+                        declared: false,
+                    }));
+                }
+            }
+            _ => {
+                if path.is_dir() {
+                    if is_ignored_by_stacks(&base_ignore, &[], &path, true) {
+                        continue;
+                    }
+                    let child_canonical = std::fs::canonicalize(&path)
+                        .unwrap_or_else(|_| normalize_lexical(&absolute(&path)));
+                    if visited.insert(child_canonical.clone()) {
+                        let slot = subdirs.len();
+                        subdirs.push((path, child_canonical));
+                        items.push(TopLevelItem::Dir(slot));
+                    }
+                } else if include_markdown
+                    && path.is_file()
+                    && path.extension().is_some_and(|ext| ext == "md")
+                    && !is_ignored_by_stacks(&base_ignore, &[], &path, false)
+                {
+                    let canonical_path = std::fs::canonicalize(&path)
+                        .unwrap_or_else(|_| normalize_lexical(&absolute(&path)));
+                    items.push(TopLevelItem::File(DiscoveredSkillFile {
+                        path,
+                        canonical_path,
+                        declared: false,
+                    }));
+                }
+            }
+        }
+    }
+
+    if subdirs.len() < PARALLEL_SKILL_DISCOVER_MIN_DIRS {
+        let mut files = Vec::new();
+        let mut local_ignore = Vec::new();
+        for item in items {
+            match item {
+                TopLevelItem::File(file) => files.push(file),
+                TopLevelItem::Dir(slot) => {
+                    let (ref path, ref canonical) = subdirs[slot];
+                    discover_skill_files_inner(
+                        path,
+                        canonical,
+                        1,
+                        mode,
+                        &base_ignore,
+                        &mut local_ignore,
+                        &mut visited,
+                        &mut files,
+                    );
+                }
+            }
+        }
+        return files;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, MAX_SKILL_DISCOVER_WORKERS)
+        .min(subdirs.len());
+    if workers <= 1 {
+        let mut files = Vec::new();
+        let mut local_ignore = Vec::new();
+        for item in items {
+            match item {
+                TopLevelItem::File(file) => files.push(file),
+                TopLevelItem::Dir(slot) => {
+                    let (ref path, ref canonical) = subdirs[slot];
+                    discover_skill_files_inner(
+                        path,
+                        canonical,
+                        1,
+                        mode,
+                        &base_ignore,
+                        &mut local_ignore,
+                        &mut visited,
+                        &mut files,
+                    );
+                }
+            }
+        }
+        return files;
+    }
+
+    let next_subdir = AtomicUsize::new(0);
+    let subdir_results: Vec<std::sync::Mutex<Vec<DiscoveredSkillFile>>> = (0..subdirs.len())
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    std::thread::scope(|scope| {
+        let run_worker = || {
+            let mut local_ignore = Vec::new();
+            loop {
+                let slot = next_subdir.fetch_add(1, Ordering::Relaxed);
+                if slot >= subdirs.len() {
+                    break;
+                }
+                let (ref path, ref canonical) = subdirs[slot];
+                let mut local_visited = visited.clone();
+                let mut local_out = Vec::new();
+                discover_skill_files_inner(
+                    path,
+                    canonical,
+                    1,
+                    mode,
+                    &base_ignore,
+                    &mut local_ignore,
+                    &mut local_visited,
+                    &mut local_out,
+                );
+                *subdir_results[slot]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = local_out;
+            }
+        };
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
+        }
+        run_worker();
+        for handle in handles {
+            handle.join().expect("skill discovery worker panicked");
+        }
+    });
+
+    let mut subdir_vecs = subdir_results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+        .collect::<Vec<_>>();
+    let total_files = items
+        .iter()
+        .map(|item| match item {
+            TopLevelItem::File(_) => 1,
+            TopLevelItem::Dir(slot) => subdir_vecs[*slot].len(),
+        })
+        .sum();
+    let mut files = Vec::with_capacity(total_files);
+    for item in items {
+        match item {
+            TopLevelItem::File(file) => files.push(file),
+            TopLevelItem::Dir(slot) => {
+                files.extend(std::mem::take(&mut subdir_vecs[slot]));
+            }
+        }
+    }
     files
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_skill_files_inner(
     root: &Path,
     canonical_root: &Path,
     depth: usize,
     mode: SkillDiscoveryMode,
+    base_ignore: &[ignore::gitignore::Gitignore],
     ignore_stack: &mut Vec<ignore::gitignore::Gitignore>,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<DiscoveredSkillFile>,
 ) {
-    let pushed_ignore = if let Some(matcher) = load_dir_ignore(root) {
-        ignore_stack.push(matcher);
-        true
-    } else {
-        false
-    };
-
     let declared = root.join("SKILL.md");
     if let Ok(meta) = std::fs::symlink_metadata(&declared) {
+        let pushed_ignore = if let Some(matcher) = load_dir_ignore(root) {
+            ignore_stack.push(matcher);
+            true
+        } else {
+            false
+        };
         let file_type = meta.file_type();
         let canonical_declared = if file_type.is_file() {
             Some(canonical_root.join("SKILL.md"))
@@ -1504,7 +1750,7 @@ fn discover_skill_files_inner(
             None
         };
         if let Some(canonical_path) = canonical_declared
-            && !is_ignored_by_stack(ignore_stack, &declared, false)
+            && !is_ignored_by_stacks(base_ignore, ignore_stack, &declared, false)
         {
             out.push(DiscoveredSkillFile {
                 path: declared,
@@ -1516,14 +1762,67 @@ fn discover_skill_files_inner(
             }
             return;
         }
+        discover_skill_children(
+            root,
+            canonical_root,
+            depth,
+            mode,
+            base_ignore,
+            ignore_stack,
+            visited,
+            out,
+            false,
+        );
+        if pushed_ignore {
+            ignore_stack.pop();
+        }
+        return;
     }
 
+    discover_skill_children(
+        root,
+        canonical_root,
+        depth,
+        mode,
+        base_ignore,
+        ignore_stack,
+        visited,
+        out,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_skill_children(
+    root: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    mode: SkillDiscoveryMode,
+    base_ignore: &[ignore::gitignore::Gitignore],
+    ignore_stack: &mut Vec<ignore::gitignore::Gitignore>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<DiscoveredSkillFile>,
+    check_ignore: bool,
+) {
     let mut entries = std::fs::read_dir(root)
         .ok()
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .collect::<Vec<_>>();
+
+    let pushed_ignore = if check_ignore
+        && entries
+            .iter()
+            .any(|entry| dir_entry_is_ignore_file(&entry.file_name()))
+        && let Some(matcher) = load_dir_ignore(root)
+    {
+        ignore_stack.push(matcher);
+        true
+    } else {
+        false
+    };
+
     entries.sort_by_key(std::fs::DirEntry::file_name);
     let include_markdown = match mode {
         SkillDiscoveryMode::Pi => depth == 0,
@@ -1538,7 +1837,7 @@ fn discover_skill_files_inner(
         let path = entry.path();
         match entry.file_type().ok() {
             Some(ft) if ft.is_dir() => {
-                if is_ignored_by_stack(ignore_stack, &path, true) {
+                if is_ignored_by_stacks(base_ignore, ignore_stack, &path, true) {
                     continue;
                 }
                 let child_canonical = canonical_root.join(&file_name);
@@ -1548,6 +1847,7 @@ fn discover_skill_files_inner(
                         &child_canonical,
                         depth + 1,
                         mode,
+                        base_ignore,
                         ignore_stack,
                         visited,
                         out,
@@ -1557,7 +1857,7 @@ fn discover_skill_files_inner(
             Some(ft) if ft.is_file() => {
                 if include_markdown
                     && path.extension().is_some_and(|ext| ext == "md")
-                    && !is_ignored_by_stack(ignore_stack, &path, false)
+                    && !is_ignored_by_stacks(base_ignore, ignore_stack, &path, false)
                 {
                     out.push(DiscoveredSkillFile {
                         path,
@@ -1568,7 +1868,7 @@ fn discover_skill_files_inner(
             }
             _ => {
                 if path.is_dir() {
-                    if is_ignored_by_stack(ignore_stack, &path, true) {
+                    if is_ignored_by_stacks(base_ignore, ignore_stack, &path, true) {
                         continue;
                     }
                     let child_canonical = std::fs::canonicalize(&path)
@@ -1579,6 +1879,7 @@ fn discover_skill_files_inner(
                             &child_canonical,
                             depth + 1,
                             mode,
+                            base_ignore,
                             ignore_stack,
                             visited,
                             out,
@@ -1587,7 +1888,7 @@ fn discover_skill_files_inner(
                 } else if include_markdown
                     && path.is_file()
                     && path.extension().is_some_and(|ext| ext == "md")
-                    && !is_ignored_by_stack(ignore_stack, &path, false)
+                    && !is_ignored_by_stacks(base_ignore, ignore_stack, &path, false)
                 {
                     let canonical_path = std::fs::canonicalize(&path)
                         .unwrap_or_else(|_| normalize_lexical(&absolute(&path)));
@@ -1794,9 +2095,116 @@ fn validate_skill_name(name: &str, warnings: &mut Vec<String>) {
     }
 }
 
+fn is_yaml_non_string_scalar(value: &str) -> bool {
+    let Some(&first) = value.as_bytes().first() else {
+        return true;
+    };
+    matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'~')
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("null")
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("on")
+        || value.eq_ignore_ascii_case("off")
+}
+
+fn is_safe_plain_yaml_scalar(value: &str) -> bool {
+    let Some(&first) = value.as_bytes().first() else {
+        return false;
+    };
+    if matches!(
+        first,
+        b'"' | b'\''
+            | b'|'
+            | b'>'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'&'
+            | b'*'
+            | b'!'
+            | b'%'
+            | b'@'
+            | b'`'
+            | b'?'
+            | b'-'
+            | b':'
+            | b'#'
+            | b','
+    ) {
+        return false;
+    }
+    !value.ends_with(':') && !value.contains(": ") && !value.contains(" #") && !value.contains('\t')
+}
+
+/// Fast-path parser for plain single-line YAML skill frontmatter.
+///
+/// Returns `None` on any non-trivial YAML syntax (quotes, escapes, block scalars,
+/// indentation, comments, flow collections, duplicate keys, or non-string scalar
+/// literals for `name`/`description`) so callers fall back to `serde_yaml` with
+/// identical semantics.
+fn try_parse_simple_frontmatter(yaml: &str) -> Option<RawFrontmatter> {
+    let mut parsed = RawFrontmatter::default();
+    let mut seen_keys = [""; 8];
+    let mut seen_count = 0usize;
+
+    for line in yaml.split('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t', '#']) {
+            return None;
+        }
+        let (key, rest) = line.split_once(':')?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        if seen_keys[..seen_count].contains(&key) || seen_count >= seen_keys.len() {
+            return None;
+        }
+        seen_keys[seen_count] = key;
+        seen_count += 1;
+
+        let rest = rest.strip_prefix(' ')?;
+        let value = rest.trim();
+        if !is_safe_plain_yaml_scalar(value) {
+            return None;
+        }
+
+        match key {
+            "name" => {
+                if is_yaml_non_string_scalar(value) {
+                    return None;
+                }
+                parsed.name = Some(value.to_string());
+            }
+            "description" => {
+                if is_yaml_non_string_scalar(value) {
+                    return None;
+                }
+                parsed.description = Some(value.to_string());
+            }
+            "disable-model-invocation" => match value {
+                "true" => parsed.disable_model_invocation = true,
+                "false" => parsed.disable_model_invocation = false,
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+
+    Some(parsed)
+}
+
 fn load_skill(path: &Path, declared: bool) -> ParsedSkillDocument {
     match std::fs::read_to_string(path) {
-        Ok(content) => parse_skill_document(path, &content, declared),
+        Ok(content) => parse_skill_document_owned(path, content, declared),
         Err(error) => ParsedSkillDocument {
             skill: None,
             warnings: vec![error.to_string()],
@@ -1805,6 +2213,53 @@ fn load_skill(path: &Path, declared: bool) -> ParsedSkillDocument {
 }
 
 fn parse_skill_document(path: &Path, content: &str, declared: bool) -> ParsedSkillDocument {
+    parse_skill_document_inner(path, content, declared)
+}
+
+fn parse_skill_document_owned(path: &Path, content: String, declared: bool) -> ParsedSkillDocument {
+    if !content.as_bytes().contains(&b'\r') {
+        let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let bom_len = content.len() - stripped.len();
+        if let Some(after_open) = stripped.strip_prefix("---\n")
+            && let Some(relative_end) = after_open.find("\n---")
+        {
+            let yaml = &after_open[..relative_end];
+            if let Some(frontmatter) = try_parse_simple_frontmatter(yaml) {
+                let body_raw_start = bom_len + 4 + relative_end + 4;
+                let trimmed = content[body_raw_start..].trim();
+                let body_start = trimmed.as_ptr() as usize - content.as_ptr() as usize;
+                let body_len = trimmed.len();
+                let mut owned = content;
+                let body = if body_len == 0 {
+                    String::new()
+                } else if body_len * 2 >= owned.capacity() {
+                    owned.truncate(body_start + body_len);
+                    owned.drain(..body_start);
+                    owned
+                } else {
+                    owned[body_start..body_start + body_len].to_string()
+                };
+                return finalize_parsed_skill(path, frontmatter, body, declared);
+            }
+        }
+    }
+    parse_skill_document_inner(path, &content, declared)
+}
+
+fn parse_skill_document_inner(path: &Path, content: &str, declared: bool) -> ParsedSkillDocument {
+    if !content.as_bytes().contains(&b'\r') {
+        let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+        if let Some(after_open) = stripped.strip_prefix("---\n")
+            && let Some(relative_end) = after_open.find("\n---")
+        {
+            let yaml = &after_open[..relative_end];
+            if let Some(frontmatter) = try_parse_simple_frontmatter(yaml) {
+                let body = after_open[relative_end + 4..].trim().to_string();
+                return finalize_parsed_skill(path, frontmatter, body, declared);
+            }
+        }
+    }
+
     let document = match parse_frontmatter::<FrontmatterRoot>(content) {
         Ok(document) if document.status != FrontmatterStatus::Unterminated => document,
         Ok(_) if !declared => {
@@ -1836,6 +2291,15 @@ fn parse_skill_document(path: &Path, content: &str, declared: bool) -> ParsedSki
         Some(FrontmatterRoot::Mapping(mapping)) => mapping,
         _ => RawFrontmatter::default(),
     };
+    finalize_parsed_skill(path, frontmatter, document.body, declared)
+}
+
+fn finalize_parsed_skill(
+    path: &Path,
+    frontmatter: RawFrontmatter,
+    body: String,
+    declared: bool,
+) -> ParsedSkillDocument {
     let description = frontmatter
         .description
         .filter(|value| !value.trim().is_empty());
@@ -1879,13 +2343,8 @@ fn parse_skill_document(path: &Path, content: &str, declared: bool) -> ParsedSki
 
     ParsedSkillDocument {
         skill: Some(
-            SkillInfo::from_file(
-                name,
-                description,
-                normalize_lexical(&absolute(path)),
-                document.body.trim(),
-            )
-            .with_disable_model_invocation(frontmatter.disable_model_invocation),
+            SkillInfo::from_file(name, description, normalize_lexical(&absolute(path)), body)
+                .with_disable_model_invocation(frontmatter.disable_model_invocation),
         ),
         warnings,
     }
@@ -3229,5 +3688,44 @@ mod tests {
         assert!(catalog.diagnostics().iter().any(|diag| {
             diag.kind == SkillDiagnosticKind::Warning && diag.message.contains("description")
         }));
+    }
+
+    #[test]
+    fn fast_frontmatter_parser_matches_yaml_and_falls_back_on_edge_cases() {
+        let simple = try_parse_simple_frontmatter(
+            "name: alpha-1\ndescription: Runs quick checks.\ndisable-model-invocation: true",
+        )
+        .expect("plain scalar frontmatter should hit fast path");
+        assert_eq!(simple.name.as_deref(), Some("alpha-1"));
+        assert_eq!(simple.description.as_deref(), Some("Runs quick checks."));
+        assert!(simple.disable_model_invocation);
+
+        // Edge cases must return None and fall back to serde_yaml cleanly.
+        for edge in [
+            "name: 123\ndescription: Valid",
+            "name: true\ndescription: Valid",
+            "name: \"quoted\"\ndescription: Valid",
+            "name: demo\ndescription: Has: colon",
+            "name: demo\ndescription: Has # comment",
+            "name: demo\ndescription: |\n  block",
+            "name: demo\nname: dup\ndescription: Valid",
+            "name: demo\ndescription: Valid\ndisable-model-invocation: yes",
+        ] {
+            assert!(
+                try_parse_simple_frontmatter(edge).is_none(),
+                "expected fallback to serde_yaml for: {edge:?}"
+            );
+        }
+
+        // Owned path trims body accurately and preserves generation-local body content.
+        let owned = parse_skill_document_owned(
+            Path::new("/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo\n---\n\nBody content here.\n\n".to_string(),
+            true,
+        );
+        let skill = owned.skill.unwrap();
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.description, "Demo");
+        assert_eq!(skill.content, "Body content here.");
     }
 }

@@ -634,7 +634,7 @@ impl DurableInbox {
                     .all(|env| matches!(env.kind, InboundKind::Prompt { .. }));
             if is_pure_prompt_claim && envelopes.len() < MAX_COALESCED_PROMPTS {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "SELECT seq, event_id, access_profile_json, envelopes_json,
                                 ready_at_ms, signal_policy_json
                          FROM inbox_events
@@ -846,7 +846,7 @@ impl DurableInbox {
     pub fn queue_counts(&self) -> Result<crate::InboxQueueCounts, DaemonError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT status, COUNT(*) FROM inbox_events GROUP BY status")
+                .prepare_cached("SELECT status, COUNT(*) FROM inbox_events GROUP BY status")
                 .map_err(classify_sqlite_error)?;
             let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
             let mut counts = crate::InboxQueueCounts::default();

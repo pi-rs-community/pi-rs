@@ -474,7 +474,7 @@ pub(crate) fn session_stats(engine: &SqliteEngine) -> Result<SessionStats, Store
             .try_into()
             .unwrap_or(usize::MAX);
         let projects = {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT s.project, COUNT(DISTINCT s.id), COUNT(m.id)
                  FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
                  GROUP BY s.project ORDER BY s.project",
@@ -595,7 +595,7 @@ fn append_session_tail_if_present(
             |row| row.get(0),
         )?;
         {
-            let mut insert = transaction.prepare(
+            let mut insert = transaction.prepare_cached(
                 "INSERT INTO messages(id,session_id,seq,role,content,timestamp,tool_calls,tool_name,tool_call_id,tool_args)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(id) DO UPDATE SET
@@ -724,7 +724,7 @@ fn replace_session(
             ],
         )?;
         {
-            let mut insert = transaction.prepare(
+            let mut insert = transaction.prepare_cached(
                 "INSERT INTO messages(id,session_id,seq,role,content,timestamp,tool_calls,tool_name,tool_call_id,tool_args)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(id) DO UPDATE SET

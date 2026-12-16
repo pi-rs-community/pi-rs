@@ -780,7 +780,7 @@ impl DurableOutbox {
         }
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {OUTBOX_SELECT_COLUMNS}
                      FROM outbox_items
                      WHERE delivery_id = ?1"
@@ -799,7 +799,7 @@ impl DurableOutbox {
     pub fn list_records(&self) -> Result<Vec<OutboxRecord>, DaemonError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {OUTBOX_SELECT_COLUMNS}
                      FROM outbox_items
                      ORDER BY seq ASC"
@@ -817,7 +817,7 @@ impl DurableOutbox {
     pub fn status_counts(&self) -> Result<crate::OutboxStatusCounts, DaemonError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT status, COUNT(*) FROM outbox_items GROUP BY status")
+                .prepare_cached("SELECT status, COUNT(*) FROM outbox_items GROUP BY status")
                 .map_err(classify_sqlite_error)?;
             let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
             let mut counts = crate::OutboxStatusCounts::default();

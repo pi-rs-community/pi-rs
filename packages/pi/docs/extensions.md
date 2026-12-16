@@ -86,7 +86,7 @@ one run never mixes immutable generations.
 The generation-local `pi` API also exposes the active/all tool and command catalogs, model and
 thinking selection, session name/labels, custom context messages, user messages, durable custom
 entries, and active-tool mutation through the same native session capability. These mutations use
-`AgentSession` rather than editing JSONL in Node, so queued custom messages are durable before the
+`Session` rather than editing JSONL in Node, so queued custom messages are durable before the
 agent observes them and no-turn messages are reflected in both live and resumed context. `pi.exec`
 matches Pi's direct-spawn contract, including cwd override, abort, timeout, captured output, exit
 code, and killed status.
@@ -98,7 +98,7 @@ from the current session.
 Command contexts additionally support `getSystemPromptOptions`, `waitForIdle`, `newSession`, `fork`,
 summarizing and non-summarizing `navigateTree`, `switchSession`, and `reload`. `parentSession` is
 preserved on the new Pi session header; `setup`, `withSession`, and the replacement-only
-`sendMessage` / `sendUserMessage` surface run against the newly published `PiSession`. Unlike Pi,
+`sendMessage` / `sendUserMessage` surface run against the newly published `Session`. Unlike Pi,
 the JavaScript `setup` callback runs after the replacement session's `session_start` hook because
 the Rust generation is prepared and activated atomically before the old command resumes. `reload`
 also advances the callback's native capability before resolving, so the same JavaScript command

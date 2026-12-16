@@ -645,42 +645,42 @@ TypeScript Pi (`pi-ts`, `legacy/pi` bundled build on Node.js) on identical fixtu
 
 | Workload | `pi-ts` (baseline) | `pi-rs` | Comparison |
 | --- | ---: | ---: | ---: |
-| Branch newest 50 of 16,384 entries | 583.46 µs | 3.00 µs | **194.5× faster** |
-| Context usage estimate (256 / 1,024 messages) | 2.58 / 2.50 µs | 42 ns / 42 ns | **59.5–61.5× faster** |
-| CLI `--help` cold start | 168.55 ms | 5.90 ms | **28.6× faster** |
-| CLI `--version` cold start | 140.27 ms | 6.62 ms | **21.2× faster** |
-| Peak RSS (`--help`) | 111.9 MiB | 9.9 MiB | **11.3× smaller** |
+| Branch newest 50 of 16,384 entries | 583.46 µs | 2.92 µs | **200.0× faster** |
+| Context usage estimate (256 / 1,024 messages) | 2.58 / 2.50 µs | 42 ns / 42 ns | **59.5–61.4× faster** |
+| CLI `--help` cold start | 168.55 ms | 5.86 ms | **28.8× faster** |
+| CLI `--version` cold start | 140.27 ms | 5.81 ms | **24.1× faster** |
+| Peak RSS (`--help`) | 111.9 MiB | 9.8 MiB | **11.4× smaller** |
 | Allocate new session (1,000 existing) | 14.71 µs | 1.58 µs | **9.3× faster** |
-| Fork 16,384-entry session to disk | 91.99 ms | 18.16 ms | **5.1× faster** |
-| TUI `/resume` scan (20 project + 200 other) | 12.88 ms | 3.41 ms | **3.8× faster** |
-| Discover 64 / 400 skills (`SKILL.md`) | 8.78 ms / 71.00 ms | 3.84 ms / 21.40 ms | **2.3–3.3× faster** |
-| Create empty session (in-process) | 4.54 ms | 1.50 ms | **3.0× faster** |
-| Create session with 1,000 existing / 400 skills | 4.49 ms / 68.95 ms | 1.80 ms / 27.24 ms | **2.5× faster** |
-| `find` `**/*.rs` (1,000 tracked + 100 ignored) | 10.64 ms | 5.38 ms | **2.0× faster** |
-| Create session with `auth.json` (in-process) | 3.90 ms | 2.00 ms | **2.0× faster** |
-| TUI streaming Markdown delta (20 blocks) | 181.79 µs | 121.67 µs | **1.5× faster** |
-| Resume large session (12,288 entries) | 19.59 ms | 13.21 ms | **1.5× faster** |
-| Resume medium session (3,072 entries) | 4.75 ms | 3.73 ms | **1.3× faster** |
-| Ephemeral append after 16,384 entries | 792 ns | 708 ns | **1.1× faster** |
-| Resolve known / missing session ID (1,000 files) | 49.82 ms / 47.90 ms | 46.40 ms / 44.99 ms | **1.06–1.07× faster** |
-| Resume small session (192 entries) | 407.38 µs | 407.96 µs | 1.00× (parity) |
-| `grep` literal miss / regex match (1,000 files) | 49.78 ms / 43.16 ms | 55.21 ms / 49.18 ms | 1.11–1.14× slower |
+| Discover 64 / 400 skills (`SKILL.md`) | 8.78 ms / 71.00 ms | 1.68 ms / 17.06 ms | **4.2–5.2× faster** |
+| Fork 16,384-entry session to disk | 91.99 ms | 18.77 ms | **4.9× faster** |
+| TUI `/resume` scan (20 project + 200 other) | 12.88 ms | 3.21 ms | **4.0× faster** |
+| Create session with 400 skills / empty / 1,000 existing | 68.95 / 4.54 / 4.49 ms | 22.61 / 1.63 / 1.80 ms | **2.5–3.1× faster** |
+| `find` `**/*.rs` (1,000 tracked + 100 ignored) | 10.64 ms | 5.41 ms | **2.0× faster** |
+| Create session with `auth.json` (in-process) | 3.90 ms | 2.02 ms | **1.9× faster** |
+| Resume medium / large session (3,072 / 12,288 entries) | 4.75 ms / 19.59 ms | 2.72 ms / 11.75 ms | **1.7× faster** |
+| Ephemeral append after 16,384 entries | 792 ns | 541 ns | **1.5× faster** |
+| TUI streaming Markdown delta (20 blocks) | 181.79 µs | 130.58 µs | **1.4× faster** |
+| Resolve missing / known session ID (1,000 renamed files) | 47.90 ms / 49.82 ms | 40.72 ms / 43.76 ms | **1.14–1.18× faster** |
+| Resume small session (192 entries) | 407.38 µs | 394.08 µs | **1.03× faster** |
+| `grep` literal miss (1,000 files) | 49.78 ms | 48.27 ms | **1.03× faster** |
+| `grep` regex match (1,000 files) | 43.16 ms | 47.05 ms | 1.09× slower |
 
 Notes:
 - `pi-rs` forks with atomic staging + `sync_data` + rename (while `pi-ts` uses unsynced
   `writeFileSync`), runs `find`/`grep` in-process without spawning `fd`/`rg`, and renders a full
   `120×40` Ratatui frame in the streaming Markdown benchmark (versus `Markdown.render` alone in
   `pi-ts`).
-- `pi-rs` beats `pi-ts` on 24 of 27 direct workloads—including cold start (5.90 ms `--help`,
-  28.6× faster), RSS (11.3× smaller), in-process session creation (1.50 ms empty, 3.86 ms even
-  with a hanging remote catalog under non-blocking SWR), skill/session discovery, context
-  estimation, ephemeral append, medium/large session resume, `find`, session ID lookup, and fork
-  (5.1× faster); `resume_small` is at parity (1.00×), and in-process `grep` over 1,000 tiny temp
-  files is dominated by macOS APFS per-file open/read overhead.
-- Under `SyncPolicy::Boundary`, interactive and daemon turns drop to **6.10 ms** (-61.8% vs
-  `Strict`) and 8-way parallel read-only tool turns drop to **10.08 ms** (-78.5% / 4.7× faster);
+- `pi-rs` beats `pi-ts` on **26 of 27** direct workloads—including cold start (5.86 ms `--help`,
+  28.8× faster; 5.81 ms `--version`, 24.1× faster), RSS (9.8 MiB, 11.4× smaller), in-process
+  session creation (1.63 ms empty, 22.61 ms with 400 skills, 4.02 ms even with a hanging remote
+  catalog under non-blocking SWR), skill/session discovery (4.0–5.2× faster), context estimation,
+  ephemeral append, small/medium/large session resume, `find`, literal `grep`, session ID lookup,
+  and fork (4.9× faster); only regex `grep` over 1,000 tiny temp files trails external `rg` by
+  1.09× due to macOS APFS per-file open/read overhead.
+- Under `SyncPolicy::Boundary`, interactive and daemon turns drop to **7.86 ms** (-50.7% vs
+  `Strict`) and 8-way parallel read-only tool turns drop to **9.70 ms** (-79.8% / 4.9× faster);
   full `TidyPlugin` streaming redraw with 300 turns and a 200-line open code block stays at
-  **0.66 ms** p50 in both fullscreen and `--no-fullscreen` modes.
+  **0.69 ms** p50 in fullscreen (`0.71 ms` in `--no-fullscreen`).
 
 ## Architecture
 

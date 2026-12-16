@@ -292,7 +292,7 @@ impl OutboxDispatcher {
 
             let held_items = {
                 let mut stmt = tx
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {OUTBOX_SELECT_COLUMNS}
                          FROM outbox_items
                          WHERE status = 'held_for_quiet_hours'
@@ -461,7 +461,7 @@ impl OutboxDispatcher {
         self.outbox.store().with_immediate_tx(|tx| {
             let items = {
                 let mut stmt = tx
-                    .prepare(&format!(
+                    .prepare_cached(&format!(
                         "SELECT {OUTBOX_SELECT_COLUMNS}
                          FROM outbox_items
                          WHERE status = 'pending'

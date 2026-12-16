@@ -329,7 +329,7 @@ fn query_recent_notification_logs(
     match workspace {
         Some(ws) => {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT topic_key, level, title, summary, created_at_ms
                      FROM notification_log
                      WHERE workspace = ?1 AND created_at_ms >= ?2
@@ -345,7 +345,7 @@ fn query_recent_notification_logs(
         }
         None => {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT topic_key, level, title, summary, created_at_ms
                      FROM notification_log
                      WHERE created_at_ms >= ?1

@@ -691,21 +691,52 @@ fn validate_bucket_name(bucket: &str) -> Result<(), HistoryError> {
     Ok(())
 }
 
+fn filename_bytes_match_session_id(name: &[u8], id_bytes: &[u8]) -> bool {
+    let Some(stem) = name.strip_suffix(b".jsonl") else {
+        return false;
+    };
+    stem == id_bytes
+        || stem
+            .strip_suffix(id_bytes)
+            .is_some_and(|prefix| prefix.ends_with(b"_"))
+}
+
 fn find_exact_metadata(
     directory: &Path,
     id: &str,
 ) -> Result<Option<JsonlSessionMetadata>, HistoryError> {
-    if !directory.exists() {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(read_dir) => read_dir
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let bytes = name.as_encoded_bytes();
+                bytes.len() > 6 && bytes.ends_with(b".jsonl")
+            })
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if entries.is_empty() {
         return Ok(None);
     }
-    let entries = std::fs::read_dir(directory)?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let bytes = name.as_encoded_bytes();
-            bytes.len() > 6 && bytes.ends_with(b".jsonl")
-        })
-        .collect::<Vec<_>>();
+
+    // Fast path: standard Pi session files end with `_{id}.jsonl` (or `{id}.jsonl`).
+    // Open and verify matching filenames first before scanning arbitrary/renamed files,
+    // matching `find_session_by_id_sync`.
+    let id_bytes = id.as_bytes();
+    let mut fast_best: Option<(usize, JsonlSessionMetadata)> = None;
+    let mut line_buf = Vec::with_capacity(512);
+    for (index, entry) in entries.iter().enumerate() {
+        let name = entry.file_name();
+        if filename_bytes_match_session_id(name.as_encoded_bytes(), id_bytes) {
+            inspect_entry_into_best(entry, index, id, id_bytes, &mut line_buf, &mut fast_best);
+        }
+    }
+    if let Some((_, metadata)) = fast_best {
+        return Ok(Some(metadata));
+    }
+
     let workers = if entries.len() < PARALLEL_LOOKUP_MIN_FILES {
         1
     } else {
@@ -795,37 +826,48 @@ fn scan_entries_into_best(
     latest: &mut Option<(usize, JsonlSessionMetadata)>,
 ) {
     for (offset, entry) in entries.iter().enumerate() {
-        if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        if read_first_line_bytes(&mut file, line_buf).is_none() {
-            continue;
-        }
-        if !line_buf.contains(&b'\\') && !contains_subslice(line_buf, id_bytes) {
-            continue;
-        }
-        let Ok(header) = decode_header_line(line_buf, 1) else {
-            continue;
-        };
-        if header.id != id {
-            continue;
-        }
-        let modified_at = file
-            .metadata()
-            .ok()
-            .map_or(0.0, |metadata| metadata_modified_at(&metadata));
-        select_newer_indexed(
-            latest,
-            Some((
-                base_index + offset,
-                JsonlSessionMetadata::from_header(path, &header, modified_at),
-            )),
-        );
+        inspect_entry_into_best(entry, base_index + offset, id, id_bytes, line_buf, latest);
     }
+}
+
+fn inspect_entry_into_best(
+    entry: &std::fs::DirEntry,
+    index: usize,
+    id: &str,
+    id_bytes: &[u8],
+    line_buf: &mut Vec<u8>,
+    latest: &mut Option<(usize, JsonlSessionMetadata)>,
+) {
+    if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+        return;
+    }
+    let path = entry.path();
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return;
+    };
+    if read_first_line_bytes(&mut file, line_buf).is_none() {
+        return;
+    }
+    if !line_buf.contains(&b'\\') && !contains_subslice(line_buf, id_bytes) {
+        return;
+    }
+    let Ok(header) = decode_header_line(line_buf, 1) else {
+        return;
+    };
+    if header.id != id {
+        return;
+    }
+    let modified_at = file
+        .metadata()
+        .ok()
+        .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+    select_newer_indexed(
+        latest,
+        Some((
+            index,
+            JsonlSessionMetadata::from_header(path, &header, modified_at),
+        )),
+    );
 }
 
 fn select_newer_indexed(
@@ -1134,6 +1176,45 @@ mod tests {
         assert!(matches!(
             repo.resolve_exact_id(&cwd, "long-id").unwrap(),
             ExactSessionIdResolution::Existing(metadata) if metadata.path == long_path
+        ));
+    }
+
+    #[test]
+    fn exact_id_filename_fast_path_picks_newest_and_falls_back_on_header_mismatch() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let directory = tempfile::tempdir().unwrap();
+        let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
+        let cwd = directory.path().join("workspace");
+        let root = repo.session_directory(&cwd).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let older = root.join("2026-01-01T00-00-00-000Z_target-id.jsonl");
+        let newer = root.join("2026-01-02T00-00-00-000Z_target-id.jsonl");
+        create_empty_jsonl(&older, SessionHeader::new("target-id"));
+        create_empty_jsonl(&newer, SessionHeader::new("target-id"));
+        File::open(&older)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
+            .unwrap();
+        File::open(&newer)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(200)))
+            .unwrap();
+        assert!(matches!(
+            repo.resolve_exact_id(&cwd, "target-id").unwrap(),
+            ExactSessionIdResolution::Existing(meta) if meta.path == newer
+        ));
+
+        // If a filename-matching file has a mismatched header ID, fallback must still find the real header.
+        let decoy = root.join("2026-01-03T00-00-00-000Z_moved-id.jsonl");
+        let real = root.join("renamed-actual.jsonl");
+        create_empty_jsonl(&decoy, SessionHeader::new("different-id"));
+        create_empty_jsonl(&real, SessionHeader::new("moved-id"));
+        assert!(matches!(
+            repo.resolve_exact_id(&cwd, "moved-id").unwrap(),
+            ExactSessionIdResolution::Existing(meta) if meta.path == real
         ));
     }
 

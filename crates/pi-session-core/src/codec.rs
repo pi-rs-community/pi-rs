@@ -14,8 +14,8 @@ use crate::{
 };
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const PARALLEL_REPLAY_MIN_BYTES: usize = 1_048_576;
-const PARALLEL_REPLAY_MIN_MUTATIONS: usize = 2_048;
+const PARALLEL_REPLAY_MIN_BYTES: usize = 256 * 1024;
+const PARALLEL_REPLAY_MIN_MUTATIONS: usize = 512;
 const PARALLEL_REPLAY_MAX_WORKERS: usize = 12;
 const PARALLEL_REPLAY_TILE_SIZE: usize = 128;
 
@@ -652,47 +652,510 @@ pub fn decode_mutation_raw(raw: Arc<RawValue>) -> Result<SessionMutation, serde_
     }
 }
 
-fn try_decode_fast_message_entry(line: &[u8]) -> Option<SessionMutation> {
-    use std::borrow::Cow;
+struct KeyStr<'de>(std::borrow::Cow<'de, str>);
 
-    struct KeyStr<'de>(Cow<'de, str>);
+impl<'de> Deserialize<'de> for KeyStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = KeyStr<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                value: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(KeyStr(std::borrow::Cow::Borrowed(value)))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(KeyStr(std::borrow::Cow::Owned(value.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(KeyStr(std::borrow::Cow::Owned(value)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
 
-    impl<'de> Deserialize<'de> for KeyStr<'de> {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct KeyVisitor;
-            impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-                type Value = KeyStr<'de>;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a JSON object key")
+struct TimestampDe(i64);
+
+impl<'de> Deserialize<'de> for TimestampDe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::types::iso_timestamp_ms::deserialize(deserializer).map(Self)
+    }
+}
+
+struct FastOperationIntent(crate::OperationIntent);
+
+impl<'de> Deserialize<'de> for FastOperationIntent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntentVisitor;
+        impl<'de> serde::de::Visitor<'de> for IntentVisitor {
+            type Value = FastOperationIntent;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Pi v4 operation intent object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<crate::OperationKind> = None;
+                let mut original_prompt: Option<Vec<AgentMessage>> = None;
+                let mut initial_messages: Option<Vec<Arc<RawValue>>> = None;
+                let mut system_prompt_override: Option<Option<String>> = None;
+                let mut resume_data: Option<Option<Arc<RawValue>>> = None;
+                let mut custom_instructions: Option<Option<String>> = None;
+                let mut result_entry_id: Option<String> = None;
+                let mut target_id: Option<Option<String>> = None;
+                let mut summarize: Option<bool> = None;
+                let mut label: Option<Option<String>> = None;
+                let mut summary_entry_id: Option<Option<String>> = None;
+
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "originalPrompt" => {
+                            if original_prompt.is_some() {
+                                return Err(serde::de::Error::duplicate_field("originalPrompt"));
+                            }
+                            original_prompt = Some(map.next_value()?);
+                        }
+                        "initialMessages" => {
+                            if initial_messages.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialMessages"));
+                            }
+                            initial_messages = Some(map.next_value()?);
+                        }
+                        "systemPromptOverride" => {
+                            if system_prompt_override.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "systemPromptOverride",
+                                ));
+                            }
+                            system_prompt_override = Some(map.next_value()?);
+                        }
+                        "resumeData" => {
+                            if resume_data.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resumeData"));
+                            }
+                            let raw: Option<Arc<RawValue>> = map.next_value()?;
+                            resume_data = Some(raw.map(validate_raw_object).transpose()?);
+                        }
+                        "customInstructions" => {
+                            if custom_instructions.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "customInstructions",
+                                ));
+                            }
+                            custom_instructions = Some(map.next_value()?);
+                        }
+                        "resultEntryId" => {
+                            if result_entry_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resultEntryId"));
+                            }
+                            result_entry_id = Some(map.next_value()?);
+                        }
+                        "targetId" => {
+                            if target_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("targetId"));
+                            }
+                            target_id = Some(map.next_value()?);
+                        }
+                        "summarize" => {
+                            if summarize.is_some() {
+                                return Err(serde::de::Error::duplicate_field("summarize"));
+                            }
+                            summarize = Some(map.next_value()?);
+                        }
+                        "label" => {
+                            if label.is_some() {
+                                return Err(serde::de::Error::duplicate_field("label"));
+                            }
+                            label = Some(map.next_value()?);
+                        }
+                        "summaryEntryId" => {
+                            if summary_entry_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("summaryEntryId"));
+                            }
+                            summary_entry_id = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom("unknown operation intent field"));
+                        }
+                    }
                 }
-                fn visit_borrowed_str<E: serde::de::Error>(
-                    self,
-                    value: &'de str,
-                ) -> Result<Self::Value, E> {
-                    Ok(KeyStr(Cow::Borrowed(value)))
-                }
-                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                    Ok(KeyStr(Cow::Owned(value.to_owned())))
-                }
-                fn visit_string<E: serde::de::Error>(
-                    self,
-                    value: String,
-                ) -> Result<Self::Value, E> {
-                    Ok(KeyStr(Cow::Owned(value)))
+
+                match kind.ok_or_else(|| serde::de::Error::missing_field("kind"))? {
+                    crate::OperationKind::Run => {
+                        let original_prompt = original_prompt
+                            .ok_or_else(|| serde::de::Error::missing_field("originalPrompt"))?;
+                        let raw_initial = initial_messages
+                            .ok_or_else(|| serde::de::Error::missing_field("initialMessages"))?;
+                        let initial_messages = raw_initial
+                            .iter()
+                            .map(|raw| decode_provisioned_entry(raw))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(serde::de::Error::custom)?;
+                        Ok(FastOperationIntent(crate::OperationIntent::Run {
+                            original_prompt,
+                            initial_messages,
+                            system_prompt_override: system_prompt_override.flatten(),
+                            resume_data: resume_data.flatten(),
+                        }))
+                    }
+                    crate::OperationKind::Compaction => {
+                        let result_entry_id = result_entry_id
+                            .ok_or_else(|| serde::de::Error::missing_field("resultEntryId"))?;
+                        Ok(FastOperationIntent(crate::OperationIntent::Compaction {
+                            custom_instructions: custom_instructions.flatten(),
+                            result_entry_id,
+                        }))
+                    }
+                    crate::OperationKind::Navigation => {
+                        let summarize = summarize
+                            .ok_or_else(|| serde::de::Error::missing_field("summarize"))?;
+                        Ok(FastOperationIntent(crate::OperationIntent::Navigation {
+                            target_id: target_id.flatten(),
+                            summarize,
+                            custom_instructions: custom_instructions.flatten(),
+                            label: label.flatten(),
+                            summary_entry_id: summary_entry_id.flatten(),
+                        }))
+                    }
                 }
             }
-            deserializer.deserialize_str(KeyVisitor)
+        }
+        deserializer.deserialize_map(IntentVisitor)
+    }
+}
+
+fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
+    struct FastRecordVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for FastRecordVisitor {
+        type Value = Option<SessionMutation>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Pi v4 lane record mutation object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut is_record = false;
+            let mut record_type: Option<crate::LaneRecordType> = None;
+            let mut id: Option<String> = None;
+            let mut seq: Option<u64> = None;
+            let mut lane: Option<String> = None;
+            let mut timestamp_ms: Option<i64> = None;
+
+            let mut source_leaf_id: Option<Option<String>> = None;
+            let mut intent: Option<crate::OperationIntent> = None;
+            let mut run_id: Option<Option<String>> = None;
+            let mut outcome: Option<crate::OperationOutcome> = None;
+            let mut error: Option<Option<crate::OperationError>> = None;
+            let mut step: Option<crate::StepKind> = None;
+            let mut attempt: Option<u32> = None;
+            let mut result_entry_id: Option<String> = None;
+            let mut compaction_reason: Option<Option<crate::CompactionReason>> = None;
+            let mut assistant_entry_id: Option<String> = None;
+            let mut tool_index: Option<usize> = None;
+            let mut tool_call_id: Option<String> = None;
+            let mut tool_name: Option<String> = None;
+            let mut effective_args: Option<Arc<RawValue>> = None;
+            let mut replay: Option<crate::ToolReplay> = None;
+            let mut entry_id: Option<String> = None;
+
+            while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                match key.0.as_ref() {
+                    "kind" => {
+                        let kind = map.next_value::<KeyStr<'de>>()?;
+                        if is_record || kind.0.as_ref() != "record" {
+                            return Ok(None);
+                        }
+                        is_record = true;
+                    }
+                    "type" => {
+                        if record_type.is_some() {
+                            return Ok(None);
+                        }
+                        let ty: crate::LaneRecordType = map.next_value()?;
+                        if matches!(
+                            ty,
+                            crate::LaneRecordType::QueueEnqueued
+                                | crate::LaneRecordType::WriteDeferred
+                                | crate::LaneRecordType::Usage
+                        ) {
+                            return Ok(None);
+                        }
+                        record_type = Some(ty);
+                    }
+                    "id" => {
+                        if id.is_some() {
+                            return Ok(None);
+                        }
+                        id = Some(map.next_value()?);
+                    }
+                    "seq" => {
+                        if seq.is_some() {
+                            return Ok(None);
+                        }
+                        seq = Some(map.next_value()?);
+                    }
+                    "lane" => {
+                        if lane.is_some() {
+                            return Ok(None);
+                        }
+                        lane = Some(map.next_value()?);
+                    }
+                    "timestamp" => {
+                        if timestamp_ms.is_some() {
+                            return Ok(None);
+                        }
+                        timestamp_ms = Some(map.next_value::<TimestampDe>()?.0);
+                    }
+                    "sourceLeafId" => {
+                        if source_leaf_id.is_some() {
+                            return Ok(None);
+                        }
+                        source_leaf_id = Some(map.next_value()?);
+                    }
+                    "intent" => {
+                        if intent.is_some() {
+                            return Ok(None);
+                        }
+                        intent = Some(map.next_value::<FastOperationIntent>()?.0);
+                    }
+                    "runId" => {
+                        if run_id.is_some() {
+                            return Ok(None);
+                        }
+                        run_id = Some(map.next_value()?);
+                    }
+                    "outcome" => {
+                        if outcome.is_some() {
+                            return Ok(None);
+                        }
+                        outcome = Some(map.next_value()?);
+                    }
+                    "error" => {
+                        if error.is_some() {
+                            return Ok(None);
+                        }
+                        error = Some(map.next_value()?);
+                    }
+                    "step" => {
+                        if step.is_some() {
+                            return Ok(None);
+                        }
+                        step = Some(map.next_value()?);
+                    }
+                    "attempt" => {
+                        if attempt.is_some() {
+                            return Ok(None);
+                        }
+                        attempt = Some(map.next_value()?);
+                    }
+                    "resultEntryId" => {
+                        if result_entry_id.is_some() {
+                            return Ok(None);
+                        }
+                        result_entry_id = Some(map.next_value()?);
+                    }
+                    "compactionReason" => {
+                        if compaction_reason.is_some() {
+                            return Ok(None);
+                        }
+                        compaction_reason = Some(map.next_value()?);
+                    }
+                    "assistantEntryId" => {
+                        if assistant_entry_id.is_some() {
+                            return Ok(None);
+                        }
+                        assistant_entry_id = Some(map.next_value()?);
+                    }
+                    "toolIndex" => {
+                        if tool_index.is_some() {
+                            return Ok(None);
+                        }
+                        tool_index = Some(map.next_value()?);
+                    }
+                    "toolCallId" => {
+                        if tool_call_id.is_some() {
+                            return Ok(None);
+                        }
+                        tool_call_id = Some(map.next_value()?);
+                    }
+                    "toolName" => {
+                        if tool_name.is_some() {
+                            return Ok(None);
+                        }
+                        tool_name = Some(map.next_value()?);
+                    }
+                    "effectiveArgs" => {
+                        if effective_args.is_some() {
+                            return Ok(None);
+                        }
+                        effective_args = Some(validate_raw_object(map.next_value()?)?);
+                    }
+                    "replay" => {
+                        if replay.is_some() {
+                            return Ok(None);
+                        }
+                        replay = Some(map.next_value()?);
+                    }
+                    "entryId" => {
+                        if entry_id.is_some() {
+                            return Ok(None);
+                        }
+                        entry_id = Some(map.next_value()?);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+
+            if !is_record {
+                return Ok(None);
+            }
+            let (Some(id), Some(seq), Some(lane), Some(timestamp_ms), Some(record_type)) =
+                (id, seq, lane, timestamp_ms, record_type)
+            else {
+                return Ok(None);
+            };
+            let record = match record_type {
+                crate::LaneRecordType::OperationStarted => {
+                    let Some(intent) = intent else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::OperationStarted {
+                        source_leaf_id: source_leaf_id.flatten(),
+                        intent,
+                    }
+                }
+                crate::LaneRecordType::OperationFinished => {
+                    let (Some(Some(run_id)), Some(outcome)) = (run_id, outcome) else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::OperationFinished {
+                        run_id,
+                        outcome,
+                        error: error.flatten(),
+                    }
+                }
+                crate::LaneRecordType::StepAttempt => {
+                    let (Some(Some(run_id)), Some(step), Some(attempt), Some(result_entry_id)) =
+                        (run_id, step, attempt, result_entry_id)
+                    else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::StepAttempt {
+                        run_id,
+                        step,
+                        attempt,
+                        result_entry_id,
+                        compaction_reason: compaction_reason.flatten(),
+                    }
+                }
+                crate::LaneRecordType::ToolStarted => {
+                    let (
+                        Some(Some(run_id)),
+                        Some(assistant_entry_id),
+                        Some(tool_index),
+                        Some(tool_call_id),
+                        Some(tool_name),
+                        Some(effective_args),
+                        Some(result_entry_id),
+                        Some(replay),
+                    ) = (
+                        run_id,
+                        assistant_entry_id,
+                        tool_index,
+                        tool_call_id,
+                        tool_name,
+                        effective_args,
+                        result_entry_id,
+                        replay,
+                    )
+                    else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::ToolStarted {
+                        run_id,
+                        assistant_entry_id,
+                        tool_index,
+                        tool_call_id,
+                        tool_name,
+                        effective_args,
+                        result_entry_id,
+                        replay,
+                    }
+                }
+                crate::LaneRecordType::AbortRequested => {
+                    let Some(Some(run_id)) = run_id else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::AbortRequested { run_id }
+                }
+                crate::LaneRecordType::QueueCancelled => {
+                    let Some(entry_id) = entry_id else {
+                        return Ok(None);
+                    };
+                    LaneRecordEntry::QueueCancelled {
+                        run_id: run_id.flatten(),
+                        entry_id,
+                    }
+                }
+                crate::LaneRecordType::QueueEnqueued
+                | crate::LaneRecordType::WriteDeferred
+                | crate::LaneRecordType::Usage => return Ok(None),
+            };
+            Ok(Some(SessionMutation::Record {
+                record: Arc::new(LaneRecord {
+                    id,
+                    seq,
+                    lane,
+                    timestamp_ms,
+                    record: Arc::new(record),
+                }),
+            }))
         }
     }
 
-    struct TimestampDe(i64);
+    let mut deserializer = serde_json::Deserializer::from_slice(line);
+    let parsed =
+        match serde::de::Deserializer::deserialize_map(&mut deserializer, FastRecordVisitor) {
+            Ok(Some(parsed)) => {
+                deserializer.end().ok()?;
+                parsed
+            }
+            Ok(None) => return None,
+            Err(error) if is_recursion_limit_error(&error) => {
+                let mut deserializer = serde_json::Deserializer::from_slice(line);
+                deserializer.disable_recursion_limit();
+                let parsed = serde::de::Deserializer::deserialize_map(
+                    serde_stacker::Deserializer::new(&mut deserializer),
+                    FastRecordVisitor,
+                )
+                .ok()??;
+                deserializer.end().ok()?;
+                parsed
+            }
+            Err(_) => return None,
+        };
+    Some(parsed)
+}
 
-    impl<'de> Deserialize<'de> for TimestampDe {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            crate::types::iso_timestamp_ms::deserialize(deserializer).map(Self)
-        }
-    }
-
+fn try_decode_fast_message_entry(line: &[u8]) -> Option<SessionMutation> {
     struct FastMessageEntryVisitor;
 
     impl<'de> serde::de::Visitor<'de> for FastMessageEntryVisitor {
@@ -843,7 +1306,14 @@ fn is_recursion_limit_error(error: &serde_json::Error) -> bool {
 }
 
 fn decode_mutation(line: &[u8]) -> Result<SessionMutation, MutationDecodeError> {
-    if let Some(mutation) = try_decode_fast_message_entry(line) {
+    if line.starts_with(br#"{"kind":"record","#) {
+        if let Some(mutation) = try_decode_fast_record(line) {
+            return Ok(mutation);
+        }
+    } else if !line.starts_with(br#"{"kind":"lane","#)
+        && !line.starts_with(br#"{"kind":"fact","#)
+        && let Some(mutation) = try_decode_fast_message_entry(line)
+    {
         return Ok(mutation);
     }
     let raw: Arc<RawValue> = deserialize_shallow(line).map_err(MutationDecodeError::Json)?;
@@ -1480,5 +1950,100 @@ mod tests {
             )),
             Err(HistoryError::InvalidJson { .. })
         ));
+    }
+
+    #[test]
+    fn fast_lane_record_decode_matches_slow_path_and_roundtrips() {
+        let hdr = header();
+        let hdr_line = String::from_utf8(encode_header_line(&hdr).unwrap()).unwrap();
+        let records = [
+            serde_json::json!({
+                "kind": "record",
+                "id": "run-1",
+                "seq": 1,
+                "lane": "main",
+                "timestamp": "1970-01-01T00:00:01.000Z",
+                "type": "operation_started",
+                "sourceLeafId": null,
+                "intent": {
+                    "kind": "run",
+                    "originalPrompt": [],
+                    "initialMessages": []
+                }
+            }),
+            serde_json::json!({
+                "kind": "record",
+                "id": "step-1",
+                "seq": 2,
+                "lane": "main",
+                "timestamp": "1970-01-01T00:00:01.100Z",
+                "type": "step_attempt",
+                "runId": "run-1",
+                "step": "assistant",
+                "attempt": 1,
+                "resultEntryId": "entry-1"
+            }),
+            serde_json::json!({
+                "kind": "record",
+                "id": "tool-1",
+                "seq": 3,
+                "lane": "main",
+                "timestamp": "1970-01-01T00:00:01.200Z",
+                "type": "tool_started",
+                "runId": "run-1",
+                "assistantEntryId": "entry-1",
+                "toolIndex": 0,
+                "toolCallId": "call-1",
+                "toolName": "read",
+                "effectiveArgs": {"path": "README.md"},
+                "resultEntryId": "entry-2",
+                "replay": "safe"
+            }),
+            serde_json::json!({
+                "kind": "record",
+                "id": "fin-1",
+                "seq": 4,
+                "lane": "main",
+                "timestamp": "1970-01-01T00:00:01.300Z",
+                "type": "operation_finished",
+                "runId": "run-1",
+                "outcome": "completed"
+            }),
+        ];
+        let mut payload = hdr_line.clone();
+        for rec in &records {
+            let line = serde_json::to_string(rec).unwrap();
+            let fast = try_decode_fast_record(line.as_bytes()).expect("fast record decode");
+            let raw: Arc<RawValue> = deserialize_shallow(line.as_bytes()).unwrap();
+            let slow = decode_mutation_raw(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(&fast).unwrap(),
+                serde_json::to_value(&slow).unwrap()
+            );
+            payload.push_str(&line);
+            payload.push('\n');
+        }
+        let state = decode_jsonl_bytes(Arc::from(payload.into_bytes()))
+            .unwrap()
+            .into_state();
+        assert_eq!(state.sequence(), 4);
+
+        // Extra unknown field falls back cleanly without breaking slow path.
+        let extra = serde_json::json!({
+            "kind": "record",
+            "id": "abort-1",
+            "seq": 1,
+            "lane": "main",
+            "timestamp": "1970-01-01T00:00:01.400Z",
+            "type": "abort_requested",
+            "runId": "run-1",
+            "extraField": true
+        });
+        let extra_line = serde_json::to_string(&extra).unwrap();
+        assert!(try_decode_fast_record(extra_line.as_bytes()).is_none());
+        let state = decode_jsonl_bytes(Arc::from(format!("{hdr_line}{extra_line}\n").into_bytes()))
+            .unwrap()
+            .into_state();
+        assert_eq!(state.sequence(), 1);
     }
 }

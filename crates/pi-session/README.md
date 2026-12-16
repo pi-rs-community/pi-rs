@@ -28,7 +28,12 @@ the store's Tokio executor so caller cancellation never leaves external storage 
 Deferred persistent journals materialize lazily on the first user or assistant message
 (`SessionState::has_conversation` / `ValidatedBatch::contains_conversation`), passing the header and
 complete backlog to `SessionJournal::materialize(&header, &backlog)`; write failures roll back
-without advancing in-memory state. `SessionHistory` provides its read-only view, `SessionDocument`
+without advancing in-memory state. Subsequent appends carry a `CommitDurability` hint (`Durable` for
+assistant responses, side-effecting tool boundaries, and operation completion; `Buffered` for
+intermediate turn/lifecycle records), and `SessionStore::sync()` flushes any buffered writes on
+graceful close or eviction (allowing storage adapters like `pi-session-jsonl`'s
+`SyncPolicy::Boundary` to coalesce `fsync` at turn boundaries while preserving process-crash
+durability). `SessionHistory` provides its read-only view, `SessionDocument`
 holds a complete history snapshot, and `SessionLocation` (`Ephemeral`, `Memory`, `File`, `Opaque`)
 classifies storage location and deduplication identity. Direct storage operations return
 `HistoryError`; product operations use `SessionError` (`SessionError::from` crosses the seam).
@@ -212,4 +217,4 @@ appended or replaced input that has not reached a provider, including when metad
 
 Native plugins return `BoundaryResult` from `Plugin::turn_end` or
 `Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The current
-contract is native ABI 47; rebuild native plugins with the current SDK and constructor symbols.
+contract is native ABI 48; rebuild native plugins with the current SDK and constructor symbols.
