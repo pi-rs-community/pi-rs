@@ -199,7 +199,7 @@ impl ApprovalService {
         }
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT grant_id, approval_id, session_id, tool_name,
                             canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
                      FROM approval_grants
@@ -1122,7 +1122,7 @@ fn query_approvals_in_conn(
     match (session_id, status) {
         (Some(sid), Some(st)) => {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE session_id = ?1 AND status = ?2
@@ -1140,7 +1140,7 @@ fn query_approvals_in_conn(
         }
         (None, Some(st)) => {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE status = ?1
@@ -1158,7 +1158,7 @@ fn query_approvals_in_conn(
         }
         (Some(sid), None) => {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      WHERE session_id = ?1
@@ -1174,7 +1174,7 @@ fn query_approvals_in_conn(
         }
         (None, None) => {
             let mut stmt = conn
-                .prepare(&format!(
+                .prepare_cached(&format!(
                     "SELECT {PENDING_APPROVAL_SELECT_COLUMNS}
                      FROM pending_approvals
                      ORDER BY seq ASC"

@@ -144,7 +144,7 @@ impl SignalRuleStore {
         let today_local = format_local_date(now_ms, self.timezone)?;
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT rule_id, paused, last_matched_at_ms, last_triggered_at_ms,
                             wake_date_local, wakes_today, cap_notified_date_local,
                             coalesce_buckets_json, updated_at_ms

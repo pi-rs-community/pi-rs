@@ -56,7 +56,7 @@ pub(crate) fn sync_memories(
     engine.with_write_connection(|connection| {
         let transaction = connection.transaction()?;
         let mirrored_projects = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare_cached(
                 "SELECT DISTINCT project FROM memories WHERE project IS NOT NULL AND target='memory' ORDER BY project",
             )?;
             statement
@@ -162,7 +162,7 @@ pub(crate) fn sync_memories(
         }
         let rows = {
             let mut statement = transaction
-                .prepare("SELECT id,project,target,category,content FROM memories ORDER BY id ASC")?;
+                .prepare_cached("SELECT id,project,target,category,content FROM memories ORDER BY id ASC")?;
             statement
                 .query_map([], |row| {
                     Ok((

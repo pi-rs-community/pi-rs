@@ -211,7 +211,7 @@ impl DaemonStore {
         let mut paired_channels = Vec::new();
         if has_pairings_table {
             let mut stmt = conn
-                .prepare("SELECT channel_id FROM owner_pairings ORDER BY channel_id ASC;")
+                .prepare_cached("SELECT channel_id FROM owner_pairings ORDER BY channel_id ASC;")
                 .map_err(classify_sqlite_error)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))

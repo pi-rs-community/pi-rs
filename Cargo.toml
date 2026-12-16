@@ -185,16 +185,19 @@ pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-me
 pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedule" }
 
 [profile.release]
-# Optimize release artifacts for binary size while keeping default `panic = "unwind"`
-# because plugin isolation (`pi-plugin`, `pi-plugin-macros`), session observers,
-# MCP/subagent supervisors, and NAPI rely on `catch_unwind`.
+# Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which
+# preserves per-crate `opt-level = 3` hot-crate codegen better than fat LTO here)
+# while keeping default `panic = "unwind"` because plugin isolation (`pi-plugin`,
+# `pi-plugin-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
+# `catch_unwind`.
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
 # Keep size-optimized defaults for the workspace while enabling full speed/SIMD
-# optimization on the CPU-bound JSON, session replay, and search hot crates.
+# optimization on the CPU-bound JSON, session replay, skill discovery, JS bridge,
+# and search hot crates.
 [profile.release.package.serde_json]
 opt-level = 3
 
@@ -205,6 +208,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.pi-session-jsonl]
+opt-level = 3
+
+[profile.release.package.pi-plugin-skills]
+opt-level = 3
+
+[profile.release.package.pi-js-plugin]
 opt-level = 3
 
 [profile.release.package.memchr]

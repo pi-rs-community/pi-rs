@@ -230,7 +230,7 @@ impl PairingService {
     pub fn list_owner_pairings(&self) -> Result<Vec<crate::OwnerPairingEntry>, DaemonError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT channel_id, owner_user_id, paired_thread_json, paired_at_ms
                      FROM owner_pairings
                      ORDER BY channel_id ASC",
