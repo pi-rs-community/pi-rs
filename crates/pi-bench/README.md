@@ -193,33 +193,33 @@ and default warmup/sample counts (no concurrent builds during measurement):
 
 | Workload | `pi-ts` p50 | `pi-rs` p50 | `pi-rs` p95 | Comparison |
 | --- | ---: | ---: | ---: | ---: |
-| `session_io` / `branch_newest_50_of_16384` | 583.46 µs | 2.62 µs | 3.54 µs | 222.3× faster |
-| `tui_perf` / `tui_latest_context_usage_256_messages` | 2.58 µs | 42 ns | 83 ns | 61.5× faster |
+| `session_io` / `branch_newest_50_of_16384` | 583.46 µs | 3.00 µs | 3.75 µs | 194.5× faster |
+| `tui_perf` / `tui_latest_context_usage_256_messages` | 2.58 µs | 42 ns | 84 ns | 61.5× faster |
 | `tui_perf` / `tui_latest_context_usage_1024_messages` | 2.50 µs | 42 ns | 42 ns | 59.5× faster |
-| CLI `--help` cold start | 168.55 ms | 7.26 ms | 7.87 ms | 23.2× faster |
-| CLI `--version` cold start | 140.27 ms | 7.04 ms | 9.12 ms | 19.9× faster |
+| CLI `--help` cold start | 168.55 ms | 5.90 ms | 6.78 ms | 28.6× faster |
+| CLI `--version` cold start | 140.27 ms | 6.62 ms | 8.07 ms | 21.2× faster |
 | Peak RSS (`--help`) | 111.9 MiB | 9.9 MiB | — | 11.3× smaller |
-| `session_io` / `allocate_new_with_1000_sessions` | 14.71 µs | 1.58 µs | 1.88 µs | 9.3× faster |
-| `session_io` / `fork_16384_from_16384` | 91.99 ms | 19.25 ms | 22.32 ms | 4.8× faster |
-| `tui_perf` / `tui_discover_sessions_20_project_200_other` | 12.88 ms | 3.24 ms | 3.62 ms | 4.0× faster |
-| `skills_discovery` / `discover_skills_400` | 71.00 ms | 21.55 ms | 22.98 ms | 3.3× faster |
-| `coding_startup` / `create_session_empty_project` | 4.54 ms | 1.51 ms | 1.74 ms | 3.0× faster |
-| `coding_startup` / `create_session_1000_existing_sessions` | 4.49 ms | 1.78 ms | 3.27 ms | 2.5× faster |
-| `coding_startup` / `create_session_with_400_skills` | 68.95 ms | 27.91 ms | 32.17 ms | 2.5× faster |
-| `skills_discovery` / `discover_skills_64` | 8.78 ms | 4.27 ms | 4.87 ms | 2.1× faster |
-| `tool_search_io` / `find_glob_rs_1000_files` | 10.64 ms | 5.45 ms | 6.57 ms | 2.0× faster |
-| `coding_startup` / `create_session_with_auth_json` | 3.90 ms | 2.11 ms | 2.54 ms | 1.8× faster |
-| `tool_search_io` / `find_glob_miss_1000_files` | 9.86 ms | 5.54 ms | 6.67 ms | 1.8× faster |
-| `session_resume` / `resume_large` (12,288 entries) | 19.59 ms | 12.86 ms | 13.35 ms | 1.5× faster |
-| `tui_perf` / `tui_incremental_streaming_markdown_20_blocks` | 181.79 µs | 123.12 µs | 138.54 µs | 1.5× faster |
-| `session_resume` / `resume_medium` (3,072 entries) | 4.75 ms | 3.73 ms | 4.59 ms | 1.3× faster |
-| `session_commit` / `append_after_16384_entries` | 792 ns | 625 ns | 1.88 µs | 1.3× faster |
-| `skills_discovery` / `before_agent_start_400_skills` | 247.88 µs | 197.83 µs | 248.42 µs | 1.3× faster |
-| `session_io` / `resolve_known-999_with_1000_sessions` | 49.82 ms | 43.38 ms | 48.26 ms | 1.1× faster |
-| `session_io` / `resolve_missing_with_1000_sessions` | 47.90 ms | 44.03 ms | 44.55 ms | 1.09× faster |
-| `session_resume` / `resume_small` (192 entries) | 407.38 µs | 416.33 µs | 681.12 µs | 1.02× slower |
-| `tool_search_io` / `grep_literal_miss_1000_files` | 49.78 ms | 54.86 ms | 70.82 ms | 1.10× slower |
-| `tool_search_io` / `grep_regex_matches_1000_files` | 43.16 ms | 51.67 ms | 75.22 ms | 1.20× slower |
+| `session_io` / `allocate_new_with_1000_sessions` | 14.71 µs | 1.58 µs | 1.67 µs | 9.3× faster |
+| `session_io` / `fork_16384_from_16384` | 91.99 ms | 18.16 ms | 21.73 ms | 5.1× faster |
+| `tui_perf` / `tui_discover_sessions_20_project_200_other` | 12.88 ms | 3.41 ms | 4.11 ms | 3.8× faster |
+| `skills_discovery` / `discover_skills_400` | 71.00 ms | 21.40 ms | 22.44 ms | 3.3× faster |
+| `coding_startup` / `create_session_empty_project` | 4.54 ms | 1.50 ms | 1.76 ms | 3.0× faster |
+| `coding_startup` / `create_session_with_400_skills` | 68.95 ms | 27.24 ms | 28.57 ms | 2.5× faster |
+| `coding_startup` / `create_session_1000_existing_sessions` | 4.49 ms | 1.80 ms | 2.40 ms | 2.5× faster |
+| `skills_discovery` / `discover_skills_64` | 8.78 ms | 3.84 ms | 5.04 ms | 2.3× faster |
+| `tool_search_io` / `find_glob_rs_1000_files` | 10.64 ms | 5.38 ms | 6.57 ms | 2.0× faster |
+| `coding_startup` / `create_session_with_auth_json` | 3.90 ms | 2.00 ms | 2.72 ms | 2.0× faster |
+| `tool_search_io` / `find_glob_miss_1000_files` | 9.86 ms | 5.38 ms | 6.53 ms | 1.8× faster |
+| `tui_perf` / `tui_incremental_streaming_markdown_20_blocks` | 181.79 µs | 121.67 µs | 154.88 µs | 1.5× faster |
+| `session_resume` / `resume_large` (12,288 entries) | 19.59 ms | 13.21 ms | 14.04 ms | 1.5× faster |
+| `session_resume` / `resume_medium` (3,072 entries) | 4.75 ms | 3.73 ms | 4.37 ms | 1.3× faster |
+| `skills_discovery` / `before_agent_start_400_skills` | 247.88 µs | 201.38 µs | 223.67 µs | 1.2× faster |
+| `session_commit` / `append_after_16384_entries` | 792 ns | 708 ns | 917 ns | 1.1× faster |
+| `session_io` / `resolve_known-999_with_1000_sessions` | 49.82 ms | 46.40 ms | 50.81 ms | 1.07× faster |
+| `session_io` / `resolve_missing_with_1000_sessions` | 47.90 ms | 44.99 ms | 47.72 ms | 1.06× faster |
+| `session_resume` / `resume_small` (192 entries) | 407.38 µs | 407.96 µs | 470.54 µs | 1.00× (parity) |
+| `tool_search_io` / `grep_literal_miss_1000_files` | 49.78 ms | 55.21 ms | 70.99 ms | 1.11× slower |
+| `tool_search_io` / `grep_regex_matches_1000_files` | 43.16 ms | 49.18 ms | 57.57 ms | 1.14× slower |
 
 Methodology notes:
 - `fork_16384_from_16384` in `pi-rs` includes atomic staging, `sync_data`, and rename; `pi-ts`
@@ -236,20 +236,20 @@ Methodology notes:
 
 | Suite | Case | p50 | p95 | mean |
 | --- | --- | ---: | ---: | ---: |
-| `stream_assembly` | `text_256x64` / `mixed_256x64` | 13.08 µs / 11.21 µs | 17.83 / 14.50 µs | 13.80 / 11.80 µs |
-| `stream_assembly` | `rpc_stream_2000x100` | 3.57 ms | 3.77 ms | 3.59 ms |
-| `generation_reload` | `reload_success_16_factories` / `reload_failure` | 4.92 µs / 916 ns | 6.75 / 1.00 µs | 5.29 µs / 946 ns |
-| `session_commit` | `shared_snapshot` / `refresh_shared_snapshot` (16k) | 41 ns / 625 ns | 42 ns / 834 ns | 26 ns / 705 ns |
-| `session_resume` | `indexed_branch` / `indexed_context` / `projection` (12k) | 87.29 µs / 166.21 µs / 119.17 µs | 95.83 / 196.71 / 131.04 µs | 87.84 / 172.24 / 122.79 µs |
-| `session_resume` | `resume_mixed_large` (12k mixed entries) | 10.79 ms | 13.14 ms | 10.92 ms |
-| `session_io` | `prompt_4096_hooks_4_next_turn` (`Strict` vs `Boundary`) | 15.98 ms vs 7.94 ms | 17.91 vs 8.08 ms | -50.3% with `Boundary` |
-| `session_io` | `parallel_readonly_tools_8` (`Strict` vs `Boundary`) | 49.76 ms vs 9.93 ms | 53.22 vs 11.19 ms | -80.0% with `Boundary` |
-| `session_stream` | `stream_256_deltas_after_4096_messages` | 17.33 ms | 19.09 ms | 17.26 ms |
-| `plugin_context` | `native_16_hooks_4096_messages` | 16.92 µs | 21.42 µs | 18.37 µs |
-| `plugin_context` | `js-encode-only_16_hooks_4096_messages` | 2.17 ms | 2.44 ms | 2.23 ms |
-| `coding_startup` | `create_session_online_stub_swr` (hanging remote catalog) | 4.21 ms | 5.76 ms | 4.43 ms |
-| `tui_perf` | `tui_streaming_delta_dark_256_pairs` | 131.79 µs | 147.62 µs | 133.76 µs |
-| `tui_perf` | `tui_draw_cached_frame_256_pairs` | 110.62 µs | 123.21 µs | 112.55 µs |
-| `tui_perf` | `tui_plugin_chrome_tick_256_pairs` | 91.92 µs | 109.88 µs | 93.51 µs |
-| `tui_perf` | `tui_tidy_300_turns_open_code_200_lines_fullscreen` / `no_fullscreen` | 673.71 µs / 674.12 µs | 973.00 / 761.79 µs | 690.97 / 685.69 µs |
+| `stream_assembly` | `text_256x64` / `mixed_256x64` | 9.88 µs / 13.71 µs | 14.54 / 15.04 µs | 11.57 / 13.35 µs |
+| `stream_assembly` | `rpc_stream_2000x100` | 3.03 ms | 3.24 ms | 3.05 ms |
+| `generation_reload` | `reload_success_16_factories` / `reload_failure` | 4.79 µs / 875 ns | 6.38 µs / 958 ns | 5.03 µs / 890 ns |
+| `session_commit` | `shared_snapshot` / `refresh_shared_snapshot` (16k) | 42 ns / 666 ns | 42 ns / 834 ns | 34 ns / 704 ns |
+| `session_resume` | `indexed_branch` / `indexed_context` / `projection` (12k) | 75.67 µs / 161.04 µs / 120.67 µs | 79.38 / 191.46 / 121.54 µs | 76.00 / 165.29 / 120.69 µs |
+| `session_resume` | `resume_mixed_large` (12k mixed entries) | 10.47 ms | 11.56 ms | 10.47 ms |
+| `session_io` | `prompt_4096_hooks_4_next_turn` (`Strict` vs `Boundary`) | 15.98 ms vs 6.10 ms | 17.00 vs 7.98 ms | -61.8% with `Boundary` |
+| `session_io` | `parallel_readonly_tools_8` (`Strict` vs `Boundary`) | 46.94 ms vs 10.08 ms | 49.12 vs 14.09 ms | -78.5% with `Boundary` |
+| `session_stream` | `stream_256_deltas_after_4096_messages` | 17.00 ms | 24.10 ms | 17.75 ms |
+| `plugin_context` | `native_16_hooks_4096_messages` | 16.62 µs | 20.38 µs | 16.89 µs |
+| `plugin_context` | `js-encode-only_16_hooks_4096_messages` | 2.05 ms | 2.27 ms | 2.07 ms |
+| `coding_startup` | `create_session_online_stub_swr` (hanging remote catalog) | 3.86 ms | 4.41 ms | 3.92 ms |
+| `tui_perf` | `tui_streaming_delta_dark_256_pairs` | 151.38 µs | 172.29 µs | 150.79 µs |
+| `tui_perf` | `tui_draw_cached_frame_256_pairs` | 108.12 µs | 109.92 µs | 108.24 µs |
+| `tui_perf` | `tui_plugin_chrome_tick_256_pairs` | 88.62 µs | 104.83 µs | 90.63 µs |
+| `tui_perf` | `tui_tidy_300_turns_open_code_200_lines_fullscreen` / `no_fullscreen` | 659.42 µs / 664.58 µs | 849.33 / 797.00 µs | 668.82 / 682.70 µs |
 | Release binary | `target/release/pi` (stripped, 0 dynamic exports) | 50.27 MiB | — | — |
