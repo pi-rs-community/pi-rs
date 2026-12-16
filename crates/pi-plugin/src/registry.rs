@@ -115,7 +115,7 @@ impl RegistriesBuilder {
     }
 
     /// Freezes completion data with the command; duplicate registration within
-    /// the same [`CommandSource`] changes neither. Distinct command sources
+    /// the same [`crate::CommandSource`] changes neither. Distinct command sources
     /// (for example `Extension` vs `Prompt`) may coexist under the same name
     /// and are resolved deterministically by source priority (`Extension` >
     /// `Skill` > `Prompt`).
@@ -476,7 +476,7 @@ impl FrozenRegistries {
             .find_map(|ext| Arc::downcast::<T>(Arc::clone(&ext.value)).ok())
     }
 
-    /// Looks up a command registered under an exact [`CommandSource`].
+    /// Looks up a command registered under an exact [`crate::CommandSource`].
     pub fn command_for_source(
         &self,
         source: crate::CommandSource,

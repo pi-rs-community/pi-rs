@@ -63,13 +63,13 @@ Execution contexts and `PrepareContext` expose `env()` as an immutable, domain-n
 boundaries) and zero-cost in-process typed extensions. Coding plugins and hosts layer
 `WorkspaceSnapshot`, `cwd`, `agent_dir`, and `project_trusted` onto `Environment` through
 `pi-workspace` (`CodingContextExt`, `coding_environment`, and metadata keys `"pi-rs.workspace"`,
-`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 43
+`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 47
 and the exact-build fingerprint reject artifacts with previous context layouts.
 
 Native callbacks receive Pi plugin capabilities directly on their context. There is no `pi()`
-accessor and plugins never retain or lock the concrete `AgentSession`. The host PluginContext is
-implemented by `pi-session` against `AgentSession` / `PiSession` / `PiRuntime`; the native path does
-not use the JavaScript `query` / `notify` / `request` wire protocol:
+accessor and plugins never retain or lock the concrete `Session` or internal `Generation`. The host
+`PiPluginContext` is implemented by `pi-session` against `Session` / `Generation` / `PiRuntime`;
+the native path does not use the JavaScript `query` / `notify` / `request` wire protocol:
 
 ```rust
 #[pi_plugin::native_plugin]
@@ -128,7 +128,7 @@ state and observations belong to plugins, not a core type-erased state bag. Fore
 own state between `agent_start` and `agent_end`; ephemeral callers attach fresh tool-hook-only
 plugin instances to own their private state through completion or cancellation.
 
-`context.session.record_usage(usage, details)` attributes detached provider work to the parent
+`context.session.record_usage(usage, details).await` attributes detached provider work to the parent
 session without adding a message or context entry. The host persists it as an explicit signed
 usage adjustment; `details` should identify the task so accounting consumers can distinguish the
 source. It remains available while an awaited shutdown hook is finishing and retires with the
@@ -303,7 +303,7 @@ registries, sessions and provider credentials are also unavailable during prepar
 Direct callers use `PrepareContext::new(environment)` (or `pi_workspace::coding_prepare_context`
 for Coding); runtime callers configure `.env(environment)` on `PiRuntime::builder()` and register
 `prepare_plugin::<P>(options)`. Native loaders use the same resolved trust for discovery and
-preparation. Rebuild native libraries against this SDK: ABI 43 and the exact-build fingerprint
+preparation. Rebuild native libraries against this SDK: ABI 47 and the exact-build fingerprint
 reject artifacts using previous context layouts.
 
 ## Local loading / 本地加载
@@ -626,8 +626,9 @@ ABI 5 added the generation-bound Pi product context shared by agent, tool prepar
 command, provider, and session callbacks. ABI 4 added provider header/response hooks,
 ABI 3 added macro-derived agent hook interests, and ABI 2 added the shared `AgentContext` /
 `added_tool_names` surface. Older artifacts are rejected before any Rust-ABI constructor is
-resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 40 constructors use the
-`pi_plugin_create_v40` and `pi_provider_plugin_create_v40` symbols. Rebuild every native plugin
+resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 47 constructors use the
+`pi_plugin_create_v47`, `pi_plugin_create_tui_v47`, `pi_provider_plugin_create_v47`, and
+`pi_channel_plugin_create_v47` symbols. Rebuild every native plugin
 against the current SDK after upgrading the host.
 
 Every factory call creates a fresh instance. Runtime and session reload continue to use the existing
