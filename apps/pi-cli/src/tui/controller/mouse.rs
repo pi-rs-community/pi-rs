@@ -834,8 +834,11 @@ pub(in crate::tui) fn handle_mouse_event(
         dirty = true;
     }
     for effect in queued {
-        let needs_reload =
-            crate::tui::ratatui_host::execute_tui_effect(effect, app, Some(clipboard), None);
+        let needs_reload = crate::tui::ratatui_host::execute_tui_effect_without_session(
+            effect,
+            app,
+            Some(clipboard),
+        );
         if needs_reload {
             app.host
                 .pending_tui_effects

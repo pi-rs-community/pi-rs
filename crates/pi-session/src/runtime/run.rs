@@ -1,31 +1,21 @@
-use super::activity::{ActivityPhase, CancellationStage};
+use super::activity::{ActivityGuard, ActivityPhase, CancellationStage};
 use super::options::AutoRetrySettings;
 use super::{
-    AgentSession, PreparedSessionPrompt, PromptDisposition, PromptOutcome, SessionInput,
+    Generation, PreparedSessionPrompt, PromptDisposition, PromptOutcome, SessionInput,
     SessionSubmission,
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
-use pi_core::{AbortHandle, Message, StopReason};
-use pi_plugin::{CommandOutcome, InputStreamingBehavior};
+use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
+use pi_plugin::{CommandOutcome, InputStreamingBehavior, ProviderErrorClass};
 use pi_runtime::PreparedTextSubmission;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,
     RunStart, SpanStatus,
 };
 
-impl AgentSession {
-    /// Invokes an exact registered command from a product control.
-    ///
-    /// Unknown names are errors, never model input. The existing submission
-    /// pipeline executes handled commands immediately even during an active
-    /// run; transformed input passes through input hooks and the normal queue
-    /// exactly once. This does not manufacture a tool call or result.
-    pub async fn invoke_command(
-        &self,
-        name: &str,
-        arguments: &str,
-    ) -> Result<PromptOutcome, SessionError> {
+impl Generation {
+    pub(crate) fn validate_registered_command(&self, name: &str) -> Result<(), SessionError> {
         self.ensure_open()?;
         if name.is_empty()
             || name
@@ -41,6 +31,22 @@ impl AgentSession {
                 "registered command is unavailable: {name}"
             )));
         }
+        Ok(())
+    }
+
+    /// Invokes an exact registered command from a product control.
+    ///
+    /// Unknown names are errors, never model input. The existing submission
+    /// pipeline executes handled commands immediately even during an active
+    /// run; transformed input passes through input hooks and the normal queue
+    /// exactly once. This does not manufacture a tool call or result.
+    #[cfg(test)]
+    pub async fn invoke_command(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Result<PromptOutcome, SessionError> {
+        self.validate_registered_command(name)?;
         self.prompt(if arguments.is_empty() {
             format!("/{name}")
         } else {
@@ -93,35 +99,9 @@ impl AgentSession {
             return Err(SessionError::Runtime("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.".into()));
         }
         if self.accepts_live_messages() {
-            let SessionSubmission::Text {
-                display_text,
-                input,
-            } = submission
-            else {
-                unreachable!("text command preparation only produces text submissions");
-            };
-            let expected = self.activity.delivery_target()?;
-            let prepared = self
-                .runtime
-                .process_queued_input_after_command(
-                    display_text,
-                    input.text,
-                    input.images,
-                    input.source,
-                    streaming_behavior,
-                )
+            let outcome = self
+                .enqueue_live_text_submission(submission, streaming_behavior)
                 .await?;
-            let outcome = if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
-                PromptOutcome::Handled
-            } else {
-                let kind = match streaming_behavior {
-                    Some(InputStreamingBehavior::Steer) => QueueKind::Steer,
-                    Some(InputStreamingBehavior::FollowUp) => QueueKind::FollowUp,
-                    None => return Err(SessionError::Runtime("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into())),
-                };
-                self.activity
-                    .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)?
-            };
             receipt(outcome.disposition());
             return Ok(outcome);
         }
@@ -142,9 +122,53 @@ impl AgentSession {
         })
     }
 
+    pub(crate) fn is_summarizing(&self) -> bool {
+        self.activity.is_summarizing()
+    }
+
+    pub(crate) async fn enqueue_live_text_submission(
+        &self,
+        submission: SessionSubmission,
+        streaming_behavior: Option<InputStreamingBehavior>,
+    ) -> Result<PromptOutcome, SessionError> {
+        let SessionSubmission::Text {
+            display_text,
+            input,
+        } = submission
+        else {
+            unreachable!("text command preparation only produces text submissions");
+        };
+        let expected = self.activity.delivery_target()?;
+        let prepared = self
+            .runtime
+            .process_queued_input_after_command(
+                display_text,
+                input.text,
+                input.images,
+                input.source,
+                streaming_behavior,
+            )
+            .await?;
+        if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
+            return Ok(PromptOutcome::Handled);
+        }
+        let kind = match streaming_behavior {
+            Some(InputStreamingBehavior::Steer) => QueueKind::Steer,
+            Some(InputStreamingBehavior::FollowUp) => QueueKind::FollowUp,
+            None => {
+                return Err(SessionError::Runtime(
+                    "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into(),
+                ));
+            }
+        };
+        self.activity
+            .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)
+            .await
+    }
+
     /// Commands may switch the current session, so they run before activity
     /// admission. Input hooks remain inside the admitted generation lease.
-    pub(super) async fn prepare_text_command(
+    pub(crate) async fn prepare_text_command(
         &self,
         mut input: SessionInput,
     ) -> Result<Option<SessionSubmission>, SessionError> {
@@ -169,6 +193,11 @@ impl AgentSession {
         }))
     }
 
+    pub(crate) async fn begin_submission_gate(&self, phase: ActivityPhase) -> ActivityGuard<'_> {
+        self.activity.begin(phase).await
+    }
+
+    #[cfg(test)]
     pub(super) async fn run_submission(
         &self,
         submission: SessionSubmission,
@@ -181,48 +210,19 @@ impl AgentSession {
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
-        self.run_submission_at_epoch(submission, admitted, self.submission_abort_epoch())
+        let operation = self.begin_submission_gate(ActivityPhase::Preparing).await;
+        self.execute_submission_locked(operation, submission, admitted)
             .await
     }
 
-    async fn run_submission_at_epoch(
+    pub(crate) async fn execute_submission_locked(
         &self,
+        _operation: ActivityGuard<'_>,
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
-        abort_epoch: u64,
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
-        let _operation = loop {
-            self.check_submission_epoch(abort_epoch)?;
-            if let Some(current) = self.refreshed_generation().await? {
-                return Box::pin(current.run_submission_at_epoch(
-                    submission,
-                    admitted,
-                    abort_epoch,
-                ))
-                .await;
-            }
-            let operation = self.activity.begin(ActivityPhase::Preparing).await;
-            self.check_submission_epoch(abort_epoch)?;
-            if let Some(current) = self.replacement_generation() {
-                drop(operation);
-                return Box::pin(current.run_submission_at_epoch(
-                    submission,
-                    admitted,
-                    abort_epoch,
-                ))
-                .await;
-            }
-            // A previous activity or another submitter may have won admission
-            // while we waited. Recheck at the actual boundary; never hold the
-            // activity gate while asking the manager to replace this generation.
-            if self.generation_is_stale()? {
-                drop(operation);
-                continue;
-            }
-            self.ensure_open()?;
-            self.abandon_interrupted_locked().await?;
-            break operation;
-        };
+        self.ensure_open()?;
+        self.abandon_interrupted_locked().await?;
         let (prepared, run_id) = match submission {
             SessionSubmission::Text {
                 display_text,
@@ -250,12 +250,15 @@ impl AgentSession {
                 if self.activity.is_aborted() {
                     return Ok(None);
                 }
-                let run_id = self.activity.begin_text(
-                    prepared.generation(),
-                    prepared.display_text(),
-                    prepared.text(),
-                    prepared.user_message(),
-                )?;
+                let run_id = self
+                    .activity
+                    .begin_text(
+                        prepared.generation(),
+                        prepared.display_text(),
+                        prepared.text(),
+                        prepared.user_message(),
+                    )
+                    .await?;
                 (PreparedSessionPrompt::Text(prepared), run_id)
             }
             SessionSubmission::Messages(messages) => {
@@ -269,7 +272,8 @@ impl AgentSession {
                 }
                 let run_id = self
                     .activity
-                    .begin_messages(prepared.generation(), prepared.messages())?;
+                    .begin_messages(prepared.generation(), prepared.messages())
+                    .await?;
                 (PreparedSessionPrompt::Messages(prepared), run_id)
             }
             SessionSubmission::Queued => {
@@ -286,14 +290,15 @@ impl AgentSession {
                 }
                 let run_id = self
                     .activity
-                    .begin_queued(prepared.generation(), &entry_id)?;
+                    .begin_queued(prepared.generation(), &entry_id)
+                    .await?;
                 (PreparedSessionPrompt::Messages(prepared), run_id)
             }
             SessionSubmission::ContinueStopped => {
                 if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
                     return Ok(None);
                 }
-                self.omit_trailing_stopped_assistants()?;
+                self.omit_trailing_stopped_assistants().await?;
                 if !has_continuable_stopped_tail_in(&self.runtime.agent().state().messages) {
                     return Ok(None);
                 }
@@ -305,11 +310,16 @@ impl AgentSession {
                 if self.activity.is_aborted() {
                     return Err(SessionError::Cancelled("session continuation"));
                 }
-                let run_id = self.activity.begin_continuation(prepared.generation())?;
+                let run_id = self
+                    .activity
+                    .begin_continuation(prepared.generation())
+                    .await?;
                 (PreparedSessionPrompt::Continue(prepared), run_id)
             }
         };
-        self.activity.activate_idle_queue(self.runtime.agent())?;
+        self.activity
+            .activate_idle_queue(self.runtime.agent())
+            .await?;
         admitted();
         let telemetry = self.runtime.agent().telemetry_context();
         let run_span = telemetry.start_span::<RunSpan>(RunStart {
@@ -325,11 +335,13 @@ impl AgentSession {
             },
             kind: RunOperationKind::Run,
         });
+        let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
         let recorded = match prepared {
-            PreparedSessionPrompt::Text(prepared) => prepared.run().await,
-            PreparedSessionPrompt::Messages(prepared) => prepared.run().await,
-            PreparedSessionPrompt::Continue(prepared) => prepared.run().await,
+            PreparedSessionPrompt::Text(prepared) => prepared.run_with_abort(abort).await,
+            PreparedSessionPrompt::Messages(prepared) => prepared.run_with_abort(abort).await,
+            PreparedSessionPrompt::Continue(prepared) => prepared.run_with_abort(abort).await,
         };
+        drop(_agent_cancel);
         let mut result = match recorded {
             Ok(outcome) => self.finish_prompt_locked(outcome).await,
             Err(error) => Err(SessionError::from(error)),
@@ -348,7 +360,8 @@ impl AgentSession {
         }
         let finish_result = self
             .activity
-            .finish_run(self.runtime.agent(), &run_id, &result);
+            .finish_run(self.runtime.agent(), &run_id, &result)
+            .await;
         self.emit_agent_settled().await;
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
@@ -381,7 +394,7 @@ impl AgentSession {
     /// a batch that did commit remains authoritative even if a later listener
     /// failed. This is an in-memory repair and appends no history entry.
     pub(super) fn restore_discovery_selection_after_failure(&self) -> Result<(), SessionError> {
-        if let Some(selected) = self.store.selected_active_tools()? {
+        if let Some(selected) = self.log.selected_active_tools()? {
             let effective = self.activity.tool_selection.without_unavailable(selected);
             if effective != self.runtime.active_tools() {
                 self.runtime.set_active_tools(effective)?;
@@ -457,12 +470,13 @@ impl AgentSession {
         };
         self.activity
             .enqueue_text(self.runtime.agent(), expected, kind, prepared)
+            .await
     }
 
     /// Enqueues an extension-created user or custom message without running
     /// text preprocessing. The durable queue record is committed before the
     /// live agent can observe steer/follow-up delivery.
-    pub fn enqueue_message(
+    pub async fn enqueue_message(
         &self,
         message: Message,
         kind: QueueKind,
@@ -470,12 +484,13 @@ impl AgentSession {
         self.ensure_open()?;
         self.activity
             .enqueue_message(self.runtime.agent(), message, kind)
+            .await
     }
 
     /// Clears durable and live queues together and returns their editor-ready text.
-    pub fn clear_queue(&self) -> Result<QueueSnapshot, SessionError> {
+    pub async fn clear_queue(&self) -> Result<QueueSnapshot, SessionError> {
         self.ensure_open()?;
-        self.activity.clear_queue(self.runtime.agent())
+        self.activity.clear_queue(self.runtime.agent()).await
     }
 
     /// Store preprocessed input for the next explicitly requested run, without
@@ -498,9 +513,11 @@ impl AgentSession {
         self.ensure_open()?;
         self.activity
             .enqueue_text(self.runtime.agent(), None, QueueKind::NextRun, prepared)
+            .await
     }
 
     /// Explicitly run one durable next-run item. Opening/resuming never calls this.
+    #[cfg(test)]
     pub async fn run_next_queued(&self) -> Result<PromptOutcome, SessionError> {
         Ok(
             match self.run_submission(SessionSubmission::Queued).await? {
@@ -528,6 +545,7 @@ impl AgentSession {
     /// omitted from provider context via durable `ContextEdit` entries before invoking
     /// the model. Returns [`PromptOutcome::Handled`] when there is no stopped turn to
     /// continue.
+    #[cfg(test)]
     pub async fn continue_stopped(&self) -> Result<PromptOutcome, SessionError> {
         self.ensure_open()?;
         if self.activity.is_summarizing() {
@@ -549,7 +567,7 @@ impl AgentSession {
         )
     }
 
-    fn omit_trailing_stopped_assistants(&self) -> Result<(), SessionError> {
+    async fn omit_trailing_stopped_assistants(&self) -> Result<(), SessionError> {
         let max_steps = self.runtime.agent().state().messages.len();
         for _ in 0..max_steps {
             let trailing = self
@@ -574,31 +592,36 @@ impl AgentSession {
             let Some(assistant) = trailing else {
                 break;
             };
-            self.context_updates.omit_failed_assistant(&assistant)?;
+            self.context_updates
+                .omit_failed_assistant(&assistant)
+                .await?;
         }
         Ok(())
     }
 
-    pub fn cancel_queued(&self, entry_id: &str) -> Result<(), SessionError> {
+    pub async fn cancel_queued(&self, entry_id: &str) -> Result<(), SessionError> {
         self.ensure_open()?;
         self.activity
             .edit_queue(self.runtime.agent(), entry_id, None)
+            .await
     }
 
     /// Move inside one delivery queue; `None` means its end. Old IDs are rejected
     /// when an agent has consumed input or another editor has already moved it.
-    pub fn move_queued(&self, entry_id: &str, before: Option<&str>) -> Result<(), SessionError> {
+    pub async fn move_queued(
+        &self,
+        entry_id: &str,
+        before: Option<&str>,
+    ) -> Result<(), SessionError> {
         self.ensure_open()?;
         self.activity
             .edit_queue(self.runtime.agent(), entry_id, Some(before))
+            .await
     }
 
     /// Requests cancellation without waiting for the operation gate. Any
     /// undelivered queue items are retained for [`Self::clear_queue`].
-    pub fn abort(&self) {
-        if let Some(epoch) = self.submission_abort_epoch.get() {
-            epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+    pub(crate) fn abort(&self) {
         self.activity.abort();
         self.runtime.abort();
     }
@@ -640,6 +663,7 @@ impl AgentSession {
             .await?;
         self.activity
             .enqueue_text(self.runtime.agent(), Some(expected), kind, prepared)
+            .await
     }
 
     /// Runs a protocol-neutral, already-structured message batch.
@@ -705,9 +729,9 @@ impl AgentSession {
                     retry_attempt = 0;
                     self.activity.set_retry_attempt(0);
                 }
-                if retry {
+                if retry && !self.activity.is_aborted() {
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
             }
@@ -717,7 +741,7 @@ impl AgentSession {
                 && !self.activity.is_aborted()
                 && retry_settings.enabled
                 && retry_attempt < retry_settings.max_retries
-                && is_retryable_assistant_outcome(&outcome)
+                && self.is_retryable_assistant_outcome(&outcome)
             {
                 retry_attempt = retry_attempt.saturating_add(1);
                 self.activity.set_retry_attempt(retry_attempt);
@@ -731,7 +755,9 @@ impl AgentSession {
                         .to_string(),
                 );
                 if let Some(assistant) = last_assistant(&outcome) {
-                    self.context_updates.omit_failed_assistant(assistant)?;
+                    self.context_updates
+                        .omit_failed_assistant(assistant)
+                        .await?;
                 }
                 if !self.wait_for_retry_delay(delay_ms).await {
                     self.events.publish_auto_retry_end(
@@ -745,7 +771,7 @@ impl AgentSession {
                     // its error outcome because no aborted response was started.
                     return Ok(outcome);
                 }
-                match self.runtime.continue_activity().await {
+                match self.continue_activity_with_cancellation().await {
                     Ok(retried) => {
                         continued_messages.append(&mut outcome.new_messages);
                         outcome = retried;
@@ -782,7 +808,7 @@ impl AgentSession {
             if !self.activity.is_aborted() && outcome.stop != AgentLoopStop::Aborted {
                 if !self.activity.is_stopped() && self.runtime.agent().has_queued_messages() {
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
                 let (abort, signal) = AbortHandle::new();
@@ -797,7 +823,7 @@ impl AgentSession {
                 let run_id = pi_core::RunId::new(
                     self.activity
                         .run_id()
-                        .unwrap_or_else(|| self.store.id().to_owned()),
+                        .unwrap_or_else(|| self.log.id().to_owned()),
                 );
                 let continuation = {
                     let _phase = self.activity.phase(ActivityPhase::BeforeSettle);
@@ -808,7 +834,7 @@ impl AgentSession {
                 if continuation? && !self.activity.is_aborted() && !self.activity.is_stopped() {
                     self.context_updates.reconcile()?;
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
             }
@@ -821,6 +847,13 @@ impl AgentSession {
             outcome.new_messages = continued_messages;
             return Ok(outcome);
         }
+    }
+
+    async fn continue_activity_with_cancellation(
+        &self,
+    ) -> Result<AgentLoopOutcome, pi_runtime::RuntimeError> {
+        let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
+        self.runtime.continue_activity_with_abort(abort).await
     }
 
     pub(super) async fn wait_for_retry_delay(&self, delay_ms: u64) -> bool {
@@ -861,21 +894,29 @@ pub(super) fn will_retry_after_agent_end(
     messages: &[Message],
     settings: AutoRetrySettings,
     attempt: u32,
+    classify: impl Fn(&AssistantMessage) -> ProviderErrorClass,
 ) -> bool {
     if !settings.enabled || attempt >= settings.max_retries {
         return false;
     }
     messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(message) => Some(
-            message.stop_reason == StopReason::Error
-                && !super::compaction::is_context_overflow_error(message)
-                && message.error_message.as_deref().is_some_and(|err| {
-                    !err.starts_with("Deferred poll exhausted retries")
-                        && pi_plugin::is_retryable_provider_error_message(err)
-                }),
-        ),
+        Message::Assistant(message) => Some(is_retryable_assistant_error(message, &classify)),
         _ => None,
     }) == Some(true)
+}
+
+/// Transient provider failures retry; overflow is recovered by compaction, and an
+/// exhausted deferred poll already spent its own retry budget.
+fn is_retryable_assistant_error(
+    message: &AssistantMessage,
+    classify: impl Fn(&AssistantMessage) -> ProviderErrorClass,
+) -> bool {
+    message.stop_reason == StopReason::Error
+        && message
+            .error_message
+            .as_deref()
+            .is_some_and(|error| !error.starts_with("Deferred poll exhausted retries"))
+        && classify(message) == ProviderErrorClass::Transient
 }
 
 pub(super) fn retry_delay_ms(base_delay_ms: u64, attempt: u32) -> u64 {
@@ -885,20 +926,12 @@ pub(super) fn retry_delay_ms(base_delay_ms: u64, attempt: u32) -> u64 {
     base_delay_ms.saturating_mul(multiplier)
 }
 
-pub(super) fn is_retryable_assistant_outcome(outcome: &AgentLoopOutcome) -> bool {
-    let Some(message) = last_assistant(outcome) else {
-        return false;
-    };
-    if message.stop_reason != StopReason::Error
-        || super::compaction::is_context_overflow_error(message)
-    {
-        return false;
+impl Generation {
+    fn is_retryable_assistant_outcome(&self, outcome: &AgentLoopOutcome) -> bool {
+        last_assistant(outcome).is_some_and(|message| {
+            is_retryable_assistant_error(message, |message| self.classify_assistant_error(message))
+        })
     }
-    let Some(error) = message.error_message.as_deref() else {
-        return false;
-    };
-    !error.starts_with("Deferred poll exhausted retries")
-        && pi_plugin::is_retryable_provider_error_message(error)
 }
 
 fn has_continuable_stopped_tail_in(messages: &[Message]) -> bool {

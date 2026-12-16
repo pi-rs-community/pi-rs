@@ -12,9 +12,9 @@ use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEndEvent};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    ActiveToolsEntry, AgentMessage, AgentSession, AgentSessionOptions, BranchQuery,
-    CompactionSettings, EntryQuery, ForkOptions, ForkPosition, ModelChangeEntry, QueueKind,
-    SessionEntry, SessionHeader, SessionMutation, SessionRecord, SessionStore, ThinkingLevelEntry,
+    ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
+    ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader, SessionLog,
+    SessionMutation, SessionOptions, SessionRecord, ThinkingLevelEntry,
 };
 use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -42,18 +42,18 @@ fn main() -> BenchResult {
                     ("sync_data_per_sample", "1".into()),
                 ]),
                 || {
-                    let fixture = seed.open()?;
+                    let fixture = seed.open(&executor)?;
                     if retained {
-                        fixture.store.set_name(Some("warm writer".into()))?;
+                        executor.block_on(fixture.log.set_name(Some("warm writer".into())))?;
                     }
                     Ok((fixture, (0..batch).map(message_entry).collect::<Vec<_>>()))
                 },
                 |(fixture, entries)| -> BenchResult<_> {
-                    Ok(fixture.store.append_batch(std::mem::take(entries))?)
+                    Ok(executor.block_on(fixture.log.append_batch(std::mem::take(entries)))?)
                 },
                 |(fixture, _), ids| {
                     assert_eq!(ids.len(), batch);
-                    assert_eq!(fixture.store.stats().message_count, 4_096 + batch as u64);
+                    assert_eq!(fixture.log.stats().message_count, 4_096 + batch as u64);
                     assert_eq!(
                         pi_session_jsonl::read_jsonl(&fixture.path)?
                             .stats
@@ -74,28 +74,35 @@ fn main() -> BenchResult {
                 config,
                 identity(&format!("fork:{kept}"), history),
                 parameter_map(&[("history_messages", history), ("kept_messages", kept)]),
-                || seed.open(),
+                || seed.open(&executor),
                 |fixture| -> BenchResult<_> {
-                    Ok(pi_session_jsonl::fork_jsonl_to_path(
-                        &fixture.store,
-                        fixture.directory.path().join("fork.jsonl"),
+                    let (fork_header, mutations, _) = fixture.log.prepare_fork(
                         SessionHeader::new("fork"),
                         &ForkOptions::Branch {
                             entry_id: Some(format!("message-{}", kept - 1)),
                             position: Some(ForkPosition::At),
                         },
+                    )?;
+                    let staged = executor.block_on(pi_session_jsonl::stage_jsonl_fork(
+                        fixture.directory.path().join("fork.jsonl"),
+                        fork_header,
+                        &mutations,
+                    ))?;
+                    Ok(SessionLog::from_opened(
+                        staged.commit(),
+                        executor.handle().clone(),
                     )?)
                 },
                 |fixture, fork| {
                     assert_eq!(fork.stats().message_count, kept as u64);
                     let disk = pi_session_jsonl::read_jsonl(fork.session_file().unwrap())?;
                     assert_eq!(fork.load()?.log, disk.log);
-                    assert_eq!(fixture.store.stats().message_count, history as u64);
+                    assert_eq!(fixture.log.stats().message_count, history as u64);
                     Ok(())
                 },
             )?);
         }
-        let fixture = seed.open()?;
+        let fixture = seed.open(&executor)?;
         let query = BranchQuery {
             entries: EntryQuery {
                 limit: Some(50),
@@ -109,7 +116,7 @@ fn main() -> BenchResult {
             identity("branch:50", history),
             parameter_map(&[("history_messages", history), ("limit", 50)]),
             || Ok(()),
-            |_| -> BenchResult<_> { Ok(black_box(fixture.store.find_entries_on_branch(&query)?)) },
+            |_| -> BenchResult<_> { Ok(black_box(fixture.log.find_entries_on_branch(&query)?)) },
             |_, records| {
                 assert_eq!(records.len(), 50);
                 assert_eq!(records[0].id, format!("message-{}", history - 1));
@@ -164,23 +171,30 @@ fn main() -> BenchResult {
             || {
                 let fixture = RuntimeFixture::new(&executor, &seed, true)?;
                 for index in 0..count {
-                    fixture
-                        .session()?
-                        .enqueue_message(message(index), QueueKind::NextRun)?;
+                    executor.block_on(
+                        fixture
+                            .session()?
+                            .queue()
+                            .enqueue_message(message(index), QueueKind::NextRun),
+                    )?;
                 }
                 Ok(fixture)
             },
-            |fixture| -> BenchResult<_> { Ok(fixture.session()?.clear_queue()?) },
+            |fixture| -> BenchResult<_> {
+                Ok(executor.block_on(fixture.session()?.queue().clear())?)
+            },
             |fixture, cleared| {
                 assert_eq!(cleared.follow_up.len(), count);
                 assert!(fixture.session()?.snapshot().queue.follow_up.is_empty());
-                let restored = executor.block_on(AgentSession::open_store(
+                let opened = executor
+                    .block_on(pi_session_jsonl::open_jsonl_journal(&fixture.storage.path))?;
+                let restored = executor.block_on(Session::open_standalone(
                     runtime(fixture.storage.directory.path())?,
-                    pi_session_jsonl::open_jsonl_handle(&fixture.storage.path)?,
+                    opened,
                     options(),
                 ))?;
                 assert!(restored.snapshot().queue.follow_up.is_empty());
-                executor.block_on(restored.shutdown());
+                executor.block_on(restored.close())?;
                 Ok(())
             },
         )?);
@@ -296,7 +310,7 @@ impl Seed {
         Ok(Self(bytes))
     }
 
-    fn open(&self) -> BenchResult<StoreFixture> {
+    fn open(&self, executor: &tokio::runtime::Runtime) -> BenchResult<StoreFixture> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session.jsonl");
         let mut file = File::create(&path)?;
@@ -307,9 +321,10 @@ impl Seed {
         file.write_all(&self.0)?;
         file.sync_all()?;
         drop(file);
-        let store = pi_session_jsonl::open_jsonl_handle(&path)?;
+        let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal(&path))?;
+        let log = SessionLog::from_opened(opened, executor.handle().clone())?;
         Ok(StoreFixture {
-            store,
+            log,
             path,
             directory,
         })
@@ -317,21 +332,21 @@ impl Seed {
 }
 
 struct StoreFixture {
-    store: SessionStore,
+    log: SessionLog,
     path: PathBuf,
     directory: TempDir,
 }
 
 struct RuntimeFixture<'a> {
     executor: &'a tokio::runtime::Runtime,
-    session: Option<Arc<AgentSession>>,
+    session: Option<Session>,
     runtime: Option<PiRuntime>,
     storage: StoreFixture,
 }
 
 impl<'a> RuntimeFixture<'a> {
     fn new(executor: &'a tokio::runtime::Runtime, seed: &Seed, opened: bool) -> BenchResult<Self> {
-        let storage = seed.open()?;
+        let storage = seed.open(executor)?;
         let runtime = Some(runtime(storage.directory.path())?);
         let mut fixture = Self {
             executor,
@@ -347,18 +362,21 @@ impl<'a> RuntimeFixture<'a> {
 
     fn open(&mut self) -> BenchResult {
         if let Some(runtime) = self.runtime.take() {
-            self.session = Some(self.executor.block_on(AgentSession::open_store(
+            let opened = self
+                .executor
+                .block_on(pi_session_jsonl::open_jsonl_journal(&self.storage.path))?;
+            self.session = Some(self.executor.block_on(Session::open_standalone(
                 runtime,
-                pi_session_jsonl::open_jsonl_handle(&self.storage.path)?,
+                opened,
                 options(),
             ))?);
         }
         Ok(())
     }
 
-    fn session(&self) -> BenchResult<&AgentSession> {
+    fn session(&self) -> BenchResult<&Session> {
         self.session
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| "session not opened".into())
     }
 }
@@ -366,13 +384,13 @@ impl<'a> RuntimeFixture<'a> {
 impl Drop for RuntimeFixture<'_> {
     fn drop(&mut self) {
         if let Some(session) = &self.session {
-            self.executor.block_on(session.shutdown());
+            let _ = self.executor.block_on(session.close());
         }
     }
 }
 
-fn options() -> AgentSessionOptions {
-    AgentSessionOptions::default().compaction(CompactionSettings {
+fn options() -> SessionOptions {
+    SessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..Default::default()
     })

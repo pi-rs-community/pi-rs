@@ -219,7 +219,7 @@ mod tests {
     use crate::{
         BranchQuery, EntryOrder, EntryQuery, LaneRecordEntry, LogItem, MAIN_LANE, OperationIntent,
         OperationOutcome, ProvisionedEntry, RecordQuery, SessionEntry, SessionEntryType,
-        SessionHeader, SessionStats, SessionStore, SessionUsage, UsageAttribution, UsageRecord,
+        SessionState, SessionStats, SessionUsage, UsageAttribution, UsageRecord,
     };
 
     fn agent_message(message: Message) -> crate::AgentMessage {
@@ -228,10 +228,6 @@ mod tests {
 
     fn shared_entry(entry: SessionEntry) -> crate::SharedSessionEntry {
         Arc::new(entry)
-    }
-
-    fn deferred_session() -> SessionStore {
-        SessionStore::ephemeral(SessionHeader::new("session")).unwrap()
     }
 
     fn started(id: &str, lane: &str) -> NewLaneRecord {
@@ -252,9 +248,9 @@ mod tests {
 
     #[test]
     fn all_mutation_kinds_share_one_sequence_and_lanes_share_one_tree() {
-        let session = deferred_session();
-        let root = session
-            .append_entry(
+        let mut session = SessionState::new();
+        let (root, batch) = session
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
                     entry: shared_entry(SessionEntry::message(agent_message(Message::User(
@@ -264,9 +260,13 @@ mod tests {
                 MAIN_LANE,
             )
             .unwrap();
-        session.create_lane("thread", Some(&root.id)).unwrap();
-        let child = session
-            .append_entry(
+        session.apply(batch);
+        let batch = session
+            .prepare_create_lane("thread", Some(&root.id))
+            .unwrap();
+        session.apply(batch);
+        let (child, batch) = session
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "child".to_string(),
                     entry: shared_entry(SessionEntry::Custom(crate::CustomEntry {
@@ -277,12 +277,23 @@ mod tests {
                 "thread",
             )
             .unwrap();
-        let operation = session.append_record(started("run", "thread")).unwrap();
-        session.set_name(Some("Example".to_string())).unwrap();
-        session
-            .set_label(&root.id, Some("checkpoint".to_string()))
+        session.apply(batch);
+        let (operation, batch) = session
+            .prepare_append_lane_record(started("run", "thread"))
             .unwrap();
-        session.move_lane(MAIN_LANE, Some(&child.id)).unwrap();
+        session.apply(batch);
+        let batch = session
+            .prepare_set_name(Some("Example".to_string()))
+            .unwrap();
+        session.apply(batch);
+        let batch = session
+            .prepare_set_label(&root.id, Some("checkpoint".to_string()))
+            .unwrap();
+        session.apply(batch);
+        let batch = session
+            .prepare_move_lane(MAIN_LANE, Some(&child.id))
+            .unwrap();
+        session.apply(batch);
 
         assert_eq!((root.parent_id.as_deref(), root.seq), (None, 1));
         assert_eq!((child.parent_id.as_deref(), child.seq), (Some("root"), 3));
@@ -302,7 +313,7 @@ mod tests {
 
     #[test]
     fn record_queries_and_open_operation_invariant_match_pi() {
-        let session = deferred_session();
+        let mut session = SessionState::new();
         assert!(
             session
                 .find_open_operations("missing", Some(2))
@@ -316,17 +327,20 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(invalid, HistoryError::InvalidQuery(_)));
-        let first = session.append_record(started("first", MAIN_LANE)).unwrap();
+        let (first, batch) = session
+            .prepare_append_lane_record(started("first", MAIN_LANE))
+            .unwrap();
+        session.apply(batch);
         assert_eq!(
             session.find_open_operations(MAIN_LANE, Some(2)).unwrap(),
             vec![first.clone()]
         );
         assert!(matches!(
-            session.append_record(started("second", MAIN_LANE)),
+            session.prepare_append_lane_record(started("second", MAIN_LANE)),
             Err(HistoryError::Storage(_))
         ));
-        session
-            .append_record(NewLaneRecord {
+        let (_finish, batch) = session
+            .prepare_append_lane_record(NewLaneRecord {
                 id: "finish".to_string(),
                 lane: MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::OperationFinished {
@@ -336,6 +350,7 @@ mod tests {
                 }),
             })
             .unwrap();
+        session.apply(batch);
         assert!(
             session
                 .find_open_operations(MAIN_LANE, Some(2))
@@ -346,9 +361,9 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_usage_before_mutating_storage() {
-        let session = deferred_session();
+        let session = SessionState::new();
         let error = session
-            .append_record(NewLaneRecord {
+            .prepare_append_lane_record(NewLaneRecord {
                 id: "invalid-usage".to_string(),
                 lane: MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
@@ -373,9 +388,9 @@ mod tests {
 
     #[test]
     fn filtered_branch_queries_and_signed_usage_ledger_match_pi() {
-        let session = deferred_session();
-        session
-            .append_entry(
+        let mut session = SessionState::new();
+        let (_r, batch) = session
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
                     entry: shared_entry(SessionEntry::message(agent_message(Message::User(
@@ -385,8 +400,9 @@ mod tests {
                 MAIN_LANE,
             )
             .unwrap();
-        session
-            .append_entry(
+        session.apply(batch);
+        let (_n, batch) = session
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "note".to_string(),
                     entry: shared_entry(SessionEntry::Custom(crate::CustomEntry {
@@ -397,6 +413,7 @@ mod tests {
                 MAIN_LANE,
             )
             .unwrap();
+        session.apply(batch);
         let assistant = Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
@@ -433,8 +450,8 @@ mod tests {
             end_turn: None,
             timestamp_ms: 1,
         });
-        session
-            .append_entry(
+        let (_a, batch) = session
+            .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "assistant".to_string(),
                     entry: shared_entry(SessionEntry::message(agent_message(assistant))),
@@ -442,10 +459,11 @@ mod tests {
                 MAIN_LANE,
             )
             .unwrap();
+        session.apply(batch);
         assert_eq!(session.stats().total_tokens, 20);
         assert_eq!(session.stats().cost_total, 10.0);
-        session
-            .append_record(NewLaneRecord {
+        let (_u, batch) = session
+            .prepare_append_lane_record(NewLaneRecord {
                 id: "usage".to_string(),
                 lane: MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
@@ -472,8 +490,9 @@ mod tests {
                 })),
             })
             .unwrap();
-        session
-            .append_record(NewLaneRecord {
+        session.apply(batch);
+        let (_adj, batch) = session
+            .prepare_append_lane_record(NewLaneRecord {
                 id: "adjustment".to_string(),
                 lane: MAIN_LANE.to_string(),
                 record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
@@ -494,6 +513,7 @@ mod tests {
                 })),
             })
             .unwrap();
+        session.apply(batch);
 
         assert_eq!(
             session

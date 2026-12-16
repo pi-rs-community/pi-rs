@@ -9,7 +9,7 @@ use pi_coding::{
 use pi_core::{Message, StopReason};
 use pi_plugin::SessionExecutionOrigin;
 use pi_plugin_budget::BudgetService;
-use pi_session::{MultiSessionManager, PromptOutcome, SessionGenerationOverlay};
+use pi_session::{PromptOutcome, SessionGenerationOverlay, SessionManager};
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};
 
@@ -211,7 +211,7 @@ fn base_coding_config(cwd: &Path, agent_dir: &Path, subagents: bool) -> Config {
     cfg
 }
 
-fn build_product_manager(cfg: Config) -> MultiSessionManager {
+fn build_product_manager(cfg: Config) -> SessionManager {
     let agent_dir = cfg.agent_dir.clone();
     let (trust, _rx) = ProjectTrustService::new(
         &agent_dir,
@@ -222,7 +222,7 @@ fn build_product_manager(cfg: Config) -> MultiSessionManager {
     .unwrap();
     let settings = SettingsManager::new(&agent_dir);
     let factory = ProductSessionFactory::new(cfg, trust, settings);
-    MultiSessionManager::new(factory)
+    SessionManager::new(factory)
 }
 
 fn extract_spawned_agent_id(messages: &[Value]) -> Option<String> {
@@ -325,15 +325,11 @@ async fn subagent_and_parent_share_sqlite_budget_and_block_on_next_turn() {
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, true));
     let parent = manager
-        .create_session(jsonl_session_options(agent_dir.join("parent.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("parent.jsonl")).unwrap())
         .await
         .unwrap();
 
-    let first_outcome = parent
-        .current()
-        .prompt("delegate work to subagent")
-        .await
-        .unwrap();
+    let first_outcome = parent.prompt("delegate work to subagent").await.unwrap();
     assert!(matches!(first_outcome, PromptOutcome::Agent(_)));
     let requests_after_first = server.request_count();
     assert_eq!(requests_after_first, 4);
@@ -347,11 +343,7 @@ async fn subagent_and_parent_share_sqlite_budget_and_block_on_next_turn() {
     assert!(report.contains("$1.05"), "report: {report}");
 
     // Next turn in parent is blocked pre-flight before hitting provider!
-    let PromptOutcome::Agent(parent_blocked) = parent
-        .current()
-        .prompt("another parent turn")
-        .await
-        .unwrap()
+    let PromptOutcome::Agent(parent_blocked) = parent.prompt("another parent turn").await.unwrap()
     else {
         panic!("expected Agent outcome");
     };
@@ -377,16 +369,16 @@ async fn subagent_and_parent_share_sqlite_budget_and_block_on_next_turn() {
     // An isolated subagent child session sharing the same manager / agent_dir is ALSO blocked pre-flight!
     let child = manager
         .create_session(
-            jsonl_session_options(agent_dir.join("child-direct.jsonl")).overlay(
-                SessionGenerationOverlay::new()
-                    .with_execution_origin(SessionExecutionOrigin::Subagent),
-            ),
+            jsonl_session_options(agent_dir.join("child-direct.jsonl"))
+                .unwrap()
+                .overlay(
+                    SessionGenerationOverlay::new()
+                        .with_execution_origin(SessionExecutionOrigin::Subagent),
+                ),
         )
         .await
         .unwrap();
-    let PromptOutcome::Agent(child_blocked) =
-        child.current().prompt("child follow-up").await.unwrap()
-    else {
+    let PromptOutcome::Agent(child_blocked) = child.prompt("child follow-up").await.unwrap() else {
         panic!("expected Agent outcome");
     };
     assert_eq!(server.request_count(), requests_after_first);
@@ -431,17 +423,16 @@ async fn live_slash_budget_command_unlocks_blocked_session_without_reload() {
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, false));
     let session = manager
-        .create_session(jsonl_session_options(agent_dir.join("live.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("live.jsonl")).unwrap())
         .await
         .unwrap();
 
     // Turn 1 spends $1.05, crossing $1.00 window limit.
-    let _ = session.current().prompt("spend first").await.unwrap();
+    let _ = session.prompt("spend first").await.unwrap();
     assert_eq!(server.request_count(), 1);
 
     // Turn 2 is blocked pre-flight (0 extra provider calls).
-    let PromptOutcome::Agent(blocked) = session.current().prompt("should block").await.unwrap()
-    else {
+    let PromptOutcome::Agent(blocked) = session.prompt("should block").await.unwrap() else {
         panic!("expected Agent outcome");
     };
     assert_eq!(server.request_count(), 1);
@@ -453,16 +444,11 @@ async fn live_slash_budget_command_unlocks_blocked_session_without_reload() {
     );
 
     // Run `/budget window 5.0` inside the live session WITHOUT calling `session.reload()`.
-    let cmd = session
-        .current()
-        .prompt("/budget window 5.0")
-        .await
-        .unwrap();
+    let cmd = session.prompt("/budget window 5.0").await.unwrap();
     assert!(matches!(cmd, PromptOutcome::Handled));
 
     // Next prompt immediately succeeds!
-    let PromptOutcome::Agent(unlocked) = session.current().prompt("now unlocked").await.unwrap()
-    else {
+    let PromptOutcome::Agent(unlocked) = session.prompt("now unlocked").await.unwrap() else {
         panic!("expected Agent outcome");
     };
     assert_eq!(server.request_count(), 2);
@@ -507,25 +493,23 @@ async fn compaction_is_cancelled_when_budget_exhausted_and_debited_when_allowed(
 
     let manager = build_product_manager(base_coding_config(&cwd, &agent_dir, false));
     let session = manager
-        .create_session(jsonl_session_options(agent_dir.join("compact.jsonl")))
+        .create_session(jsonl_session_options(agent_dir.join("compact.jsonl")).unwrap())
         .await
         .unwrap();
 
     // Two turns spend $0.40 + $0.40 = $0.80 (still < $1.00).
     let _ = session
-        .current()
         .prompt("first long discussion turn about budget architecture")
         .await
         .unwrap();
     let _ = session
-        .current()
         .prompt("second long discussion turn about sqlite wal ledger")
         .await
         .unwrap();
     assert_eq!(server.request_count(), 2);
 
     // Manual compaction is allowed ($0.80 < $1.00) and debits `origin = "compaction"` into `budget.db`.
-    let _compacted = session.current().compact(None).await.unwrap();
+    let _compacted = session.compaction().compact(None).await.unwrap();
     let requests_after_compact = server.request_count();
     assert!(
         requests_after_compact >= 3,
@@ -538,30 +522,20 @@ async fn compaction_is_cancelled_when_budget_exhausted_and_debited_when_allowed(
     assert!(report.contains("[compaction]"), "report: {report}");
 
     // Raise window temporarily to add fresh post-compaction turns, then lower window back to $1.00 so budget is exhausted.
+    let _ = session.prompt("/budget window 10.0").await.unwrap();
     let _ = session
-        .current()
-        .prompt("/budget window 10.0")
-        .await
-        .unwrap();
-    let _ = session
-        .current()
         .prompt("third long discussion turn after checkpoint so compaction has new messages")
         .await
         .unwrap();
     let _ = session
-        .current()
         .prompt("fourth long discussion turn after checkpoint so compaction has new messages")
         .await
         .unwrap();
-    let _ = session
-        .current()
-        .prompt("/budget window 1.0")
-        .await
-        .unwrap();
+    let _ = session.prompt("/budget window 1.0").await.unwrap();
     let requests_before_blocked_compact = server.request_count();
 
     // Now exhausted (>= $1.00) with uncompacted messages: `session_before_compact` cancels with `SessionError::Cancelled` and 0 extra HTTP requests!
-    let compact_blocked = session.current().compact(None).await;
+    let compact_blocked = session.compaction().compact(None).await;
     assert!(
         matches!(compact_blocked, Err(pi_session::SessionError::Cancelled(_))),
         "expected SessionError::Cancelled from BudgetPlugin::session_before_compact, got: {compact_blocked:?}"

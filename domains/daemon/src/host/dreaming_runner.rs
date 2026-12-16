@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use pi::MultiSessionManager;
+use pi::SessionManager;
 use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink};
 use pi_daemon_kernel::{
     DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
@@ -57,7 +57,7 @@ struct DaemonDreamHostFactory {
     agent_dir: PathBuf,
     owner_config: Config,
     settings: SettingsManager,
-    owner_manager: MultiSessionManager,
+    owner_manager: SessionManager,
     budget_service: Arc<BudgetService>,
     log_sink: Option<Arc<dyn ChannelLogSink>>,
 }
@@ -155,7 +155,7 @@ pub(super) fn build_daemon_dream_service(
     settings: SettingsManager,
     wiki_store: Arc<RwLock<Arc<WikiMemoryStore>>>,
     dreaming_config: Arc<RwLock<DreamingConfig>>,
-    owner_manager: MultiSessionManager,
+    owner_manager: SessionManager,
     budget_service: Arc<BudgetService>,
     dreaming_scheduler: DreamingScheduler,
     inbox: DurableInbox,
@@ -284,7 +284,7 @@ impl DaemonSessionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter(|entry| !entry.session.current().is_idle())
+            .filter(|entry| !entry.session.is_idle())
             .map(|entry| entry.session.id())
             .collect()
     }

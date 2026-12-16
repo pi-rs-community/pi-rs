@@ -25,6 +25,7 @@ mod tests {
         );
         let run = runtime
             .begin_launch("root", builtin_profile("delegate"), 4, false)
+            .await
             .unwrap();
 
         plugin
@@ -38,7 +39,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runtime.bind_child(run.id(), "other").unwrap_err(),
+            runtime.bind_child(run.id(), "other").await.unwrap_err(),
             LaunchError::UnknownAgent(run.id().to_string())
         );
     }

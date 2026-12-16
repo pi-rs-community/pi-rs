@@ -6,11 +6,13 @@ mod configuration;
 mod configuration_hooks;
 mod context;
 mod delivery;
-pub(crate) use delivery::SessionDelivery;
+mod error_class;
+pub(crate) use delivery::{DeliveryPlan, SessionDelivery};
 pub(crate) mod compaction;
 mod control;
 pub(crate) mod events;
 mod freshness;
+mod handle;
 mod lifecycle;
 mod navigation;
 mod observers;
@@ -19,22 +21,26 @@ mod recovery;
 mod run;
 mod selection_intent;
 mod shell;
+mod state;
 mod views;
+pub use handle::{GenerationHandle, WeakGenerationHandle};
 pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
 pub use shell::SessionShellExecutor;
 pub use views::{SessionCatalog, SessionHistory};
 
+pub(crate) use activity::ActivityPhase;
 use activity::SessionActivity;
 use context::ContextUpdates;
-pub(crate) use lifecycle::PreparedAgentSession;
+pub(crate) use lifecycle::PreparedGeneration;
 pub use recovery::{
     PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary, ReplayOptions, ResumeOutcome,
 };
 pub(crate) use recovery::{PendingSessionRecovery, SessionRecoveryPlan};
+use state::{SessionConfigState, SessionLifecycle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use pi_agent::AgentLoopOutcome;
 use pi_core::{ImageContent, Message};
@@ -45,12 +51,7 @@ use pi_runtime::{
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;
-use crate::{CompactionSettings, QueueKind, SessionCompactionPolicy, SessionContext, SessionStore};
-
-const SESSION_OPEN: u8 = 0;
-const SESSION_TRANSITIONING: u8 = 1;
-const SESSION_CLOSED: u8 = 2;
-const SESSION_SHUTTING_DOWN: u8 = 3;
+use crate::{QueueKind, SessionContext, SessionLog};
 
 #[derive(Debug, Clone)]
 pub struct ShellExecutionOptions {
@@ -153,37 +154,24 @@ impl From<&str> for SessionInput {
     }
 }
 
-pub struct AgentSession {
+pub(crate) struct Generation {
     runtime: PiRuntime,
-    store: SessionStore,
+    log: SessionLog,
     runtime_inventory: SessionRuntimeInventory,
-    model_switch: ModelSwitchPolicy,
-    scoped_models: Vec<pi_plugin::ScopedModel>,
-    settings_writer: Option<Arc<dyn SessionSettingsWriter>>,
+    config: SessionConfigState,
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
-    managed_candidate: AtomicBool,
-    generation_owner: std::sync::OnceLock<crate::WeakPiSession>,
-    generation_owner_ready: tokio::sync::watch::Sender<bool>,
-    submission_abort_epoch: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     context_updates: ContextUpdates,
     plugin_driver: Arc<PluginDriver>,
     diagnostic_subscriptions: Vec<pi_plugin::PluginDiagnosticSubscription>,
     executor: tokio::runtime::Handle,
     session_dispatch_context: SessionDispatchContext,
-    compaction_settings: Arc<RwLock<CompactionSettings>>,
-    compaction_settings_resolver: Option<Arc<dyn CompactionSettingsResolver>>,
-    context_window: Option<u64>,
-    branch_summary_reserve_tokens: u64,
-    lifecycle_state: Arc<AtomicU8>,
+    lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
     events: Arc<AgentSessionEventHub>,
     activity: Arc<SessionActivity>,
-    retry_settings: Arc<RwLock<AutoRetrySettings>>,
-    shell_executor: Option<Arc<dyn SessionShellExecutor>>,
-    compaction_policy: Arc<dyn SessionCompactionPolicy>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
-    /// Memoized `(store_sequence, context_tokens)` for `AgentSession::context_usage()`.
+    /// Memoized `(store_sequence, context_tokens)` for `Generation::context_usage()`.
     cached_context_tokens: std::sync::Mutex<Option<(u64, Option<u64>)>>,
 }
 
@@ -193,7 +181,7 @@ enum CompactionActivation {
     AfterRun,
 }
 
-enum SessionSubmission {
+pub(crate) enum SessionSubmission {
     Text {
         display_text: String,
         input: SessionInput,
@@ -232,39 +220,41 @@ struct CompletedCompaction {
     estimated_tokens_after: u64,
 }
 
-impl AgentSession {
+impl Generation {
     pub(crate) fn runtime(&self) -> &PiRuntime {
         &self.runtime
     }
 
     /// Read-only generation, model, tool and resource queries.
-    pub fn catalog(&self) -> crate::SessionCatalog<'_> {
+    pub(crate) fn catalog(&self) -> crate::SessionCatalog {
         crate::SessionCatalog {
-            runtime: &self.runtime,
+            runtime: self.runtime.clone(),
         }
     }
 
     /// Read-only queries over this session's journal.
-    pub fn history(&self) -> crate::SessionHistory<'_> {
-        crate::SessionHistory { store: &self.store }
+    pub(crate) fn history(&self) -> crate::SessionHistory {
+        crate::SessionHistory {
+            log: self.log.clone(),
+        }
     }
 
     /// Generation-bound capabilities for host and plugin adapters.
-    pub fn plugin_context(
+    pub(crate) fn plugin_context(
         &self,
         scope: pi_plugin::PluginContextScope,
     ) -> pi_plugin::PluginContextHandle {
         self.runtime.plugin_context_handle(scope)
     }
 
-    pub fn runtime_inventory(&self) -> &SessionRuntimeInventory {
+    pub(crate) fn runtime_inventory(&self) -> &SessionRuntimeInventory {
         &self.runtime_inventory
     }
 
     /// Returns the context window used by compaction for the active model.
     pub fn active_context_window(&self) -> Option<u64> {
         let (provider_id, model_id) = self.runtime.agent().model_selection();
-        self.context_window.or_else(|| {
+        self.config.context_window.or_else(|| {
             self.runtime
                 .model(&provider_id, &model_id)
                 .map(|model| model.context_window)
@@ -297,8 +287,8 @@ impl AgentSession {
         })
     }
 
-    pub(crate) fn store(&self) -> &SessionStore {
-        &self.store
+    pub(crate) fn log(&self) -> &SessionLog {
+        &self.log
     }
 
     /// Returns the authoritative frontend state at its current revision.
@@ -358,7 +348,7 @@ impl AgentSession {
 
     /// Acknowledge observer delivery through the publications preceding this call.
     /// Abort releases the producer but does not discard data already accepted by an observer.
-    pub async fn flush_events(
+    pub(crate) async fn flush_events(
         &self,
         signal: pi_core::AbortSignal,
     ) -> Result<(), crate::SessionError> {

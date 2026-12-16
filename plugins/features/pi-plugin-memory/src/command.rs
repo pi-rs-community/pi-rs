@@ -561,7 +561,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use pi_session::{PiSession, SessionGenerationOverlay};
+    use pi_session::{Session, SessionGenerationOverlay};
 
     use super::*;
     use crate::config::WikiMemoryConfig;
@@ -578,15 +578,15 @@ mod tests {
             &self,
             _overlay: SessionGenerationOverlay,
             _workspace_dir: &Path,
-        ) -> Result<PiSession, WikiMemoryError> {
+        ) -> Result<Session, WikiMemoryError> {
             Err(WikiMemoryError::InvalidConfig("noop".to_owned()))
         }
 
-        async fn close_session(&self, _session: &PiSession) {}
+        async fn close_session(&self, _session: &Session) {}
 
         async fn apply_optional_model(
             &self,
-            _session: &PiSession,
+            _session: &Session,
             _configured_model: &str,
             _role_label: &str,
         ) {

@@ -1,10 +1,10 @@
-use super::AgentSession;
+use super::Generation;
 use crate::SessionError;
 use pi_agent::{AgentLoopTurnUpdate, AgentTurnContext, AgentTurnControl, AgentTurnControlError};
 use pi_core::StopReason;
 use std::sync::{Arc, Weak};
 struct SessionTurnControl {
-    session: Weak<AgentSession>,
+    session: Weak<Generation>,
     previous: Arc<dyn AgentTurnControl>,
 }
 
@@ -108,7 +108,7 @@ impl AgentTurnControl for SessionTurnControl {
     }
 }
 
-impl AgentSession {
+impl Generation {
     pub(super) fn install_session_turn_control(session: &Arc<Self>) -> Result<(), SessionError> {
         let target = Arc::downgrade(session);
         session

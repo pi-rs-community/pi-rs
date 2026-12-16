@@ -19,7 +19,7 @@ use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent,
     ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
 };
-use pi_session::{PiSession, PromptOutcome, SessionEntry, SessionGenerationOverlay};
+use pi_session::{PromptOutcome, Session, SessionEntry, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};
 
 #[derive(Default)]
@@ -214,7 +214,7 @@ impl Plugin for HookProbe {
 struct Fixture {
     directory: tempfile::TempDir,
     pi: Pi,
-    session: PiSession,
+    session: Session,
     script: Arc<Mutex<ProviderScript>>,
     remote_calls: Arc<Mutex<Vec<Value>>>,
     hooks: HookProbe,
@@ -313,7 +313,7 @@ impl Fixture {
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")).unwrap(),
                     &cwd,
                 )
                 .unwrap()
@@ -337,12 +337,7 @@ impl Fixture {
             script.code = Some(code.into());
             script.requests.clear();
         }
-        let PromptOutcome::Agent(outcome) = self
-            .session
-            .current()
-            .prompt("Run the script.")
-            .await
-            .unwrap()
+        let PromptOutcome::Agent(outcome) = self.session.prompt("Run the script.").await.unwrap()
         else {
             panic!("expected agent run");
         };
@@ -368,7 +363,7 @@ impl Fixture {
     }
 
     fn store_entries(&self) -> usize {
-        self.session.current().history().branch_entries().unwrap().iter().filter(|entry|
+        self.session.history().branch_entries().unwrap().iter().filter(|entry|
             matches!(&*entry.entry, SessionEntry::Custom(custom) if custom.custom_type == "codemode-store")
         ).count()
     }
@@ -399,7 +394,7 @@ fn assert_pending_child_finalized(fixture: &Fixture) {
         [true],
         "a started child must receive exactly one interrupted result hook before the outer result"
     );
-    let history = fixture.session.current().history().load().unwrap();
+    let history = fixture.session.history().load().unwrap();
     let results: Vec<_> = history
         .entries
         .iter()
@@ -487,7 +482,7 @@ async fn read_and_grep_demo_combines_real_tools_without_nested_transcript_messag
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["tool_call_id"], calls[0]["id"]);
     }
-    let history = fixture.session.current().history().load().unwrap();
+    let history = fixture.session.history().load().unwrap();
     let saved_results: Vec<_> = history
         .entries
         .iter()
@@ -553,7 +548,7 @@ async fn ready_mcp_objects_remain_inside_script_and_hidden_tools_remain_unavaila
     super::mcp_test_support::wait_for_tools(&fixture.session, &["mcp__docs__lookup"]).await;
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
     assert!(fixture.script.lock().unwrap().requests.is_empty());
-    assert!(!fixture.session.session_file().unwrap().exists());
+    assert!(!fixture.session.location().file_path().unwrap().exists());
     let result = fixture
         .run(
             r#"
@@ -619,21 +614,21 @@ async fn only_successful_store_writes_survive_branch_navigation_reload_and_resum
         .run("store('value', 'base'); text(load('value')); ")
         .await;
     assert!(!result.is_error, "{}", output(&result));
-    let base_leaf = fixture.session.current().history().leaf_id().unwrap();
+    let base_leaf = fixture.session.history().leaf_id().unwrap();
     fixture
         .run("store('value', 'side'); text(load('value')); ")
         .await;
-    let side_leaf = fixture.session.current().history().leaf_id().unwrap();
+    let side_leaf = fixture.session.history().leaf_id().unwrap();
     fixture
         .session
-        .current()
+        .navigation()
         .checkout(Some(&base_leaf))
         .await
         .unwrap();
     assert!(output(&fixture.run("text(load('value')); ").await).contains("base"));
     fixture
         .session
-        .current()
+        .navigation()
         .checkout(Some(&side_leaf))
         .await
         .unwrap();
@@ -648,7 +643,6 @@ async fn only_successful_store_writes_survive_branch_navigation_reload_and_resum
     assert!(output(&fixture.run("text(load('value')); ").await).contains("side"));
     let path = fixture
         .session
-        .current()
         .history()
         .session_file()
         .unwrap()
@@ -702,15 +696,15 @@ async fn depth_limit_store_values_survive_selected_branch_reload_and_disk_resume
     let result = fixture.run(&store("base")).await;
     assert!(!result.is_error, "{}", output(&result));
     assert!(output(&result).contains(r#"{"depth":512,"leaf":"base"}"#));
-    let base_leaf = fixture.session.current().history().leaf_id().unwrap();
+    let base_leaf = fixture.session.history().leaf_id().unwrap();
 
     let result = fixture.run(&store("side")).await;
     assert!(!result.is_error, "{}", output(&result));
-    let side_leaf = fixture.session.current().history().leaf_id().unwrap();
+    let side_leaf = fixture.session.history().leaf_id().unwrap();
 
     fixture
         .session
-        .current()
+        .navigation()
         .checkout(Some(&base_leaf))
         .await
         .unwrap();
@@ -721,7 +715,6 @@ async fn depth_limit_store_values_survive_selected_branch_reload_and_disk_resume
 
     let path = fixture
         .session
-        .current()
         .history()
         .session_file()
         .unwrap()
@@ -744,7 +737,7 @@ async fn depth_limit_store_values_survive_selected_branch_reload_and_disk_resume
 
     fixture
         .session
-        .current()
+        .navigation()
         .checkout(Some(&side_leaf))
         .await
         .unwrap();

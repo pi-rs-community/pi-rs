@@ -8,8 +8,8 @@ use std::time::Duration;
 use pi::ReqwestTransportConfig;
 use pi::runtime::{DiagnosticKind, QueueMode, ResourceDiagnostic};
 use pi::session::{
-    AgentSessionOptions, AutoRetrySettings, CompactionSettings, CompactionSettingsResolver,
-    InitialModelRequest, ModelSwitchPolicy, SessionError, SessionSetting, SessionSettingsWriter,
+    AutoRetrySettings, CompactionSettings, CompactionSettingsResolver, InitialModelRequest,
+    ModelSwitchPolicy, SessionError, SessionOptions, SessionSetting, SessionSettingsWriter,
 };
 use pi_core::{ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_plugin_openai::{CodexTransport, CodexTransportOptions};
@@ -470,8 +470,8 @@ pub(crate) fn session_options(
     settings: &SettingsValues,
     initial_model: InitialModelRequest,
     default_cwd: &Path,
-) -> AgentSessionOptions {
-    AgentSessionOptions::default()
+) -> SessionOptions {
+    SessionOptions::default()
         .compaction(session_compaction_settings(settings.compaction))
         .compaction_settings_resolver(Arc::new(CodingCompactionSettings(
             settings.compaction_tokens.clone(),

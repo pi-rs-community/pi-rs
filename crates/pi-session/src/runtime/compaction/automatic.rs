@@ -1,8 +1,8 @@
 //! Automatic triggering is Session policy; provider signals and preparation are pure.
 use pi_core::{AssistantMessage, Message, StopReason};
 
-use super::super::{AgentSession, CompactionActivation};
-use super::overflow::{is_context_overflow, is_recoverable_length};
+use super::super::{CompactionActivation, Generation};
+use super::overflow::{is_implicit_context_overflow, is_recoverable_length};
 use super::{
     calculate_context_tokens, estimate_context_tokens, estimate_projected_context_tokens,
     should_compact,
@@ -38,7 +38,7 @@ fn predates_compaction(message: &AssistantMessage, entries: &[SharedSessionRecor
         .is_some_and(|record| message.timestamp_ms <= record.timestamp_ms)
 }
 
-impl AgentSession {
+impl Generation {
     /// None means ordinary retry/threshold checks may run. Some(false) means an
     /// overflow was handled (or recovery failed); do not attempt another summary.
     pub(in crate::runtime) async fn maybe_overflow_compact_locked(
@@ -53,7 +53,7 @@ impl AgentSession {
         if message.provider != provider || message.model != model {
             return Ok(None);
         }
-        let branch = self.store.branch_entries()?;
+        let branch = self.log.branch_entries()?;
         if predates_compaction(message, &branch) {
             return Ok(None);
         }
@@ -109,11 +109,12 @@ impl AgentSession {
                 )
             }
         };
-        let explicit = super::is_context_overflow_error(message);
+        let explicit = self.classify_assistant_error(message)
+            == pi_plugin::ProviderErrorClass::ContextOverflow;
         let context_overflow = (explicit && retained_for_explicit_recovery)
             || (usage_matches
                 && message.stop_reason != StopReason::Error
-                && is_context_overflow(message, self.active_context_window()));
+                && is_implicit_context_overflow(message, self.active_context_window()));
         let max_output = self
             .runtime
             .model(&provider, &model)
@@ -153,7 +154,7 @@ impl AgentSession {
                     .await;
                 return Ok(Some(false));
             }
-            self.context_updates.omit_failed_assistant(message)?;
+            self.context_updates.omit_failed_assistant(message).await?;
         }
         let succeeded = self
             .run_compaction_locked(
@@ -194,7 +195,7 @@ impl AgentSession {
         let Some(window) = self.active_context_window() else {
             return Ok(());
         };
-        let entries = self.store.branch_entries()?;
+        let entries = self.log.branch_entries()?;
         if predates_compaction(message, &entries) {
             return Ok(());
         }

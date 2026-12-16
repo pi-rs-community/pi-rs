@@ -51,7 +51,7 @@ async fn automatic_review_prompt(memory: bool, skills: bool) -> String {
     assert_eq!(requests[0].system_prompt, requests[1].system_prompt);
     assert_eq!(requests[0].tools, requests[1].tools);
     let prompt = final_user_prompt(&requests[1]);
-    session.shutdown().await;
+    session.close().await.unwrap();
     prompt
 }
 
@@ -92,7 +92,7 @@ async fn lifecycle_flush_sends_the_complete_combined_learning_policy() {
     )
     .await;
     session.prompt("Finish this task.").await.unwrap();
-    session.shutdown().await;
+    session.close().await.unwrap();
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -174,7 +174,7 @@ async fn unavailable_review_model_falls_back_to_the_live_session_model() {
     assert_eq!(requests[1].model, requests[0].model);
     assert_eq!(requests[1].thinking_level, requests[0].thinking_level);
     assert_eq!(requests[1].thinking_budgets, requests[0].thinking_budgets);
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

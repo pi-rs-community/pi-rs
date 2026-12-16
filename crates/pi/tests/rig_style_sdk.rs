@@ -128,40 +128,52 @@ async fn rig_style_client_executes_typed_tool_and_inline_skill_without_disk_or_e
 
 #[tokio::test]
 async fn catalog_router_and_custom_session_journal_operate_purely_in_memory() {
-    #[derive(Default)]
     struct MemoryJournal {
+        location: SessionLocation,
         materialized: bool,
         lines: Arc<Mutex<Vec<String>>>,
     }
 
-    impl SessionJournalBackend for MemoryJournal {
-        fn append_mutations(
+    #[async_trait::async_trait]
+    impl SessionJournal for MemoryJournal {
+        fn location(&self) -> &SessionLocation {
+            &self.location
+        }
+
+        fn is_materialized(&self) -> bool {
+            self.materialized
+        }
+
+        async fn materialize(
             &mut self,
-            mutations: &[pi::session::SessionMutation],
+            header: &SessionHeader,
+            backlog: &[pi::session::SessionMutation],
+        ) -> Result<bool, HistoryError> {
+            if self.materialized {
+                return Ok(false);
+            }
+            self.materialized = true;
+            let mut guard = self.lines.lock().unwrap();
+            guard.push(serde_json::to_string(header).unwrap());
+            if !backlog.is_empty() {
+                let encoded = pi::session::encode_mutations_jsonl(backlog)?;
+                let text = std::str::from_utf8(&encoded).unwrap();
+                guard.extend(text.lines().map(str::to_owned));
+            }
+            Ok(true)
+        }
+
+        async fn append(
+            &mut self,
+            batch: &[pi::session::SessionMutation],
         ) -> Result<(), HistoryError> {
-            let encoded = pi::session::encode_mutations_jsonl(mutations)?;
+            let encoded = pi::session::encode_mutations_jsonl(batch)?;
             let text = std::str::from_utf8(&encoded).unwrap();
             self.lines
                 .lock()
                 .unwrap()
                 .extend(text.lines().map(str::to_owned));
             Ok(())
-        }
-
-        fn materialize(&mut self, header: &SessionHeader) -> Result<bool, HistoryError> {
-            if self.materialized {
-                return Ok(false);
-            }
-            self.materialized = true;
-            self.lines
-                .lock()
-                .unwrap()
-                .insert(0, serde_json::to_string(header).unwrap());
-            Ok(true)
-        }
-
-        fn is_materialized(&self) -> bool {
-            self.materialized
         }
     }
 
@@ -211,15 +223,15 @@ async fn catalog_router_and_custom_session_journal_operate_purely_in_memory() {
         .build();
 
     let journal_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let lines_clone = Arc::clone(&journal_lines);
     let session = agent
         .session()
         .session_id("ticket-1001")
-        .journal(move || {
-            Ok(MemoryJournal {
-                materialized: false,
-                lines: Arc::clone(&lines_clone),
-            })
+        .journal(MemoryJournal {
+            location: SessionLocation::Opaque {
+                key: "memory://ticket-1001".to_string(),
+            },
+            materialized: false,
+            lines: Arc::clone(&journal_lines),
         })
         .open()
         .await

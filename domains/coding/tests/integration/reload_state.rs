@@ -12,7 +12,7 @@ use pi_core::{
 use pi_plugin::{
     Plugin, RegisterContext, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_session::{PiSession, QueueKind, SessionGenerationOverlay, SessionHeader};
+use pi_session::{QueueKind, Session, SessionGenerationOverlay, SessionHeader};
 
 fn write_catalog(agent_dir: &Path, models: &[&str]) {
     std::fs::write(
@@ -60,16 +60,18 @@ async fn fixture_session(
     path: &Path,
     materialized: bool,
     overlay: SessionGenerationOverlay,
-) -> PiSession {
+) -> Session {
     if materialized {
-        pi_coding::session_jsonl::create_jsonl(
+        pi_coding::session_jsonl::create_jsonl_journal(
             path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("reload-session"),
                 cwd,
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
         host.sessions()
             .open_session(
@@ -85,7 +87,7 @@ async fn fixture_session(
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_coding::jsonl_session_options(path),
+                    pi_coding::jsonl_session_options(path).unwrap(),
                     cwd,
                 )
                 .unwrap()
@@ -107,16 +109,24 @@ async fn assert_reload_keeps_current_state(materialized: bool) {
         SessionGenerationOverlay::default(),
     )
     .await;
-    let original = session.current();
-    original
+    let original = session.current_generation();
+    session
+        .config()
         .set_model(ProviderId::new("reload-fixture"), ModelId::new("beta"))
+        .await
         .unwrap();
-    original.set_thinking_level(ThinkingLevel::High).unwrap();
-    original
+    session
+        .config()
+        .set_thinking_level(ThinkingLevel::High)
+        .await
+        .unwrap();
+    session
+        .queue()
         .enqueue_message(
             Message::User(UserMessage::text("queued input", 1)),
             QueueKind::NextRun,
         )
+        .await
         .unwrap();
     std::fs::write(
         host.agent_dir().join("settings.json"),
@@ -126,19 +136,16 @@ async fn assert_reload_keeps_current_state(materialized: bool) {
 
     session.reload().await.unwrap();
 
-    let reloaded = session.current();
-    assert!(!Arc::ptr_eq(&original, &reloaded));
+    let reloaded = session.current_generation();
+    assert!(!original.ptr_eq(&reloaded));
     assert!(original.is_closed());
-    assert_eq!(reloaded.history().is_materialized(), materialized);
+    assert_eq!(session.history().is_materialized(), materialized);
     assert_eq!(path.exists(), materialized);
-    assert_eq!(reloaded.steering_mode(), QueueMode::All);
-    assert_eq!(reloaded.follow_up_mode(), QueueMode::All);
-    assert_eq!(reloaded.snapshot().queue.follow_up, ["queued input"]);
-    assert_eq!(
-        reloaded.snapshot().agent.thinking_level,
-        ThinkingLevel::High,
-    );
-    assert_eq!(reloaded.snapshot().agent.model_id.as_str(), "beta");
+    assert_eq!(session.config().steering_mode(), QueueMode::All);
+    assert_eq!(session.config().follow_up_mode(), QueueMode::All);
+    assert_eq!(session.snapshot().queue.follow_up, ["queued input"]);
+    assert_eq!(session.snapshot().agent.thinking_level, ThinkingLevel::High,);
+    assert_eq!(session.snapshot().agent.model_id.as_str(), "beta");
     host.sessions().shutdown().await.unwrap();
 }
 
@@ -160,7 +167,7 @@ async fn reload_accepts_removal_of_the_startup_model_after_switching_models() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")).unwrap(),
                 root.path(),
             )
             .unwrap(),
@@ -168,14 +175,15 @@ async fn reload_accepts_removal_of_the_startup_model_after_switching_models() {
         .await
         .unwrap();
     session
-        .current()
+        .config()
         .set_model(ProviderId::new("reload-fixture"), ModelId::new("beta"))
+        .await
         .unwrap();
     write_catalog(host.agent_dir(), &["beta"]);
 
     session.reload().await.unwrap();
 
-    assert_eq!(session.current().snapshot().agent.model_id.as_str(), "beta",);
+    assert_eq!(session.snapshot().agent.model_id.as_str(), "beta");
     host.sessions().shutdown().await.unwrap();
 }
 
@@ -187,7 +195,7 @@ async fn reload_keeps_an_explicit_current_model_absent_from_the_catalog() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")).unwrap(),
                 root.path(),
             )
             .unwrap(),
@@ -195,17 +203,18 @@ async fn reload_keeps_an_explicit_current_model_absent_from_the_catalog() {
         .await
         .unwrap();
     session
-        .current()
+        .config()
         .set_model(
             ProviderId::new("reload-fixture"),
             ModelId::new("custom-unlisted"),
         )
+        .await
         .unwrap();
 
     session.reload().await.unwrap();
 
     assert_eq!(
-        session.current().snapshot().agent.model_id.as_str(),
+        session.snapshot().agent.model_id.as_str(),
         "custom-unlisted",
     );
     host.sessions().shutdown().await.unwrap();
@@ -225,8 +234,9 @@ async fn reload_keeps_the_explicit_model_selected_when_resuming_a_session() {
     )
     .await;
     original
-        .current()
+        .config()
         .set_model(ProviderId::new("reload-fixture"), ModelId::new("beta"))
+        .await
         .unwrap();
     original_host.sessions().shutdown().await.unwrap();
 
@@ -236,17 +246,11 @@ async fn reload_keeps_the_explicit_model_selected_when_resuming_a_session() {
         .open_session(&path, Default::default())
         .await
         .unwrap();
-    assert_eq!(
-        resumed.current().snapshot().agent.model_id.as_str(),
-        "alpha",
-    );
+    assert_eq!(resumed.snapshot().agent.model_id.as_str(), "alpha");
 
     resumed.reload().await.unwrap();
 
-    assert_eq!(
-        resumed.current().snapshot().agent.model_id.as_str(),
-        "alpha",
-    );
+    assert_eq!(resumed.snapshot().agent.model_id.as_str(), "alpha");
     resumed_host.sessions().shutdown().await.unwrap();
 }
 
@@ -309,24 +313,24 @@ async fn assert_reload_reconciles_plugin_tools(origin: SessionExecutionOrigin) {
         let path = root.path().join("session.jsonl");
         let session = fixture_session(&host, root.path(), &path, materialized, overlay).await;
         session
-            .current()
+            .config()
             .set_active_tools(["read", "keep", "obsolete"])
+            .await
             .unwrap();
         *tools.lock().unwrap() = vec!["keep".to_string(), "added".to_string()];
 
         session.reload().await.unwrap();
 
-        let reloaded = session.current();
-        assert_eq!(reloaded.catalog().execution_origin(), origin);
+        assert_eq!(session.catalog().execution_origin(), origin);
         assert!(
-            reloaded
+            session
                 .catalog()
                 .tool_specs()
                 .iter()
                 .any(|tool| tool.name == "added")
         );
         assert!(
-            reloaded
+            session
                 .catalog()
                 .tool_specs()
                 .iter()
@@ -336,9 +340,9 @@ async fn assert_reload_reconciles_plugin_tools(origin: SessionExecutionOrigin) {
             SessionExecutionOrigin::User => vec!["read", "keep", "added"],
             SessionExecutionOrigin::Subagent => vec!["read", "keep"],
         };
-        assert_eq!(reloaded.snapshot().agent.active_tools, expected);
+        assert_eq!(session.snapshot().agent.active_tools, expected);
         assert_eq!(
-            reloaded
+            session
                 .history()
                 .load()
                 .unwrap()
@@ -378,9 +382,9 @@ async fn reload_activates_newly_added_default_tools_without_reenabling_session_d
     .await;
 
     // Manually disable `bash`, `edit`, and `write` during the session.
-    session.current().set_active_tools(["read"]).unwrap();
+    session.config().set_active_tools(["read"]).await.unwrap();
     session.reload().await.unwrap();
-    assert_eq!(session.current().snapshot().agent.active_tools, ["read"]);
+    assert_eq!(session.snapshot().agent.active_tools, ["read"]);
 
     // Adding `grep` to `defaultTools` activates `grep` on reload, while `bash` (already in the
     // previous base selection and disabled in-session) stays disabled and removed `edit`/`write`
@@ -391,10 +395,7 @@ async fn reload_activates_newly_added_default_tools_without_reenabling_session_d
     )
     .unwrap();
     session.reload().await.unwrap();
-    assert_eq!(
-        session.current().snapshot().agent.active_tools,
-        ["read", "grep"]
-    );
+    assert_eq!(session.snapshot().agent.active_tools, ["read", "grep"]);
 
     // Managed subagent sessions never gain newly added `defaultTools` entries on reload.
     let subagent_overlay =
@@ -402,14 +403,14 @@ async fn reload_activates_newly_added_default_tools_without_reenabling_session_d
     let subagent_path = root.path().join("subagent.jsonl");
     let subagent =
         fixture_session(&host, root.path(), &subagent_path, false, subagent_overlay).await;
-    subagent.current().set_active_tools(["read"]).unwrap();
+    subagent.config().set_active_tools(["read"]).await.unwrap();
     std::fs::write(
         &settings_path,
         serde_json::json!({"defaultTools": ["read", "bash", "grep", "find"]}).to_string(),
     )
     .unwrap();
     subagent.reload().await.unwrap();
-    assert_eq!(subagent.current().snapshot().agent.active_tools, ["read"]);
+    assert_eq!(subagent.snapshot().agent.active_tools, ["read"]);
 
     host.sessions().shutdown().await.unwrap();
 }

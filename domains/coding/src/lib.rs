@@ -40,8 +40,8 @@ pub use pi_plugin_workspace::{
 };
 pub use pi_session_jsonl as session_jsonl;
 pub use pi_session_jsonl::{
-    ExactSessionIdResolution, JsonlJournalBackend, JsonlSessionMetadata, JsonlSessionRepo,
-    NewSessionTarget, StagedSessionImport, stage_session_import,
+    ExactSessionIdResolution, JsonlJournal, JsonlSessionMetadata, JsonlSessionRepo,
+    NewSessionTarget, stage_session_import,
 };
 pub use pi_workspace::{
     AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, CreateSessionOptionsWorkspaceExt,
@@ -53,10 +53,12 @@ pub use pi_workspace::{
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
 
 /// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`.
-pub fn jsonl_session_options(path: impl Into<std::path::PathBuf>) -> pi::CreateSessionOptions {
-    pi::CreateSessionOptions::backend_spec(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
-        path,
-    ))
+pub fn jsonl_session_options(
+    path: impl Into<std::path::PathBuf>,
+) -> Result<pi::CreateSessionOptions, pi::HistoryError> {
+    Ok(pi::CreateSessionOptions::journal(Box::new(
+        pi_session_jsonl::JsonlJournal::deferred(path)?,
+    )))
 }
 
 /// Returns an immutable [`pi::plugin::PresentationRegistry`] populated with all first-party

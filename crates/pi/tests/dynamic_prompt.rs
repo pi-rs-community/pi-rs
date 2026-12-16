@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use pi::{
     AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment,
     InMemorySessionRepository, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput,
-    SessionRepository, SystemPrompt,
+    SessionLog, SessionRepository, SessionState, SystemPrompt,
 };
 use pi_test_support::{
     ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
@@ -120,14 +120,28 @@ fn policy(root: &Path, content: &str) {
     std::fs::write(root.join("policy.txt"), content).unwrap();
 }
 
-fn create_in_policy_dir(
-    policy_dir: &Path,
-    repo: &InMemorySessionRepository,
-    id: &str,
-) -> CreateSessionOptions {
-    CreateSessionOptions::backend_spec(repo.create_backend_spec(id).unwrap())
+fn create_in_policy_dir(policy_dir: &Path, id: &str) -> CreateSessionOptions {
+    CreateSessionOptions::repository()
         .session_id(id.to_string())
         .metadata_entry(POLICY_DIR_KEY, &policy_dir)
+        .unwrap()
+}
+
+async fn create_materialized_log(
+    repo: &InMemorySessionRepository,
+    header: pi_session::SessionHeader,
+) -> SessionLog {
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    log.materialize().await.unwrap();
+    log
+}
+
+async fn encode_repo_session(repo: &InMemorySessionRepository, id: &str) -> String {
+    let opened = repo.open(id).await.unwrap();
+    SessionState::from_loaded(&opened.loaded)
+        .unwrap()
+        .encode_jsonl(&opened.loaded.header)
         .unwrap()
 }
 
@@ -156,27 +170,22 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
         };
         let session = harness
             .sessions()
-            .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
+            .create_session(create_in_policy_dir(directory.path(), "session"))
             .await
             .unwrap();
-        let expected = session.current().snapshot().agent.active_tools;
+        let expected = session.snapshot().agent.active_tools;
         assert!(!expected.is_empty());
         assert_eq!(domain.rendered.lock().unwrap()[0].tools, expected);
         assert_eq!(domain.rendered.lock().unwrap().len(), 1);
         let options: serde_json::Value =
-            serde_json::from_str(session.current().catalog().prompt_options().unwrap().get())
-                .unwrap();
+            serde_json::from_str(session.catalog().prompt_options().unwrap().get()).unwrap();
         assert_eq!(options["tools"], json!(expected));
         assert_eq!(domain.prepares.load(Ordering::SeqCst), 1);
         assert_eq!(domain.registrations.load(Ordering::SeqCst), 1);
         if expected.len() == 2 {
             assert_eq!(expected, ["echo", "delay"]);
         }
-        session
-            .current()
-            .prompt("Use the configured policy.")
-            .await
-            .unwrap();
+        session.prompt("Use the configured policy.").await.unwrap();
         assert_eq!(
             domain.requests(0)[0]
                 .tools
@@ -198,10 +207,10 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
         .build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &repo, "empty"))
+        .create_session(create_in_policy_dir(directory.path(), "empty"))
         .await
         .unwrap();
-    assert!(session.current().snapshot().agent.active_tools.is_empty());
+    assert!(session.snapshot().agent.active_tools.is_empty());
     assert!(domain.rendered.lock().unwrap()[0].tools.is_empty());
     harness.sessions().shutdown().await.unwrap();
 }
@@ -215,43 +224,40 @@ async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
     let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
+        .create_session(create_in_policy_dir(directory.path(), "session"))
         .await
         .unwrap();
-    session.current().prompt("First question.").await.unwrap();
+    session.prompt("First question.").await.unwrap();
     policy(directory.path(), "echo-only");
-    session.current().set_active_tools(["echo"]).unwrap();
-    session.current().prompt("Second question.").await.unwrap();
-    session.current().prompt("Third question.").await.unwrap();
+    session.config().set_active_tools(["echo"]).await.unwrap();
+    session.prompt("Second question.").await.unwrap();
+    session.prompt("Third question.").await.unwrap();
     assert_eq!(domain.prepares.load(Ordering::SeqCst), 1);
     for request in domain.requests(0) {
         assert!(request.system_prompt.starts_with("version-1;"));
     }
     let options: serde_json::Value =
-        serde_json::from_str(session.current().catalog().prompt_options().unwrap().get()).unwrap();
+        serde_json::from_str(session.catalog().prompt_options().unwrap().get()).unwrap();
     assert_eq!(options["tools"], json!(["echo"]));
 
     session.reload().await.unwrap();
     assert_eq!(domain.prepares.load(Ordering::SeqCst), 2);
     assert_eq!(domain.registrations.load(Ordering::SeqCst), 2);
-    assert_eq!(session.current().snapshot().agent.active_tools, ["echo"]);
-    session
-        .current()
-        .prompt("Question after reload.")
-        .await
-        .unwrap();
+    assert_eq!(session.snapshot().agent.active_tools, ["echo"]);
+    session.prompt("Question after reload.").await.unwrap();
     assert!(
         domain.requests(1)[0]
             .system_prompt
             .starts_with("echo-only; tools=echo;")
     );
     let child = session
-        .launch_isolated_session(pi_plugin::IsolatedSessionRequest::new(
+        .children()
+        .launch(pi_plugin::IsolatedSessionRequest::new(
             pi_core::CustomMessageContent::Text("Inherit the selected domain capability.".into()),
         ))
         .await
         .unwrap();
-    session.wait_for_isolated_session(&child).await.unwrap();
+    session.children().wait(&child).await.unwrap();
     assert!(
         domain.requests(2)[0]
             .system_prompt
@@ -269,23 +275,22 @@ async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
     let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
+        .create_session(create_in_policy_dir(directory.path(), "session"))
         .await
         .unwrap();
-    session.current().prompt("Start.").await.unwrap();
-    session.current().set_active_tools(["echo"]).unwrap();
+    session.prompt("Start.").await.unwrap();
+    session.config().set_active_tools(["echo"]).await.unwrap();
     for invalid in ["invalid-prepare", "invalid-render"] {
-        let previous = session.current();
-        let saved = repo.open("session").unwrap().encode_jsonl().unwrap();
-        let prompt = previous.snapshot().agent.system_prompt.clone();
+        let previous = session.current_generation();
+        let saved = encode_repo_session(&repo, "session").await;
+        let prompt = session.snapshot().agent.system_prompt.clone();
         policy(directory.path(), invalid);
         assert!(session.reload().await.is_err());
-        assert!(Arc::ptr_eq(&previous, &session.current()));
-        assert_eq!(repo.open("session").unwrap().encode_jsonl().unwrap(), saved);
-        assert_eq!(session.current().snapshot().agent.system_prompt, prompt);
-        assert_eq!(session.current().snapshot().agent.active_tools, ["echo"]);
+        assert!(previous.ptr_eq(&session.current_generation()));
+        assert_eq!(encode_repo_session(&repo, "session").await, saved);
+        assert_eq!(session.snapshot().agent.system_prompt, prompt);
+        assert_eq!(session.snapshot().agent.active_tools, ["echo"]);
         session
-            .current()
             .prompt("Continue with the valid generation.")
             .await
             .unwrap();
@@ -306,12 +311,12 @@ async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
         .open_session("session", Default::default())
         .await
         .unwrap();
-    let saved = repo.open("session").unwrap().encode_jsonl().unwrap();
-    let prompt = session.current().snapshot().agent.system_prompt.clone();
-    assert!(session.current().set_active_tools(["delay"]).is_err());
-    assert_eq!(repo.open("session").unwrap().encode_jsonl().unwrap(), saved);
-    assert_eq!(session.current().snapshot().agent.system_prompt, prompt);
-    assert_eq!(session.current().snapshot().agent.active_tools, ["echo"]);
+    let saved = encode_repo_session(&repo, "session").await;
+    let prompt = session.snapshot().agent.system_prompt.clone();
+    assert!(session.config().set_active_tools(["delay"]).await.is_err());
+    assert_eq!(encode_repo_session(&repo, "session").await, saved);
+    assert_eq!(session.snapshot().agent.system_prompt, prompt);
+    assert_eq!(session.snapshot().agent.active_tools, ["echo"]);
     harness.sessions().shutdown().await.unwrap();
 }
 
@@ -326,16 +331,12 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
     let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(&orders, &repo, "session"))
+        .create_session(create_in_policy_dir(&orders, "session"))
         .await
         .unwrap();
-    let id = session.current().history().id().to_owned();
-    session.current().set_active_tools(["echo"]).unwrap();
-    session
-        .current()
-        .prompt("Persist this conversation.")
-        .await
-        .unwrap();
+    let id = session.history().id().to_owned();
+    session.config().set_active_tools(["echo"]).await.unwrap();
+    session.prompt("Persist this conversation.").await.unwrap();
     harness.sessions().shutdown().await.unwrap();
 
     policy(&orders, "echo-only");
@@ -349,17 +350,16 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
         .open_session("session", Default::default())
         .await
         .unwrap();
-    assert_eq!(resumed.current().history().id(), id);
+    assert_eq!(resumed.history().id(), id);
     assert_eq!(
         resumed
-            .current()
             .catalog()
             .env()
             .metadata::<PathBuf>(POLICY_DIR_KEY)
             .unwrap(),
         Some(orders.clone())
     );
-    assert_eq!(resumed.current().snapshot().agent.active_tools, ["echo"]);
+    assert_eq!(resumed.snapshot().agent.active_tools, ["echo"]);
     assert!(
         current_domain
             .rendered
@@ -370,7 +370,6 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
     );
     assert_eq!(current_domain.prepares.load(Ordering::SeqCst), 1);
     resumed
-        .current()
         .prompt("Use the current domain policy.")
         .await
         .unwrap();
@@ -395,11 +394,11 @@ async fn unknown_explicit_tools_fail_before_first_render_and_persistence() {
         .build();
     let result = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
+        .create_session(create_in_policy_dir(directory.path(), "session"))
         .await;
     assert!(result.err().unwrap().to_string().contains("unknown"));
     assert!(domain.rendered.lock().unwrap().is_empty());
-    assert!(repo.open("session").is_err());
+    assert!(repo.open("session").await.is_err());
 }
 
 #[tokio::test]
@@ -407,9 +406,7 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
     let repo = InMemorySessionRepository::new();
-    let log = repo
-        .create_store(legacy_header("legacy-tools", directory.path()))
-        .unwrap();
+    let log = create_materialized_log(&repo, legacy_header("legacy-tools", directory.path())).await;
     assert!(log.context().unwrap().active_tool_names.is_none());
     drop(log);
     let domain = Domain::default();
@@ -418,7 +415,7 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
         .session_repository(repo.clone())
         .active_tools(vec!["echo".into()])
         .session_options(
-            pi_session::AgentSessionOptions::default()
+            pi_session::SessionOptions::default()
                 .additional_active_tools(vec!["delay".into(), "removed-addition".into()]),
         )
         .build();
@@ -427,10 +424,7 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
         .open_session("legacy-tools", Default::default())
         .await
         .unwrap();
-    assert_eq!(
-        session.current().snapshot().agent.active_tools,
-        ["echo", "delay"]
-    );
+    assert_eq!(session.snapshot().agent.active_tools, ["echo", "delay"]);
     assert!(
         domain
             .rendered
@@ -440,7 +434,6 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
             .all(|rendered| rendered.tools == ["echo", "delay"])
     );
     session
-        .current()
         .prompt("Use both configured capabilities.")
         .await
         .unwrap();
@@ -460,9 +453,8 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
     let repo = InMemorySessionRepository::new();
-    let log = repo
-        .create_store(legacy_header("legacy-unknown", directory.path()))
-        .unwrap();
+    let log =
+        create_materialized_log(&repo, legacy_header("legacy-unknown", directory.path())).await;
     let saved = log.encode_jsonl().unwrap();
     drop(log);
     let domain = Domain::default();
@@ -471,8 +463,7 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
         .session_repository(repo.clone())
         .active_tools(vec!["unknown-explicit".into()])
         .session_options(
-            pi_session::AgentSessionOptions::default()
-                .additional_active_tools(vec!["delay".into()]),
+            pi_session::SessionOptions::default().additional_active_tools(vec!["delay".into()]),
         )
         .build();
     let result = harness
@@ -487,10 +478,7 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
             .contains("unknown-explicit")
     );
     assert!(domain.rendered.lock().unwrap().is_empty());
-    assert_eq!(
-        repo.open("legacy-unknown").unwrap().encode_jsonl().unwrap(),
-        saved
-    );
+    assert_eq!(encode_repo_session(&repo, "legacy-unknown").await, saved);
     harness.sessions().shutdown().await.unwrap();
 }
 
@@ -503,13 +491,13 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
 
     let directory = tempfile::tempdir().unwrap();
     let repo = InMemorySessionRepository::new();
-    let log = repo
-        .create_store(legacy_header("interrupted-tools", directory.path()))
-        .unwrap();
+    let log =
+        create_materialized_log(&repo, legacy_header("interrupted-tools", directory.path())).await;
     let anchor = log
         .append_session_record(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec!["echo".into()],
         }))
+        .await
         .unwrap();
     log.append_record(NewLaneRecord {
         id: "interrupted-run".into(),
@@ -525,6 +513,7 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
         }
         .into(),
     })
+    .await
     .unwrap();
     log.append_record(NewLaneRecord {
         id: "accepted-selection".into(),
@@ -541,6 +530,7 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
         }
         .into(),
     })
+    .await
     .unwrap();
     let saved = log.encode_jsonl().unwrap();
     drop(log);
@@ -555,15 +545,10 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
             .await
             .is_err()
     );
-    assert_eq!(
-        repo.open("interrupted-tools")
-            .unwrap()
-            .encode_jsonl()
-            .unwrap(),
-        saved
-    );
+    assert_eq!(encode_repo_session(&repo, "interrupted-tools").await, saved);
     assert!(harness.sessions().sessions().is_empty());
-    let unchanged = repo.open("interrupted-tools").unwrap();
+    let unchanged =
+        SessionState::from_loaded(&repo.open("interrupted-tools").await.unwrap().loaded).unwrap();
     assert!(unchanged.get_entry("recovered-selection").is_none());
     assert_eq!(
         unchanged
@@ -580,7 +565,7 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
         .open_session("interrupted-tools", Default::default())
         .await
         .unwrap();
-    assert_eq!(session.current().snapshot().agent.active_tools, ["delay"]);
+    assert_eq!(session.snapshot().agent.active_tools, ["delay"]);
     assert_eq!(domain.rendered.lock().unwrap().len(), 1);
     assert!(
         domain
@@ -590,17 +575,10 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
             .iter()
             .all(|rendered| rendered.tools == ["delay"])
     );
-    assert!(
-        session
-            .current()
-            .history()
-            .get_entry("recovered-selection")
-            .is_some()
-    );
-    assert!(session.current().pending_recovery().is_some());
+    assert!(session.history().get_entry("recovered-selection").is_some());
+    assert!(session.pending_recovery().is_some());
     assert_eq!(
         session
-            .current()
             .history()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
@@ -610,10 +588,9 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
     // Reopening performs no provider work and commits the already-accepted write only once;
     // explicit abandonment settles the open operation record.
     assert!(domain.requests(1).is_empty());
-    assert!(session.current().abandon_interrupted().await.unwrap());
+    assert!(session.abandon_interrupted().await.unwrap());
     assert!(
         session
-            .current()
             .history()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()

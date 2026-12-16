@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_core::Message;
-use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry};
+use pi_session::{EntryOrder, EntryQuery, Session, SessionEntry};
 
 use crate::modes::assistant_text;
 use crate::tui::transcript::user_text;
@@ -39,7 +39,7 @@ pub(in crate::tui) struct SessionEntryChoice {
 }
 
 pub(in crate::tui) fn session_entry_choices(
-    session: &AgentSession,
+    session: &Session,
 ) -> (Vec<SessionEntryChoice>, Vec<SessionEntryChoice>) {
     let current = session.history().leaf_id();
     let (records, labels) = match session.history().load() {
@@ -203,19 +203,26 @@ pub(in crate::tui) fn discover_session_choices_for_workspace(
     choices
 }
 
-pub(in crate::tui) fn rename_session_file(
+pub(in crate::tui) async fn rename_session_file(
     path: &Path,
     new_name: Option<String>,
 ) -> Result<(), String> {
-    let store = pi_session_jsonl::open_jsonl(path).map_err(|error| error.to_string())?;
-    store
-        .0
-        .set_name(new_name)
+    let opened = pi_session_jsonl::open_jsonl_journal(path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let log = pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        .map_err(|error| error.to_string())?;
+    log.set_name(new_name)
+        .await
         .map_err(|error| error.to_string())
 }
 
-pub(in crate::tui) fn delete_session_file(path: &Path) -> Result<(), String> {
-    std::fs::remove_file(path).map_err(|error| error.to_string())
+pub(in crate::tui) async fn delete_session_file(path: &Path) -> Result<(), String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::remove_file(&path))
+        .await
+        .map_err(|error| format!("session delete task failed: {error}"))?
+        .map_err(|error| error.to_string())
 }
 
 fn canonical_path_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {

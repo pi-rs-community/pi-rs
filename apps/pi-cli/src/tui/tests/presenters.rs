@@ -1711,7 +1711,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
-    let sessions = pi_session::MultiSessionManager::new(
+    let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
             let runtime = pi_runtime::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
@@ -1726,21 +1726,20 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,
-                pi_session::AgentSessionOptions::default(),
+                pi_session::SessionOptions::default(),
             ))
         },
     );
-    let session_handle = sessions
+    let session = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_coding::jsonl_session_options(cwd.join("session.jsonl")),
+                pi_coding::jsonl_session_options(cwd.join("session.jsonl")).unwrap(),
                 cwd,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let session = session_handle.current();
     let (project_trust, _) = pi_coding::ProjectTrustService::new(
         &agent_dir,
         Some(false),
@@ -1778,28 +1777,32 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
     );
 
     // Type '!' and check rendered output.
-    assert!(handle_bottom_pane_view_key(
-        KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
-        &mut app,
-        &session,
-        &session_handle,
-        &project_trust,
-        &tx,
-        &mut clipboard,
-    ));
+    assert!(
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &project_trust,
+            &tx,
+            &mut clipboard,
+        )
+        .await
+    );
     let rendered = render_app(&app, 80, 24);
     assert!(rendered.contains("OVERLAY:!"), "{rendered}");
 
     // Press Enter -> closes overlay and resolves typed output.
-    assert!(handle_bottom_pane_view_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut app,
-        &session,
-        &session_handle,
-        &project_trust,
-        &tx,
-        &mut clipboard,
-    ));
+    assert!(
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &project_trust,
+            &tx,
+            &mut clipboard,
+        )
+        .await
+    );
     assert!(app.active_bottom_view().is_none());
     let result = handle.await.unwrap().unwrap();
     assert_eq!(result.as_deref(), Some("OVERLAY:!"));

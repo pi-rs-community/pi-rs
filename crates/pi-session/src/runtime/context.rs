@@ -2,7 +2,8 @@
 //!
 //! Callers hold Session operation admission and run policy hooks before entering
 //! here. The journal owns persistence; this module owns activation and publication.
-use super::{AgentSession, SESSION_CLOSED, SESSION_OPEN, SESSION_SHUTTING_DOWN};
+use super::Generation;
+use super::state::LifecyclePhase;
 use crate::{
     CustomEntry, LaneRecordEntry, MAIN_LANE, NewLaneRecord, SessionUsage, UsageAttribution,
     UsageRecord, next_unique_id,
@@ -19,7 +20,7 @@ use super::selection_intent::ToolSelection;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     BranchSummaryEntry, SessionContext, SessionContextBuildOptions, SessionEntry, SessionError,
-    SessionModel, SessionStore, SharedSessionEntry, SharedSessionRecord,
+    SessionLog, SessionModel, SharedSessionEntry, SharedSessionRecord,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub(super) struct ContextCommit {
 pub(super) struct ContextUpdates {
     tool_selection: Arc<ToolSelection>,
     runtime: PiRuntime,
-    store: SessionStore,
+    log: SessionLog,
     options: SessionContextBuildOptions,
     events: Arc<AgentSessionEventHub>,
     pending: AtomicBool,
@@ -50,7 +51,7 @@ pub(super) struct ContextUpdates {
 impl ContextUpdates {
     pub(super) fn new(
         runtime: PiRuntime,
-        store: SessionStore,
+        log: SessionLog,
         options: SessionContextBuildOptions,
         events: Arc<AgentSessionEventHub>,
         tool_selection: Arc<ToolSelection>,
@@ -58,7 +59,7 @@ impl ContextUpdates {
         Self {
             tool_selection,
             runtime,
-            store,
+            log,
             options,
             events,
             pending: AtomicBool::new(false),
@@ -70,7 +71,7 @@ impl ContextUpdates {
     }
 
     pub(super) fn current(&self) -> Result<SessionContext, SessionError> {
-        self.store
+        self.log
             .context_with_options(&self.options)
             .map_err(Into::into)
     }
@@ -84,15 +85,16 @@ impl ContextUpdates {
             .transpose()
     }
 
-    pub(super) fn append(
+    pub(super) async fn append(
         &self,
         entry: SessionEntry,
         activation: ContextActivation,
     ) -> Result<ContextCommit, SessionError> {
         self.append_from(entry, activation, crate::EntryAppendOrigin::Explicit)
+            .await
     }
 
-    pub(super) fn append_from(
+    pub(super) async fn append_from(
         &self,
         entry: SessionEntry,
         activation: ContextActivation,
@@ -106,35 +108,36 @@ impl ContextUpdates {
             activation,
             origin,
         )
+        .await
     }
 
-    pub(super) fn append_provisioned_from(
+    pub(super) async fn append_provisioned_from(
         &self,
         provisioned: crate::ProvisionedEntry,
         activation: ContextActivation,
         origin: crate::EntryAppendOrigin,
     ) -> Result<ContextCommit, SessionError> {
-        let record = self.store.append_entry(provisioned, crate::MAIN_LANE)?;
+        let record = self.log.append_entry(provisioned, crate::MAIN_LANE).await?;
         let context = self.current()?;
         self.activate_and_publish(&context, std::slice::from_ref(&record), activation, origin)?;
         Ok(ContextCommit { record, context })
     }
 
-    pub(super) fn append_batch(
+    pub(super) async fn append_batch(
         &self,
         entries: Vec<SessionEntry>,
         activation: ContextActivation,
     ) -> Result<(), SessionError> {
-        let records = self.store.append_batch_records(entries)?;
+        let records = self.log.append_batch_records(entries).await?;
         self.activate_batch(records, activation)
     }
 
-    pub(super) fn append_normalized_batch(
+    pub(super) async fn append_normalized_batch(
         &self,
         entries: Vec<(SharedSessionEntry, i64)>,
         activation: ContextActivation,
     ) -> Result<(), SessionError> {
-        let records = self.store.append_normalized_batch_records(entries)?;
+        let records = self.log.append_normalized_batch_records(entries).await?;
         self.activate_batch(records, activation)
     }
 
@@ -154,13 +157,13 @@ impl ContextUpdates {
         Ok(())
     }
 
-    pub(super) fn checkout(
+    pub(super) async fn checkout(
         &self,
         leaf_id: Option<&str>,
         context: &SessionContext,
     ) -> Result<(), SessionError> {
-        let previous_leaf = self.store.leaf_id();
-        self.store.move_lane(crate::MAIN_LANE, leaf_id)?;
+        let previous_leaf = self.log.leaf_id();
+        self.log.move_lane(crate::MAIN_LANE, leaf_id).await?;
         if let Err(error) = self.activate_and_publish(
             context,
             &[],
@@ -168,40 +171,50 @@ impl ContextUpdates {
             crate::EntryAppendOrigin::Navigation,
         ) {
             let _ = self
-                .store
-                .move_lane(crate::MAIN_LANE, previous_leaf.as_deref());
+                .log
+                .move_lane(crate::MAIN_LANE, previous_leaf.as_deref())
+                .await;
             return Err(error);
         }
         Ok(())
     }
 
-    pub(super) fn branch(
+    pub(super) async fn branch(
         &self,
         leaf_id: Option<&str>,
         summary: BranchSummaryEntry,
         label: Option<String>,
     ) -> Result<SharedSessionRecord, SessionError> {
         self.branch_provisioned(leaf_id, next_unique_id("entry"), summary, label)
+            .await
     }
 
-    pub(super) fn branch_provisioned(
+    pub(super) async fn branch_provisioned(
         &self,
         leaf_id: Option<&str>,
         summary_entry_id: String,
         summary: BranchSummaryEntry,
         label: Option<String>,
     ) -> Result<SharedSessionRecord, SessionError> {
-        self.store.move_lane(crate::MAIN_LANE, leaf_id)?;
-        let record = self.store.append_entry(
-            crate::ProvisionedEntry {
-                id: summary_entry_id,
-                entry: Arc::new(SessionEntry::BranchSummary(summary)),
-            },
-            crate::MAIN_LANE,
-        )?;
-        let label_record = label
-            .map(|label| self.store.set_label_with_entry(&record.id, Some(label)))
-            .transpose()?;
+        self.log.move_lane(crate::MAIN_LANE, leaf_id).await?;
+        let record = self
+            .log
+            .append_entry(
+                crate::ProvisionedEntry {
+                    id: summary_entry_id,
+                    entry: Arc::new(SessionEntry::BranchSummary(summary)),
+                },
+                crate::MAIN_LANE,
+            )
+            .await?;
+        let label_record = match label {
+            Some(label) => Some(
+                self.log
+                    .set_label_with_entry(&record.id, Some(label))
+                    .await?,
+            ),
+            None => None,
+        };
         let mut records = vec![record.clone()];
         records.extend(label_record);
         self.activate_and_publish(
@@ -227,11 +240,11 @@ impl ContextUpdates {
 
     /// Keep failed attempts durable while excluding them from future provider
     /// context. Later boundary projections must not resurrect a retried failure.
-    pub(super) fn omit_failed_assistant(
+    pub(super) async fn omit_failed_assistant(
         &self,
         assistant: &AssistantMessage,
     ) -> Result<(), SessionError> {
-        let branch = self.store.branch_entries()?;
+        let branch = self.log.branch_entries()?;
         let projection = crate::project_session_entries(&branch, &self.options)?;
         let messages = projection
             .iter()
@@ -292,6 +305,7 @@ impl ContextUpdates {
                 .collect(),
             ContextActivation::KeepConfiguration,
         )
+        .await
     }
 
     pub(super) fn activate_and_publish(
@@ -381,14 +395,14 @@ pub(super) fn restore_runtime_context_with_request(
     Ok(fallback_message)
 }
 
-impl AgentSession {
+impl Generation {
     pub(crate) fn isolated_fork_point(
         &self,
     ) -> Result<Option<pi_plugin::IsolatedForkPoint>, SessionError> {
-        if !self.store.is_materialized() {
+        if !self.log.is_materialized() {
             return Ok(None);
         }
-        let entries = self.store.branch_entries()?;
+        let entries = self.log.branch_entries()?;
         let state = self.runtime.agent().state();
         let request = state
             .is_running
@@ -402,7 +416,7 @@ impl AgentSession {
             .flatten();
         let entries = crate::history::fork_entries(&entries, request);
         Ok(entries.last().map(|entry| pi_plugin::IsolatedForkPoint {
-            parent_session_id: self.store.id().to_string(),
+            parent_session_id: self.log.id().to_string(),
             parent_entry_id: entry.id.clone(),
         }))
     }
@@ -424,18 +438,18 @@ impl AgentSession {
         fork_point: &pi_plugin::IsolatedForkPoint,
         fork_turns: Option<usize>,
     ) -> Result<crate::history::IsolatedContextSeed, SessionError> {
-        if fork_point.parent_session_id != self.store.id() {
+        if fork_point.parent_session_id != self.log.id() {
             return Err(SessionError::Runtime(
                 "isolated fork point belongs to another parent session".into(),
             ));
         }
         let entries = self
-            .store
+            .log
             .branch_entries_at(Some(&fork_point.parent_entry_id))?;
         let messages =
             crate::build_session_context(&entries, self.context_updates.options())?.messages;
         Ok(crate::history::IsolatedContextSeed {
-            parent_session_id: self.store.id().to_string(),
+            parent_session_id: self.log.id().to_string(),
             parent_entry_id: Some(fork_point.parent_entry_id.clone()),
             messages: crate::history::retain_recent_turns(messages, fork_turns),
         })
@@ -444,7 +458,7 @@ impl AgentSession {
     /// Called only on a prepared fresh session, before session_start or input.
     /// A custom entry keeps inherited messages out of configuration and billing
     /// reducers, and does not trigger first-assistant materialization.
-    pub(crate) fn initialize_isolated_context(
+    pub(crate) async fn initialize_isolated_context(
         &self,
         seed: crate::history::IsolatedContextSeed,
     ) -> Result<(), SessionError> {
@@ -460,25 +474,30 @@ impl AgentSession {
                 "fork context estimate ({estimated} tokens) exceeds child context window ({window}); compact the parent or use fresh context"
             )));
         }
-        self.context_updates.append(
-            SessionEntry::Custom(CustomEntry {
-                custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
-                data: Some(crate::raw_json::document(&seed).map_err(SessionError::InvalidPayload)?),
-            }),
-            ContextActivation::KeepConfiguration,
-        )?;
+        self.context_updates
+            .append(
+                SessionEntry::Custom(CustomEntry {
+                    custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
+                    data: Some(
+                        crate::raw_json::document(&seed).map_err(SessionError::InvalidPayload)?,
+                    ),
+                }),
+                ContextActivation::KeepConfiguration,
+            )
+            .await?;
         Ok(())
     }
 
     /// Persists extension state that is deliberately excluded from model
     /// context and publishes the same semantic entry event as other session
     /// mutations.
-    pub fn append_custom_entry(
+    pub(crate) async fn append_custom_entry(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<String, SessionError> {
         self.append_custom_record(custom_type, data)
+            .await
             .map(|record| record.id.clone())
     }
 
@@ -486,7 +505,7 @@ impl AgentSession {
     ///
     /// Callers that need a durable event cursor should use this form instead
     /// of reconstructing identity from a later snapshot.
-    pub fn append_custom_record(
+    pub(crate) async fn append_custom_record(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
@@ -494,7 +513,7 @@ impl AgentSession {
         self.ensure_open()?;
         // Agent/tool callbacks run inside the prompt operation and need to
         // journal extension state before returning their tool result. The
-        // SessionStore owns atomic mutation sequencing, so this one entry type
+        // SessionLog owns atomic mutation sequencing, so this one entry type
         // may append while a real agent run holds the outer operation gate.
         // Other busy operations (compaction, replacement, tree navigation)
         // remain excluded because they have no active run.
@@ -503,9 +522,10 @@ impl AgentSession {
             return Err(SessionError::Busy);
         }
         self.append_custom_record_from_plugin(custom_type, data)
+            .await
     }
 
-    pub(crate) fn append_custom_record_from_plugin(
+    pub(crate) async fn append_custom_record_from_plugin(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
@@ -514,14 +534,16 @@ impl AgentSession {
             custom_type: custom_type.into(),
             data,
         }])
+        .await
         .map(|mut records| records.pop().expect("one entry was requested"))
     }
 
-    pub(crate) fn append_custom_records_from_plugin(
+    pub(crate) async fn append_custom_records_from_plugin(
         &self,
         entries: Vec<pi_plugin::CustomEntryInput>,
     ) -> Result<Vec<String>, SessionError> {
         self.append_custom_record_batch_from_plugin(entries)
+            .await
             .map(|records| {
                 records
                     .into_iter()
@@ -530,26 +552,27 @@ impl AgentSession {
             })
     }
 
-    fn append_custom_record_batch_from_plugin(
+    async fn append_custom_record_batch_from_plugin(
         &self,
         entries: Vec<pi_plugin::CustomEntryInput>,
     ) -> Result<Vec<SharedSessionRecord>, SessionError> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        match self.lifecycle_state.load(Ordering::Acquire) {
-            SESSION_OPEN | SESSION_SHUTTING_DOWN => {}
-            SESSION_CLOSED => return Err(SessionError::Closed),
-            _ => return Err(SessionError::Busy),
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
         }
         let records = self
-            .store
+            .log
             .append_batch_records(entries.into_iter().map(|entry| {
                 SessionEntry::Custom(CustomEntry {
                     custom_type: entry.custom_type,
                     data: entry.data,
                 })
-            }))?;
+            }))
+            .await?;
         for record in &records {
             self.events
                 .publish_entry(Arc::clone(record), crate::EntryAppendOrigin::Explicit);
@@ -558,9 +581,9 @@ impl AgentSession {
     }
 
     /// Adds usage from an auxiliary provider call without inserting anything
-    /// into the session's message tree. The JSONL storage serializes this
+    /// into the session's message tree. The journal serializes this
     /// append with concurrent Agent and lifecycle writes.
-    pub fn record_usage(
+    pub async fn record_usage(
         &self,
         usage: Usage,
         details: Option<Arc<serde_json::value::RawValue>>,
@@ -569,18 +592,20 @@ impl AgentSession {
             return Err(SessionError::Closed);
         }
         let id = next_unique_id("usage");
-        self.store.append_record(NewLaneRecord {
-            id: id.clone(),
-            lane: MAIN_LANE.to_string(),
-            record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
-                usage: SessionUsage::from(&usage),
-                attribution: UsageAttribution::Adjustment {
-                    run_id: None,
-                    entry_id: None,
-                    details,
-                },
-            })),
-        })?;
+        self.log
+            .append_record(NewLaneRecord {
+                id: id.clone(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
+                    usage: SessionUsage::from(&usage),
+                    attribution: UsageAttribution::Adjustment {
+                        run_id: None,
+                        entry_id: None,
+                        details,
+                    },
+                })),
+            })
+            .await?;
         self.events.publish_usage(usage);
         Ok(id)
     }
@@ -588,21 +613,27 @@ impl AgentSession {
     /// Persists a custom agent message without triggering a provider turn.
     /// Rebuilding runtime context keeps the next turn and resumed sessions in
     /// agreement with the JSONL tree.
-    pub fn append_custom_message(&self, message: CustomMessage) -> Result<String, SessionError> {
+    pub async fn append_custom_message(
+        &self,
+        message: CustomMessage,
+    ) -> Result<String, SessionError> {
         let _operation = self.try_begin_operation()?;
-        self.append_custom_message_locked(message)
+        self.append_custom_message_locked(message).await
     }
 
-    pub(super) fn append_custom_message_locked(
+    pub(super) async fn append_custom_message_locked(
         &self,
         message: CustomMessage,
     ) -> Result<String, SessionError> {
         let entry = SessionEntry::clone_custom_message(&message);
-        let committed = self.context_updates.append_from(
-            entry,
-            ContextActivation::Restore,
-            crate::EntryAppendOrigin::MessageDelivery,
-        )?;
+        let committed = self
+            .context_updates
+            .append_from(
+                entry,
+                ContextActivation::Restore,
+                crate::EntryAppendOrigin::MessageDelivery,
+            )
+            .await?;
         let message = Message::custom(message);
         // These are product notifications, not agent-loop callbacks: persistence
         // already happened above and must not be repeated by the agent bridge.
@@ -619,14 +650,18 @@ impl AgentSession {
         Ok(committed.record.id.clone())
     }
 
-    pub fn set_label(&self, entry_id: &str, label: Option<String>) -> Result<(), SessionError> {
+    pub async fn set_label(
+        &self,
+        entry_id: &str,
+        label: Option<String>,
+    ) -> Result<(), SessionError> {
         self.ensure_open()?;
         let _operation = if self.activity.accepts_live_messages() {
             None
         } else {
             Some(self.try_begin_operation()?)
         };
-        let entry = self.store.set_label_with_entry(entry_id, label)?;
+        let entry = self.log.set_label_with_entry(entry_id, label).await?;
         self.events
             .publish_entry(entry, crate::EntryAppendOrigin::Configuration);
         Ok(())

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use pi_core::{ContentBlock, CustomMessage, CustomMessageContent, Message, UserMessage};
 
 use super::activity::ActivityPhase;
-use super::{AgentSession, SessionInput};
+use super::{Generation, SessionInput};
 use crate::{QueueKind, SessionError};
 
 pub(crate) enum SessionDelivery {
@@ -20,16 +20,16 @@ pub(crate) enum SessionDelivery {
     },
 }
 
-enum DeliveryPlan {
+pub(crate) enum DeliveryPlan {
     Enqueue { message: Message, kind: QueueKind },
     Run(Message),
     Submit(SessionInput),
     Append { message: CustomMessage, wait: bool },
 }
 
-impl AgentSession {
-    /// Immediate delivery stays synchronous; admitted background work pins this generation.
-    pub(crate) fn dispatch_message(
+impl Generation {
+    /// Immediate delivery awaits durable queueing/append; background work pins this generation.
+    pub(crate) async fn dispatch_message(
         self: Arc<Self>,
         delivery: SessionDelivery,
         executor: &tokio::runtime::Handle,
@@ -37,12 +37,12 @@ impl AgentSession {
         self.ensure_open()?;
         match self.plan_delivery(delivery)? {
             DeliveryPlan::Enqueue { message, kind } => {
-                self.enqueue_message(message, kind).map(|_| ())
+                self.enqueue_message(message, kind).await.map(|_| ())
             }
             DeliveryPlan::Append {
                 message,
                 wait: false,
-            } => self.append_custom_message(message).map(|_| ()),
+            } => self.append_custom_message(message).await.map(|_| ()),
             plan => {
                 executor.spawn(async move {
                     if let Err(error) = self.execute_delivery(plan).await {
@@ -62,7 +62,10 @@ impl AgentSession {
         self.execute_delivery(self.plan_delivery(delivery)?).await
     }
 
-    fn plan_delivery(&self, delivery: SessionDelivery) -> Result<DeliveryPlan, SessionError> {
+    pub(crate) fn plan_delivery(
+        &self,
+        delivery: SessionDelivery,
+    ) -> Result<DeliveryPlan, SessionError> {
         let running = self.accepts_live_messages();
         Ok(match delivery {
             SessionDelivery::Custom {
@@ -126,11 +129,11 @@ impl AgentSession {
         })
     }
 
-    async fn execute_delivery(&self, plan: DeliveryPlan) -> Result<(), SessionError> {
+    pub(crate) async fn execute_delivery(&self, plan: DeliveryPlan) -> Result<(), SessionError> {
         match plan {
             DeliveryPlan::Enqueue { message, kind } => {
                 self.abandon_interrupted().await?;
-                self.enqueue_message(message, kind).map(|_| ())
+                self.enqueue_message(message, kind).await.map(|_| ())
             }
             DeliveryPlan::Run(message) => self.run_messages(vec![message]).await.map(|_| ()),
             DeliveryPlan::Submit(input) => self.prompt(input).await.map(|_| ()),
@@ -139,7 +142,7 @@ impl AgentSession {
                 wait: false,
             } => {
                 self.abandon_interrupted().await?;
-                self.append_custom_message(message).map(|_| ())
+                self.append_custom_message(message).await.map(|_| ())
             }
             DeliveryPlan::Append {
                 message,
@@ -150,7 +153,7 @@ impl AgentSession {
                 let _operation = self.activity.begin(ActivityPhase::Updating).await;
                 self.ensure_open()?;
                 self.abandon_interrupted_locked().await?;
-                self.append_custom_message_locked(message)?;
+                self.append_custom_message_locked(message).await?;
                 Ok(())
             }
         }

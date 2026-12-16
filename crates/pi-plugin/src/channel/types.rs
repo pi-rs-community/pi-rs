@@ -1015,9 +1015,9 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn channel_plugin_abi_version_is_bumped_to_5_while_native_abi_stays_45() {
+    fn channel_plugin_abi_version_is_5_and_native_abi_is_47() {
         assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
-        assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+        assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 47);
     }
 
     struct NoopInbox;
@@ -1204,7 +1204,7 @@ mod tests {
         #[cfg(feature = "native")]
         {
             assert_eq!(crate::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
-            assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 45);
+            assert_eq!(crate::native::NATIVE_PLUGIN_ABI_VERSION, 47);
         }
 
         let full = InboundKind::ObservedSignal {

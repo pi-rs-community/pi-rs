@@ -158,7 +158,7 @@ is the separate authoring interface for native plugins.
 Use `pi` (`pi::Agent` / `pi::AgentHarness`) for pure programmable, domain-neutral agent embedding
 and this crate (which itself composes `Pi` and `ProductSessionFactory` directly on `pi::AgentHarness`
 and `pi::GenerationBuilder`) for the complete Coding product.
-Both entry points share `SessionGenerationFactory`, `MultiSessionManager`, the v4 journal and
+Both entry points share `SessionGenerationFactory`, `SessionManager`, the v4 journal and
 the unified plugin lifecycle.
 
 `session::CodingShellExecutor` supplies local shell execution and configured defaults;

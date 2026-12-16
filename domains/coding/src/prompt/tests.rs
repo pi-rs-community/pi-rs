@@ -102,7 +102,7 @@ fn options_runtime(
 
 #[tokio::test]
 async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeating_them() {
-    use pi::session::{AgentSession, AgentSessionOptions, CompactionSettings};
+    use pi::session::{CompactionSettings, Session, SessionOptions, SessionPersistenceConfig};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
@@ -112,14 +112,16 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     let provider = plugin.provider();
     let runtime = options_runtime(Arc::clone(&stage), directory.path(), plugin);
     let options = || {
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             enabled: false,
             ..Default::default()
         })
     };
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime,
-        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(&path).unwrap(),
+        )),
         options(),
     )
     .await
@@ -215,14 +217,14 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
             .unwrap()
             .contains("exact forced prompt")
     );
-    session.shutdown().await;
+    session.close().await.unwrap();
 
     stage.store(2, Ordering::SeqCst);
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("resumed".into())]);
     let provider = plugin.provider();
-    let resumed = AgentSession::open_store(
+    let resumed = Session::open_standalone(
         options_runtime(stage, directory.path(), plugin),
-        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
         options(),
     )
     .await
@@ -249,7 +251,7 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     let request = provider.requests().pop().unwrap();
     assert!(request.system_prompt.is_empty());
     assert!(SystemMessage::fold("", &request.messages).contains("second addendum"));
-    resumed.shutdown().await;
+    resumed.close().await.unwrap();
 }
 
 struct ForcedSectionDeltaDispatcher;
@@ -272,7 +274,7 @@ impl pi_js_plugin::JsCallbackDispatcher for ForcedSectionDeltaDispatcher {
 
 #[tokio::test]
 async fn forced_prompt_persists_underlying_section_deltas_without_persisting_forced_text() {
-    use pi::session::{AgentSession, AgentSessionOptions, CompactionSettings};
+    use pi::session::{CompactionSettings, Session, SessionOptions, SessionPersistenceConfig};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let directory = tempfile::tempdir().unwrap();
@@ -303,10 +305,12 @@ async fn forced_prompt_persists_underlying_section_deltas_without_persisting_for
     for js_plugin in generation.plugins() {
         builder = builder.plugin_arc(js_plugin);
     }
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         builder.build().unwrap(),
-        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_session_jsonl::JsonlJournal::deferred(&path).unwrap(),
+        )),
+        SessionOptions::default().compaction(CompactionSettings {
             enabled: false,
             ..Default::default()
         }),
@@ -348,7 +352,7 @@ async fn forced_prompt_persists_underlying_section_deltas_without_persisting_for
         "forced_turn_delta".into(),
         Some("<forced_turn_delta>\npersisted behind force\n</forced_turn_delta>".into())
     )));
-    session.shutdown().await;
+    session.close().await.unwrap();
 }
 
 #[test]

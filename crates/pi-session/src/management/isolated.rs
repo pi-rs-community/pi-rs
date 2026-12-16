@@ -16,9 +16,9 @@ use pi_plugin::{
 };
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
-use super::WeakPiSession;
+use super::WeakSession;
 use crate::{
-    AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, PiSession, QueueKind,
+    AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, QueueKind, Session,
     SessionError, aggregate_document_usage, current_session_context_tokens, now_ms,
 };
 
@@ -27,11 +27,11 @@ type IsolatedResult = Result<IsolatedSessionOutcome, String>;
 /// A read-only view of one live isolated session.
 ///
 /// Product frontends can use this to project a child agent's semantic event
-/// stream without promoting the child to a frontend-owned [`PiSession`].
+/// stream without promoting the child to a frontend-owned [`Session`].
 #[derive(Clone)]
 pub struct IsolatedSessionObservation {
     id: IsolatedSessionId,
-    session: PiSession,
+    session: Session,
 }
 
 /// Product-facing usage snapshot for one managed isolated session.
@@ -62,7 +62,7 @@ impl IsolatedSessionObservation {
     /// Reads durable provenance and transcript data without granting child control.
     /// Unsaved children are read from their in-memory log.
     pub fn document(&self) -> Result<crate::SessionDocument, SessionError> {
-        self.session.current().store().load().map_err(Into::into)
+        self.session.current().log().load().map_err(Into::into)
     }
 
     pub fn subscribe(&self) -> AgentSessionSubscription {
@@ -73,9 +73,9 @@ impl IsolatedSessionObservation {
     /// the managed child session.
     pub fn usage_snapshot(&self) -> Option<IsolatedSessionUsageSnapshot> {
         let session = self.session.current();
-        let document = session.store().shared_document().ok()?;
-        let context_tokens = session.store().context().ok().and_then(|context| {
-            let branch = session.store().branch_entries().ok()?;
+        let document = session.log().shared_document().ok()?;
+        let context_tokens = session.log().context().ok().and_then(|context| {
+            let branch = session.log().branch_entries().ok()?;
             current_session_context_tokens(&branch, &context.messages)
                 .ok()
                 .flatten()
@@ -91,7 +91,8 @@ impl IsolatedSessionObservation {
     /// Observes an isolated child owned by this observed session.
     pub fn observe_isolated_session(&self, id: &IsolatedSessionId) -> Result<Self, String> {
         self.session
-            .observe_isolated_session(id)
+            .children()
+            .observe(id)
             .map_err(|error| error.to_string())
     }
 }
@@ -102,7 +103,7 @@ pub(crate) struct IsolatedSessionRegistry {
 
 struct IsolatedSessionRun {
     owner_registration_id: String,
-    session: PiSession,
+    session: Session,
     turns: Mutex<IsolatedTurnState>,
 }
 
@@ -232,7 +233,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn begin_launch(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
         input: CustomMessageContent,
     ) -> PendingIsolatedLaunch {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
@@ -274,7 +275,7 @@ impl IsolatedSessionRegistry {
     pub(crate) async fn launch(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
         input: CustomMessageContent,
     ) -> IsolatedSessionId {
         self.begin_launch(owner_registration_id, session, input)
@@ -287,7 +288,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn restore(
         &self,
         owner_registration_id: String,
-        session: PiSession,
+        session: Session,
     ) -> IsolatedSessionId {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         let run = Arc::new(IsolatedSessionRun {
@@ -305,7 +306,7 @@ impl IsolatedSessionRegistry {
     pub(crate) fn restored_id(
         &self,
         owner_registration_id: &str,
-        session: &PiSession,
+        session: &Session,
     ) -> Option<IsolatedSessionId> {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         self.sessions
@@ -355,24 +356,24 @@ impl IsolatedSessionRegistry {
         }
     }
 
-    pub(crate) fn send_message(
+    pub(crate) async fn send_message(
         &self,
         owner_registration_id: &str,
         id: &IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
-        deliver_message(&run, user_message(content))
+        deliver_message(&run, user_message(content)).await
     }
 
-    pub(crate) fn send_custom_message(
+    pub(crate) async fn send_custom_message(
         &self,
         owner_registration_id: &str,
         id: &IsolatedSessionId,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
-        deliver_message(&run, Message::custom(message.into_message(now_ms())))
+        deliver_message(&run, Message::custom(message.into_message(now_ms()))).await
     }
 
     pub(crate) async fn follow_up(
@@ -395,6 +396,7 @@ impl IsolatedSessionRegistry {
                     .session
                     .current()
                     .enqueue_message(clone_message(&message)?, QueueKind::FollowUp)
+                    .await
                 {
                     Ok(_) => {
                         return Ok(IsolatedFollowUpReceipt {
@@ -472,7 +474,7 @@ impl IsolatedSessionRegistry {
         })
     }
 
-    pub(crate) fn owned_sessions(&self, owner_registration_id: &str) -> Vec<PiSession> {
+    pub(crate) fn owned_sessions(&self, owner_registration_id: &str) -> Vec<Session> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -493,7 +495,7 @@ impl IsolatedSessionRegistry {
         drain_runs(runs).await;
     }
 
-    pub(crate) async fn drain_sessions(&self, sessions: &[PiSession]) {
+    pub(crate) async fn drain_sessions(&self, sessions: &[Session]) {
         let runs = {
             let runs = self
                 .sessions
@@ -551,35 +553,47 @@ fn clone_message(message: &Message) -> Result<Message, String> {
     }
 }
 
-fn deliver_message(
+async fn deliver_message(
     run: &Arc<IsolatedSessionRun>,
     message: Message,
 ) -> Result<IsolatedMessageReceipt, String> {
-    let mut state = run
-        .turns
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(turn_id) = state.active.clone() {
-        match run
-            .session
-            .current()
-            .enqueue_message(clone_message(&message)?, QueueKind::Steer)
-        {
-            Ok(_) => {
-                return Ok(IsolatedMessageReceipt {
-                    accepted_as: IsolatedMessageDelivery::Steer,
-                    turn_id: Some(turn_id),
-                });
+    loop {
+        let active = run
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone();
+        if let Some(ref turn_id) = active {
+            match run
+                .session
+                .current()
+                .enqueue_message(clone_message(&message)?, QueueKind::Steer)
+                .await
+            {
+                Ok(_) => {
+                    return Ok(IsolatedMessageReceipt {
+                        accepted_as: IsolatedMessageDelivery::Steer,
+                        turn_id: Some(turn_id.clone()),
+                    });
+                }
+                Err(SessionError::Busy) => {}
+                Err(error) => return Err(error.to_string()),
             }
-            Err(SessionError::Busy) => {}
-            Err(error) => return Err(error.to_string()),
         }
+        let mut state = run
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active.is_some() && state.active != active {
+            continue;
+        }
+        state.mailbox.push(message);
+        return Ok(IsolatedMessageReceipt {
+            accepted_as: IsolatedMessageDelivery::Mailbox,
+            turn_id: None,
+        });
     }
-    state.mailbox.push(message);
-    Ok(IsolatedMessageReceipt {
-        accepted_as: IsolatedMessageDelivery::Mailbox,
-        turn_id: None,
-    })
 }
 
 fn start_turn_locked(
@@ -680,7 +694,7 @@ async fn wait_until_turn_admitted(
 }
 
 async fn run_prompt(
-    session: PiSession,
+    session: Session,
     session_id: String,
     input: Vec<Message>,
     admitted: watch::Sender<bool>,
@@ -690,13 +704,13 @@ async fn run_prompt(
     if launch_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return Err("isolated session launch was cancelled".to_string());
     }
-    let initial = session.current();
-    let before = initial
-        .store()
+    let before = session
+        .current()
+        .log()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
-    let mut prompt = std::pin::pin!(initial.run_messages_with_receipt(input, move || {
+    let mut prompt = std::pin::pin!(session.run_messages_with_receipt(input, move || {
         admitted.send_replace(true);
     }));
     let (result, launch_cancelled) = if let Some(launch_signal) = launch_signal {
@@ -725,7 +739,7 @@ async fn run_prompt(
     let outcome = result.map_err(|error| error.to_string())?;
     let after = session
         .current()
-        .store()
+        .log()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
@@ -771,7 +785,7 @@ fn usage_delta(after: &Usage, before: &Usage) -> Usage {
 }
 
 async fn finish_cancelled_prompt<F: Future>(
-    session: &PiSession,
+    session: &Session,
     mut prompt: std::pin::Pin<&mut F>,
 ) -> F::Output {
     poll_fn(|context| {
@@ -786,13 +800,13 @@ async fn finish_cancelled_prompt<F: Future>(
 const MAX_SNAPSHOT_PROGRESS_STEPS: usize = 32;
 
 pub(crate) fn spawn_progress_subscription(
-    parent: WeakPiSession,
+    parent: WeakSession,
     observation: IsolatedSessionObservation,
     isolated_id: IsolatedSessionId,
 ) -> IsolatedSessionProgressSubscription {
     // Capture initial snapshot & broadcast receiver BEFORE spawning so the
     // background bridge task holds zero strong references to either the parent
-    // or child `PiSession` / `AgentSession` (preventing shutdown/drop cycles).
+    // or child `Session` / `Generation` (preventing shutdown/drop cycles).
     let initial_sub = observation.subscribe();
     let mut initial_snapshot = progress_snapshot_from_agent(&initial_sub.snapshot.agent);
     if let Some(usage) = observation.usage_snapshot() {
@@ -918,7 +932,7 @@ pub(crate) fn spawn_progress_subscription(
                             AgentSessionEvent::AgentSettled { .. } => {
                                 if let Some(parent_session) = parent.upgrade()
                                     && let Ok(obs) =
-                                        parent_session.observe_isolated_session(&isolated_id)
+                                        parent_session.children().observe(&isolated_id)
                                     && let Some(usage) = obs.usage_snapshot()
                                 {
                                     cumulative_tokens =
@@ -938,7 +952,7 @@ pub(crate) fn spawn_progress_subscription(
                                 let _ = sender.send(IsolatedSessionProgressEvent::Closed);
                                 return;
                             };
-                            let Ok(obs) = parent_session.observe_isolated_session(&isolated_id)
+                            let Ok(obs) = parent_session.children().observe(&isolated_id)
                             else {
                                 let _ = sender.send(IsolatedSessionProgressEvent::Closed);
                                 return;
@@ -956,7 +970,7 @@ pub(crate) fn spawn_progress_subscription(
                         Err(RecvError::Closed) => {
                             if let Some(parent_session) = parent.upgrade()
                                 && let Ok(obs) =
-                                    parent_session.observe_isolated_session(&isolated_id)
+                                    parent_session.children().observe(&isolated_id)
                             {
                                 let sub = obs.subscribe();
                                 if sub.snapshot.agent.is_running {

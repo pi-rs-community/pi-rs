@@ -556,8 +556,8 @@ pi --session-id 018f4f7c-example --name "BotMux task" --json @prompt.md
 ```
 
 `--session-id` reopens that exact ID in the current project or creates it when missing; a new file
-uses Pi's timestamped `..._<session-id>.jsonl` name and remains deferred until the first assistant
-response. It cannot be combined with `--session`. `--name` also has the `-n` short form. Text
+uses Pi's timestamped `..._<session-id>.jsonl` name and remains deferred until the first user or
+assistant message. It cannot be combined with `--session`. `--name` also has the `-n` short form. Text
 `@file` arguments are resolved from `--cwd`, stripped of an optional UTF-8 BOM, and wrapped in Pi's
 `<file name="...">` prompt markup. Top-level entry timestamps are written as ISO 8601 strings;
 older pi-rs v4 files containing millisecond numbers remain readable. Message timestamps remain

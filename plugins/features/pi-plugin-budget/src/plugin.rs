@@ -432,8 +432,8 @@ mod tests {
     use pi_plugin::{NoticeLevel, PresentationMode, UiNotification};
     use pi_runtime::PiRuntime;
     use pi_session::{
-        AgentSession, AgentSessionOptions, PiPluginContext, PluginContextBinding, PluginUiBridge,
-        PromptOutcome, SessionIdentity,
+        PiPluginContext, PluginContextBinding, PluginUiBridge, PromptOutcome, Session,
+        SessionIdentity, SessionOptions,
     };
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 
@@ -529,8 +529,9 @@ mod tests {
             ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ok after unlock".into())]);
         let provider_probe = scripted.provider();
         let bridge = Arc::new(RecordingBridge::default());
+        let binding = PluginContextBinding::new();
         let access = Arc::new(
-            PiPluginContext::new(PresentationMode::Tui, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Tui, binding.clone())
                 .with_ui_bridge(bridge.clone()),
         );
         let runtime = PiRuntime::builder()
@@ -545,10 +546,10 @@ mod tests {
             .build()
             .unwrap();
         let runtime_probe = runtime.clone();
-        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        let session = Session::ephemeral(runtime, SessionOptions::default())
             .await
             .unwrap();
-        access.bind_generation_session(session.clone());
+        binding.bind(session.clone());
 
         // 1. Normal prompt is blocked in `input` before reaching provider (0 requests sent!).
         let blocked = session.prompt("hello").await.unwrap();
@@ -594,8 +595,9 @@ mod tests {
         let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("unreachable".into())]);
         let provider_probe = scripted.provider();
         let bridge = Arc::new(RecordingBridge::default());
+        let binding = PluginContextBinding::new();
         let access = Arc::new(
-            PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Print, binding.clone())
                 .with_ui_bridge(bridge.clone()),
         );
         let runtime = PiRuntime::builder()
@@ -609,10 +611,10 @@ mod tests {
             .plugin_context(access.clone())
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        let session = Session::ephemeral(runtime, SessionOptions::default())
             .await
             .unwrap();
-        access.bind_generation_session(session.clone());
+        binding.bind(session.clone());
 
         let outcome = session.prompt("run task").await.unwrap();
         assert!(
@@ -681,8 +683,9 @@ mod tests {
         ]);
         let provider_probe = scripted.provider();
         let bridge = Arc::new(RecordingBridge::default());
+        let binding = PluginContextBinding::new();
         let access = Arc::new(
-            PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Print, binding.clone())
                 .with_ui_bridge(bridge.clone()),
         );
         let runtime = PiRuntime::builder()
@@ -697,10 +700,10 @@ mod tests {
             .plugin_context(access.clone())
             .build()
             .unwrap();
-        let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        let session = Session::ephemeral(runtime, SessionOptions::default())
             .await
             .unwrap();
-        access.bind_generation_session(session.clone());
+        binding.bind(session.clone());
 
         let PromptOutcome::Agent(outcome) = session.prompt("do tool").await.unwrap() else {
             panic!("expected Agent outcome");
@@ -846,7 +849,7 @@ mod tests {
                 .plugin_context(access)
                 .build()
                 .unwrap();
-            let _session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+            let _session = Session::ephemeral(runtime, SessionOptions::default())
                 .await
                 .unwrap();
             let statuses = bridge.statuses.lock().unwrap();

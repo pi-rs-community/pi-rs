@@ -1,5 +1,5 @@
 use pi_rpc::json_wire::session_document_entries_json;
-use pi_session::{BranchSummaryEntry, CompactionEntry, SessionEntry, SessionHeader, SessionStore};
+use pi_session::{BranchSummaryEntry, CompactionEntry, SessionEntry, SessionHeader, SessionState};
 use serde_json::{Value, json};
 
 #[test]
@@ -9,11 +9,12 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
     ))
     .unwrap();
     let raw = &fixture["imported"]["entry"];
-    let store = SessionStore::ephemeral(SessionHeader::new("fixture")).unwrap();
+    let header = SessionHeader::new("fixture");
+    let mut state = SessionState::new();
     let payload: CompactionEntry = serde_json::from_value(raw.clone()).unwrap();
     // Preserve the imported record identity: its retain-none marker is self-referential.
-    let record = store
-        .append_entry(
+    let (record, batch) = state
+        .prepare_append_provisioned_entry(
             pi_session::ProvisionedEntry {
                 id: raw["id"].as_str().unwrap().into(),
                 entry: SessionEntry::Compaction(payload).into(),
@@ -21,7 +22,8 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
             pi_session::MAIN_LANE,
         )
         .unwrap();
-    let document = store.load().unwrap();
+    state.apply(batch);
+    let document = state.document(&header);
     let projected = session_document_entries_json(&document).unwrap();
     let entry = projected
         .iter()
@@ -37,16 +39,20 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
     assert!(entry.get("estimatedTokensAfter").is_none());
 
     for from_hook in [None, Some(false), Some(true)] {
-        let record = store
-            .append_session_record(SessionEntry::BranchSummary(BranchSummaryEntry {
-                from_hook,
-                from_id: record.id.clone(),
-                summary: "branch".into(),
-                details: None,
-                usage: None,
-            }))
+        let (record, batch) = state
+            .prepare_append_session_record(
+                SessionEntry::BranchSummary(BranchSummaryEntry {
+                    from_hook,
+                    from_id: record.id.clone(),
+                    summary: "branch".into(),
+                    details: None,
+                    usage: None,
+                }),
+                pi_session::MAIN_LANE,
+            )
             .unwrap();
-        let projected = session_document_entries_json(&store.load().unwrap()).unwrap();
+        state.apply(batch);
+        let projected = session_document_entries_json(&state.document(&header)).unwrap();
         let entry = projected
             .iter()
             .find(|entry| entry["id"] == record.id)

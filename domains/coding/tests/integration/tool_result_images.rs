@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pi_coding::{Config, Features, Pi};
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, PluginId, TextContent, ToolResult};
 use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
-use pi_session::{AgentSessionEvent, PiSession, PromptOutcome, SessionGenerationOverlay};
+use pi_session::{AgentSessionEvent, PromptOutcome, Session, SessionGenerationOverlay};
 use serde_json::{Value, json};
 
 const NORMALIZER_ID: &str = "coding-tool-result-image-normalizer";
@@ -86,7 +86,7 @@ async fn provider_response(
 struct Fixture {
     _directory: tempfile::TempDir,
     pi: Pi,
-    session: PiSession,
+    session: Session,
     requests: Arc<Mutex<Vec<Value>>>,
     invocations: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
@@ -163,7 +163,7 @@ impl Fixture {
         config.trust_override = Some(false);
         let pi = Pi::builder(config).build().unwrap();
         let mut options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-            pi_coding::jsonl_session_options(agent_dir.join("tool-result-images.jsonl")),
+            pi_coding::jsonl_session_options(agent_dir.join("tool-result-images.jsonl")).unwrap(),
             &cwd,
         )
         .unwrap();
@@ -180,10 +180,9 @@ impl Fixture {
     }
 
     async fn prompt(&self) -> (Vec<Message>, ToolResult) {
-        let mut subscription = self.session.current().subscribe();
+        let mut subscription = self.session.subscribe_run();
         let PromptOutcome::Agent(outcome) = self
             .session
-            .current()
             .prompt("Inspect the fixture file.")
             .await
             .unwrap()
@@ -205,7 +204,7 @@ impl Fixture {
     }
 
     fn assert_registration_order(&self) {
-        let order = self.session.current().catalog().plugin_order();
+        let order = self.session.catalog().plugin_order();
         assert_eq!(order.last().unwrap().as_str(), NORMALIZER_ID);
         let injector = order
             .iter()
@@ -336,16 +335,16 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
         assert!(!second.contains(&original_base64));
     }
     let history =
-        std::fs::read_to_string(fixture.session.current().history().session_file().unwrap())
-            .unwrap();
+        std::fs::read_to_string(fixture.session.history().session_file().unwrap()).unwrap();
     assert!(history.contains(&resized.data));
     assert!(history.contains("original 240x60"));
     assert!(!history.contains(&original_base64));
 
     fixture
         .session
-        .current()
+        .config()
         .set_model("fixture".into(), "narrow".into())
+        .await
         .unwrap();
     let (_, narrow_result) = fixture.prompt().await;
     assert_eq!(fixture.invocations.load(Ordering::SeqCst), 2);
@@ -371,9 +370,9 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
         r#"{"images":{"autoResize":false}}"#,
     )
     .unwrap();
-    let previous = fixture.session.current();
+    let previous = fixture.session.current_generation();
     fixture.session.reload().await.unwrap();
-    assert!(!Arc::ptr_eq(&previous, &fixture.session.current()));
+    assert!(!previous.ptr_eq(&fixture.session.current_generation()));
     fixture.assert_registration_order();
     let (_, reloaded_result) = fixture.prompt().await;
     assert_eq!(fixture.invocations.load(Ordering::SeqCst), 3);

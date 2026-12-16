@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use pi_coding::ProjectTrustPromptRequest;
-use pi_session::{MultiSessionManager, PluginContextBinding};
+use pi_session::{PluginContextBinding, SessionManager};
 use tokio::sync::mpsc;
 
 use super::finish_run;
@@ -9,7 +9,7 @@ use crate::cli::Cli;
 
 pub(crate) async fn run_acp_stdio(
     cli: &Cli,
-    sessions: MultiSessionManager,
+    sessions: SessionManager,
     session_path: &Path,
     agent_dir: &Path,
     trust_requests: mpsc::UnboundedReceiver<ProjectTrustPromptRequest>,

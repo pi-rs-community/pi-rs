@@ -12,11 +12,12 @@ use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{json, value::RawValue};
 
+use crate::runtime::Generation;
 use crate::{
-    ActiveToolsEntry, AgentSession, AgentSessionOptions, CreateSessionOptions, ForkPosition,
-    InMemorySessionRepository, ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration,
-    RepositorySessionFactory, SessionEntry, SessionGenerationRequest, SessionHeader,
-    SessionRepository, SessionStore, ThinkingLevelEntry,
+    ActiveToolsEntry, CreateSessionOptions, ForkPosition, InMemorySessionRepository,
+    ModelChangeEntry, PreparedSessionGeneration, RepositorySessionFactory, SessionEntry,
+    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
+    SessionRepository, ThinkingLevelEntry,
 };
 
 struct Tools(bool);
@@ -65,8 +66,8 @@ impl Tool for NamedTool {
     }
 }
 
-fn options(allowed: bool) -> AgentSessionOptions {
-    AgentSessionOptions::default().temporarily_unavailable_tools(if allowed {
+fn options(allowed: bool) -> SessionOptions {
+    SessionOptions::default().temporarily_unavailable_tools(if allowed {
         vec!["later".into()]
     } else {
         Vec::new()
@@ -90,27 +91,38 @@ fn runtime(ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     (runtime, capture)
 }
 
-fn saved(repo: &InMemorySessionRepository, tools: &[&str]) -> String {
-    let store = repo.create_store(SessionHeader::new("intent")).unwrap();
-    store
-        .append_batch([
-            SessionEntry::ModelChange(ModelChangeEntry {
-                provider: "scripted".into(),
-                model_id: "test".into(),
-            }),
-            SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
-                thinking_level: "off".into(),
-            }),
-            SessionEntry::ActiveToolsChange(ActiveToolsEntry {
-                active_tool_names: tools.iter().map(|name| (*name).into()).collect(),
-            }),
-        ])
-        .unwrap();
-    store.id().to_string()
+async fn open_log(repo: &InMemorySessionRepository, key: &str) -> SessionLog {
+    SessionLog::from_opened(
+        repo.open(key).await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
 }
 
-fn desired(session: &AgentSession) -> Vec<String> {
-    session.store.selected_active_tools().unwrap().unwrap()
+async fn saved(repo: &InMemorySessionRepository, tools: &[&str]) -> String {
+    let header = SessionHeader::new("intent");
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    log.append_batch([
+        SessionEntry::ModelChange(ModelChangeEntry {
+            provider: "scripted".into(),
+            model_id: "test".into(),
+        }),
+        SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
+            thinking_level: "off".into(),
+        }),
+        SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+            active_tool_names: tools.iter().map(|name| (*name).into()).collect(),
+        }),
+    ])
+    .await
+    .unwrap();
+    log.materialize().await.unwrap();
+    log.id().to_string()
+}
+
+fn desired(session: &Generation) -> Vec<String> {
+    session.log.selected_active_tools().unwrap().unwrap()
 }
 
 #[test]
@@ -132,14 +144,14 @@ fn overlay_ceiling_query_does_not_claim_tool_availability() {
 async fn passive_resume_and_message_capture_preserve_desired_selection_without_declaring_absent_tools()
  {
     let repo = InMemorySessionRepository::new();
-    let key = saved(&repo, &["later", "known"]);
-    let before = repo.open(&key).unwrap().encode_jsonl().unwrap();
+    let key = saved(&repo, &["later", "known"]).await;
+    let before = open_log(&repo, &key).await.encode_jsonl().unwrap();
     let (runtime, provider) = runtime(false);
-    let session = AgentSession::open_store(runtime, repo.open(&key).unwrap(), options(true))
+    let session = Generation::open_log(runtime, open_log(&repo, &key).await, options(true))
         .await
         .unwrap();
     assert_eq!(
-        repo.open(&key).unwrap().encode_jsonl().unwrap(),
+        open_log(&repo, &key).await.encode_jsonl().unwrap(),
         before,
         "passive resume must not prune or rewrite v4 intent"
     );
@@ -199,9 +211,9 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
 async fn exact_absent_selection_is_lazy_and_unknown_names_are_transactionally_rejected() {
     let repo = InMemorySessionRepository::new();
     let (runtime, _) = runtime(false);
-    let session = AgentSession::create_with_spec(
+    let session = Generation::create_with_journal(
         runtime,
-        repo.create_backend_spec("draft").unwrap(),
+        repo.create(&SessionHeader::new("draft")).await.unwrap(),
         options(true),
     )
     .await
@@ -213,31 +225,37 @@ async fn exact_absent_selection_is_lazy_and_unknown_names_are_transactionally_re
     );
     session
         .set_active_tools(["later", "known", "later"])
+        .await
         .unwrap();
     assert_eq!(desired(&session), ["later", "known"]);
     assert_eq!(session.snapshot().agent.active_tools, ["known"]);
     let leaf = session.history().leaf_id();
-    assert!(session.set_active_tools(["later", "unknown"]).is_err());
+    assert!(
+        session
+            .set_active_tools(["later", "unknown"])
+            .await
+            .is_err()
+    );
     assert_eq!(session.history().leaf_id(), leaf);
     assert_eq!(desired(&session), ["later", "known"]);
     assert_eq!(session.snapshot().agent.active_tools, ["known"]);
     assert!(!session.history().is_materialized());
-    assert!(repo.open("draft").is_err());
+    assert!(repo.open("draft").await.is_err());
     session.shutdown().await;
     assert!(!session.history().is_materialized());
-    assert!(repo.open("draft").is_err());
+    assert!(repo.open("draft").await.is_err());
 }
 
 #[tokio::test]
 async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_capture_or_readiness() {
     for selected in [vec![], vec!["known"]] {
         let repo = InMemorySessionRepository::new();
-        let key = saved(&repo, &["later", "known"]);
+        let key = saved(&repo, &["later", "known"]).await;
         let session =
-            AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+            Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
                 .await
                 .unwrap();
-        session.set_active_tools(selected.clone()).unwrap();
+        session.set_active_tools(selected.clone()).await.unwrap();
         session
             .prompt("Persist the explicit replacement.")
             .await
@@ -245,7 +263,7 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
         assert_eq!(desired(&session), selected);
         session.shutdown().await;
         let ready =
-            AgentSession::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
+            Generation::open_log(runtime(true).0, open_log(&repo, &key).await, options(false))
                 .await
                 .unwrap();
         assert_eq!(desired(&ready), selected);
@@ -257,9 +275,9 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
 #[tokio::test]
 async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
     let repo = InMemorySessionRepository::new();
-    let key = saved(&repo, &["later", "known", "unknown"]);
+    let key = saved(&repo, &["later", "known", "unknown"]).await;
     let pending =
-        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+        Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
             .await
             .unwrap();
     assert_eq!(
@@ -268,20 +286,20 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
         "allowance is exact, not a wildcard"
     );
     pending.shutdown().await;
-    let removed = AgentSession::open_store(
+    let removed = Generation::open_log(
         runtime(false).0,
-        repo.open(&key).unwrap(),
-        AgentSessionOptions::default(),
+        open_log(&repo, &key).await,
+        SessionOptions::default(),
     )
     .await
     .unwrap();
     assert_eq!(desired(&removed), ["known"]);
-    assert!(removed.set_active_tools(["later"]).is_err());
+    assert!(removed.set_active_tools(["later"]).await.is_err());
     removed.shutdown().await;
-    let ready = AgentSession::open_store(
+    let ready = Generation::open_log(
         runtime(true).0,
-        repo.open(&key).unwrap(),
-        AgentSessionOptions::default(),
+        open_log(&repo, &key).await,
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -294,7 +312,7 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
 async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
     let repo = InMemorySessionRepository::new();
     let mode = Arc::new(AtomicUsize::new(0));
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), {
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo.clone(), {
         let mode = mode.clone();
         move |_request: SessionGenerationRequest| {
             let mode = mode.load(Ordering::Acquire);
@@ -307,18 +325,19 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
         }
     }));
     let session = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("session").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("session")).await.unwrap(),
         ))
         .await
         .unwrap();
     session
         .current()
         .set_active_tools(["later", "known"])
+        .await
         .unwrap();
     session.current().prompt("Both selected.").await.unwrap();
     let both_leaf = session.current().history().leaf_id().unwrap();
-    session.current().set_active_tools(["known"]).unwrap();
+    session.current().set_active_tools(["known"]).await.unwrap();
     session.current().prompt("One selected.").await.unwrap();
     let one_leaf = session.current().history().leaf_id().unwrap();
 
@@ -363,7 +382,7 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
 #[tokio::test]
 async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current_empty() {
     let repo = InMemorySessionRepository::new();
-    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+    let manager = SessionManager::new(RepositorySessionFactory::new(
         repo.clone(),
         |_request: SessionGenerationRequest| async move {
             Ok(PreparedSessionGeneration::new(
@@ -373,8 +392,8 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
         },
     ));
     let managed = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("draft").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("draft")).await.unwrap(),
         ))
         .await
         .unwrap();
@@ -384,33 +403,38 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
         pi_plugin::PresentationMode::Print,
         crate::PluginContextBinding::new(),
     );
-    context.bind_generation_session(session.clone());
+    context.bind_generation(session.clone(), None);
     context
         .set_active_tools(vec!["later".into(), "unknown".into(), "known".into()])
+        .await
         .unwrap();
     assert_eq!(session.desired_active_tools().unwrap(), ["later", "known"]);
     assert_eq!(context.active_tools().unwrap(), ["known"]);
-    context.set_active_tools(Vec::new()).unwrap();
+    context.set_active_tools(Vec::new()).await.unwrap();
     // Simulate an effective discovery update before its message is captured.
     session.runtime.set_active_tools(["known"]).unwrap();
     assert!(session.desired_active_tools().unwrap().is_empty());
     assert!(!session.history().is_materialized());
-    assert!(repo.open("draft").is_err());
+    assert!(repo.open("draft").await.is_err());
     manager.shutdown().await.unwrap();
 
     // Old journals can have no baseline or selected entry at the root.
-    let key = saved(&repo, &["known"]);
-    let old = AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(false))
-        .await
-        .unwrap();
+    let key = saved(&repo, &["known"]).await;
+    let old = Generation::open_log(
+        runtime(false).0,
+        open_log(&repo, &key).await,
+        options(false),
+    )
+    .await
+    .unwrap();
     old.checkout(None).await.unwrap();
-    assert!(old.store.selected_active_tools().unwrap().is_none());
+    assert!(old.log.selected_active_tools().unwrap().is_none());
     assert_eq!(old.desired_active_tools().unwrap(), ["known"]);
     old.shutdown().await;
 }
 
-#[test]
-fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery_without_selecting_them()
+#[tokio::test]
+async fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery_without_selecting_them()
  {
     use crate::runtime::recovery::SessionRecoveryPlan;
     use crate::{
@@ -422,30 +446,26 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     header
         .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
         .unwrap();
-    let backend = repo
-        .create_backend_spec(&header.id)
-        .unwrap()
-        .build()
-        .unwrap();
-    let store = SessionStore::with_backend(header, backend).unwrap();
+    let journal = repo.create(&header).await.unwrap();
+    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let selection = |names: &[&str]| {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: names.iter().map(|name| (*name).into()).collect(),
         })
     };
-    store
-        .append_session_record(selection(&["other_branch", "duplicate"]))
+    log.append_session_record(selection(&["other_branch", "duplicate"]))
+        .await
         .unwrap();
-    store.move_lane(MAIN_LANE, None).unwrap();
-    store.create_lane("worker", None).unwrap();
-    store
-        .append_to_lane(selection(&["worker_only"]), "worker")
+    log.move_lane(MAIN_LANE, None).await.unwrap();
+    log.create_lane("worker", None).await.unwrap();
+    log.append_to_lane(selection(&["worker_only"]), "worker")
+        .await
         .unwrap();
-    store.append_session_record(selection(&[])).unwrap();
-    let before_leaf = store.leaf_id();
-    let preview = SessionRecoveryPlan::prepare(&store)
+    log.append_session_record(selection(&[])).await.unwrap();
+    let before_leaf = log.leaf_id();
+    let preview = SessionRecoveryPlan::prepare(&log)
         .unwrap()
-        .configuration(&store)
+        .configuration(&log)
         .unwrap();
     assert_eq!(
         preview.active_tools,
@@ -455,54 +475,54 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
         preview.historical_selected_tool_names,
         ["initial", "duplicate", "other_branch", "worker_only"]
     );
-    assert_eq!(store.leaf_id(), before_leaf);
-    assert!(!store.is_materialized());
-    assert!(repo.open("history-candidates").is_err());
+    assert_eq!(log.leaf_id(), before_leaf);
+    assert!(!log.is_materialized());
+    assert!(repo.open("history-candidates").await.is_err());
 
     let user = AgentMessage::from_message(pi_core::Message::User(pi_core::UserMessage::text(
         "interrupted",
         1,
     )))
     .unwrap();
-    store
-        .append_record(NewLaneRecord {
-            id: "run".into(),
-            lane: MAIN_LANE.into(),
-            record: Arc::new(LaneRecordEntry::OperationStarted {
-                source_leaf_id: before_leaf.clone(),
-                intent: OperationIntent::Run {
-                    original_prompt: vec![user.clone()],
-                    initial_messages: vec![ProvisionedEntry {
-                        id: "user".into(),
-                        entry: Arc::new(SessionEntry::message(user)),
-                    }],
-                    system_prompt_override: None,
-                    resume_data: None,
-                },
-            }),
-        })
-        .unwrap();
+    log.append_record(NewLaneRecord {
+        id: "run".into(),
+        lane: MAIN_LANE.into(),
+        record: Arc::new(LaneRecordEntry::OperationStarted {
+            source_leaf_id: before_leaf.clone(),
+            intent: OperationIntent::Run {
+                original_prompt: vec![user.clone()],
+                initial_messages: vec![ProvisionedEntry {
+                    id: "user".into(),
+                    entry: Arc::new(SessionEntry::message(user)),
+                }],
+                system_prompt_override: None,
+                resume_data: None,
+            },
+        }),
+    })
+    .await
+    .unwrap();
     for (id, names) in [
         ("accepted-selection", vec!["recovered", "initial"]),
         ("accepted-clear", vec![]),
     ] {
-        store
-            .append_record(NewLaneRecord {
-                id: format!("write-{id}"),
-                lane: MAIN_LANE.into(),
-                record: Arc::new(LaneRecordEntry::WriteDeferred {
-                    run_id: "run".into(),
-                    target: ProvisionedEntry {
-                        id: id.into(),
-                        entry: Arc::new(selection(&names)),
-                    },
-                }),
-            })
-            .unwrap();
+        log.append_record(NewLaneRecord {
+            id: format!("write-{id}"),
+            lane: MAIN_LANE.into(),
+            record: Arc::new(LaneRecordEntry::WriteDeferred {
+                run_id: "run".into(),
+                target: ProvisionedEntry {
+                    id: id.into(),
+                    entry: Arc::new(selection(&names)),
+                },
+            }),
+        })
+        .await
+        .unwrap();
     }
-    let preview = SessionRecoveryPlan::prepare(&store)
+    let preview = SessionRecoveryPlan::prepare(&log)
         .unwrap()
-        .configuration(&store)
+        .configuration(&log)
         .unwrap();
     assert_eq!(
         preview.active_tools,
@@ -518,19 +538,19 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
             "recovered"
         ]
     );
-    assert!(store.get_entry("accepted-selection").is_none());
-    assert!(store.get_entry("accepted-clear").is_none());
-    assert_eq!(store.leaf_id(), before_leaf);
-    assert!(!store.is_materialized());
-    assert!(repo.open("history-candidates").is_err());
+    assert!(log.get_entry("accepted-selection").is_none());
+    assert!(log.get_entry("accepted-clear").is_none());
+    assert_eq!(log.leaf_id(), before_leaf);
+    assert!(!log.is_materialized());
+    assert!(repo.open("history-candidates").await.is_err());
 }
 
 #[tokio::test]
 async fn failed_run_repairs_only_effective_selection_without_overwriting_pending_intent() {
     let repo = InMemorySessionRepository::new();
-    let key = saved(&repo, &["later", "known"]);
+    let key = saved(&repo, &["later", "known"]).await;
     let session =
-        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+        Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
             .await
             .unwrap();
     session

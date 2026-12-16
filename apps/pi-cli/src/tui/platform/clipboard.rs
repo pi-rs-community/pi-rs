@@ -45,7 +45,7 @@ fn save_clipboard_image(image: arboard::ImageData<'_>) -> Result<std::path::Path
         .map_err(|error| error.to_string())
 }
 
-pub(crate) trait ClipboardWriter {
+pub(crate) trait ClipboardWriter: Send {
     fn set_text(&mut self, text: &str) -> Result<(), String>;
 }
 

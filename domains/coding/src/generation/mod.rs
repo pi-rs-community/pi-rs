@@ -19,11 +19,11 @@ use pi::providers::catalog::{
 };
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
-    AgentSession, AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
-    PiPluginContext, PiSession, PluginContextBinding, PluginMcpMutationAccess,
-    PluginProviderMutationAccess, PluginUiBridge, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionPersistenceConfig,
-    SessionPersistenceSnapshot, SessionRuntimeInventory, SessionStartReason, SessionStore,
+    AllocatedSessionTarget, GenerationHandle, LiveRuntimeScopeId, NewSessionAllocationRequest,
+    PiPluginContext, PluginContextBinding, PluginMcpMutationAccess, PluginProviderMutationAccess,
+    PluginUiBridge, PreparedSessionGeneration, Session, SessionError, SessionGenerationFactory,
+    SessionGenerationRequest, SessionLocation, SessionPersistenceConfig,
+    SessionPersistenceSnapshot, SessionRepository, SessionRuntimeInventory, SessionStartReason,
     default_allocate_new_session, validate_initial_model_scope,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
@@ -33,8 +33,9 @@ use pi_js_plugin::{
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
-use pi_session_jsonl::{JsonlJournalBackend, JsonlSessionRepo, NewSessionTarget};
+use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_settings::{SettingsContext, SettingsManager};
+use pi_workspace::SessionHeaderWorkspaceExt;
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
 use crate::host::disk_bridge::{
@@ -54,8 +55,7 @@ use composition::{
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
-type SessionBinding = Arc<dyn Fn(&Arc<AgentSession>) + Send + Sync>;
-pub(super) type ExtraPluginFactory = Arc<dyn Fn() -> Arc<dyn pi_plugin::Plugin> + Send + Sync>;
+type GenerationBinding = Arc<dyn Fn(&GenerationHandle) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProductSessionFactory {
@@ -68,8 +68,7 @@ pub struct ProductSessionFactory {
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     mcp_auth: pi_plugin_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
-    session_bindings: Vec<SessionBinding>,
-    extra_plugins: Vec<ExtraPluginFactory>,
+    generation_bindings: Vec<GenerationBinding>,
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
     dynamic_mcp: DynamicMcpRegistry,
@@ -101,8 +100,7 @@ impl ProductSessionFactory {
             mcp_oauth_host: None,
             mcp_auth,
             mcp_sessions: McpSessionCache::default(),
-            session_bindings: Vec::new(),
-            extra_plugins: Vec::new(),
+            generation_bindings: Vec::new(),
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
             dynamic_mcp: DynamicMcpRegistry::default(),
@@ -115,19 +113,6 @@ impl ProductSessionFactory {
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         }
-    }
-
-    /// Registers an additional product/app-owned plugin factory instantiated on every
-    /// candidate generation (including `/reload` and session switches).
-    pub fn with_extra_plugin_factory<F, P>(mut self, factory: F) -> Self
-    where
-        F: Fn() -> P + Send + Sync + 'static,
-        P: pi_plugin::Plugin + 'static,
-    {
-        self.extra_plugins.push(Arc::new(move || {
-            Arc::new(factory()) as Arc<dyn pi_plugin::Plugin>
-        }));
-        self
     }
 
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
@@ -161,11 +146,11 @@ impl ProductSessionFactory {
     /// Bind frontend observers to every prepared generation before session_start.
     /// Core plugin capabilities are already bound; activation/rollback stays owned
     /// by the existing session-generation transaction.
-    pub fn with_session_binding(
+    pub fn with_generation_binding(
         mut self,
-        binding: impl Fn(&Arc<AgentSession>) + Send + Sync + 'static,
+        binding: impl Fn(&GenerationHandle) + Send + Sync + 'static,
     ) -> Self {
-        self.session_bindings.push(Arc::new(binding));
+        self.generation_bindings.push(Arc::new(binding));
         self
     }
 
@@ -206,22 +191,14 @@ struct PreparedJavaScriptPhase {
 
 #[async_trait]
 impl SessionGenerationFactory for ProductSessionFactory {
-    fn session_registered(&self, session: &PiSession) {
+    fn session_registered(&self, session: &Session) {
         self.plugin_context_binding.bind(session.clone());
     }
 
-    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
-        pi_session_jsonl::open_jsonl_handle(locator).map_err(SessionError::from)
-    }
-
-    fn normalize_storage_key(&self, locator: &str) -> String {
-        pi_session_jsonl::comparable_path(std::path::Path::new(locator))
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
-        Ok(pi_session_jsonl::read_jsonl(locator)?.header.id)
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::new(JsonlSessionRepo::new(
+            self.config.agent_dir.join("sessions"),
+        )))
     }
 
     async fn allocate_new_session(
@@ -229,10 +206,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let Some(requested) = request.requested_metadata else {
-            return default_allocate_new_session(request);
+            return self.allocate_sibling_or_default(request).await;
         };
         let Some(workspace_value) = requested.get(pi_workspace::WORKSPACE_METADATA_KEY) else {
-            return default_allocate_new_session(request);
+            return self.allocate_sibling_or_default(request).await;
         };
         let raw_workspace = serde_json::value::to_raw_value(workspace_value)
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
@@ -252,38 +229,43 @@ impl SessionGenerationFactory for ProductSessionFactory {
 
         let (target_preset, _) =
             pi_plugin_workspace::parse_workspace_preset_metadata(Some(metadata.as_ref()));
-        let settings_context = crate::host::workspace_settings_context(
-            &self.config.agent_dir,
-            target_spec.cwd(),
-            target_preset.as_deref(),
-            false,
-        );
-        let target_settings = self.settings.load(&settings_context);
-        let custom_session_dir =
-            crate::host::resolve_configured_session_dir(&target_settings, target_spec.cwd());
-        let repo = JsonlSessionRepo::new(self.config.agent_dir.join("sessions"));
-        let allocate_target = || -> Result<NewSessionTarget, SessionError> {
-            let target = if let Some(dir) = &custom_session_dir {
-                JsonlSessionRepo::allocate_new_in_directory(dir, target_spec.cwd())?
-            } else if let Some(preset) = target_preset.as_deref() {
-                let bucket = pi_plugin_workspace::workspace_session_directory_name(preset);
-                repo.allocate_new_in_bucket(&bucket, target_spec.cwd())?
-            } else {
-                repo.allocate_new(target_spec.cwd())?
-            };
-            Ok(target)
-        };
         let (persistence, session_id) = match request.current_persistence {
-            SessionPersistenceSnapshot::Backend(Some(spec)) if spec.session_file().is_none() => {
-                (SessionPersistenceConfig::Backend(spec), None)
+            SessionPersistenceSnapshot::Persistent(location) if location.file_path().is_none() => {
+                (SessionPersistenceConfig::Repository, None)
             }
-            SessionPersistenceSnapshot::Backend(_) => {
-                let target = allocate_target()?;
+            SessionPersistenceSnapshot::Persistent(_) => {
+                let agent_dir = self.config.agent_dir.clone();
+                let settings = self.settings.clone();
+                let target_cwd = target_spec.cwd().to_path_buf();
+                let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                    let settings_context = crate::host::workspace_settings_context(
+                        &agent_dir,
+                        &target_cwd,
+                        target_preset.as_deref(),
+                        false,
+                    );
+                    let target_settings = settings.load(&settings_context);
+                    let custom_session_dir =
+                        crate::host::resolve_configured_session_dir(&target_settings, &target_cwd);
+                    let repo = JsonlSessionRepo::new(agent_dir.join("sessions"));
+                    let target: NewSessionTarget = if let Some(dir) = &custom_session_dir {
+                        JsonlSessionRepo::allocate_new_in_directory(dir, &target_cwd)?
+                    } else if let Some(preset) = target_preset.as_deref() {
+                        let bucket = pi_plugin_workspace::workspace_session_directory_name(preset);
+                        repo.allocate_new_in_bucket(&bucket, &target_cwd)?
+                    } else {
+                        repo.allocate_new(&target_cwd)?
+                    };
+                    let journal = JsonlJournal::deferred(target.path)?;
+                    Ok::<_, SessionError>((journal, target.id))
+                })
+                .await
+                .map_err(|error| {
+                    SessionError::Storage(format!("session allocation task failed: {error}"))
+                })??;
                 (
-                    SessionPersistenceConfig::Backend(JsonlJournalBackend::deferred_spec(
-                        target.path,
-                    )),
-                    Some(target.id),
+                    SessionPersistenceConfig::Journal(Box::new(journal)),
+                    Some(session_id),
                 )
             }
             SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
@@ -465,7 +447,6 @@ impl SessionGenerationFactory for ProductSessionFactory {
             subagents: &self.subagents,
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
-            extra_plugins: &self.extra_plugins,
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 
@@ -587,19 +568,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
             base_tool_candidate,
             package_reconciliations,
         };
-        let bindings = self.session_bindings.clone();
+        let bindings = self.generation_bindings.clone();
         let selection_binding = mcp_phase.selection_binding;
         Ok(PreparedSessionGeneration::new(runtime, session_options)
-            .bind_session(move |session| {
+            .bind_plugin_context(plugin_context)
+            .bind_generation(move |generation| {
                 if let Some(gate) = &telemetry_gate
-                    && (session.history().is_persistent() || telemetry_override == Some(true))
+                    && (generation.history().is_persistent() || telemetry_override == Some(true))
                 {
                     gate.set_enabled(true);
                 }
-                selection_binding.bind(&session);
-                plugin_context.bind_generation_session(session.clone());
+                selection_binding.bind(&generation);
                 for binding in bindings {
-                    binding(&session);
+                    binding(&generation);
                 }
             })
             .with_activation(activation))
@@ -607,6 +588,39 @@ impl SessionGenerationFactory for ProductSessionFactory {
 }
 
 impl ProductSessionFactory {
+    async fn allocate_sibling_or_default(
+        &self,
+        request: NewSessionAllocationRequest<'_>,
+    ) -> Result<AllocatedSessionTarget, SessionError> {
+        let mut allocated = default_allocate_new_session(request.clone())?;
+        if let SessionPersistenceSnapshot::Persistent(SessionLocation::File { path, .. }) =
+            &request.current_persistence
+            && let Some(parent_dir) = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+        {
+            let cwd = request
+                .current_header
+                .cwd()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.config.cwd.clone());
+            let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                let target = JsonlSessionRepo::allocate_new_in_directory(&parent_dir, &cwd)?;
+                let journal = JsonlJournal::deferred(target.path)?;
+                Ok::<_, SessionError>((journal, target.id))
+            })
+            .await
+            .map_err(|error| {
+                SessionError::Storage(format!("session allocation task failed: {error}"))
+            })??;
+            allocated.persistence = SessionPersistenceConfig::Journal(Box::new(journal));
+            allocated.session_id = Some(session_id);
+        }
+        Ok(allocated)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_javascript_generation(
         &self,

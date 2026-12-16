@@ -365,7 +365,7 @@ impl DaemonSessionRunner {
         self.execute_claim(claim).await.map(Some)
     }
 
-    /// Executes a claimed [`InboxClaim`] against the thread's cached or resumed [`pi::session::PiSession`],
+    /// Executes a claimed [`InboxClaim`] against the thread's cached or resumed [`pi::session::Session`],
     /// finalizing Outbox delivery/silence, completing the Inbox lease, and settling any timer leases.
     pub async fn execute_claim(
         &self,
@@ -422,7 +422,12 @@ impl DaemonSessionRunner {
                                     (self.guest_sandbox_dir.clone(), None)
                                 }
                             };
-                            (entry.session.id(), entry.session.session_file(), cwd, ws)
+                            (
+                                entry.session.id(),
+                                entry.session.location().file_path().map(Path::to_path_buf),
+                                cwd,
+                                ws,
+                            )
                         } else {
                             (String::new(), None, self.home_dir.clone(), None)
                         };
@@ -441,7 +446,7 @@ impl DaemonSessionRunner {
                     });
                 }
                 ControlAction::AdoptSession { session_id } => {
-                    let target_path = self.resolve_adoptable_session_path(session_id)?;
+                    let target_path = self.resolve_adoptable_session_path(session_id).await?;
                     let adopted_id = self.adopt_session(&claim.thread, &target_path).await?;
                     self.inbox.complete_claim(&claim.claim_id, now_ms)?;
                     return Ok(DaemonClaimOutcome {
@@ -836,11 +841,10 @@ impl DaemonSessionRunner {
         let mut circuit_broken_recovery: Option<(String, u32)> = None;
         let mut prompt_result = if claim.recovered_from_crash
             && !has_approval_decision
-            && cached.session.current().pending_recovery().is_some()
+            && cached.session.pending_recovery().is_some()
         {
             match cached
                 .session
-                .current()
                 .resume_interrupted(ReplayOptions::default())
                 .await
             {
@@ -848,9 +852,7 @@ impl DaemonSessionRunner {
                     Ok(PromptOutcome::Agent(agent_outcome))
                 }
                 Ok(ResumeOutcome::Completed(None)) => Ok(PromptOutcome::Handled),
-                Ok(ResumeOutcome::NothingToResume) => {
-                    cached.session.current().prompt(session_input).await
-                }
+                Ok(ResumeOutcome::NothingToResume) => cached.session.prompt(session_input).await,
                 Ok(ResumeOutcome::CircuitBroken { run_id, attempts }) => {
                     circuit_broken_recovery = Some((run_id, attempts));
                     Ok(PromptOutcome::Handled)
@@ -858,7 +860,7 @@ impl DaemonSessionRunner {
                 Err(err) => Err(err),
             }
         } else {
-            cached.session.current().prompt(session_input).await
+            cached.session.prompt(session_input).await
         };
 
         // Residual steer reconciliation: if a live `steer` arrived just as the final non-tool turn
@@ -880,11 +882,10 @@ impl DaemonSessionRunner {
             if approvals_now > approvals_before {
                 break;
             }
-            let current = cached.session.current();
-            if !current.has_pending_messages() {
+            if !cached.session.has_pending_messages() {
                 break;
             }
-            let Ok(cleared) = current.clear_queue() else {
+            let Ok(cleared) = cached.session.queue().clear().await else {
                 break;
             };
             let residual_texts: Vec<String> = cleared
@@ -899,7 +900,7 @@ impl DaemonSessionRunner {
             }
             let follow_text = residual_texts.join("\n\n");
             cached_state.append_steered_user_prompt(&follow_text);
-            prompt_result = current.prompt(SessionInput::new(follow_text)).await;
+            prompt_result = cached.session.prompt(SessionInput::new(follow_text)).await;
         }
 
         if let Some(guard) = observer_guard {
@@ -1015,7 +1016,6 @@ impl DaemonSessionRunner {
         let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {
             cached
                 .session
-                .current()
                 .runtime_inventory()
                 .diagnostics()
                 .iter()
@@ -1042,7 +1042,12 @@ impl DaemonSessionRunner {
             claim_id: claim.claim_id.clone(),
             thread: target_thread,
             session_id,
-            session_file: cached.session.session_file().or(Some(cached_jsonl_path)),
+            session_file: cached
+                .session
+                .location()
+                .file_path()
+                .map(Path::to_path_buf)
+                .or(Some(cached_jsonl_path)),
             active_cwd: cached_state.active_cwd(),
             active_workspace: cached_state.active_workspace_name(),
             assistant_text,
@@ -1123,7 +1128,6 @@ impl DaemonSessionRunner {
         let session_id = cached.session.id();
         let prompt_outcome = cached
             .session
-            .current()
             .prompt(SessionInput::new(prompt_text))
             .await
             .map_err(|err| {
@@ -1144,7 +1148,6 @@ impl DaemonSessionRunner {
         let diagnostics = if !cached.diagnostics_reported.swap(true, Ordering::AcqRel) {
             cached
                 .session
-                .current()
                 .runtime_inventory()
                 .diagnostics()
                 .iter()
@@ -1271,7 +1274,9 @@ impl DaemonSessionRunner {
                 .clone();
             let jsonl_path = cached
                 .session
-                .session_file()
+                .location()
+                .file_path()
+                .map(Path::to_path_buf)
                 .unwrap_or_else(|| jsonl_path.clone());
             let updated_at_ms = file_mtime_ms(&jsonl_path).unwrap_or(now_ms);
             let pending_count = pending_approvals
@@ -1292,7 +1297,7 @@ impl DaemonSessionRunner {
                         .map(|wt| wt.worktree_path.clone()),
                     branch: ws_state.worktree.map(|wt| wt.branch),
                     session_jsonl_path: jsonl_path,
-                    is_running: !cached.session.current().is_idle(),
+                    is_running: !cached.session.is_idle(),
                     in_memory: true,
                     pending_approvals: pending_count,
                     updated_at_ms,
@@ -1404,7 +1409,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .cloned();
 
         let messages = if let Some(ref cached) = maybe_cached {
-            Arc::unwrap_or_clone(cached.session.current().snapshot().agent.messages)
+            Arc::unwrap_or_clone(cached.session.snapshot().agent.messages)
         } else if summary.session_jsonl_path.is_file() {
             let doc = pi_session_jsonl::read_jsonl(&summary.session_jsonl_path)
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
@@ -1447,15 +1452,15 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .get(&summary.thread)
             .cloned();
 
-        if let Some(cached) = maybe_cached {
-            let current = cached.session.current();
-            if !current.is_idle() {
-                current
-                    .steer(text.to_owned())
-                    .await
-                    .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-                return Ok((summary.session_id, summary.thread, true));
-            }
+        if let Some(cached) = maybe_cached
+            && !cached.session.is_idle()
+        {
+            cached
+                .session
+                .steer(text.to_owned())
+                .await
+                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+            return Ok((summary.session_id, summary.thread, true));
         }
         Ok((summary.session_id, summary.thread, false))
     }
@@ -1500,8 +1505,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         let Some(cached_state) = cached.standard_state() else {
             return Ok(false);
         };
-        let current = cached.session.current();
-        if current.is_idle() {
+        if cached.session.is_idle() {
             return Ok(false);
         }
 
@@ -1514,7 +1518,8 @@ impl DaemonSessionHost for DaemonSessionRunner {
         } else {
             SessionInput::new(text.clone()).with_images(images)
         };
-        current
+        cached
+            .session
             .steer(input)
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
@@ -1536,9 +1541,8 @@ impl DaemonSessionHost for DaemonSessionRunner {
                 let sid = cached.session.id();
                 (sid == trimmed || cached.thread.to_string() == trimmed).then_some((sid, cached))
             }) {
-                let current = cached.session.current();
-                let was_running = !current.is_idle();
-                current.abort();
+                let was_running = !cached.session.is_idle();
+                cached.session.abort();
                 return Ok((session_id, was_running));
             }
         }
@@ -1552,9 +1556,8 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .cloned();
 
         if let Some(cached) = maybe_cached {
-            let current = cached.session.current();
-            let was_running = !current.is_idle();
-            current.abort();
+            let was_running = !cached.session.is_idle();
+            cached.session.abort();
             return Ok((summary.session_id, was_running));
         }
         Ok((summary.session_id, false))
@@ -1573,7 +1576,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .cloned();
 
         if let Some(cached) = maybe_cached {
-            cached.session.current().abort_and_wait().await;
+            cached.session.abort_and_wait().await;
             let _ = DaemonSessionRunner::release_session_lease(self, &summary.thread).await;
         }
 
@@ -1598,7 +1601,9 @@ impl DaemonSessionHost for DaemonSessionRunner {
         thread: &ThreadKey,
         session_id_or_path: &str,
     ) -> Result<DaemonHandoffReport, DaemonError> {
-        let target_path = self.resolve_adoptable_session_path(session_id_or_path)?;
+        let target_path = self
+            .resolve_adoptable_session_path(session_id_or_path)
+            .await?;
         let canonical = fs::canonicalize(&target_path).unwrap_or(target_path);
         let session_id = self.adopt_session(thread, &canonical).await?;
         Ok(DaemonHandoffReport {

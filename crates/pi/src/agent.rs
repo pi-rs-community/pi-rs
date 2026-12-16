@@ -7,8 +7,7 @@ use pi_core::{
 use pi_plugin::{Plugin, ProviderPlugin, Tool};
 use pi_runtime::SystemPrompt;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, HistoryError, PiSession, SessionInput,
-    SessionJournalBackend,
+    CreateSessionOptions, Session, SessionInput, SessionJournal, SessionOptions, SessionRepository,
 };
 
 use crate::error::PiError;
@@ -59,7 +58,7 @@ pub struct AgentBuilder {
     thinking_level: ThinkingLevel,
     max_tool_iterations: Option<usize>,
     active_tools: Option<Vec<String>>,
-    session_options: AgentSessionOptions,
+    session_options: SessionOptions,
     tools: Vec<SharedToolFactory>,
     #[cfg(feature = "skills")]
     skills: Vec<pi_plugin_skills::SkillInfo>,
@@ -78,7 +77,7 @@ impl AgentBuilder {
             thinking_level: ThinkingLevel::Off,
             max_tool_iterations: None,
             active_tools: None,
-            session_options: AgentSessionOptions::default(),
+            session_options: SessionOptions::default(),
             tools: Vec::new(),
             #[cfg(feature = "skills")]
             skills: Vec::new(),
@@ -138,9 +137,17 @@ impl AgentBuilder {
     }
 
     ///Overrides advanced session options (compaction, retry policy, etc.).
-    pub fn session_options(mut self, options: AgentSessionOptions) -> Self {
+    pub fn session_options(mut self, options: SessionOptions) -> Self {
         self.session_options = options;
         self
+    }
+
+    /// Attaches a [`SessionRepository`] to the underlying harness for persistent sessions.
+    pub fn session_repository<R>(self, repository: R) -> Self
+    where
+        R: SessionRepository + 'static,
+    {
+        self.with_harness_transform(move |builder| builder.session_repository(repository))
     }
 
     /// Registers a `#[pi::tool]` item, [`crate::ToolFn`], or `Clone` [`Tool`] implementation.
@@ -336,7 +343,7 @@ impl Agent {
     }
 
     /// Configures and opens a multi-turn [`AgentSessionHandle`] (ephemeral in-memory by default,
-    /// or backed by a custom [`SessionJournalBackend`] / [`pi_session::SessionBackendSpec`]).
+    /// or backed by a custom async [`SessionJournal`] or configured [`SessionRepository`]).
     pub fn session(&self) -> SessionBuilder<'_> {
         SessionBuilder {
             agent: self,
@@ -344,7 +351,7 @@ impl Agent {
         }
     }
 
-    /// Escape hatch to the underlying [`AgentHarness`] and [`crate::MultiSessionManager`].
+    /// Escape hatch to the underlying [`AgentHarness`] and [`crate::SessionManager`].
     pub fn harness(&self) -> &AgentHarness {
         &self.harness
     }
@@ -363,18 +370,24 @@ pub struct SessionBuilder<'a> {
 }
 
 impl<'a> SessionBuilder<'a> {
-    /// Attaches a custom [`SessionJournalBackend`] (e.g. SQLite, Postgres, Redis, or S3).
-    pub fn journal<F, B>(self, factory: F) -> Self
+    /// Attaches a custom async [`SessionJournal`] (e.g. SQLite, Postgres, Redis, or S3).
+    pub fn journal<J>(mut self, journal: J) -> Self
     where
-        F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
-        B: SessionJournalBackend + 'static,
+        J: SessionJournal + 'static,
     {
-        self.journal_spec(pi_session::SessionBackendSpec::new(factory))
+        self.options = self.options.with_journal(Box::new(journal));
+        self
     }
 
-    /// Attaches a preconfigured [`pi_session::SessionBackendSpec`].
-    pub fn journal_spec(mut self, spec: pi_session::SessionBackendSpec) -> Self {
-        self.options = self.options.with_backend_spec(spec);
+    /// Attaches a boxed async [`SessionJournal`].
+    pub fn boxed_journal(mut self, journal: Box<dyn SessionJournal>) -> Self {
+        self.options = self.options.with_journal(journal);
+        self
+    }
+
+    /// Allocates persistence from the agent harness's configured [`SessionRepository`].
+    pub fn repository(mut self) -> Self {
+        self.options = self.options.persistent(true);
         self
     }
 
@@ -418,10 +431,10 @@ impl<'a> SessionBuilder<'a> {
     }
 }
 
-/// High-level handle to a live multi-turn [`PiSession`].
+/// High-level handle to a live multi-turn [`Session`].
 #[derive(Clone)]
 pub struct AgentSessionHandle {
-    session: PiSession,
+    session: Session,
 }
 
 impl AgentSessionHandle {
@@ -438,7 +451,7 @@ impl AgentSessionHandle {
         Ok(())
     }
 
-    pub fn raw(&self) -> &PiSession {
+    pub fn raw(&self) -> &Session {
         &self.session
     }
 }
@@ -480,13 +493,12 @@ impl fmt::Display for PromptResponse {
 }
 
 async fn run_prompt_on_session(
-    session: &PiSession,
+    session: &Session,
     input: SessionInput,
 ) -> Result<PromptResponse, PiError> {
-    let current = session.current();
-    let baseline_len = current.snapshot().agent.messages.len();
-    current.prompt(input).await?;
-    let snapshot = current.snapshot();
+    let baseline_len = session.snapshot().agent.messages.len();
+    session.prompt(input).await?;
+    let snapshot = session.snapshot();
     let messages = (*snapshot.agent.messages).clone();
     let new_messages = messages.get(baseline_len..).unwrap_or(&messages);
     let text = new_messages

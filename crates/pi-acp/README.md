@@ -14,7 +14,7 @@ Implemented protocol surface:
 - model and thinking-level session configuration options;
 - per-session stdio and Streamable HTTP MCP servers through `pi-plugin-mcp`'s explicit-client API.
 
-Each ACP session is backed by `MultiSessionManager` / `PiSession`. Durable conversation state stays
+Each ACP session is backed by `SessionManager` / `Session`. Durable conversation state stays
 in Pi v4 JSONL; MCP transports and the generation overlay are session-local and transient. The explicit-client API
 does not load local `mcp.json` files or register `/mcp` management commands. Legacy HTTP+SSE MCP,
 additional workspace directories, audio prompts, and JavaScript extensions in ACP mode are not

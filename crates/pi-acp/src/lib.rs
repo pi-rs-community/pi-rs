@@ -9,8 +9,9 @@
 mod permissions;
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
@@ -26,8 +27,9 @@ use pi_plugin_mcp::{
     McpClientAuth, McpError, McpOAuthCredentialStore, McpServerConfig, McpToolSet,
 };
 use pi_session::{
-    AgentSessionEvent, InMemorySessionRepository, MultiSessionManager, PiSession, SessionEntry,
-    SessionGenerationOverlay, SessionHeader, SessionRepository, SessionSource,
+    AgentSessionEvent, GenerationHandle, InMemorySessionRepository, Session, SessionEntry,
+    SessionGenerationOverlay, SessionHeader, SessionManager, SessionObservation, SessionRepository,
+    SessionResetReason, SessionSource, SessionUpdate,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, value::RawValue};
@@ -128,7 +130,7 @@ pub struct AcpServer {
 }
 
 impl AcpServer {
-    pub fn new(manager: MultiSessionManager, options: AcpOptions) -> Self {
+    pub fn new(manager: SessionManager, options: AcpOptions) -> Self {
         Self {
             state: Arc::new(AcpState {
                 manager,
@@ -219,10 +221,7 @@ impl AcpServer {
 }
 
 /// Serves ACP stable v1 on stdin/stdout until the client disconnects.
-pub async fn serve_stdio(
-    manager: MultiSessionManager,
-    options: AcpOptions,
-) -> Result<(), AcpError> {
+pub async fn serve_stdio(manager: SessionManager, options: AcpOptions) -> Result<(), AcpError> {
     let _stdio_mode = BlockingStdioMode::acquire().map_err(|error| {
         AcpError::Protocol(internal_error(format!(
             "failed to configure ACP stdio: {error}"
@@ -272,16 +271,102 @@ impl BlockingStdioMode {
 }
 
 struct AcpState {
-    manager: MultiSessionManager,
+    manager: SessionManager,
     options: AcpOptions,
     sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
 }
 
+type ObservationSyncAck = tokio::sync::oneshot::Sender<()>;
+type ObservationSyncSlot =
+    Arc<StdMutex<Option<tokio::sync::mpsc::UnboundedSender<ObservationSyncAck>>>>;
+
+/// Synchronizes `run_prompt`'s [`SessionObservation`] onto a freshly refreshed
+/// generation before `AgentStart` / streaming deltas / tool events are emitted.
+struct AcpObservationSync {
+    slot: ObservationSyncSlot,
+}
+
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for AcpObservationSync {
+    fn id(&self) -> pi_core::PluginId {
+        pi_core::PluginId::new("acp-observation-sync")
+    }
+
+    async fn before_agent_start(
+        &self,
+        context: pi_plugin::AgentPluginContext,
+        _event: pi_plugin::BeforeAgentStartEvent,
+    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
+        let sender = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sender) = sender {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if sender.send(ack_tx).is_ok() {
+                tokio::select! {
+                    biased;
+                    () = context.signal().wait() => {}
+                    _ = ack_rx => {}
+                }
+            }
+        }
+        Ok(pi_plugin::BeforeAgentStartPatch::default())
+    }
+}
+
+struct ActiveObservationSync {
+    slot: ObservationSyncSlot,
+}
+
+impl ActiveObservationSync {
+    fn arm(
+        slot: &ObservationSyncSlot,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<ObservationSyncAck>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        (
+            Self {
+                slot: Arc::clone(slot),
+            },
+            rx,
+        )
+    }
+}
+
+impl Drop for ActiveObservationSync {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+fn attach_observation_sync(
+    overlay: SessionGenerationOverlay,
+    slot: &ObservationSyncSlot,
+) -> SessionGenerationOverlay {
+    let slot = Arc::clone(slot);
+    overlay.with_plugin(move || {
+        Arc::new(AcpObservationSync {
+            slot: Arc::clone(&slot),
+        })
+    })
+}
+
 struct ManagedSession {
-    session: PiSession,
+    session: Session,
     mcp: Option<McpToolSet>,
     prompt_gate: Mutex<()>,
     permission_requests: Mutex<tokio::sync::mpsc::UnboundedReceiver<PendingPermission>>,
+    observation_sync: ObservationSyncSlot,
 }
 
 #[derive(Debug, Clone)]
@@ -331,23 +416,32 @@ impl AcpState {
         .await?;
         let (overlay, permission_requests) =
             PermissionGate::attach(overlay, self.options.tool_permission_timeout);
+        let observation_sync: ObservationSyncSlot = Arc::default();
+        let overlay = attach_observation_sync(overlay, &observation_sync);
         let session_id = uuid::Uuid::now_v7().to_string();
-        let spec = self
-            .options
-            .session_repository
-            .create_backend_spec(&session_id)
-            .map_err(internal_error)?;
-        let session = match self
-            .manager
-            .create_session(
-                pi_session::CreateSessionOptions::backend_spec(spec)
-                    .session_id(session_id)
-                    .wire_field("cwd", &cwd)
-                    .map_err(internal_error)?
-                    .overlay(overlay),
-            )
-            .await
+        let mut header = SessionHeader::new(&session_id);
+        if let Err(error) = header.set_wire_field_value("cwd", Some(&cwd)) {
+            shutdown_mcp(&mcp).await;
+            return Err(internal_error(error));
+        }
+        let journal = match self.options.session_repository.create(&header).await {
+            Ok(journal) => journal,
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
+        let options = match pi_session::CreateSessionOptions::journal(journal)
+            .session_id(session_id)
+            .wire_field("cwd", &cwd)
         {
+            Ok(options) => options.overlay(overlay),
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
+        let session = match self.manager.create_session(options).await {
             Ok(session) => session,
             Err(error) => {
                 shutdown_mcp(&mcp).await;
@@ -364,6 +458,7 @@ impl AcpState {
                 mcp,
                 prompt_gate: Mutex::new(()),
                 permission_requests: Mutex::new(permission_requests),
+                observation_sync,
             }),
         );
         Ok(response)
@@ -407,7 +502,7 @@ impl AcpState {
     ) -> agent_client_protocol::Result<Arc<ManagedSession>> {
         let cwd = canonical_session_cwd(&cwd)?;
         if let Some(active) = self.sessions.lock().await.get(session_id).cloned() {
-            let active_cwd = header_cwd(&active.session.current().history().header());
+            let active_cwd = header_cwd(&active.session.history().header());
             if active_cwd.as_deref() != Some(cwd.as_path()) {
                 return Err(invalid_params(
                     "session cwd does not match the stored session",
@@ -434,16 +529,24 @@ impl AcpState {
             generation_overlay(mcp_servers, &cwd, self.options.mcp_oauth_store.as_ref()).await?;
         let (overlay, permission_requests) =
             PermissionGate::attach(overlay, self.options.tool_permission_timeout);
-        let repository = Arc::clone(&self.options.session_repository);
-        let locator = stored.storage_key.clone();
-        let store = tokio::task::spawn_blocking(move || repository.open(&locator))
+        let observation_sync: ObservationSyncSlot = Arc::default();
+        let overlay = attach_observation_sync(overlay, &observation_sync);
+        let opened = match self
+            .options
+            .session_repository
+            .open(&stored.storage_key)
             .await
-            .map_err(internal_error)?
-            .map_err(internal_error)?;
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                shutdown_mcp(&mcp).await;
+                return Err(internal_error(error));
+            }
+        };
         let session = match self
             .manager
             .open_session(
-                SessionSource::Store(store),
+                SessionSource::Opened(opened),
                 pi_session::OpenSessionOptions {
                     generation_overlay: overlay,
                 },
@@ -461,6 +564,7 @@ impl AcpState {
             mcp,
             prompt_gate: Mutex::new(()),
             permission_requests: Mutex::new(permission_requests),
+            observation_sync,
         });
         self.sessions
             .lock()
@@ -487,9 +591,14 @@ impl AcpState {
         let mut sessions = self.scan_sessions().await?;
         let active = self.sessions.lock().await;
         for managed in active.values() {
-            let header = managed.session.current().history().header();
+            let header = managed.session.history().header();
             let id = header.id.clone();
-            let storage_key = managed.session.storage_key().unwrap_or_else(|| id.clone());
+            let storage_key = managed
+                .session
+                .location()
+                .storage_key()
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.clone());
             sessions.entry(id.clone()).or_insert(StoredSession {
                 id,
                 created_at: header.created_at,
@@ -513,7 +622,7 @@ impl AcpState {
             .map(|stored| {
                 let title = active
                     .get(&stored.id)
-                    .and_then(|managed| managed.session.current().snapshot().name);
+                    .and_then(|managed| managed.session.snapshot().name);
                 acp::SessionInfo::new(stored.id.clone(), stored.cwd.clone().unwrap_or_default())
                     .title(title)
             })
@@ -569,16 +678,18 @@ impl AcpState {
                 let (provider, model) = decode_model_value(value)?;
                 managed
                     .session
-                    .current()
+                    .config()
                     .set_model(ProviderId::new(provider), ModelId::new(model))
+                    .await
                     .map_err(internal_error)?;
             }
             THINKING_CONFIG_ID => {
                 let level = parse_thinking_level(value)?;
                 managed
                     .session
-                    .current()
+                    .config()
                     .set_thinking_level(level)
+                    .await
                     .map_err(internal_error)?;
             }
             id => {
@@ -627,32 +738,43 @@ impl AcpState {
                 .collect::<agent_client_protocol::Result<Vec<_>>>()?,
             timestamp_ms: now_ms(),
         })];
-        let agent = managed.session.current();
-        let tool_origins: HashMap<String, pi_plugin::ToolOrigin> = agent
-            .catalog()
-            .tool_infos()
-            .into_iter()
-            .map(|info| (info.spec.name, info.discovery.origin))
-            .collect();
-        let mut subscription = agent.subscribe();
-        let initial_revision = subscription.snapshot.revision;
-        let prompt = agent.run_messages(messages);
+        let (_sync_guard, mut observation_sync) =
+            ActiveObservationSync::arm(&managed.observation_sync);
+        let mut observation = managed.session.observe();
+        let mut tool_origins = tool_origins_for(&observation.current_generation());
+        let prompt = managed.session.run_messages(messages);
         tokio::pin!(prompt);
         loop {
             tokio::select! {
                 result = &mut prompt => {
                     let outcome = result.map_err(internal_error)?;
-                    while let Ok(event) = subscription.events.try_recv() {
-                        if event.revision > initial_revision {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
-                        }
-                    }
+                    drain_observation(
+                        &mut observation,
+                        &mut tool_origins,
+                        connection,
+                        &request.session_id,
+                        permissions_enabled,
+                        true,
+                    )
+                    .await?;
                     return Ok(acp::PromptResponse::new(match outcome.stop {
                         AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => acp::StopReason::EndTurn,
                         AgentLoopStop::Aborted => acp::StopReason::Cancelled,
                         AgentLoopStop::ProviderError => acp::StopReason::Refusal,
                         AgentLoopStop::MaxToolIterations => acp::StopReason::MaxTurnRequests,
                     }));
+                }
+                Some(ack) = observation_sync.recv() => {
+                    drain_observation(
+                        &mut observation,
+                        &mut tool_origins,
+                        connection,
+                        &request.session_id,
+                        permissions_enabled,
+                        false,
+                    )
+                    .await?;
+                    let _ = ack.send(());
                 }
                 pending = permission_requests.recv(), if permissions_open => {
                     let Some(pending) = pending else {
@@ -661,23 +783,28 @@ impl AcpState {
                     };
                     // ToolExecutionStart precedes the hook in the agent stream.
                     // Publish it before asking the client to authorize that call.
-                    while let Ok(event) = subscription.events.try_recv() {
-                        if event.revision > initial_revision {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
-                        }
-                    }
+                    drain_observation(
+                        &mut observation,
+                        &mut tool_origins,
+                        connection,
+                        &request.session_id,
+                        permissions_enabled,
+                        false,
+                    )
+                    .await?;
                     pending.dispatch(connection, request.session_id.clone(), &tool_origins)?;
                 }
-                event = subscription.events.recv() => {
-                    match event {
-                        Ok(event) if event.revision > initial_revision => {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            return Err(internal_error("ACP event consumer lagged behind the Pi session"));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                update = observation.recv() => {
+                    match update {
+                        Some(update) => handle_observation_update(
+                            update,
+                            &observation,
+                            &mut tool_origins,
+                            connection,
+                            &request.session_id,
+                            permissions_enabled,
+                        )?,
+                        None => {
                             return Err(internal_error("Pi session event stream closed during prompt"));
                         }
                     }
@@ -718,10 +845,11 @@ impl AcpState {
     }
 
     async fn scan_sessions(&self) -> agent_client_protocol::Result<HashMap<String, StoredSession>> {
-        let repository = Arc::clone(&self.options.session_repository);
-        let summaries = tokio::task::spawn_blocking(move || repository.list())
+        let summaries = self
+            .options
+            .session_repository
+            .list()
             .await
-            .map_err(internal_error)?
             .map_err(internal_error)?;
         let mut sessions = HashMap::with_capacity(summaries.len());
         for summary in summaries {
@@ -873,11 +1001,11 @@ fn canonical_session_cwd(path: &Path) -> agent_client_protocol::Result<PathBuf> 
 }
 
 fn replay_transcript(
-    session: &PiSession,
+    session: &Session,
     connection: &ConnectionTo<agent_client_protocol::Client>,
 ) -> agent_client_protocol::Result<()> {
     let id = session.id();
-    let document = session.current().history().load().map_err(internal_error)?;
+    let document = session.history().load().map_err(internal_error)?;
     for record in document.branch().map_err(internal_error)? {
         let SessionEntry::Message(entry) = &*record.entry else {
             continue;
@@ -1045,6 +1173,91 @@ fn project_event(
     }
 }
 
+fn tool_origins_for(generation: &GenerationHandle) -> HashMap<String, pi_plugin::ToolOrigin> {
+    generation
+        .catalog()
+        .tool_infos()
+        .into_iter()
+        .map(|info| (info.spec.name, info.discovery.origin))
+        .collect()
+}
+
+fn handle_observation_update(
+    update: SessionUpdate,
+    observation: &SessionObservation,
+    tool_origins: &mut HashMap<String, pi_plugin::ToolOrigin>,
+    connection: &ConnectionTo<agent_client_protocol::Client>,
+    session_id: &acp::SessionId,
+    permissions_enabled: bool,
+) -> agent_client_protocol::Result<()> {
+    match update {
+        SessionUpdate::Event { event, .. } => send_projected_event(
+            connection,
+            session_id,
+            &event,
+            permissions_enabled,
+            tool_origins,
+        ),
+        SessionUpdate::Reset {
+            reason: SessionResetReason::Replacement,
+            ..
+        } => {
+            *tool_origins = tool_origins_for(&observation.current_generation());
+            Ok(())
+        }
+        SessionUpdate::Reset {
+            reason: SessionResetReason::Lagged { .. },
+            ..
+        } => Err(internal_error(
+            "ACP event consumer lagged behind the Pi session",
+        )),
+    }
+}
+
+async fn poll_observation_now(
+    observation: &mut SessionObservation,
+) -> Option<Option<SessionUpdate>> {
+    let mut next = std::pin::pin!(observation.recv());
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match next.as_mut().poll(cx) {
+            std::task::Poll::Ready(update) => Some(update),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+}
+
+async fn drain_observation(
+    observation: &mut SessionObservation,
+    tool_origins: &mut HashMap<String, pi_plugin::ToolOrigin>,
+    connection: &ConnectionTo<agent_client_protocol::Client>,
+    session_id: &acp::SessionId,
+    permissions_enabled: bool,
+    allow_closed: bool,
+) -> agent_client_protocol::Result<()> {
+    loop {
+        match poll_observation_now(observation).await {
+            Some(Some(update)) => handle_observation_update(
+                update,
+                observation,
+                tool_origins,
+                connection,
+                session_id,
+                permissions_enabled,
+            )?,
+            Some(None) => {
+                if allow_closed {
+                    return Ok(());
+                }
+                return Err(internal_error(
+                    "Pi session event stream closed during prompt",
+                ));
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
 fn send_projected_event(
     connection: &ConnectionTo<agent_client_protocol::Client>,
     session_id: &acp::SessionId,
@@ -1100,12 +1313,11 @@ pub(crate) fn tool_kind(name: &str, origin: Option<pi_plugin::ToolOrigin>) -> ac
     }
 }
 
-fn session_config_options(session: &PiSession) -> Vec<acp::SessionConfigOption> {
-    let current = session.current();
-    let state = current.snapshot().agent;
+fn session_config_options(session: &Session) -> Vec<acp::SessionConfigOption> {
+    let state = session.snapshot().agent;
     let mut grouped = BTreeMap::<String, Vec<acp::SessionConfigSelectOption>>::new();
     let mut current_model_is_listed = false;
-    for model in current.catalog().available_models() {
+    for model in session.catalog().available_models() {
         current_model_is_listed |=
             model.provider == state.provider_id && model.id == state.model_id;
         grouped.entry(model.provider.to_string()).or_default().push(
@@ -1267,14 +1479,14 @@ mod tests {
     use agent_client_protocol::{ByteStreams, Client};
     use pi_agent::AgentOptions;
     use pi_runtime::PiRuntime;
-    use pi_session::{AgentSessionOptions, PreparedSessionGeneration, SessionGenerationRequest};
+    use pi_session::{PreparedSessionGeneration, SessionGenerationRequest, SessionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
     use super::*;
 
-    fn test_manager(turn: ScriptedTurn) -> MultiSessionManager {
-        MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    fn test_manager(turn: ScriptedTurn) -> SessionManager {
+        SessionManager::new(move |request: SessionGenerationRequest| {
             let turn = turn.clone();
             async move {
                 let generation_overlay = request.generation_overlay;
@@ -1289,7 +1501,7 @@ mod tests {
                 let runtime = builder.build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
-                    AgentSessionOptions::default(),
+                    SessionOptions::default(),
                 ))
             }
         })
@@ -1465,7 +1677,7 @@ mod tests {
                     started = observed_manager
                         .sessions()
                         .iter()
-                        .any(|session| session.current().snapshot().agent.is_running);
+                        .any(|session| session.snapshot().agent.is_running);
                     if started {
                         break;
                     }
@@ -1486,6 +1698,214 @@ mod tests {
             .unwrap();
 
         server_task.await.unwrap().unwrap();
+        assert!(manager.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_generation_refreshes_during_prompt_and_updates_tool_origins() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+        use pi_plugin::{
+            Plugin, RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolOrigin,
+            ToolUpdateSink,
+        };
+        use pi_test_support::raw_json_value as raw_fixture;
+        use serde_json::json;
+
+        struct RemoteReadTool;
+
+        impl Tool for RemoteReadTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "read_remote".to_string(),
+                    label: "Read Remote".to_string(),
+                    description: "Reads a remote resource".to_string(),
+                    parameters: raw_fixture(&json!({"type": "object", "properties": {}})),
+                    output_schema: None,
+                    constrained_sampling: None,
+                    execution_mode: ToolExecutionMode::Parallel,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                _context: ToolContext,
+                _call_id: ToolCallId,
+                _input: Arc<RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = Result<ToolResult, ToolError>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(ToolResult::text("remote content")) })
+            }
+        }
+
+        struct RefreshedMcpToolPlugin;
+
+        #[pi_plugin::plugin]
+        impl Plugin for RefreshedMcpToolPlugin {
+            fn id(&self) -> PluginId {
+                PluginId::new("refreshed-mcp-tool")
+            }
+
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+                context.register_tool_with_discovery(
+                    Arc::new(RemoteReadTool),
+                    ToolDiscovery {
+                        origin: ToolOrigin::Mcp,
+                        ..ToolDiscovery::default()
+                    },
+                )
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let stale = Arc::new(AtomicBool::new(false));
+        let generations = Arc::new(AtomicUsize::new(0));
+        let stale_for_factory = Arc::clone(&stale);
+        let generations_for_factory = Arc::clone(&generations);
+
+        let manager = SessionManager::new(move |request: SessionGenerationRequest| {
+            let stale = Arc::clone(&stale_for_factory);
+            let generations = Arc::clone(&generations_for_factory);
+            async move {
+                let generation_index = generations.fetch_add(1, Ordering::SeqCst);
+                let mut builder = PiRuntime::builder();
+                let options = if generation_index == 0 {
+                    builder = builder
+                        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                            "stale generation should not answer".to_string(),
+                        )]))
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        });
+                    SessionOptions::default()
+                        .generation_freshness(Arc::new(move || Ok(stale.load(Ordering::SeqCst))))
+                } else {
+                    builder = builder
+                        .provider(ScriptedProviderPlugin::scripted([
+                            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                "call-fresh",
+                                "read_remote",
+                                raw_fixture(&json!({})),
+                            )]),
+                            ScriptedTurn::Text("hello after refresh".to_string()),
+                        ]))
+                        .plugin(RefreshedMcpToolPlugin)
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            active_tools: vec!["read_remote".to_string()],
+                            ..AgentOptions::default()
+                        });
+                    SessionOptions::default()
+                };
+                builder = request.generation_overlay.apply_to(builder);
+                let runtime = builder.build()?;
+                Ok(PreparedSessionGeneration::new(runtime, options))
+            }
+        });
+
+        let server = AcpServer::new(manager.clone(), AcpOptions::in_memory());
+        let updates = Arc::new(StdMutex::new(Vec::<acp::SessionUpdate>::new()));
+        let received = Arc::clone(&updates);
+
+        let (client_writer, server_reader) = tokio::io::duplex(64 * 1024);
+        let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+        let server_transport =
+            ByteStreams::new(server_writer.compat_write(), server_reader.compat());
+        let client_transport =
+            ByteStreams::new(client_writer.compat_write(), client_reader.compat());
+        let server_task = tokio::spawn(server.serve(server_transport));
+
+        Client
+            .builder()
+            .on_receive_notification(
+                async move |notification: acp::SessionNotification, _connection| {
+                    received
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notification.update);
+                    Ok(())
+                },
+                on_receive_notification!(),
+            )
+            .connect_with(client_transport, async |connection| {
+                connection
+                    .send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let created = connection
+                    .send_request(acp::NewSessionRequest::new(
+                        directory.path().canonicalize().unwrap(),
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(generations.load(Ordering::SeqCst), 1);
+
+                // Mark the idle generation stale before submitting the prompt.
+                stale.store(true, Ordering::SeqCst);
+
+                let prompted = connection
+                    .send_request(acp::PromptRequest::new(
+                        created.session_id.clone(),
+                        vec![acp::ContentBlock::Text(acp::TextContent::new(
+                            "read remote after refresh",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(prompted.stop_reason, acp::StopReason::EndTurn);
+
+                connection
+                    .send_request(acp::CloseSessionRequest::new(created.session_id))
+                    .block_task()
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        server_task.await.unwrap().unwrap();
+        assert_eq!(generations.load(Ordering::SeqCst), 2);
+        let updates = updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                acp::SessionUpdate::ToolCall(call)
+                    if call.tool_call_id.0.as_ref() == "call-fresh"
+                        && call.kind == acp::ToolKind::Fetch
+            )),
+            "expected ToolCall with refreshed MCP ToolKind::Fetch, got: {updates:#?}"
+        );
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                acp::SessionUpdate::ToolCallUpdate(call)
+                    if call.tool_call_id.0.as_ref() == "call-fresh"
+                        && call.fields.status == Some(acp::ToolCallStatus::Completed)
+            )),
+            "expected completed ToolCallUpdate for call-fresh, got: {updates:#?}"
+        );
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                acp::SessionUpdate::AgentMessageChunk(chunk)
+                    if matches!(&chunk.content, acp::ContentBlock::Text(text) if text.text == "hello after refresh")
+            )),
+            "expected streamed text chunk from refreshed generation, got: {updates:#?}"
+        );
         assert!(manager.sessions().is_empty());
     }
 }

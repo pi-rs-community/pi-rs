@@ -406,7 +406,8 @@ impl AsyncRiskClassifier for DaemonLlmRiskClassifier {
         })) {
             let _ = context
                 .session
-                .record_usage(assistant.usage.clone(), Some(Arc::from(details)));
+                .record_usage(assistant.usage.clone(), Some(Arc::from(details)))
+                .await;
         }
 
         if matches!(

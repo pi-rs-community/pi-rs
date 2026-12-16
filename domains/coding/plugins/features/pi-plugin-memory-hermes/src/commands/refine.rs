@@ -101,7 +101,7 @@ impl Command for RefineCommand {
             {
                 Ok(outcome) => {
                     for error in
-                        transport::finish_review(&parts.session, &parts.ui, &config, &outcome)
+                        transport::finish_review(&parts.session, &parts.ui, &config, &outcome).await
                     {
                         let _ = parts
                             .ui

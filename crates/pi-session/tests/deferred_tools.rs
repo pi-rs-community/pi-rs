@@ -14,8 +14,9 @@ use pi_plugin::{
 };
 use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionSettings, HistoryError, InMemorySessionRepository,
-    SessionEntry, SessionHeader, SessionJournalBackend, SessionMutation, SessionRepository,
+    CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionEntry,
+    SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionOptions,
+    SessionPersistenceConfig, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::value::RawValue;
@@ -188,8 +189,8 @@ fn runtime(plugin: DiscoveryPlugin, provider: ScriptedProviderPlugin) -> PiRunti
         .unwrap()
 }
 
-fn options() -> AgentSessionOptions {
-    AgentSessionOptions::default().compaction(CompactionSettings {
+fn options() -> SessionOptions {
+    SessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..CompactionSettings::default()
     })
@@ -252,9 +253,11 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     ]);
     let requests = provider.provider();
     let built = runtime(plugin, provider);
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         built,
-        repo.create_backend_spec("discovery").unwrap(),
+        SessionPersistenceConfig::Journal(
+            repo.create(&SessionHeader::new("discovery")).await.unwrap(),
+        ),
         options(),
     )
     .await
@@ -292,21 +295,25 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     );
     session.prompt("again").await.unwrap();
     assert_eq!(requests.requests()[3].system_prompt, "discover,beta:hook");
-    session.shutdown().await;
+    session.close().await.unwrap();
 
-    let reopened = AgentSession::open_store(
+    let reopened = Session::open_standalone(
         runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
-        repo.open("discovery").unwrap(),
+        repo.open("discovery").await.unwrap(),
         options(),
     )
     .await
     .unwrap();
     assert_eq!(reopened.snapshot().agent.active_tools, ["discover", "beta"]);
-    reopened.set_active_tools(["discover"]).unwrap();
-    reopened.shutdown().await;
-    let reopened = AgentSession::open_store(
+    reopened
+        .config()
+        .set_active_tools(["discover"])
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+    let reopened = Session::open_standalone(
         runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
-        repo.open("discovery").unwrap(),
+        repo.open("discovery").await.unwrap(),
         options(),
     )
     .await
@@ -331,9 +338,7 @@ async fn failed_results_do_not_activate_deferred_tools() {
             ScriptedTurn::Text("failed".into()),
         ]),
     );
-    let session = AgentSession::create_ephemeral(runtime, options())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(runtime, options()).await.unwrap();
     session.prompt("discover").await.unwrap();
     assert_eq!(session.snapshot().agent.active_tools, ["discover"]);
     assert_eq!(
@@ -363,9 +368,7 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
             ScriptedTurn::Text("done".into()),
         ]),
     );
-    let session = AgentSession::create_ephemeral(runtime, options())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(runtime, options()).await.unwrap();
     session.prompt("discover twice").await.unwrap();
     assert_eq!(
         *observed.lock().unwrap(),
@@ -388,22 +391,27 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
     );
 }
 
-struct FaultyJournalBackend {
+struct FaultyJournal {
+    location: SessionLocation,
     fail_writes: Arc<AtomicBool>,
     materialized: bool,
 }
 
-impl SessionJournalBackend for FaultyJournalBackend {
-    fn append_mutations(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
-        if self.fail_writes.load(Ordering::SeqCst) {
-            return Err(HistoryError::Io(std::io::Error::other(
-                "simulated journal write failure",
-            )));
-        }
-        Ok(())
+#[async_trait]
+impl SessionJournal for FaultyJournal {
+    fn location(&self) -> &SessionLocation {
+        &self.location
     }
 
-    fn materialize(&mut self, _header: &SessionHeader) -> Result<bool, HistoryError> {
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    async fn materialize(
+        &mut self,
+        _header: &SessionHeader,
+        _mutations: &[SessionMutation],
+    ) -> Result<bool, HistoryError> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(HistoryError::Io(std::io::Error::other(
                 "simulated journal materialize failure",
@@ -414,8 +422,17 @@ impl SessionJournalBackend for FaultyJournalBackend {
         Ok(newly_materialized)
     }
 
-    fn is_materialized(&self) -> bool {
-        self.materialized
+    async fn append(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal write failure",
+            )));
+        }
+        Ok(())
+    }
+
+    async fn modified_at_ms(&self) -> Result<Option<f64>, HistoryError> {
+        Ok(None)
     }
 }
 
@@ -465,12 +482,15 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_with_backend(
+    let session = Session::create_standalone(
         runtime,
-        Box::new(FaultyJournalBackend {
-            fail_writes,
+        SessionPersistenceConfig::Journal(Box::new(FaultyJournal {
+            location: SessionLocation::Opaque {
+                key: "faulty://discovery".into(),
+            },
+            fail_writes: Arc::clone(&fail_writes),
             materialized: false,
-        }),
+        })),
         options(),
     )
     .await
@@ -534,9 +554,7 @@ async fn a_failed_discovery_prompt_refresh_is_retried_before_the_next_provider_r
         }))
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(runtime, options())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(runtime, options()).await.unwrap();
     assert!(
         session
             .prompt("discover")

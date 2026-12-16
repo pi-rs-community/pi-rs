@@ -7,8 +7,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
-    PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionRepository,
+    CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
+    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
+    SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,8 +64,8 @@ impl Plugin for PauseInput {
         Ok(BeforeAgentStartPatch::default())
     }
 }
-fn manager(control: Arc<Control>) -> MultiSessionManager {
-    MultiSessionManager::new(move |_request: SessionGenerationRequest| {
+fn manager(control: Arc<Control>) -> SessionManager {
+    SessionManager::new(move |_request: SessionGenerationRequest| {
         let control = control.clone();
         async move {
             let index = control.builds.fetch_add(1, Ordering::SeqCst);
@@ -87,7 +88,7 @@ fn manager(control: Arc<Control>) -> MultiSessionManager {
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
-                AgentSessionOptions::default().generation_freshness(Arc::new(move || {
+                SessionOptions::default().generation_freshness(Arc::new(move || {
                     Ok(control.revision.load(Ordering::SeqCst) != baseline)
                 })),
             ))
@@ -112,15 +113,15 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::backend_spec(
-            repo.create_backend_spec("draft").unwrap(),
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&SessionHeader::new("draft")).await.unwrap(),
         ))
         .await
         .unwrap();
     control.revision.store(1, Ordering::SeqCst);
     control.pause_reload.store(true, Ordering::SeqCst);
-    let before = session.current();
-    let prompt = tokio::spawn(async move { before.prompt("cancel this input").await });
+    let prompt_session = session.clone();
+    let prompt = tokio::spawn(async move { prompt_session.prompt("cancel this input").await });
     control.reload.entered.notified().await;
     session.abort();
     control.reload.resume();
@@ -136,15 +137,17 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
             .iter()
             .all(|provider| provider.requests().is_empty())
     );
-    assert!(!session.current().history().is_materialized());
-    assert!(repo.list().unwrap().is_empty());
-    session
-        .current()
-        .prompt("retry after cancel")
-        .await
-        .unwrap();
+    assert!(!session.history().is_materialized());
+    assert!(repo.list().await.unwrap().is_empty());
+    session.prompt("retry after cancel").await.unwrap();
     assert_eq!(control.builds.load(Ordering::SeqCst), 2);
-    let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
+    let journal = SessionLog::from_opened(
+        repo.open("draft").await.unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+    .encode_jsonl()
+    .unwrap();
     assert!(!journal.contains("cancel this input"));
     assert!(journal.contains("retry after cancel"));
     manager.shutdown().await.unwrap();
@@ -158,13 +161,12 @@ async fn concurrent_submitters_share_one_fresh_candidate_and_are_each_admitted_o
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let before = session.current();
     control.revision.store(1, Ordering::SeqCst);
     control.pause_reload.store(true, Ordering::SeqCst);
-    let first_session = before.clone();
+    let first_session = session.clone();
     let first = tokio::spawn(async move { first_session.run_messages(user("first")).await });
     control.reload.entered.notified().await;
-    let mut second = Box::pin(before.run_messages(user("second")));
+    let mut second = Box::pin(session.run_messages(user("second")));
     assert_pending(second.as_mut()).await;
     control.reload.resume();
     let (first, second) = tokio::join!(first, second);
@@ -196,13 +198,12 @@ async fn a_waiting_submission_rechecks_freshness_after_the_active_input_without_
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let before = session.current();
     control.pause_input.store(true, Ordering::SeqCst);
-    let first_session = before.clone();
+    let first_session = session.clone();
     let first = tokio::spawn(async move { first_session.prompt("already admitted").await });
     control.input.entered.notified().await;
     control.revision.store(1, Ordering::SeqCst);
-    let mut second = Box::pin(before.run_messages(user("waiting input")));
+    let mut second = Box::pin(session.run_messages(user("waiting input")));
     assert_pending(second.as_mut()).await;
     assert_eq!(
         control.builds.load(Ordering::SeqCst),
@@ -235,13 +236,12 @@ async fn queued_inputs_keep_their_order_across_freshness_replacement() {
         .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let before = session.current();
-    before.queue_next_run("first queued").await.unwrap();
-    before.queue_next_run("second queued").await.unwrap();
+    session.queue_next_run("first queued").await.unwrap();
+    session.queue_next_run("second queued").await.unwrap();
     control.revision.store(1, Ordering::SeqCst);
-    before.run_next_queued().await.unwrap();
-    session.current().run_next_queued().await.unwrap();
-    assert!(session.current().snapshot().queue.items.is_empty());
+    session.run_next_queued().await.unwrap();
+    session.run_next_queued().await.unwrap();
+    assert!(session.snapshot().queue.items.is_empty());
     let provider = control.providers.lock().unwrap()[1].clone();
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);

@@ -9,18 +9,18 @@ use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
     BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
-    SessionHeader, SessionStats, SessionStore, SessionSummary, SharedLaneRecord,
+    SessionHeader, SessionLocation, SessionLog, SessionStats, SessionSummary, SharedLaneRecord,
     SharedSessionRecord, build_context_entries, current_session_context_tokens,
 };
 
-impl super::AgentSession {
+impl super::Generation {
     /// Historical usage for the default projection, with stale checkpoints left unknown.
     /// This differs from both configured live context and the latest request's budget.
     pub(crate) fn context_usage(&self) -> Result<Option<ContextUsage>, HistoryError> {
         let Some(context_window) = self.active_context_window() else {
             return Ok(None);
         };
-        let seq = self.store.sequence();
+        let seq = self.log.sequence();
         let cached = self
             .cached_context_tokens
             .lock()
@@ -30,11 +30,11 @@ impl super::AgentSession {
         let tokens = match cached {
             Some(tokens) => tokens,
             None => {
-                let branch = self.store.branch_entries()?;
-                let context = self.store.context()?;
+                let branch = self.log.branch_entries()?;
+                let context = self.log.context()?;
                 let computed = current_session_context_tokens(&branch, &context.messages)?
                     .map(|usage| usage.tokens);
-                if self.store.sequence() == seq {
+                if self.log.sequence() == seq {
                     *self
                         .cached_context_tokens
                         .lock()
@@ -58,33 +58,34 @@ impl super::AgentSession {
     }
 
     /// Canonical session context before provider conversion, including opaque message extensions.
-    pub fn context_messages(&self) -> Result<Vec<crate::AgentMessage>, SessionError> {
+    pub(crate) fn context_messages(&self) -> Result<Vec<crate::AgentMessage>, SessionError> {
         Ok(self
-            .store
+            .log
             .context_with_options(self.context_updates.options())?
             .messages)
     }
 }
 
 /// Generation and catalog queries. This view cannot configure or reload the session.
-/// Read the current tool selection from `session.snapshot().agent.active_tools`.
+/// Read the current tool selection from the session snapshot.
 ///
 /// ```compile_fail
-/// fn configure(session: &pi_session::AgentSession) {
-///     session.catalog().set_active_tools(["read"]);
+/// fn configure(generation: &pi_session::GenerationHandle) {
+///     generation.catalog().set_active_tools(["read"]);
 /// }
 /// ```
 /// ```compile_fail
-/// async fn reload(session: &pi_session::AgentSession) {
-///     session.catalog().reload().await;
+/// async fn reload(generation: &pi_session::GenerationHandle) {
+///     generation.catalog().reload().await;
 /// }
 /// ```
-pub struct SessionCatalog<'a> {
-    pub(crate) runtime: &'a PiRuntime,
+#[derive(Clone)]
+pub struct SessionCatalog {
+    pub(crate) runtime: PiRuntime,
 }
 
-impl<'a> SessionCatalog<'a> {
-    pub fn env(&self) -> &'a Environment {
+impl SessionCatalog {
+    pub fn env(&self) -> &Environment {
         self.runtime.env()
     }
 
@@ -197,97 +198,102 @@ impl<'a> SessionCatalog<'a> {
 /// Read-only journal queries. Returned documents and records are snapshots, not write handles.
 ///
 /// ```compile_fail
-/// fn append(session: &pi_session::AgentSession, message: pi_core::Message) {
-///     session.history().append_message(message);
+/// fn append(generation: &pi_session::GenerationHandle, message: pi_core::Message) {
+///     generation.history().append_message(message);
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_store(session: &pi_session::AgentSession) -> &pi_session::SessionStore {
-///     session.store()
+/// fn raw_log(generation: &pi_session::GenerationHandle) -> &pi_session::SessionLog {
+///     generation.log()
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_runtime(session: &pi_session::AgentSession) -> &pi_runtime::PiRuntime {
-///     session.runtime()
+/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_runtime::PiRuntime {
+///     generation.runtime()
 /// }
 /// ```
-pub struct SessionHistory<'a> {
-    pub(crate) store: &'a SessionStore,
+#[derive(Clone)]
+pub struct SessionHistory {
+    pub(crate) log: SessionLog,
 }
 
-impl<'a> SessionHistory<'a> {
+impl SessionHistory {
     pub fn main_branch_snapshot(&self) -> Result<Vec<crate::SessionMutation>, SessionError> {
-        self.store.main_branch_snapshot().map_err(Into::into)
+        self.log.main_branch_snapshot().map_err(Into::into)
     }
 
-    pub fn id(&self) -> &'a str {
-        self.store.id()
+    pub fn id(&self) -> &str {
+        self.log.id()
     }
 
-    pub fn storage_key(&self) -> Option<&'a str> {
-        self.store.storage_key()
+    pub fn location(&self) -> SessionLocation {
+        self.log.location()
     }
 
-    pub fn session_file(&self) -> Option<&'a Path> {
-        self.store.session_file()
+    pub fn storage_key(&self) -> Option<&str> {
+        self.log.storage_key()
+    }
+
+    pub fn session_file(&self) -> Option<&Path> {
+        self.log.session_file()
     }
 
     pub fn materialized_file_path(&self) -> Option<std::path::PathBuf> {
-        self.store.materialized_file_path()
+        self.log.materialized_file_path()
     }
 
     pub fn header(&self) -> SessionHeader {
-        self.store.header()
+        self.log.header()
     }
 
-    pub fn summary(&self) -> Result<SessionSummary, SessionError> {
-        self.store.summary().map_err(Into::into)
+    pub async fn summary(&self) -> Result<SessionSummary, SessionError> {
+        self.log.summary().await.map_err(Into::into)
     }
 
     pub fn encode_jsonl(&self) -> Result<String, SessionError> {
-        self.store.encode_jsonl().map_err(Into::into)
+        self.log.encode_jsonl().map_err(Into::into)
     }
 
     pub fn is_materialized(&self) -> bool {
-        self.store.is_materialized()
+        self.log.is_materialized()
     }
 
     pub fn is_persistent(&self) -> bool {
-        self.store.is_persistent()
+        self.log.is_persistent()
     }
 
     pub fn load(&self) -> Result<SessionDocument, SessionError> {
-        self.store.load().map_err(Into::into)
+        self.log.load().map_err(Into::into)
     }
 
     pub fn shared_document(&self) -> Result<Arc<SessionDocument>, SessionError> {
-        self.store.shared_document().map_err(Into::into)
+        self.log.shared_document().map_err(Into::into)
     }
 
     pub fn leaf_id(&self) -> Option<String> {
-        self.store.leaf_id()
+        self.log.leaf_id()
     }
 
     pub fn get_entry(&self, id: &str) -> Option<SharedSessionRecord> {
-        self.store.get_entry(id)
+        self.log.get_entry(id)
     }
 
     pub fn branch_entries(&self) -> Result<Vec<SharedSessionRecord>, SessionError> {
-        self.store.branch_entries().map_err(Into::into)
+        self.log.branch_entries().map_err(Into::into)
     }
 
     pub fn find_entries(
         &self,
         query: &EntryQuery,
     ) -> Result<Vec<SharedSessionRecord>, SessionError> {
-        self.store.find_entries(query).map_err(Into::into)
+        self.log.find_entries(query).map_err(Into::into)
     }
 
     pub fn find_entries_on_branch(
         &self,
         query: &BranchQuery,
     ) -> Result<Vec<SharedSessionRecord>, SessionError> {
-        self.store.find_entries_on_branch(query).map_err(Into::into)
+        self.log.find_entries_on_branch(query).map_err(Into::into)
     }
 
     pub fn find_open_operations(
@@ -295,7 +301,7 @@ impl<'a> SessionHistory<'a> {
         lane: &str,
         limit: Option<usize>,
     ) -> Result<Vec<SharedLaneRecord>, SessionError> {
-        self.store
+        self.log
             .find_open_operations(lane, limit)
             .map_err(Into::into)
     }
@@ -303,20 +309,20 @@ impl<'a> SessionHistory<'a> {
     /// Default context-bearing records, preserving journal identities and wire extensions.
     /// Runtime-specific transforms and message projectors do not participate in this view.
     pub(crate) fn context_entries(&self) -> Result<Vec<SharedSessionRecord>, HistoryError> {
-        let document = self.store.shared_document()?;
+        let document = self.log.shared_document()?;
         let branch = document.branch()?.into_iter().cloned().collect::<Vec<_>>();
         Ok(build_context_entries(&branch, &Default::default()))
     }
 
     pub fn context(&self) -> Result<SessionContext, SessionError> {
-        self.store.context().map_err(Into::into)
+        self.log.context().map_err(Into::into)
     }
 
     pub fn name(&self) -> Option<String> {
-        self.store.name()
+        self.log.name()
     }
 
     pub fn stats(&self) -> SessionStats {
-        self.store.stats()
+        self.log.stats()
     }
 }

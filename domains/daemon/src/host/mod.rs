@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pi::MultiSessionManager;
+use pi::SessionManager;
 use pi::session::{
-    CreateSessionOptions, OpenSessionOptions, PiSession, PluginContextBinding,
+    CreateSessionOptions, OpenSessionOptions, PluginContextBinding, Session,
     SessionGenerationOverlay, SessionRepository,
 };
 use pi_coding::{
@@ -76,7 +76,7 @@ use workspace_tool::{
 };
 use worktrees::{ensure_private_dir, short_hex_hash};
 
-/// Default idle eviction TTL for daemon-managed [`PiSession`]s (5 minutes).
+/// Default idle eviction TTL for daemon-managed [`Session`]s (5 minutes).
 pub const DEFAULT_DAEMON_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Snapshot of an in-memory cached daemon session reported by [`DaemonSessionRunner::active_sessions`].
@@ -133,7 +133,7 @@ enum CachedSessionKind {
 #[derive(Clone)]
 struct CachedDaemonSession {
     thread: ThreadKey,
-    session: PiSession,
+    session: Session,
     kind: CachedSessionKind,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
@@ -174,7 +174,7 @@ impl CachedDaemonSession {
 pub type CodingDaemonSessionRunner = DaemonSessionRunner;
 
 /// Coding-domain daemon session runner executing [`pi_daemon_kernel::InboxClaim`]s against
-/// `idle_ttl`-cached [`PiSession`]s with lazy `workspace_enter` worktrees and native-only
+/// `idle_ttl`-cached [`Session`]s with lazy `workspace_enter` worktrees and native-only
 /// JavaScript extension fallback.
 pub struct DaemonSessionRunner {
     base_config: Config,
@@ -193,8 +193,8 @@ pub struct DaemonSessionRunner {
     approvals: ApprovalService,
     worktrees: ManagedWorktreeService,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
-    owner_manager: MultiSessionManager,
-    guest_manager: MultiSessionManager,
+    owner_manager: SessionManager,
+    guest_manager: SessionManager,
     idle_ttl: Duration,
     timer_ticker: Option<GlobalTimerTicker>,
     channel_driver: Option<Arc<ChannelPluginDriver>>,
@@ -394,7 +394,7 @@ impl DaemonSessionRunner {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .values()
-                        .filter(|entry| !entry.session.current().is_idle())
+                        .filter(|entry| !entry.session.is_idle())
                         .map(|entry| entry.session.id())
                         .collect()
                 })
@@ -598,7 +598,7 @@ impl DaemonSessionRunner {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .values()
-                    .filter(|entry| !entry.session.current().is_idle())
+                    .filter(|entry| !entry.session.is_idle())
                     .map(|entry| entry.session.id())
                     .collect()
             }),
@@ -923,12 +923,13 @@ impl DaemonSessionRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(|entry| {
-                let current = entry.session.current();
                 let (session_file, active_cwd, active_workspace) = match &entry.kind {
                     CachedSessionKind::Standard { state, jsonl_path } => (
                         entry
                             .session
-                            .session_file()
+                            .location()
+                            .file_path()
+                            .map(Path::to_path_buf)
                             .or_else(|| Some(jsonl_path.clone())),
                         state.active_cwd(),
                         state.active_workspace_name(),
@@ -941,7 +942,7 @@ impl DaemonSessionRunner {
                     session_file,
                     active_cwd,
                     active_workspace,
-                    is_idle: current.is_idle(),
+                    is_idle: entry.session.is_idle(),
                     idle_for_ms: u64::try_from(
                         now.saturating_duration_since(entry.last_active_at)
                             .as_millis(),
@@ -974,7 +975,7 @@ impl DaemonSessionRunner {
             let expired_keys: Vec<ThreadKey> = guard
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.session.current().is_idle()
+                    entry.session.is_idle()
                         && now.saturating_duration_since(entry.last_active_at) >= self.idle_ttl
                 })
                 .map(|(thread, _)| thread.clone())
@@ -1087,10 +1088,10 @@ impl DaemonSessionRunner {
             })
     }
 
-    async fn reset_session_to_default_model(&self, session: &PiSession) {
+    async fn reset_session_to_default_model(&self, session: &Session) {
         if let Some((provider, model_id)) = self.default_catalog_model() {
             let _ = session
-                .current()
+                .config()
                 .set_model_with_hooks(provider.into(), model_id.into())
                 .await;
         }
@@ -1098,7 +1099,7 @@ impl DaemonSessionRunner {
 
     async fn apply_signal_model_override(
         &self,
-        session: &PiSession,
+        session: &Session,
         rule_id: &str,
         model_spec: &str,
     ) -> bool {
@@ -1129,7 +1130,7 @@ impl DaemonSessionRunner {
             return false;
         }
         if let Err(err) = session
-            .current()
+            .config()
             .set_model_with_hooks(provider.to_owned().into(), model_id.to_owned().into())
             .await
         {
@@ -1160,7 +1161,7 @@ impl DaemonSessionRunner {
         if let Some((provider, model_id)) = pending_model
             && cached
                 .session
-                .current()
+                .config()
                 .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
                 .await
                 .is_ok()
@@ -1262,8 +1263,9 @@ impl DaemonSessionRunner {
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         session
-            .current()
+            .config()
             .set_active_tools(allowed_tools)
+            .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
         let mut manual_model_override = false;
@@ -1275,7 +1277,7 @@ impl DaemonSessionRunner {
             .cloned();
         if let Some((provider, model_id)) = pending_model {
             session
-                .current()
+                .config()
                 .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
                 .await
                 .map_err(|err| {
@@ -1419,8 +1421,26 @@ impl DaemonSessionRunner {
         let overlay =
             self.build_generation_overlay(thread.clone(), Arc::clone(&state), use_subagent_origin);
 
-        let session = if jsonl_path.exists() {
-            self.owner_manager
+        let prepared_create_opts = tokio::task::spawn_blocking({
+            let jsonl_path = jsonl_path.clone();
+            move || -> Result<Option<CreateSessionOptions>, DaemonError> {
+                if jsonl_path.exists() {
+                    Ok(None)
+                } else {
+                    jsonl_session_options(&jsonl_path)
+                        .map(Some)
+                        .map_err(|err| DaemonError::TransientStorage(err.to_string()))
+                }
+            }
+        })
+        .await
+        .map_err(|err| {
+            DaemonError::TransientStorage(format!("session probe task failed: {err}"))
+        })??;
+
+        let session = match prepared_create_opts {
+            None => self
+                .owner_manager
                 .open_session(
                     &jsonl_path,
                     OpenSessionOptions {
@@ -1428,16 +1448,17 @@ impl DaemonSessionRunner {
                     },
                 )
                 .await
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
-        } else {
-            let create_opts = jsonl_session_options(&jsonl_path)
-                .overlay(overlay)
-                .with_cwd(&self.home_dir)
-                .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
-            self.owner_manager
-                .create_session(create_opts)
-                .await
-                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
+                .map_err(|err| DaemonError::TransientStorage(err.to_string()))?,
+            Some(base_opts) => {
+                let create_opts = base_opts
+                    .overlay(overlay)
+                    .with_cwd(&self.home_dir)
+                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+                self.owner_manager
+                    .create_session(create_opts)
+                    .await
+                    .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
+            }
         };
 
         let mut manual_model_override = self
@@ -1452,7 +1473,7 @@ impl DaemonSessionRunner {
             .cloned();
         if let Some((provider, model_id)) = pending_model {
             session
-                .current()
+                .config()
                 .set_model_with_hooks(provider.clone().into(), model_id.clone().into())
                 .await
                 .map_err(|err| {
@@ -1649,7 +1670,7 @@ impl DaemonSessionRunner {
         })
     }
 
-    fn resolve_adoptable_session_path(
+    async fn resolve_adoptable_session_path(
         &self,
         session_id_or_path: &str,
     ) -> Result<PathBuf, DaemonError> {
@@ -1668,7 +1689,7 @@ impl DaemonSessionRunner {
                 continue;
             }
             let repo = JsonlSessionRepo::new(&root);
-            if let Ok(summaries) = SessionRepository::list(&repo)
+            if let Ok(summaries) = SessionRepository::list(&repo).await
                 && let Some(path) = summaries
                     .into_iter()
                     .find(|summary| {
@@ -1865,7 +1886,9 @@ impl DaemonSessionRunner {
                     Some(entry.session.id()),
                     entry
                         .session
-                        .session_file()
+                        .location()
+                        .file_path()
+                        .map(Path::to_path_buf)
                         .or_else(|| entry.standard_jsonl_path().cloned()),
                 ),
                 _ => (None, None),
@@ -2182,13 +2205,13 @@ fn build_guest_manager(
     project_trust: ProjectTrustService,
     settings: SettingsManager,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
-) -> MultiSessionManager {
+) -> SessionManager {
     let factory = ProductSessionFactory::new(config, project_trust, settings)
         .with_daemon_native_only(true)
         .with_budget_service(budget_service)
         .with_budget_origin_override("daemon-guest")
         .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
-    MultiSessionManager::new(factory)
+    SessionManager::new(factory)
 }
 
 fn build_manager(
@@ -2198,7 +2221,7 @@ fn build_manager(
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
-) -> MultiSessionManager {
+) -> SessionManager {
     let mut factory = ProductSessionFactory::new(config, project_trust, settings)
         .with_daemon_native_only(true)
         .with_budget_service(budget_service)
@@ -2210,7 +2233,7 @@ fn build_manager(
     if let Some(oauth) = mcp_oauth_host {
         factory = factory.with_mcp_oauth_host(oauth);
     }
-    MultiSessionManager::new(factory)
+    SessionManager::new(factory)
 }
 
 fn load_persisted_session_index(sessions_dir: &Path) -> HashMap<String, ThreadKey> {

@@ -40,7 +40,7 @@ pub enum MidRunPromptMode {
     /// single follow-up run once the active run finishes (default).
     #[default]
     Batch,
-    /// Inject arriving prompts directly into the active `PiSession::steer` queue; falls back to
+    /// Inject arriving prompts directly into the active `Session::steer` queue; falls back to
     /// `Batch` queueing when the thread is idle or not steerable.
     Steer,
 }
@@ -334,7 +334,7 @@ impl DurableInbox {
     }
 
     /// Persists an already-completed audit row and 24-hour `inbox_dedupe` entry after an inbound
-    /// Owner prompt or `/steer` was delivered directly into an active `PiSession::steer` queue.
+    /// Owner prompt or `/steer` was delivered directly into an active `Session::steer` queue.
     pub fn record_steered_delivery(
         &self,
         mut envelope: InboundEnvelope,

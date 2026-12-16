@@ -1,4 +1,4 @@
-//! Actual provider stream -> AgentSession -> JSONL -> resumed provider request.
+//! Actual provider stream -> Session -> JSONL -> resumed provider request.
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +9,7 @@ use pi_core::{Message, ModelSpec, StopReason, SystemMessage, ThinkingLevel, Usag
 use pi_plugin::{PluginId, ProviderPlugin, ProviderRegisterContext};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use pi_runtime::PiRuntime;
-use pi_session::{AgentSession, AgentSessionOptions, SessionHeader};
+use pi_session::{Session, SessionHeader, SessionOptions, SessionPersistenceConfig};
 use serde_json::{Value, json};
 
 struct FixtureProvider(String);
@@ -92,10 +92,12 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
     });
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("history.jsonl");
-    let session = AgentSession::create_with_spec(
+    let session = Session::create_standalone(
         runtime(&base),
-        pi_coding::JsonlJournalBackend::deferred_spec(&path),
-        AgentSessionOptions::default(),
+        SessionPersistenceConfig::Journal(Box::new(
+            pi_coding::JsonlJournal::deferred(&path).unwrap(),
+        )),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -106,13 +108,15 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
         ])
         .await
         .unwrap();
-    session.shutdown().await;
+    session.close().await.unwrap();
     drop(session);
 
-    let session = AgentSession::open_store(
+    let session = Session::open_standalone(
         runtime(&base),
-        pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
-        AgentSessionOptions::default(),
+        pi_coding::session_jsonl::open_jsonl_journal(&path)
+            .await
+            .unwrap(),
+        SessionOptions::default(),
     )
     .await
     .unwrap();
@@ -139,7 +143,11 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
         signature,
         json!({"v":1,"id":"msg_1","phase":"final_answer"})
     );
-    session.set_thinking_level(ThinkingLevel::Low).unwrap();
+    session
+        .config()
+        .set_thinking_level(ThinkingLevel::Low)
+        .await
+        .unwrap();
     session
         .run_messages(vec![
             Message::System(SystemMessage::text("new instruction", 3)),
@@ -148,10 +156,12 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
         .await
         .unwrap();
     session
+        .config()
         .set_model("history-fixture".into(), "other".into())
+        .await
         .unwrap();
     session.prompt("three").await.unwrap();
-    session.shutdown().await;
+    session.close().await.unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     let first = requests[0]["input"].as_array().unwrap();
@@ -210,15 +220,19 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
     {
         let path = directory.path().join(format!("history-{index}.jsonl"));
         let runtime = runtime(&base);
-        let store = pi_coding::session_jsonl::create_jsonl(
+        let opened = pi_coding::session_jsonl::create_jsonl_journal(
             &path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new(format!("history-{index}")),
                 directory.path(),
             )
             .unwrap(),
+            &[],
         )
+        .await
         .unwrap();
+        let log =
+            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let completed_result: Message = serde_json::from_value(json!({
             "role": "toolResult", "toolCallId": "completed|fc_completed", "toolName": "lookup",
             "content": [{"type": "text", "text": "saved result"}], "isError": false, "timestamp": 3,
@@ -231,20 +245,22 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
             Message::User(UserMessage::text("second lookup", 4)),
             assistant("interrupted|fc_interrupted", stop_reason, 5),
         ] {
-            store.append_message(message).unwrap();
+            log.append_message(message).await.unwrap();
         }
-        drop(store);
+        drop(log);
 
-        let session = AgentSession::open_store(
+        let session = Session::open_standalone(
             runtime,
-            pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
-            AgentSessionOptions::default(),
+            pi_coding::session_jsonl::open_jsonl_journal(&path)
+                .await
+                .unwrap(),
+            SessionOptions::default(),
         )
         .await
         .unwrap();
         assert_eq!(requests.lock().unwrap().len(), index);
         session.prompt("continue").await.unwrap();
-        session.shutdown().await;
+        session.close().await.unwrap();
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1);

@@ -486,8 +486,9 @@ mod agent_loop_with_agent_message {
             probe: Arc<ToolProbe>,
             delivered: Mutex<bool>,
         }
+        #[async_trait::async_trait]
         impl AgentMessageQueues for SteeringQueue {
-            fn drain_steering(&self) -> Vec<Message> {
+            async fn drain_steering(&self) -> Vec<Message> {
                 let mut delivered = self.delivered.lock().unwrap();
                 if !*delivered && !self.probe.executions.lock().unwrap().is_empty() {
                     *delivered = true;
@@ -496,7 +497,7 @@ mod agent_loop_with_agent_message {
                     vec![]
                 }
             }
-            fn drain_follow_up(&self) -> Vec<Message> {
+            async fn drain_follow_up(&self) -> Vec<Message> {
                 vec![]
             }
         }
@@ -709,12 +710,13 @@ mod agent_loop_with_agent_message {
             steering: AtomicUsize,
             follow_up: AtomicUsize,
         }
+        #[async_trait::async_trait]
         impl AgentMessageQueues for CountingQueues {
-            fn drain_steering(&self) -> Vec<Message> {
+            async fn drain_steering(&self) -> Vec<Message> {
                 self.steering.fetch_add(1, Ordering::SeqCst);
                 vec![]
             }
-            fn drain_follow_up(&self) -> Vec<Message> {
+            async fn drain_follow_up(&self) -> Vec<Message> {
                 self.follow_up.fetch_add(1, Ordering::SeqCst);
                 vec![user("follow up should stay queued")]
             }

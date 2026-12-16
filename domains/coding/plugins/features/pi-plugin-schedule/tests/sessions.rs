@@ -12,9 +12,9 @@ use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, PiPluginContext,
-    PiSession, PluginContextBinding, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionRepository,
+    InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
+    Session, SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionManager,
+    SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 struct Factory {
     agent_dir: PathBuf,
+    repository: Arc<InMemorySessionRepository>,
     binding: PluginContextBinding,
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     child_turn: ScriptedTurn,
@@ -36,6 +37,7 @@ impl Factory {
     fn new(agent_dir: PathBuf, child_turn: ScriptedTurn) -> Self {
         Self {
             agent_dir,
+            repository: Arc::new(InMemorySessionRepository::new()),
             binding: PluginContextBinding::new(),
             providers: Arc::default(),
             child_turn,
@@ -49,7 +51,11 @@ impl Factory {
 
 #[async_trait]
 impl SessionGenerationFactory for Factory {
-    fn session_registered(&self, session: &PiSession) {
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::clone(&self.repository) as Arc<dyn SessionRepository>)
+    }
+
+    fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
 
@@ -104,9 +110,8 @@ impl SessionGenerationFactory for Factory {
                 ..AgentOptions::default()
             });
         let runtime = request.generation_overlay.apply_to(builder).build()?;
-        let session_options = AgentSessionOptions::default();
-        Ok(PreparedSessionGeneration::new(runtime, session_options)
-            .bind_session(move |session| context.bind_generation_session(session)))
+        let session_options = SessionOptions::default();
+        Ok(PreparedSessionGeneration::new(runtime, session_options).bind_plugin_context(context))
     }
 }
 
@@ -124,24 +129,19 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
     .expect("scheduler did not reach the expected state");
 }
 
-async fn create(root: &PiSession, extras: Value) {
+async fn create(root: &Session, extras: Value) {
     let mut job =
         json!({"name":"check", "prompt":"inspect build 42", "schedule":"in 1s", "notify":false});
     job.as_object_mut()
         .unwrap()
         .extend(extras.as_object().unwrap().clone());
-    root.current()
-        .prompt(format!("/schedule create {job}"))
+    root.prompt(format!("/schedule create {job}"))
         .await
         .unwrap();
 }
 
 fn deferred_options(cwd: &Path) -> pi_session::CreateSessionOptions {
-    let repo = InMemorySessionRepository::new();
-    let spec = repo
-        .create_backend_spec(&format!("schedule-{}", uuid::Uuid::now_v7()))
-        .expect("in-memory session backend spec");
-    pi_session::CreateSessionOptions::backend_spec(spec)
+    pi_session::CreateSessionOptions::repository()
         .with_cwd(cwd)
         .unwrap()
 }
@@ -161,12 +161,12 @@ async fn tool_creation_and_provider_failure_are_recorded() {
             &json!({"action":"create","name":"watch","schedule":"in 1s","prompt":"inspect", "notify":false}),
         ),
     )]);
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
-    root.current().prompt("Schedule a check").await.unwrap();
+    root.prompt("Schedule a check").await.unwrap();
     wait_until(|| database(&agent_dir)["runs"][0]["status"] == "failed").await;
     assert!(
         database(&agent_dir)["runs"][0]["error"]
@@ -187,14 +187,14 @@ async fn due_jobs_wait_for_foreground_work_to_settle() {
     );
     factory.parent_turn = ScriptedTurn::WaitForAbort;
     let providers = factory.providers.clone();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({})).await;
     let foreground = tokio::spawn({
-        let session = root.current();
+        let session = root.clone();
         async move { session.prompt("foreground work").await }
     });
     wait_until(|| !providers.lock().unwrap()[0].requests().is_empty()).await;
@@ -212,7 +212,7 @@ async fn scheduled_work_uses_fresh_session_and_never_reaches_parent_or_recurses(
     let agent_dir = directory.path().join("agent");
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::Text("build passed".into()));
     let providers = factory.providers.clone();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
@@ -234,8 +234,8 @@ async fn scheduled_work_uses_fresh_session_and_never_reaches_parent_or_recurses(
     assert_eq!(db["runs"].as_array().unwrap().len(), 1);
     assert_eq!(db["runs"][0]["output"], "build passed");
     assert!(db["runs"][0]["session_id"].as_str().is_some());
-    assert!(!root.current().history().is_materialized());
-    assert!(!other.current().history().is_materialized());
+    assert!(!root.history().is_materialized());
+    assert!(!other.history().is_materialized());
     let providers = providers.lock().unwrap().clone();
     assert_eq!(
         providers.iter().map(|p| p.requests().len()).sum::<usize>(),
@@ -256,7 +256,7 @@ async fn successful_reload_cancels_active_work_and_does_not_replay_once() {
     let agent_dir = directory.path().join("agent");
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::WaitForAbort);
     let providers = factory.providers.clone();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
@@ -276,7 +276,7 @@ async fn successful_reload_cancels_active_work_and_does_not_replay_once() {
         .unwrap();
     assert_eq!(database(&agent_dir)["runs"][0]["status"], "aborted");
     assert_eq!(database(&agent_dir)["jobs"][0]["enabled"], false);
-    assert!(!root.current().history().is_materialized());
+    assert!(!root.history().is_materialized());
     manager.shutdown().await.unwrap();
 }
 
@@ -287,7 +287,7 @@ async fn failed_reload_keeps_old_scheduler_and_timeout_is_recorded() {
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::WaitForAbort);
     let fail = factory.fail.clone();
     let providers = factory.providers.clone();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
@@ -313,7 +313,7 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
     let directory = tempfile::tempdir().unwrap();
     let agent_dir = directory.path().join("agent");
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::Text("restarted".into()));
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
@@ -332,19 +332,13 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
         "invalid JSON that must not be read",
     )
     .unwrap();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
-    assert!(
-        root.current()
-            .prompt("/schedule list project")
-            .await
-            .is_err()
-    );
-    root.current()
-        .prompt(format!("/schedule run_now {id}"))
+    assert!(root.prompt("/schedule list project").await.is_err());
+    root.prompt(format!("/schedule run_now {id}"))
         .await
         .unwrap();
     wait_until(|| database(&agent_dir)["runs"][0]["status"] == "completed").await;
@@ -357,7 +351,7 @@ async fn shutdown_while_child_is_running_finishes_without_manager_gate_deadlock(
     let agent_dir = directory.path().join("agent");
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::WaitForAbort);
     let providers = factory.providers.clone();
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await
@@ -381,6 +375,7 @@ async fn shutdown_while_child_is_running_finishes_without_manager_gate_deadlock(
 #[derive(Clone)]
 struct BackgroundFactory {
     agent_dir: PathBuf,
+    repository: Arc<InMemorySessionRepository>,
     binding: PluginContextBinding,
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     tool_calls: Vec<pi_core::ToolCall>,
@@ -390,7 +385,11 @@ struct BackgroundFactory {
 
 #[async_trait]
 impl SessionGenerationFactory for BackgroundFactory {
-    fn session_registered(&self, session: &PiSession) {
+    fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
+        Some(Arc::clone(&self.repository) as Arc<dyn SessionRepository>)
+    }
+
+    fn session_registered(&self, session: &Session) {
         self.binding.bind(session.clone());
     }
 
@@ -439,8 +438,8 @@ impl SessionGenerationFactory for BackgroundFactory {
             });
         let runtime = request.generation_overlay.apply_to(builder).build()?;
         Ok(
-            PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                .bind_session(move |session| context.bind_generation_session(session)),
+            PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                .bind_plugin_context(context),
         )
     }
 }
@@ -464,13 +463,14 @@ async fn run_background_schedule_calls(
     let providers = Arc::new(Mutex::new(Vec::new()));
     let factory = BackgroundFactory {
         agent_dir: agent_dir.to_path_buf(),
+        repository: Arc::new(InMemorySessionRepository::new()),
         binding: PluginContextBinding::new(),
         providers: providers.clone(),
         tool_calls,
         chain_depth,
         origin: pi_plugin::SessionExecutionOrigin::Subagent,
     };
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             deferred_options(cwd).overlay(
@@ -481,7 +481,6 @@ async fn run_background_schedule_calls(
         .await
         .expect("create background session");
     session
-        .current()
         .prompt("background wake")
         .await
         .expect("run background wake prompt");
@@ -702,7 +701,7 @@ async fn foreground_scheduler_yields_when_live_daemon_socket_answers() {
         ScriptedTurn::Text("foreground fallback executed".into()),
     );
     factory.daemon_socket_probe = Some(sock_path.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let root = manager
         .create_session(deferred_options(directory.path()))
         .await

@@ -123,6 +123,9 @@ impl Provider for CredentialProvider {
     fn model_availability(&self, model: &pi_core::AnyModelSpec) -> ProviderAvailability {
         self.initial.model_availability(model)
     }
+    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+        self.initial.classify_error(error)
+    }
 
     async fn filter_available_models(
         &self,
@@ -309,6 +312,40 @@ mod tests {
         assert_eq!(
             *observations.lock().unwrap(),
             vec![("old".into(), 1), ("old".into(), 2), ("new".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn delegates_classify_error_to_wrapped_provider() {
+        struct CustomClassifier;
+        #[async_trait]
+        impl Provider for CustomClassifier {
+            fn id(&self) -> ProviderId {
+                "custom".into()
+            }
+            fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+                if error == "vendor-specific overflow" {
+                    pi_plugin::ProviderErrorClass::ContextOverflow
+                } else {
+                    pi_plugin::classify_provider_error_message(error)
+                }
+            }
+        }
+        let resolver = Arc::new(Source {
+            credential: Arc::new(Mutex::new(None)),
+            checks: AtomicUsize::new(0),
+            resolutions: AtomicUsize::new(0),
+        });
+        let provider = CredentialProvider::new(Arc::new(CustomClassifier), resolver, |_| {
+            Ok(Arc::new(CustomClassifier))
+        });
+        assert_eq!(
+            provider.classify_error("vendor-specific overflow"),
+            pi_plugin::ProviderErrorClass::ContextOverflow
+        );
+        assert_eq!(
+            provider.classify_error("503 service unavailable"),
+            pi_plugin::ProviderErrorClass::Transient
         );
     }
 }

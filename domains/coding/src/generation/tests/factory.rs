@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::response::IntoResponse;
 use pi::session::{
-    self as pi_session, MultiSessionManager, PluginContextBinding, SessionGenerationFactory,
-    SessionGenerationOverlay, SessionGenerationRequest,
+    self as pi_session, PluginContextBinding, Session, SessionGenerationFactory,
+    SessionGenerationOverlay, SessionGenerationRequest, SessionManager,
 };
 use pi_core::ProviderId;
 use pi_js_plugin::{
@@ -134,23 +134,16 @@ fn native_only_config(cwd: &Path, agent_dir: &Path) -> Config {
     config
 }
 
-fn has_mcp_manager(session: &pi_session::PiSession) -> bool {
+fn has_mcp_manager(session: &Session) -> bool {
     session
-        .current()
         .catalog()
         .command_specs()
         .iter()
         .any(|command| command.name == "mcp")
 }
 
-async fn register_disabled_runtime_mcp(
-    session: &pi_session::PiSession,
-    extension: &Path,
-    name: &str,
-) {
-    let context = session
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Base);
+async fn register_disabled_runtime_mcp(session: &Session, extension: &Path, name: &str) {
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -159,6 +152,7 @@ async fn register_disabled_runtime_mcp(
             config: serde_json::json!({"command":"unused", "enabled":false}),
         },
     )
+    .await
     .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !has_mcp_manager(session) {
@@ -184,7 +178,7 @@ async fn no_host_rejects_explicit_javascript_before_native_preparation() {
         .sessions()
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("session.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -217,7 +211,7 @@ async fn no_host_applies_project_trust_before_extension_preflight() {
             .sessions()
             .create_session(
                 crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    crate::jsonl_session_options(agent_dir.join("session.jsonl")),
+                    crate::jsonl_session_options(agent_dir.join("session.jsonl")).unwrap(),
                     &cwd,
                 )
                 .unwrap(),
@@ -262,7 +256,7 @@ async fn no_host_uses_effective_extension_settings_without_installing() {
         .sessions()
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("session.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
@@ -287,14 +281,14 @@ async fn no_host_failed_reload_keeps_the_previous_generation() {
         .sessions()
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("session.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("session.jsonl")).unwrap(),
                 directory.path(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let previous = session.current();
+    let previous = session.current_generation();
     std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
     std::fs::write(
         agent_dir.join("extensions/new.ts"),
@@ -309,8 +303,8 @@ async fn no_host_failed_reload_keeps_the_previous_generation() {
             .to_string()
             .contains("JavaScript extensions require")
     );
-    assert!(Arc::ptr_eq(&previous, &session.current()));
-    assert!(!session.session_file().unwrap().exists());
+    assert!(previous.ptr_eq(&session.current_generation()));
+    assert!(!session.location().file_path().unwrap().exists());
     pi.sessions().shutdown().await.unwrap();
 }
 
@@ -335,11 +329,11 @@ async fn shared_factory_binds_plugin_context_to_each_managed_session() {
     let binding = PluginContextBinding::new();
     let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Tui, binding);
-    let sessions = pi_session::MultiSessionManager::new(factory);
+    let sessions = pi_session::SessionManager::new(factory);
     let first = sessions
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("first.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("first.jsonl")).unwrap(),
                 &first_cwd,
             )
             .unwrap(),
@@ -349,7 +343,7 @@ async fn shared_factory_binds_plugin_context_to_each_managed_session() {
     let second = sessions
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("second.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("second.jsonl")).unwrap(),
                 &second_cwd,
             )
             .unwrap(),
@@ -360,9 +354,7 @@ async fn shared_factory_binds_plugin_context_to_each_managed_session() {
     let second_id = second.id();
 
     let context = pi_plugin::CommandContextParts::new(
-        first
-            .current()
-            .plugin_context(pi_plugin::PluginContextScope::Command),
+        first.plugin_context(pi_plugin::PluginContextScope::Command),
     );
     let replacement = context
         .session
@@ -540,11 +532,11 @@ async fn product_factory_defers_dynamic_provider_commit_until_session_activation
     );
     drop(prepared);
 
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager = SessionManager::new(factory.clone());
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&session_path),
+                crate::jsonl_session_options(&session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -554,7 +546,6 @@ async fn product_factory_defers_dynamic_provider_commit_until_session_activation
 
     assert!(
         session
-            .current()
             .catalog()
             .has_provider(&ProviderId::new("activation-provider"))
     );
@@ -602,11 +593,12 @@ async fn invalid_extension_mcp_retires_the_prepared_javascript_generation() {
     let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
         .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let error = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("invalid-extension-mcp.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("invalid-extension-mcp.jsonl"))
+                    .unwrap(),
                 &project,
             )
             .unwrap(),
@@ -714,11 +706,11 @@ async fn extension_mcp_is_generation_local_and_survives_configured_mcp_disable()
     let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
         .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("extension-mcp.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("extension-mcp.jsonl")).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -728,7 +720,6 @@ async fn extension_mcp_is_generation_local_and_survives_configured_mcp_disable()
 
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -736,7 +727,6 @@ async fn extension_mcp_is_generation_local_and_survives_configured_mcp_disable()
     );
     assert!(
         session
-            .current()
             .catalog()
             .tool_specs()
             .iter()
@@ -751,7 +741,6 @@ async fn extension_mcp_is_generation_local_and_survives_configured_mcp_disable()
         .expect("removed extension MCP connection was not cleaned up");
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -786,11 +775,12 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
         .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp.jsonl"))
+                    .unwrap(),
                 &project,
             )
             .unwrap(),
@@ -799,16 +789,13 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
         .unwrap();
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
             .all(|command| command.name != "mcp")
     );
 
-    let context = session
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -817,11 +804,11 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
             config: serde_json::json!({"command":"unused", "enabled":false}),
         },
     )
+    .await
     .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             if session
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
@@ -838,7 +825,6 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     session.reload().await.unwrap();
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -848,7 +834,8 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     let sibling = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp-sibling.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp-sibling.jsonl"))
+                    .unwrap(),
                 &project,
             )
             .unwrap(),
@@ -864,7 +851,8 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     sibling
         .replace_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp-new.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("runtime-extension-mcp-new.jsonl"))
+                    .unwrap(),
                 &project,
             )
             .unwrap(),
@@ -877,20 +865,26 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     );
 
     let resume_path = agent_dir.join("runtime-extension-mcp-resume.jsonl");
-    let resume_store = pi_session_jsonl::create_jsonl(
+    let resume_opened = pi_session_jsonl::create_jsonl_journal(
         &resume_path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("resume-target"),
             &project,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
-    let fork_point = resume_store
+    let resume_log =
+        pi_session::SessionLog::from_opened(resume_opened, tokio::runtime::Handle::current())
+            .unwrap();
+    let fork_point = resume_log
         .append_message(pi_core::Message::User(pi_core::UserMessage::text(
             "resume and fork boundary",
             1,
         )))
+        .await
         .unwrap();
     register_disabled_runtime_mcp(&sibling, &extension, "fresh-transitions").await;
     sibling.resume_session(&resume_path).await.unwrap();
@@ -909,9 +903,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
         "fork replacement must not import the prior live scope's runtime MCP overlay"
     );
 
-    let context = session
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::UnregisterMcpServer {
@@ -919,11 +911,11 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
             name: "late".to_string(),
         },
     )
+    .await
     .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             if session
-                .current()
                 .catalog()
                 .command_specs()
                 .iter()
@@ -982,19 +974,20 @@ async fn invalid_runtime_extension_mcp_mutation_preserves_generation_and_is_not_
     let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
         .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("invalid-runtime-extension-mcp.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("invalid-runtime-extension-mcp.jsonl"))
+                    .unwrap(),
                 &project,
             )
             .unwrap(),
         )
         .await
         .unwrap();
-    let original = session.current();
-    let context = original.plugin_context(pi_plugin::PluginContextScope::Base);
+    let original = session.current_generation();
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -1003,6 +996,7 @@ async fn invalid_runtime_extension_mcp_mutation_preserves_generation_and_is_not_
             config: serde_json::json!({"url":"not-an-absolute-url"}),
         },
     )
+    .await
     .unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -1021,10 +1015,9 @@ async fn invalid_runtime_extension_mcp_mutation_preserves_generation_and_is_not_
     })
     .await
     .expect("invalid runtime MCP candidate was not retired");
-    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert!(original.ptr_eq(&session.current_generation()));
     assert!(
         session
-            .current()
             .catalog()
             .command_specs()
             .iter()
@@ -1085,11 +1078,11 @@ async fn whole_session_reload_prepares_a_fresh_javascript_generation() {
         ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&config.session_path),
+                crate::jsonl_session_options(&config.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1098,13 +1091,13 @@ async fn whole_session_reload_prepares_a_fresh_javascript_generation() {
         .unwrap();
 
     assert_eq!(
-        session.current().runtime_inventory().js_extensions(),
+        session.runtime_inventory().js_extensions(),
         [package_source]
     );
 
     session.reload().await.unwrap();
     assert_eq!(
-        session.current().runtime_inventory().js_extensions(),
+        session.runtime_inventory().js_extensions(),
         [package_source]
     );
     assert_eq!(*host.retired.lock().unwrap(), ["js-1"]);
@@ -1179,11 +1172,11 @@ async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload(
         ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&config.session_path),
+                crate::jsonl_session_options(&config.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1192,7 +1185,6 @@ async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload(
         .unwrap();
 
     let commands = session
-        .current()
         .catalog()
         .command_specs()
         .into_iter()
@@ -1202,7 +1194,6 @@ async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload(
     assert!(commands.iter().any(|name| name == "discovered-prompt"));
     assert!(
         session
-            .current()
             .runtime_inventory()
             .theme_paths()
             .contains(&discovered_theme.display().to_string())
@@ -1376,11 +1367,11 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
         ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&config.session_path),
+                crate::jsonl_session_options(&config.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1388,9 +1379,7 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
         .await
         .unwrap();
 
-    let plugin_ctx = session
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Base);
+    let plugin_ctx = session.plugin_context(pi_plugin::PluginContextScope::Base);
     let is_oauth = pi_js_plugin::execute_context_query(
         &plugin_ctx,
         pi_js_plugin::ExtensionContextQuery::IsUsingOAuth {
@@ -1409,8 +1398,8 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
     .unwrap();
     assert_eq!(api_key.value, serde_json::json!("bearer-fresh-access:acme"));
 
-    session.current().prompt("hello custom").await.unwrap();
-    let messages = session.current().history().load().unwrap();
+    session.prompt("hello custom").await.unwrap();
+    let messages = session.history().load().unwrap();
     let assistant_text = serde_json::to_string(&messages.messages()).unwrap();
     assert!(assistant_text.contains("custom stream reply"));
     assert_eq!(*host.refresh_calls.lock().unwrap(), 1);
@@ -1470,11 +1459,11 @@ async fn js_generation_request_receives_effective_trust_gated_settings() {
             ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
                 .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
                 .with_js_plugin_host(host.clone());
-        let manager = MultiSessionManager::new(factory);
+        let manager = SessionManager::new(factory);
         let _session = manager
             .create_session(
                 crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    crate::jsonl_session_options(&config.session_path),
+                    crate::jsonl_session_options(&config.session_path).unwrap(),
                     &project,
                 )
                 .unwrap(),
@@ -1523,11 +1512,11 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_plugin_ui_bridge(Arc::new(DummyUiBridge))
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let parent = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&config.session_path),
+                crate::jsonl_session_options(&config.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1539,7 +1528,7 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
             generation_overlay: pi_session::SessionGenerationOverlay::new()
                 .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
             ..crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(agent_dir.join("child.jsonl")),
+                crate::jsonl_session_options(agent_dir.join("child.jsonl")).unwrap(),
                 &project,
             )
             .unwrap()
@@ -1547,18 +1536,14 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
         .await
         .unwrap();
 
-    let parent_ui = parent
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Command);
+    let parent_ui = parent.plugin_context(pi_plugin::PluginContextScope::Command);
     assert_eq!(
         parent_ui.access_for_adapter().unwrap().mode().unwrap(),
         PresentationMode::Tui
     );
     assert!(parent_ui.access_for_adapter().unwrap().has_ui().unwrap());
 
-    let child_ui = child
-        .current()
-        .plugin_context(pi_plugin::PluginContextScope::Command);
+    let child_ui = child.plugin_context(pi_plugin::PluginContextScope::Command);
     assert_eq!(
         child_ui.access_for_adapter().unwrap().mode().unwrap(),
         PresentationMode::Print
@@ -1679,11 +1664,11 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
         ProductSessionFactory::new(cfg.clone(), trust.clone(), SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&cfg.session_path),
+                crate::jsonl_session_options(&cfg.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1691,7 +1676,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
         .await
         .unwrap();
 
-    let catalog = session.current().catalog().command_catalog();
+    let catalog = session.catalog().command_catalog();
     let prompt_names: Vec<&str> = catalog
         .iter()
         .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Prompt)
@@ -1737,8 +1722,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
     );
 
     // Verify StartupResourceDiagnostic winner/loser for collision + MissingPath for missing CLI path.
-    let current = session.current();
-    let inventory = current.runtime_inventory();
+    let inventory = session.runtime_inventory();
     let conflict = inventory
         .diagnostics()
         .iter()
@@ -1776,11 +1760,11 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
         ProductSessionFactory::new(np_cfg.clone(), trust, SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host);
-    let np_manager = MultiSessionManager::new(np_factory);
+    let np_manager = SessionManager::new(np_factory);
     let np_session = np_manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&np_cfg.session_path),
+                crate::jsonl_session_options(&np_cfg.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -1793,7 +1777,6 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
             np_session.reload().await.unwrap();
         }
         let names: Vec<String> = np_session
-            .current()
             .catalog()
             .command_catalog()
             .into_iter()
@@ -1992,11 +1975,11 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
         ProductSessionFactory::new(cfg.clone(), trust.clone(), SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host.clone());
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&cfg.session_path),
+                crate::jsonl_session_options(&cfg.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -2005,7 +1988,7 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
         .unwrap();
 
     // Even with `enableSkillCommands: false`, Skill commands remain registered for manual expansion & RPC.
-    let catalog = session.current().catalog().command_catalog();
+    let catalog = session.catalog().command_catalog();
     let skill_entries: std::collections::HashMap<String, _> = catalog
         .iter()
         .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Skill)
@@ -2063,8 +2046,7 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
     );
 
     // Verify StartupResourceEntry scopes and structured `[Skill warnings]` diagnostics.
-    let current = session.current();
-    let inventory = current.runtime_inventory();
+    let inventory = session.runtime_inventory();
     let ancestor_inv = inventory
         .skills()
         .iter()
@@ -2122,11 +2104,11 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
         ProductSessionFactory::new(ns_cfg.clone(), trust, SettingsManager::new(&agent_dir))
             .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
             .with_js_plugin_host(host);
-    let ns_manager = MultiSessionManager::new(ns_factory);
+    let ns_manager = SessionManager::new(ns_factory);
     let ns_session = ns_manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&ns_cfg.session_path),
+                crate::jsonl_session_options(&ns_cfg.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -2139,7 +2121,6 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
             ns_session.reload().await.unwrap();
         }
         let mut names: Vec<String> = ns_session
-            .current()
             .catalog()
             .command_catalog()
             .into_iter()
@@ -2232,14 +2213,16 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
     // `ActiveToolsChange` lists `read`/`wiki_note_save` and does NOT list `"memory"`).
     let resume_path = agent_dir.join("sessions/pre-ext.jsonl");
     std::fs::create_dir_all(resume_path.parent().unwrap()).unwrap();
-    pi_session_jsonl::create_jsonl(
+    pi_session_jsonl::create_jsonl_journal(
         &resume_path,
         pi_workspace::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("pre-ext"),
             &project,
         )
         .unwrap(),
+        &[],
     )
+    .await
     .unwrap();
     {
         let (pre_trust, _) = ProjectTrustService::new(
@@ -2255,14 +2238,18 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         let pre_factory =
             ProductSessionFactory::new(pre_cfg, pre_trust, SettingsManager::new(&agent_dir))
                 .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
-        let pre_manager = MultiSessionManager::new(pre_factory);
+        let pre_manager = SessionManager::new(pre_factory);
         let pre_session = pre_manager
             .open_session(&resume_path, Default::default())
             .await
             .unwrap();
-        let pre_tools = pre_session.current().snapshot().agent.active_tools;
+        let pre_tools = pre_session.snapshot().agent.active_tools;
         assert!(!pre_tools.iter().any(|name| name == "memory"));
-        pre_session.current().set_active_tools(pre_tools).unwrap();
+        pre_session
+            .config()
+            .set_active_tools(pre_tools)
+            .await
+            .unwrap();
         pre_manager.shutdown().await.unwrap();
     }
 
@@ -2279,7 +2266,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
     let factory = ProductSessionFactory::new(cfg.clone(), trust, SettingsManager::new(&agent_dir))
         .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
         .with_js_plugin_host(Arc::new(MemoryOverrideJsHost));
-    let manager = MultiSessionManager::new(factory);
+    let manager = SessionManager::new(factory);
 
     // Resuming the pre-extension `.jsonl` session under default `"wiki"` MUST activate `"memory"`.
     let resumed_session = manager
@@ -2288,7 +2275,6 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .expect("resuming pre-extension session with JS memory tool must succeed");
     assert!(
         resumed_session
-            .current()
             .snapshot()
             .agent
             .active_tools
@@ -2301,7 +2287,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
     let session = manager
         .create_session(
             crate::CreateSessionOptionsWorkspaceExt::with_cwd(
-                crate::jsonl_session_options(&cfg.session_path),
+                crate::jsonl_session_options(&cfg.session_path).unwrap(),
                 &project,
             )
             .unwrap(),
@@ -2309,8 +2295,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .await
         .expect("JS extension overriding built-in memory tool must succeed");
 
-    let current = session.current();
-    let catalog = current.catalog();
+    let catalog = session.catalog();
     let memory_spec = catalog
         .tool_specs()
         .into_iter()
@@ -2318,7 +2303,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .expect("memory tool must be registered");
     assert_eq!(memory_spec.description, "Sikemux overridden memory tool");
     assert!(
-        current
+        session
             .snapshot()
             .agent
             .active_tools
@@ -2326,7 +2311,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
             .any(|name| name == "memory")
     );
     assert!(
-        current
+        session
             .snapshot()
             .agent
             .active_tools
@@ -2344,8 +2329,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .reload()
         .await
         .expect("reload into explicit hermes provider with JS memory override must succeed");
-    let reloaded = session.current();
-    let reloaded_spec = reloaded
+    let reloaded_spec = session
         .catalog()
         .tool_specs()
         .into_iter()
@@ -2353,13 +2337,91 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
         .expect("overridden memory tool must remain registered");
     assert_eq!(reloaded_spec.description, "Sikemux overridden memory tool");
     assert!(
-        reloaded
+        session
             .snapshot()
             .agent
             .active_tools
             .iter()
             .any(|name| name == "memory")
     );
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_session_allocates_deferred_sibling_file_and_preserves_ephemeral() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let custom_dir = directory.path().join("custom-sessions");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+
+    // 1. Persistent file-backed session allocates a fresh deferred sibling in the same directory.
+    let initial_path = custom_dir.join("initial.jsonl");
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                crate::jsonl_session_options(&initial_path).unwrap(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let initial_id = session.id();
+    session
+        .new_session(pi_plugin::NewSessionOptions::default())
+        .await
+        .unwrap();
+    let next_path = session
+        .location()
+        .file_path()
+        .expect("new session should remain file-backed")
+        .to_path_buf();
+    assert_ne!(session.id(), initial_id);
+    assert_ne!(next_path, initial_path);
+    assert_eq!(
+        next_path.parent(),
+        Some(custom_dir.as_path()),
+        "ordinary /new must preserve the current session's parent directory"
+    );
+    assert!(
+        !next_path.exists(),
+        "allocated sibling journal must stay deferred before conversation"
+    );
+
+    // 2. Ephemeral session stays ephemeral across new_session.
+    let ephemeral = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ephemeral_id = ephemeral.id();
+    ephemeral
+        .new_session(pi_plugin::NewSessionOptions::default())
+        .await
+        .unwrap();
+    assert_ne!(ephemeral.id(), ephemeral_id);
+    assert!(!ephemeral.location().is_persistent());
 
     manager.shutdown().await.unwrap();
 }

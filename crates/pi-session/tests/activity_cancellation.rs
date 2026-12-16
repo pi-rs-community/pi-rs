@@ -6,9 +6,8 @@ use pi_core::PluginId;
 use pi_plugin::Plugin;
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings, PluginError,
-    SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
-    SessionPluginContext,
+    CompactionEntry, CompactionSettings, PluginError, Session, SessionBeforeCompactEvent,
+    SessionBeforeCompactResult, SessionCompactEvent, SessionOptions, SessionPluginContext,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -74,9 +73,9 @@ async fn abort_during_compaction_notification_prevents_the_overflow_retry() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create_ephemeral(
+    let session = Session::ephemeral(
         runtime,
-        AgentSessionOptions::default().compaction(CompactionSettings {
+        SessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
         }),

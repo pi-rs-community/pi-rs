@@ -343,7 +343,7 @@ pub struct IsolatedSessionOutcome {
 /// Generation-bound control handle for one independently running session.
 ///
 /// The launched session is owned by the product session manager. This handle
-/// deliberately exposes no concrete `AgentSession` or `PiSession` value.
+/// deliberately exposes no concrete `Session` or internal `Generation` value.
 #[derive(Clone)]
 pub struct IsolatedSessionHandle {
     id: IsolatedSessionId,
@@ -379,28 +379,26 @@ impl IsolatedSessionHandle {
     ///
     /// Active sessions receive a durable steering message; idle sessions retain
     /// it in their next-turn mailbox.
-    pub fn send_message(
+    pub async fn send_message(
         &self,
         content: CustomMessageContent,
     ) -> PluginContextResult<IsolatedMessageReceipt> {
-        self.context.access()?.send_to_isolated_session(
-            self.context.scope(),
-            self.id.clone(),
-            content,
-        )
+        let access = self.context.access()?;
+        access
+            .send_to_isolated_session(self.context.scope(), self.id.clone(), content)
+            .await
     }
 
     /// Delivers a typed custom message without starting a model turn,
     /// preserving custom type and projection details in the child transcript.
-    pub fn send_custom_message(
+    pub async fn send_custom_message(
         &self,
         message: CustomMessageInput,
     ) -> PluginContextResult<IsolatedMessageReceipt> {
-        self.context.access()?.send_custom_to_isolated_session(
-            self.context.scope(),
-            self.id.clone(),
-            message,
-        )
+        let access = self.context.access()?;
+        access
+            .send_custom_to_isolated_session(self.context.scope(), self.id.clone(), message)
+            .await
     }
 
     /// Adds work to the active turn or starts a new turn when the session is idle.

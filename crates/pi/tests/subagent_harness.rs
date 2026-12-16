@@ -71,14 +71,13 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     })
     .build();
 
-    let root_spec = pi::SessionRepository::create_backend_spec(&repo, "sdk-root").unwrap();
-    let parent_key = root_spec.storage_key().unwrap().to_string();
     let root = harness
         .sessions()
-        .create_session(CreateSessionOptions::backend_spec(root_spec))
+        .create_session(CreateSessionOptions::repository().session_id("sdk-root".to_string()))
         .await
         .unwrap();
-    root.current().prompt("seed sdk parent").await.unwrap();
+    let parent_key = root.location().storage_key().unwrap().to_string();
+    root.prompt("seed sdk parent").await.unwrap();
 
     let probe_runtime = PiRuntime::builder()
         .plugin(SubagentsPlugin::from_profiles(subagents.clone(), [profile.clone()]).unwrap())
@@ -90,10 +89,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
     let context = pi_plugin::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_plugin::ContextParts::new(
-            root.current()
-                .plugin_context(pi_plugin::PluginContextScope::Base),
-        ),
+        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
     let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     let spawned = spawn_tool
@@ -124,9 +120,8 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         tool_details(&settled_wait)["agents"][0]["lastReport"]["summary"],
         "sdk turn one done"
     );
-    root.current().wait_for_idle().await;
-    let parent_transcript =
-        serde_json::to_string(&root.current().history().load().unwrap().entries).unwrap();
+    root.wait_for_idle().await;
+    let parent_transcript = serde_json::to_string(&root.history().load().unwrap().entries).unwrap();
     assert!(parent_transcript.contains("SDK_CHILD_PING"));
     assert!(parent_transcript.contains("acknowledged child ping"));
 
@@ -165,11 +160,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
     let context = pi_plugin::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_plugin::ContextParts::new(
-            reopened
-                .current()
-                .plugin_context(pi_plugin::PluginContextScope::Base),
-        ),
+        pi_plugin::ContextParts::new(reopened.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
     let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     followup_tool

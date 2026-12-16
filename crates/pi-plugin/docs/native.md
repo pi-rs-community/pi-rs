@@ -63,13 +63,13 @@ Execution contexts and `PrepareContext` expose `env()` as an immutable, domain-n
 boundaries) and zero-cost in-process typed extensions. Coding plugins and hosts layer
 `WorkspaceSnapshot`, `cwd`, `agent_dir`, and `project_trusted` onto `Environment` through
 `pi-workspace` (`CodingContextExt`, `coding_environment`, and metadata keys `"pi-rs.workspace"`,
-`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 43
+`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 47
 and the exact-build fingerprint reject artifacts with previous context layouts.
 
 Native callbacks receive Pi plugin capabilities directly on their context. There is no `pi()`
-accessor and plugins never retain or lock the concrete `AgentSession`. The host PluginContext is
-implemented by `pi-session` against `AgentSession` / `PiSession` / `PiRuntime`; the native path does
-not use the JavaScript `query` / `notify` / `request` wire protocol:
+accessor and plugins never retain or lock the concrete `Session` or internal `Generation`. The host
+`PiPluginContext` is implemented by `pi-session` against `Session` / `Generation` / `PiRuntime`;
+the native path does not use the JavaScript `query` / `notify` / `request` wire protocol:
 
 ```rust
 #[pi_plugin::native_plugin]
@@ -128,7 +128,7 @@ state and observations belong to plugins, not a core type-erased state bag. Fore
 own state between `agent_start` and `agent_end`; ephemeral callers attach fresh tool-hook-only
 plugin instances to own their private state through completion or cancellation.
 
-`context.session.record_usage(usage, details)` attributes detached provider work to the parent
+`context.session.record_usage(usage, details).await` attributes detached provider work to the parent
 session without adding a message or context entry. The host persists it as an explicit signed
 usage adjustment; `details` should identify the task so accounting consumers can distinguish the
 source. It remains available while an awaited shutdown hook is finishing and retires with the
@@ -272,14 +272,14 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Adding `ratatui` (`#[pi_plugin::native_plugin(ratatui)]` or
 `#[pi_plugin::native_plugin(factory, ratatui)]`) requires `pi-plugin = { ..., features = ["native", "ratatui"] }`
-and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v45` (for
-headless hosts) and `pi_plugin_create_tui_v45` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
+and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v47` (for
+headless hosts) and `pi_plugin_create_tui_v47` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
 from the same `Arc<Self>` instance) and populates `ratatui_abi_version` + `ratatui_fingerprint` on
 `NativePluginDescriptorV1`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK: ABI 45 uses `PluginCreateV45`, `PluginCreateTuiV45`, `ProviderPluginCreateV45`, and
-`ChannelPluginCreateV45` (`pi_plugin_create_v45`, `pi_plugin_create_tui_v45`,
-`pi_provider_plugin_create_v45`, `pi_channel_plugin_create_v45`) and keeps
+updated SDK: ABI 47 uses `PluginCreateV47`, `PluginCreateTuiV47`, `ProviderPluginCreateV47`, and
+`ChannelPluginCreateV47` (`pi_plugin_create_v47`, `pi_plugin_create_tui_v47`,
+`pi_provider_plugin_create_v47`, `pi_channel_plugin_create_v47`) and keeps
 `NativePluginDescriptorV1` layout-invariant across `--features native`, `--features native,ratatui`,
 and `--features native,channel`.
 See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example,
@@ -303,7 +303,7 @@ registries, sessions and provider credentials are also unavailable during prepar
 Direct callers use `PrepareContext::new(environment)` (or `pi_workspace::coding_prepare_context`
 for Coding); runtime callers configure `.env(environment)` on `PiRuntime::builder()` and register
 `prepare_plugin::<P>(options)`. Native loaders use the same resolved trust for discovery and
-preparation. Rebuild native libraries against this SDK: ABI 43 and the exact-build fingerprint
+preparation. Rebuild native libraries against this SDK: ABI 47 and the exact-build fingerprint
 reject artifacts using previous context layouts.
 
 ## Local loading / 本地加载
@@ -394,9 +394,9 @@ impl ChannelPlugin for MyChannel {
 ```
 
 - **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
-  `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`45`), `kind = NativePluginKind::Channel as u32` (`3`),
-  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`5`), alongside `pi_channel_plugin_create_v45`
-  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. Channel ABI `5` adds
+  `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`47`), `kind = NativePluginKind::Channel as u32` (`3`),
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`5`), alongside `pi_channel_plugin_create_v47`
+  (`ChannelPluginCreateV47`) and `pi_plugin_options_schema_v1`. Channel ABI `5` adds
   `InboundKind::ObservedSignal` for passive channel-observed signals routed through the host's signal
   rules (building on Channel ABI `4`'s channel-neutral `ControlPanel` declarative interactive panel IR
   (`ControlPanel`, `ControlPanelRow`, `ControlPanelButton`, `ControlSelectOption`, `ControlToast`,
@@ -405,10 +405,10 @@ impl ChannelPlugin for MyChannel {
   `OutboundDelivery::control_panel`, and the domain-neutral `ChannelLogLevel` / `ChannelLogSink` /
   `ChannelRuntimeContext::{log, log_sink}` touchpoint log sink; Channel ABI `3`'s
   `ApprovalAction::ApproveForSession`; and Channel ABI `2`'s `OutboundAttachment` /
-  `OutboundAttachmentKind` and `OutboundDelivery::attachments`, leaving
-  `NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins). `NativePluginLoader`
+  `OutboundAttachmentKind` and `OutboundDelivery::attachments`, which did not bump
+  `NATIVE_PLUGIN_ABI_VERSION` on their own). `NativePluginLoader`
   verifies both the exact-build `build_fingerprint` and
-  `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v45`
+  `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before resolving `pi_channel_plugin_create_v47`
   (returning `NativePluginError::ChannelAbiMismatch` on mismatch).
   See `domains/daemon/plugins/channels/pi-plugin-feishu/examples/feishu_cdylib.rs` for a configured
   `#[pi_plugin::channel(factory, id = "pi-plugin-feishu")]` wrapper pattern (`feishu-cdylib` example).
@@ -437,21 +437,26 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
-Channel ABI 5 adds `InboundKind::ObservedSignal` for passive channel-observed signals while keeping
-`NATIVE_PLUGIN_ABI_VERSION = 45` unchanged for non-channel plugins. Channel ABI 4 added the
+The current contract is native **ABI 47** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
+ABI 47 makes all journal-mutating `SessionContextAccess` / `SessionContext` /
+`CommandSessionContext` / `IsolatedSessionHandle` and `ModelsContextAccess::set_thinking_level`
+capabilities asynchronous (`async fn`), and uses `PluginCreateV47` (`pi_plugin_create_v47`),
+`PluginCreateTuiV47` (`pi_plugin_create_tui_v47`), `ProviderPluginCreateV47`
+(`pi_provider_plugin_create_v47`), and `ChannelPluginCreateV47` (`pi_channel_plugin_create_v47`).
+Previously, ABI 46 added `Provider::classify_error`, `ProviderErrorClass::{ContextOverflow, Transient, Other}`,
+`classify_provider_error_message` / `classify_provider_error_message_with`, and
+`ProviderError::strip_display_prefix` while removing `is_retryable_provider_error_message`. Channel ABI 5 adds `InboundKind::ObservedSignal` for passive
+channel-observed signals. Channel ABI 4 added the
 channel-neutral `ControlPanel` declarative interactive panel IR,
 `ControlAction::{Command, PanelAction}`, `InboxReceipt::sync_reply`,
 `OutboundDelivery::control_panel`, `ChannelCapabilities::control_panel`, and
 `ChannelLogSink` / `ChannelRuntimeContext::{log, log_sink}`. Channel ABI 3 added
 `ApprovalAction::ApproveForSession` for session-scoped tool approvals, extending Channel ABI 2's
-channel-neutral `OutboundDelivery::attachments` (`OutboundAttachmentKind::{Image, File}`). ABI 45 introduced daemon-level `ChannelPlugin` support
+channel-neutral `OutboundDelivery::attachments` (`OutboundAttachmentKind::{Image, File}`).
+Previously, ABI 45 introduced daemon-level `ChannelPlugin` support
 (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION`, layout-invariant
-`NativePluginDescriptorV1::channel_abi_version`, `ChannelPluginCreateV45` /
-`pi_channel_plugin_create_v45`, and `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`), and
-uses `PluginCreateV45` (`pi_plugin_create_v45`), `PluginCreateTuiV45` (`pi_plugin_create_tui_v45`),
-`ProviderPluginCreateV45` (`pi_provider_plugin_create_v45`), and `ChannelPluginCreateV45`
-(`pi_channel_plugin_create_v45`).
+`NativePluginDescriptorV1::channel_abi_version`, and `#[pi_plugin::channel]` /
+`#[pi_plugin::channel_plugin]`).
 Previously, ABI 44 exposed
 `SessionContext::context_budget()` and `SessionContext::pending_messages()` on the domain-neutral
 session capability surface. `TuiHost::transform_attachments` and
@@ -478,12 +483,12 @@ exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolat
 `SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
 The stable descriptor entry point remains `pi_plugin_descriptor_v1` / `PluginDescriptorFnV1`.
 
-The loader reads `abi_version` at offset 0 first, verifies ABI 45 before dereferencing the full
+The loader reads `abi_version` at offset 0 first, verifies ABI 47 before dereferencing the full
 `NativePluginDescriptorV1`, and checks the exact-build fingerprint (plus `ratatui_abi_version` and
 `ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`, and `channel_abi_version` when
 `kind == NativePluginKind::Channel as u32`) before resolving any Rust
 constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts,
-Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v45`, and
+Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v47`, and
 Channel native `cdylib` plugins are skipped cleanly by non-daemon session runtimes.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
@@ -621,8 +626,9 @@ ABI 5 added the generation-bound Pi product context shared by agent, tool prepar
 command, provider, and session callbacks. ABI 4 added provider header/response hooks,
 ABI 3 added macro-derived agent hook interests, and ABI 2 added the shared `AgentContext` /
 `added_tool_names` surface. Older artifacts are rejected before any Rust-ABI constructor is
-resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 40 constructors use the
-`pi_plugin_create_v40` and `pi_provider_plugin_create_v40` symbols. Rebuild every native plugin
+resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 47 constructors use the
+`pi_plugin_create_v47`, `pi_plugin_create_tui_v47`, `pi_provider_plugin_create_v47`, and
+`pi_channel_plugin_create_v47` symbols. Rebuild every native plugin
 against the current SDK after upgrading the host.
 
 Every factory call creates a fresh instance. Runtime and session reload continue to use the existing

@@ -52,7 +52,7 @@ println!("{}", reply.text());
 
 ## Explicit Domain-Neutral Embedding (`AgentHarness`)
 
-For applications that assemble custom `Plugin` and `ProviderPlugin` generation factories directly (or compile `pi` with `default-features = false` for zero bundled plugin dependencies), `AgentHarness` and `AgentHarnessBuilder` expose the shared `MultiSessionManager` and `SystemPrompt` lifecycle:
+For applications that assemble custom `Plugin` and `ProviderPlugin` generation factories directly (or compile `pi` with `default-features = false` for zero bundled plugin dependencies), `AgentHarness` and `AgentHarnessBuilder` expose the shared `SessionManager` and `SystemPrompt` lifecycle:
 
 ```rust
 use pi::{
@@ -71,4 +71,4 @@ let harness = AgentHarness::builder(
 .build();
 ```
 
-`pi` re-exports `SessionStore`, `SessionJournalBackend`, `SessionBackendSpec`, `SessionRepository`, `InMemorySessionRepository`, and `RepositorySessionFactory` from `pi-session-store` / `pi-session`, keeping the generic SDK completely free of local `.jsonl` file I/O. For the complete local CLI/TUI Coding product (disk discovery of `.pi/*`, `auth.json`, `models.json`, `settings.json`, local `.jsonl` sessions via `pi-session-jsonl`, QuickJS and native plugins), use `pi-coding`.
+`pi` re-exports `SessionLog`, `SessionState`, `SessionJournal`, `SessionRepository`, `InMemorySessionRepository`, and `RepositorySessionFactory` from `pi-session-store` / `pi-session`, keeping the generic SDK completely free of local `.jsonl` file I/O. For the complete local CLI/TUI Coding product (disk discovery of `.pi/*`, `auth.json`, `models.json`, `settings.json`, local `.jsonl` sessions via `pi-session-jsonl`, QuickJS and native plugins), use `pi-coding`.

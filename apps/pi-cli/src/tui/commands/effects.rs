@@ -1,12 +1,11 @@
 //! Async session command execution and prompt submission effects.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use pi_agent::AgentLoopStop;
 use pi_core::{ContextBudget, ContextCategory, ModelId, ProviderId};
 use pi_session::{
-    AgentSession, ForkPosition, PiSession, PromptOutcome, SessionInput, ShellExecutionOptions,
+    ForkPosition, PromptOutcome, Session, SessionInput, SessionReplacement, ShellExecutionOptions,
     aggregate_document_usage,
 };
 
@@ -27,14 +26,12 @@ pub(in crate::tui) struct EffectDone {
 
 pub(in crate::tui) fn spawn_reload_effect(
     app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
+    session: &Session,
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
 ) {
     spawn_effect(
         app,
-        Arc::clone(session),
-        session_handle.clone(),
+        session.clone(),
         "/reload",
         EffectMode::Submit,
         sender.clone(),
@@ -43,8 +40,7 @@ pub(in crate::tui) fn spawn_reload_effect(
 
 pub(in crate::tui) fn spawn_effect(
     app: &mut App,
-    session: Arc<AgentSession>,
-    session_handle: PiSession,
+    session: Session,
     input: impl Into<SessionInput>,
     mode: EffectMode,
     sender: tokio::sync::mpsc::UnboundedSender<EffectDone>,
@@ -69,7 +65,7 @@ pub(in crate::tui) fn spawn_effect(
     let epoch = app.session.epoch;
     tokio::spawn(async move {
         let is_tree = input.images().is_empty() && input.text().starts_with("/tree ");
-        let status = run_effect(&session_handle, &session, input, mode).await;
+        let status = run_effect(&session, input, mode).await;
         let refresh_transcript = is_tree || (is_continue && status.is_err());
         let _ = sender.send(EffectDone {
             epoch,
@@ -80,8 +76,7 @@ pub(in crate::tui) fn spawn_effect(
 }
 
 pub(in crate::tui) async fn run_effect(
-    session_handle: &PiSession,
-    session: &AgentSession,
+    session: &Session,
     input: impl Into<SessionInput>,
     mode: EffectMode,
 ) -> Result<String, String> {
@@ -97,14 +92,14 @@ pub(in crate::tui) async fn run_effect(
             .history()
             .leaf_id()
             .ok_or_else(|| "Nothing to clone yet".to_string())?;
-        session_handle
+        session
             .fork_session(leaf, ForkPosition::At)
             .await
             .map_err(|error| error.to_string())?;
         return Ok("Cloned to new session".to_string());
     }
     if let Some(entry_id) = input.strip_prefix("/fork ").map(str::trim) {
-        session_handle
+        session
             .fork_session(entry_id, ForkPosition::Before)
             .await
             .map_err(|error| error.to_string())?;
@@ -112,16 +107,14 @@ pub(in crate::tui) async fn run_effect(
     }
     if let Some(entry_id) = input.strip_prefix("/tree ").map(str::trim) {
         session
+            .navigation()
             .checkout(Some(entry_id))
             .await
             .map_err(|error| error.to_string())?;
         return Ok("Navigated to selected point".to_string());
     }
     if input == "/reload" {
-        session_handle
-            .reload()
-            .await
-            .map_err(|error| error.to_string())?;
+        session.reload().await.map_err(|error| error.to_string())?;
         return Ok("Reloaded complete session generation".to_string());
     }
     if input == "/continue" {
@@ -167,6 +160,7 @@ pub(in crate::tui) async fn run_effect(
     {
         let instructions = arguments.trim();
         session
+            .compaction()
             .compact((!instructions.is_empty()).then(|| instructions.to_string()))
             .await
             .map_err(|error| error.to_string())?;
@@ -184,6 +178,7 @@ pub(in crate::tui) async fn run_effect(
                 .ok_or_else(|| "usage: /name <name>".to_string());
         }
         session
+            .config()
             .set_name(Some(requested.to_string()))
             .await
             .map_err(|error| error.to_string())?;
@@ -193,6 +188,7 @@ pub(in crate::tui) async fn run_effect(
         let summary = session
             .history()
             .summary()
+            .await
             .map_err(|error| error.to_string())?;
         let stats = session.history().stats();
         let document = session
@@ -232,34 +228,34 @@ pub(in crate::tui) async fn run_effect(
         use pi_coding::{CodingContextExt, CreateSessionOptionsWorkspaceExt};
         let requested = arguments.trim();
         let next = if requested.is_empty() {
-            session_handle
+            session
                 .new_session(pi_plugin::NewSessionOptions::default())
                 .await
                 .map_err(|error| error.to_string())?
         } else {
-            let mut options = pi_coding::jsonl_session_options(requested);
+            let mut options =
+                pi_coding::jsonl_session_options(requested).map_err(|error| error.to_string())?;
             if let Some(workspace) = session.catalog().env().workspace() {
                 options = options
                     .with_workspace(workspace.spec())
                     .map_err(|error| error.to_string())?;
             }
-            session_handle
+            session
                 .replace_session(options)
                 .await
                 .map_err(|error| error.to_string())?
         };
         return match next {
-            pi_session::AgentSessionReplacement::Replaced => {
-                let target = session_handle
-                    .session_file()
+            SessionReplacement::Replaced => {
+                let location = session.location();
+                let target = location
+                    .file_path()
                     .map(|path| path.display().to_string())
-                    .or_else(|| session_handle.storage_key())
-                    .unwrap_or_else(|| session_handle.id());
+                    .or_else(|| location.storage_key().map(str::to_owned))
+                    .unwrap_or_else(|| session.id());
                 Ok(format!("Created {target}"))
             }
-            pi_session::AgentSessionReplacement::Cancelled => {
-                Ok("New session cancelled".to_string())
-            }
+            SessionReplacement::Cancelled => Ok("New session cancelled".to_string()),
         };
     }
     if input == "/resume" {
@@ -269,7 +265,7 @@ pub(in crate::tui) async fn run_effect(
         if path.is_empty() {
             return Err("usage: /resume <session.jsonl>".to_string());
         }
-        session_handle
+        session
             .resume_session(path)
             .await
             .map_err(|error| error.to_string())?;
@@ -329,14 +325,18 @@ pub(in crate::tui) async fn run_effect(
             (current_provider, ModelId::new(model))
         };
         session
+            .config()
             .set_model(provider.clone(), model_id.clone())
+            .await
             .map_err(|error| error.to_string())?;
         return Ok(format!("Model: {provider}/{model_id}"));
     }
     if let Some(level) = input.strip_prefix("/thinking ").map(str::trim) {
         let level = level.parse().map_err(|error: String| error)?;
         session
+            .config()
             .set_thinking_level(level)
+            .await
             .map_err(|error| error.to_string())?;
         return Ok(format!(
             "Thinking: {}",
@@ -364,7 +364,7 @@ pub(in crate::tui) async fn run_effect(
 }
 
 async fn submit_session_input(
-    session: &AgentSession,
+    session: &Session,
     input: SessionInput,
     mode: EffectMode,
 ) -> Result<String, String> {
