@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { PiNodeHost } from "../src/index.js";
+import { PiNodeHost } from "../src/host/node-host.js";
 
 // Give the process a product name so `ps` and macOS Activity Monitor show "pi"
 // instead of "node".

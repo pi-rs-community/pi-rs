@@ -14,8 +14,8 @@ import type {
   SessionPluginManifest,
 } from "../protocol/extension.js";
 import { McpServerRegistry } from "../protocol/mcp-servers.js";
+import { withAgentDir } from "../shared/agent-dir.js";
 import { isRecord, parseJson, parseWithSchema } from "../shared/validation.js";
-import { ExtensionUI } from "../ui/extension-ui.js";
 import { CompatibilityResolver } from "./compatibility-resolver.js";
 import { createExtensionEventBus } from "./event-bus.js";
 import { createExtensionApi, createTrustProbeApi } from "./extension-api-factory.js";
@@ -32,9 +32,11 @@ import {
   type HostGenerationCallbacks,
 } from "./generation-state.js";
 import { GenerationHookRegistry } from "./hook-registry.js";
+import { LazyExtensionUI, preloadExtensionUIIfNeeded } from "./lazy-ui.js";
 import { providerModelSchema } from "./provider-stream.js";
 import { RegistrationPlanner, type UnplannedAgentPluginManifest } from "./registration.js";
 
+const IS_COMPILED_JS = import.meta.url.endsWith(".js");
 const require = createRequire(import.meta.url);
 
 const projectTrustResultSchema = z.looseObject({
@@ -55,10 +57,26 @@ interface ExtensionLoaderDeps {
 let cachedLoaderDeps: Promise<ExtensionLoaderDeps> | undefined;
 
 /**
- * Lazily loads `jiti`, `@earendil-works/pi-tui`, and the `compat/` virtual
- * module surface only when JavaScript extensions are actually being loaded.
+ * Lazily loads `jiti` when JavaScript extensions are actually present.
+ * Under compiled Node 22 (`.js`), `@earendil-works/pi-tui` and `compat/` are
+ * deferred even further via memoized getters backed by `require(esm)` (which
+ * shares Node's unified ESM module cache) so lightweight extensions that never
+ * import Pi SDK/TUI helpers at runtime skip loading `typebox` and `pi-tui`.
+ * Under `tsx` (`.ts`), both are preloaded via ESM `import()` to keep module
+ * singleton identity aligned with `tsx`'s ESM loader.
  */
 function loadExtensionLoaderDeps(): Promise<ExtensionLoaderDeps> {
+  if (IS_COMPILED_JS) {
+    cachedLoaderDeps ??= import("jiti").then(({ createJiti }) => ({
+      createJiti,
+      compatibilityResolver: new CompatibilityResolver(require, {
+        pi: () => require("../compat/index.js") as object,
+        tui: () => require("@earendil-works/pi-tui") as object,
+      }),
+    }));
+    return cachedLoaderDeps;
+  }
+
   cachedLoaderDeps ??= Promise.all([
     import("jiti"),
     import("@earendil-works/pi-tui"),
@@ -81,12 +99,7 @@ export async function evaluateProjectTrust(request: ProjectTrustRequest): Promis
 
   const { createJiti, compatibilityResolver } = await loadExtensionLoaderDeps();
   const controller = new AbortController();
-  const ui = new ExtensionUI({
-    agentDir: request.agentDir,
-    cwd: request.cwd,
-    outputPad: 1,
-    showImages: false,
-  });
+  const runInAgentDir = <T>(callback: () => T): T => withAgentDir(request.agentDir, callback);
   const baseContext = createExtensionContext({
     payload: { cwd: request.cwd },
     mode: request.mode,
@@ -113,9 +126,9 @@ export async function evaluateProjectTrust(request: ProjectTrustRequest): Promis
         moduleCache: false,
         interopDefault: true,
       });
-      const imported = await ui.run(() => jiti.import<unknown>(path, { default: true }));
+      const imported = await runInAgentDir(() => jiti.import<unknown>(path, { default: true }));
       const factory = parseWithSchema(callableSchema, imported, `Extension default export (${path})`);
-      await ui.run(() => callDynamic(factory, undefined, [api]));
+      await runInAgentDir(() => callDynamic(factory, undefined, [api]));
     } catch (error) {
       errors.push({ path, message: callbackErrorMessage(error) });
       continue;
@@ -123,7 +136,9 @@ export async function evaluateProjectTrust(request: ProjectTrustRequest): Promis
 
     for (const handler of [...handlers]) {
       try {
-        const rawResult = await ui.run(() => handler({ type: "project_trust", cwd: request.cwd }, trustContext));
+        const rawResult = await runInAgentDir(() =>
+          handler({ type: "project_trust", cwd: request.cwd }, trustContext),
+        );
         if (rawResult === undefined || rawResult === null) continue;
         const parsed = projectTrustResultSchema.safeParse(rawResult);
         if (!parsed.success) {
@@ -162,7 +177,7 @@ export async function prepareGeneration(
     : [];
   const configuredThemeName = typeof request.settings["theme"] === "string" ? request.settings["theme"] : undefined;
   const state: GenerationState = {
-    ui: new ExtensionUI({
+    ui: new LazyExtensionUI({
       agentDir: request.agentDir,
       cwd: request.cwd,
       projectTrusted: request.projectTrusted,
@@ -201,7 +216,10 @@ export async function prepareGeneration(
     const diagnostics: ExtensionDiagnostic[] = [];
 
     if (extensions.length > 0) {
-      const { createJiti, compatibilityResolver } = await loadExtensionLoaderDeps();
+      const [{ createJiti, compatibilityResolver }] = await Promise.all([
+        loadExtensionLoaderDeps(),
+        preloadExtensionUIIfNeeded(),
+      ]);
       for (const { id, path } of extensions) {
         const contribution: Contribution = {
           tools: [],

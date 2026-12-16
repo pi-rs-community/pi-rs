@@ -25,9 +25,22 @@ const TYPEBOX_PACKAGE_SUBPATHS = [
   "",
 ] as const;
 
+export type LazyModule = object | (() => object);
+
 export interface CompatibilityModules {
-  pi: object;
-  tui: object;
+  pi: LazyModule;
+  tui: LazyModule;
+}
+
+function memoizeModule(source: LazyModule): () => object {
+  if (typeof source !== "function") return () => source;
+  let cached: object | undefined;
+  return () => {
+    if (cached !== undefined) return cached;
+    const loaded = source();
+    cached = loaded;
+    return loaded;
+  };
 }
 
 /** Resolves extension peers to the runtimes owned by the host. */
@@ -37,15 +50,28 @@ export class CompatibilityResolver {
 
   constructor(require: NodeRequire, modules: CompatibilityModules) {
     // Share host SDK helpers so callbacks retain the owning generation context.
-    this.virtualModules = Object.freeze(Object.fromEntries([
-      ["@pi-rs/cli", modules.pi],
-      ...PI_PACKAGE_SCOPES.map((scope) => [`${scope}/pi-tui`, modules.tui]),
-      ...PI_PACKAGE_SCOPES.flatMap((scope) =>
-        PI_COMPATIBILITY_ENTRYPOINTS.map(
-          (entrypoint) => [`${scope}/${entrypoint}`, modules.pi],
-        ),
-      ),
-    ]));
+    // Virtual modules are defined as memoized getters so heavy compatibility
+    // modules (typebox, pi-tui) are only loaded if an extension actually
+    // imports one of these packages at runtime.
+    const getPi = memoizeModule(modules.pi);
+    const getTui = memoizeModule(modules.tui);
+    const virtualModules: Record<string, object> = Object.create(null) as Record<string, object>;
+    const defineVirtual = (specifier: string, getter: () => object): void => {
+      Object.defineProperty(virtualModules, specifier, {
+        enumerable: true,
+        configurable: false,
+        get: getter,
+      });
+    };
+
+    defineVirtual("@pi-rs/cli", getPi);
+    for (const scope of PI_PACKAGE_SCOPES) {
+      defineVirtual(`${scope}/pi-tui`, getTui);
+      for (const entrypoint of PI_COMPATIBILITY_ENTRYPOINTS) {
+        defineVirtual(`${scope}/${entrypoint}`, getPi);
+      }
+    }
+    this.virtualModules = Object.freeze(virtualModules);
     const entries: [string, string][] = [
       ...TYPEBOX_PACKAGE_NAMES.flatMap((packageName) =>
         TYPEBOX_PACKAGE_SUBPATHS.map(

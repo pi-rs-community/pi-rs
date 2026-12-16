@@ -14,7 +14,7 @@ import type {
 } from "../protocol/extension.js";
 import type { McpServerRegistry } from "../protocol/mcp-servers.js";
 import type { NativeExtensionContext } from "../protocol/native-types.js";
-import type { ExtensionUI } from "../ui/extension-ui.js";
+import type { LazyExtensionUI } from "./lazy-ui.js";
 import type { ExtensionEventBus } from "./event-bus.js";
 import type { ExtensionRuntime } from "./extension-runtime.js";
 import type { GenerationHookRegistry } from "./hook-registry.js";
@@ -113,7 +113,7 @@ export interface ProviderCallbackBundle {
 }
 
 export interface GenerationState {
-  ui: ExtensionUI;
+  ui: LazyExtensionUI;
   callbacks: Map<string, ExtensionCallback>;
   active: Map<string, ActiveInvocation>;
   events: ExtensionEventBus;

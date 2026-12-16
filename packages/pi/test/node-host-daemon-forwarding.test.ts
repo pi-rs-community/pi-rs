@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { PiNodeHost } from "../src/index.js";
 import type { NativeBinding } from "../src/host/native-binding.js";
+import { CompatibilityResolver } from "../src/runtime/compatibility-resolver.js";
 import { ExtensionHost } from "../src/runtime/extension-host.js";
 
 test("forwards daemon, approve, and reject directly to native binary without booting ExtensionHost", async () => {
@@ -153,4 +155,108 @@ test("runs bare and --takeover attach via NAPI runPi with lazy ExtensionHost rea
     else process.env.PI_RS_NATIVE_BIN = prevBin;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("PiNodeHost fast-paths zero-extension lifecycle dispatches without booting ExtensionHost", async () => {
+  let capturedCallback: Parameters<NativeBinding["runPi"]>[1] | undefined;
+  const mockBinding: NativeBinding = {
+    runPi: async (_args, callback) => {
+      capturedCallback = callback;
+      return 0;
+    },
+  };
+  const host = new PiNodeHost({
+    arguments: ["--no-extensions"],
+    nativeBinding: mockBinding,
+  });
+  assert.equal(await host.runWithExitCode(), 0);
+  assert.equal(typeof capturedCallback, "function");
+
+  const trustJson = await capturedCallback!(
+    JSON.stringify({
+      type: "evaluateProjectTrust",
+      request: { extensionPaths: [], mode: "tui" },
+    }),
+  );
+  assert.deepEqual(JSON.parse(trustJson), { remember: false, errors: [] });
+
+  const genJson = await capturedCallback!(
+    JSON.stringify({
+      type: "prepareGeneration",
+      request: {
+        projectTrusted: true,
+        extensionPaths: [],
+        mode: "tui",
+        flagValues: {},
+        mcpServerMutations: [],
+      },
+    }),
+  );
+  const manifest = JSON.parse(genJson) as { generationId: string; agentPlugins: unknown[] };
+  assert.match(manifest.generationId, /^js-empty-/);
+  assert.deepEqual(manifest.agentPlugins, []);
+
+  const hooksJson = await capturedCallback!(
+    JSON.stringify({
+      type: "snapshotHooks",
+      generationId: manifest.generationId,
+      hook: "context",
+    }),
+  );
+  assert.deepEqual(JSON.parse(hooksJson), { callbacks: [] });
+
+  assert.equal(
+    (host as unknown as { _extensionHost?: ExtensionHost })._extensionHost,
+    undefined,
+    "zero-extension startup must not boot ExtensionHost",
+  );
+
+  // Boot ExtensionHost on a real non-empty operation, then retire the earlier empty generation cleanly.
+  await assert.rejects(() => capturedCallback!("__force_boot__"));
+  assert.ok(
+    (host as unknown as { _extensionHost?: ExtensionHost })._extensionHost instanceof ExtensionHost,
+  );
+  const retireJson = await capturedCallback!(
+    JSON.stringify({
+      type: "retireGeneration",
+      generationId: manifest.generationId,
+    }),
+  );
+  assert.equal(retireJson, "null");
+});
+
+test("CompatibilityResolver evaluates virtual module loaders lazily and memoizes them", () => {
+  const require = createRequire(import.meta.url);
+  let piLoads = 0;
+  let tuiLoads = 0;
+  const piMod = { marker: "pi" };
+  const tuiMod = { marker: "tui" };
+
+  const resolver = new CompatibilityResolver(require, {
+    pi: () => {
+      piLoads += 1;
+      return piMod;
+    },
+    tui: () => {
+      tuiLoads += 1;
+      return tuiMod;
+    },
+  });
+
+  // Checking membership (what jiti does on every import) must not load either module.
+  assert.equal("@earendil-works/pi-coding-agent" in resolver.virtualModules, true);
+  assert.equal("@mariozechner/pi-tui" in resolver.virtualModules, true);
+  assert.equal(piLoads, 0);
+  assert.equal(tuiLoads, 0);
+
+  // Accessing a pi entrypoint loads only pi once and leaves pi-tui untouched.
+  assert.equal(resolver.virtualModules["@earendil-works/pi-coding-agent"], piMod);
+  assert.equal(resolver.virtualModules["@mariozechner/pi-ai"], piMod);
+  assert.equal(piLoads, 1);
+  assert.equal(tuiLoads, 0);
+
+  // Accessing a tui entrypoint loads tui once.
+  assert.equal(resolver.virtualModules["@earendil-works/pi-tui"], tuiMod);
+  assert.equal(resolver.virtualModules["@mariozechner/pi-tui"], tuiMod);
+  assert.equal(tuiLoads, 1);
 });
