@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use pi_plugin_mcp::{
-    McpInspection, McpLibrary, McpScope, McpServerDefinition, McpServerState, McpTransport,
-};
+use pi_mcp::McpTransport;
+use pi_plugin_mcp::{McpInspection, McpLibrary, McpScope, McpServerDefinition, McpServerState};
 
 const HELP: &str = "Usage:
   pi mcp add <server> [options] -- <command> [args...]
@@ -283,7 +282,7 @@ fn add(
             },
             None => None,
         };
-        definition = definition.oauth(pi_plugin_mcp::McpOAuthConfig {
+        definition = definition.oauth(pi_mcp::McpOAuthConfig {
             client_id: parsed.values.get("oauth-client-id").cloned(),
             client_secret: parsed.values.get("oauth-client-secret").cloned(),
             callback_port,
@@ -293,7 +292,7 @@ fn add(
         });
     }
     if let Some(exposure) = parsed.values.get("exposure") {
-        let exposure = match exposure.parse::<pi_plugin_mcp::McpExposure>() {
+        let exposure = match exposure.parse::<pi_mcp::McpExposure>() {
             Ok(exposure) => exposure,
             Err(error) => return command_error(error),
         };

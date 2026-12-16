@@ -537,7 +537,8 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `crates/pi`                                | 单入口 Rig 风格纯可编程 SDK（`providers::*`、`#[pi::tool]`、`Agent`、`AgentHarness`） |
 | `crates/pi-provider`                       | 厂商无关 HTTP/SSE 传输层、`CredentialRepository` 与单飞 OAuth 刷新           |
 | `plugins/providers/pi-provider-catalog`    | 领域无关的内置 LLM 模型目录、可编程路由、目录刷新与鉴权探测                  |
-| `plugins/features/pi-plugin-mcp-session`   | 会话级 MCP 连接池监督、凭据快照与动态挂载覆盖                                |
+| `crates/pi-mcp`                            | 领域无关的 MCP 协议、传输层、OAuth、配置、连接监督与 `McpToolSet` 工具投影   |
+| `plugins/features/pi-plugin-mcp`           | 第一方 MCP 插件（`McpLibrary`、`/mcp`）、会话级连接池监督与动态挂载覆盖      |
 | `plugins/features/pi-plugin-tool-images`   | 工具返回图片的多模态格式转换与模型规格缩放                                   |
 | `domains/coding`                           | Coding 默认配置、项目资源、工具与产品 generation 装配                        |
 | `crates/pi-eval`                           | 通用评测执行、评分、产物和对比报告                                           |

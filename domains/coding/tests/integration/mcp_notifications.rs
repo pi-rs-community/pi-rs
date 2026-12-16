@@ -13,11 +13,12 @@ use crate::json_value;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_core::{AbortSignal, ModelId, PluginId, ProviderId, ToolSpec};
+use pi_mcp::WeakMcpSupervisor;
 use pi_plugin::{
     Provider, ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext,
     ProviderRequest, ProviderStream,
 };
-use pi_plugin_mcp::{McpLibrary, WeakMcpSupervisor};
+use pi_plugin_mcp::McpLibrary;
 use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionManager,

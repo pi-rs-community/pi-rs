@@ -2977,8 +2977,8 @@ dependencies = [
  "axum",
  "pi-agent",
  "pi-core",
+ "pi-mcp",
  "pi-plugin",
- "pi-plugin-mcp",
  "pi-runtime",
  "pi-session",
  "pi-test-support",
@@ -3056,6 +3056,7 @@ dependencies = [
  "pi-daemon",
  "pi-js-package-manager",
  "pi-js-plugin",
+ "pi-mcp",
  "pi-media",
  "pi-plugin",
  "pi-plugin-anthropic",
@@ -3117,6 +3118,7 @@ dependencies = [
  "pi-core",
  "pi-js-package-manager",
  "pi-js-plugin",
+ "pi-mcp",
  "pi-media",
  "pi-plugin",
  "pi-plugin-bash",
@@ -3131,7 +3133,6 @@ dependencies = [
  "pi-plugin-ls",
  "pi-plugin-manager",
  "pi-plugin-mcp",
- "pi-plugin-mcp-session",
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
  "pi-plugin-models",
@@ -3202,6 +3203,7 @@ dependencies = [
  "pi-core",
  "pi-daemon-kernel",
  "pi-js-plugin",
+ "pi-mcp",
  "pi-media",
  "pi-plugin",
  "pi-plugin-bash",
@@ -3211,7 +3213,6 @@ dependencies = [
  "pi-plugin-grep",
  "pi-plugin-hashline-edit",
  "pi-plugin-ls",
- "pi-plugin-mcp",
  "pi-plugin-memory",
  "pi-plugin-powershell",
  "pi-plugin-read",
@@ -3346,6 +3347,37 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "pi-mcp"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "fs2",
+ "futures",
+ "http",
+ "indexmap 2.15.0",
+ "oauth2",
+ "pi-core",
+ "pi-plugin",
+ "pi-shell",
+ "reqwest",
+ "rmcp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sse-stream 0.3.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3723,16 +3755,18 @@ version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.23.1",
  "fs2",
  "futures",
  "http",
  "indexmap 2.15.0",
- "oauth2",
  "pi-core",
+ "pi-js-plugin",
+ "pi-mcp",
  "pi-plugin",
  "pi-plugin-tool-search",
- "pi-shell",
+ "pi-provider",
+ "pi-provider-catalog",
+ "pi-session",
  "reqwest",
  "rmcp",
  "rustls",
@@ -3741,31 +3775,10 @@ dependencies = [
  "sha2 0.11.3",
  "sse-stream 0.3.0",
  "tempfile",
- "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-util",
- "tracing",
  "url",
-]
-
-[[package]]
-name = "pi-plugin-mcp-session"
-version = "2.0.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-js-plugin",
- "pi-plugin",
- "pi-plugin-mcp",
- "pi-provider",
- "pi-provider-catalog",
- "pi-session",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

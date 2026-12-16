@@ -1,0 +1,39 @@
+[package]
+name = "pi-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pi-core.workspace = true
+pi-plugin.workspace = true
+pi-shell.workspace = true
+async-trait.workspace = true
+base64 = "0.23.1"
+fs2 = "0.4.3"
+futures.workspace = true
+sha2 = "0.11.3"
+tempfile = "3.21.0"
+# OAuth discovery, client registration, and token exchanges only; protocol and transports are Pi-owned.
+rmcp = { version = "=3.15.0", default-features = false, features = ["auth", "client", "reqwest-tls-no-provider"] }
+reqwest = { workspace = true, features = ["stream"] }
+sse-stream = "0.3.0"
+# Match the existing provider transports; do not enable two competing rustls defaults.
+rustls.workspace = true
+http = "1"
+indexmap.workspace = true
+oauth2 = { version = "5", default-features = false }
+url = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = "0.3"
+tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+rmcp = { version = "=3.15.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }
+axum = "0.8"
+# Scoped all-events cleanup observations; rmcp already enables tracing/std.
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }

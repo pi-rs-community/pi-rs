@@ -1,0 +1,1099 @@
+//! Authentication building blocks for Streamable HTTP MCP servers.
+//!
+//! This module deliberately contains no terminal or Coding-product policy. Hosts
+//! inject provider credential lookup and drive OAuth redirects with their own UI.
+
+pub(crate) mod credential_watch;
+pub(crate) mod login;
+pub(crate) mod refresh;
+mod store;
+#[cfg(test)]
+mod store_tests;
+#[cfg(test)]
+pub(crate) use refresh::sse_fixture;
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use fs2::FileExt;
+use pi_core::AbortSignal;
+use rmcp::transport::auth::{
+    AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
+    AuthorizationSession, CredentialStore, OAuthClientConfig, StateStore, StoredAuthorizationState,
+    StoredCredentials,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{McpOAuthClientRegistration, McpOAuthConfig};
+use store::{AuthDocument, StoredAuthorizationRecord, StoredCredentialsRecord};
+
+const MAX_STORE_BYTES: u64 = 1024 * 1024;
+
+/// Resolves a configured Pi provider token at request time.
+///
+/// Implementations must not log or persist returned tokens. Returning `None`
+/// sends the request without a bearer token so the remote server can return its
+/// ordinary authentication challenge.
+#[async_trait]
+pub trait McpProviderTokenResolver: Send + Sync {
+    async fn token(&self, provider: &str) -> Result<Option<String>, String>;
+}
+
+/// Connection-time authentication dependencies. They are immutable inputs to a
+/// candidate generation, while credential values are read for every request.
+#[derive(Clone)]
+pub struct McpClientAuth {
+    pub oauth_store: McpOAuthCredentialStore,
+    refresh_owners: Arc<refresh::RefreshOwnerRegistry>,
+    pub(crate) provider_tokens: Option<Arc<dyn McpProviderTokenResolver>>,
+    pub local_values: Option<crate::config::LocalValues>,
+}
+
+impl Default for McpClientAuth {
+    fn default() -> Self {
+        Self {
+            oauth_store: McpOAuthCredentialStore::memory(),
+            refresh_owners: Arc::new(refresh::RefreshOwnerRegistry::default()),
+            provider_tokens: None,
+            local_values: None,
+        }
+    }
+}
+
+impl McpClientAuth {
+    /// Source identity, not credential equality. Revisions are supplied independently;
+    /// unused auth sources must not prevent reuse of stdio or explicit-header transports.
+    pub(crate) fn same_source(&self, other: &Self, config: &crate::McpServerConfig) -> bool {
+        let crate::McpTransport::Http { headers, .. } = &config.transport else {
+            return true;
+        };
+        if headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("authorization"))
+        {
+            return true;
+        }
+        if config.auth.is_some() {
+            return match (&self.provider_tokens, &other.provider_tokens) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            };
+        }
+        match (
+            self.oauth_store.repository.source_identity(),
+            other.oauth_store.repository.source_identity(),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => {
+                Arc::ptr_eq(&self.oauth_store.repository, &other.oauth_store.repository)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn with_oauth_store(mut self, store: McpOAuthCredentialStore) -> Self {
+        self.oauth_store = store;
+        self
+    }
+
+    pub fn with_provider_tokens(mut self, resolver: Arc<dyn McpProviderTokenResolver>) -> Self {
+        self.provider_tokens = Some(resolver);
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct McpOAuthTokens {
+    pub access_token: String,
+    pub token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for McpOAuthTokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthTokens")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Transactional document callback passed to [`McpCredentialRepository::transact_json`].
+pub type McpCredentialTransaction<'a> =
+    &'a mut dyn FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>;
+
+/// Pluggable transactional persistence backend for [`McpOAuthCredentialStore`].
+///
+/// Hosts can back OAuth credential storage with memory
+/// ([`InMemoryMcpCredentialRepository`]), a file-locked JSON file
+/// ([`FileMcpCredentialRepository`]), or any custom external backend such as
+/// SQLite, Postgres, Redis, or an OS keychain.
+pub trait McpCredentialRepository: Send + Sync {
+    /// Non-secret diagnostic label (must never contain credentials or raw tokens).
+    fn label(&self) -> String;
+
+    /// Optional stable identity for transport/generation source comparison.
+    ///
+    /// Two repositories returning the same `Some(identity)` are treated as the
+    /// same credential source; `None` falls back to `Arc::ptr_eq`.
+    fn source_identity(&self) -> Option<String> {
+        None
+    }
+
+    /// Reads the stored serialized JSON document bytes, or `Ok(None)` when absent.
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String>;
+
+    /// Atomically reads the current JSON bytes, runs `update`, and persists the
+    /// returned `Some(bytes)` under the repository's exclusion lock/transaction.
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String>;
+}
+
+/// Pure in-memory [`McpCredentialRepository`] with zero filesystem I/O.
+#[derive(Default)]
+pub struct InMemoryMcpCredentialRepository {
+    document: Mutex<Option<Vec<u8>>>,
+}
+
+impl InMemoryMcpCredentialRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl McpCredentialRepository for InMemoryMcpCredentialRepository {
+    fn label(&self) -> String {
+        "memory".to_string()
+    }
+
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String> {
+        let mut guard = self
+            .document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(next) = update(guard.as_deref())? {
+            *guard = Some(next);
+        }
+        Ok(())
+    }
+}
+
+/// Local file-locked JSON [`McpCredentialRepository`] using a sibling lock file
+/// and atomic temporary-file replacement.
+#[derive(Debug, Clone)]
+pub struct FileMcpCredentialRepository {
+    path: PathBuf,
+}
+
+impl FileMcpCredentialRepository {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl McpCredentialRepository for FileMcpCredentialRepository {
+    fn label(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn source_identity(&self) -> Option<String> {
+        Some(format!("file:{}", self.path.display()))
+    }
+
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String> {
+        with_file_bytes(&self.path, |current| {
+            Ok((current.map(ToOwned::to_owned), None))
+        })
+    }
+
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String> {
+        with_file_bytes(&self.path, |current| {
+            let next = update(current)?;
+            Ok(((), next))
+        })
+    }
+}
+
+/// Durable OAuth credentials keyed by MCP server name and canonical URL.
+///
+/// Different names for the same URL intentionally keep separate accounts.
+/// Backends plug in via [`McpCredentialRepository`]; diagnostics never
+/// include stored JSON or credential values.
+#[derive(Clone)]
+pub struct McpOAuthCredentialStore {
+    repository: Arc<dyn McpCredentialRepository>,
+}
+
+impl std::fmt::Debug for McpOAuthCredentialStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthCredentialStore")
+            .field("repository", &self.repository.label())
+            .finish()
+    }
+}
+
+impl McpOAuthCredentialStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::from_repository(Arc::new(FileMcpCredentialRepository::new(path)))
+    }
+
+    pub fn memory() -> Self {
+        Self::from_repository(Arc::new(InMemoryMcpCredentialRepository::new()))
+    }
+
+    pub fn from_repository(repository: Arc<dyn McpCredentialRepository>) -> Self {
+        Self { repository }
+    }
+
+    pub fn has_credentials(&self, name: &str, server_url: &str) -> Result<bool, String> {
+        let key = credential_key(name, server_url)?;
+        self.read(|document| {
+            document
+                .servers
+                .get(&key)
+                .and_then(|state| state.credentials.as_ref())
+                .is_some_and(|credentials| credentials.token_response().is_some())
+        })
+    }
+
+    /// Opaque revision of completed credentials only. Pending authorization
+    /// state and client registration alone must not trigger a ready generation.
+    pub(crate) fn credentials_revision(
+        &self,
+        identities: &[(String, String)],
+    ) -> Result<[u8; 32], String> {
+        use sha2::{Digest, Sha256};
+        let keys = identities
+            .iter()
+            .map(|(name, url)| credential_key(name, url))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        self.read(|document| {
+            let credentials = document
+                .servers
+                .iter()
+                .filter(|(key, _)| keys.contains(*key))
+                .filter_map(|(key, state)| {
+                    state
+                        .credentials
+                        .as_ref()
+                        .filter(|credentials| credentials.token_response().is_some())
+                        .map(|credentials| (key, credentials))
+                })
+                .collect::<BTreeMap<_, _>>();
+            serde_json::to_vec(&credentials)
+                .map(|bytes| Sha256::digest(bytes).into())
+                .map_err(|_| "MCP OAuth credential revision failed".to_string())
+        })?
+    }
+
+    /// Computes per-server OAuth credential revisions in a single `mcp-auth.json` read.
+    /// Each entry produces the exact same SHA-256 digest as [`Self::credentials_revision`]
+    /// called for that single `(name, url)` identity.
+    pub fn credentials_revisions_batch(
+        &self,
+        identities: &[(String, String)],
+    ) -> Result<BTreeMap<(String, String), [u8; 32]>, String> {
+        use sha2::{Digest, Sha256};
+        if identities.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keyed = identities
+            .iter()
+            .map(|(name, url)| Ok(((name.clone(), url.clone()), credential_key(name, url)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let empty_digest: [u8; 32] = Sha256::digest(b"{}").into();
+        self.read(|document| {
+            let mut out = BTreeMap::new();
+            for (identity, key) in keyed {
+                let revision = match document
+                    .servers
+                    .get(&key)
+                    .and_then(|state| state.credentials.as_ref())
+                    .filter(|credentials| credentials.token_response().is_some())
+                {
+                    Some(credentials) => {
+                        let single = BTreeMap::from([(&key, credentials)]);
+                        serde_json::to_vec(&single)
+                            .map(|bytes| Sha256::digest(bytes).into())
+                            .map_err(|_| "MCP OAuth credential revision failed".to_string())?
+                    }
+                    None => empty_digest,
+                };
+                out.insert(identity, revision);
+            }
+            Ok(out)
+        })?
+    }
+
+    pub fn save_tokens(
+        &self,
+        name: &str,
+        server_url: &str,
+        client_id: &str,
+        tokens: McpOAuthTokens,
+    ) -> Result<(), String> {
+        let key = credential_key(name, server_url)?;
+        let granted_scopes = tokens
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let received = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+        self.update(|document| {
+            document.servers.entry(key).or_default().credentials =
+                Some(StoredCredentialsRecord::from_tokens(
+                    client_id.to_string(),
+                    tokens,
+                    granted_scopes,
+                    received,
+                ));
+        })
+    }
+
+    /// Deletes credentials and pending authorization state for this exact name
+    /// and URL. Returns whether anything was stored.
+    pub fn sign_out(&self, name: &str, server_url: &str) -> Result<bool, String> {
+        let key = credential_key(name, server_url)?;
+        self.update_result(|document| document.servers.remove(&key).is_some())
+    }
+
+    pub(crate) fn for_server(&self, name: &str, server_url: &str) -> Result<ServerStore, String> {
+        Ok(ServerStore {
+            store: self.clone(),
+            key: credential_key(name, server_url)?,
+        })
+    }
+
+    fn read<T>(&self, read: impl FnOnce(&AuthDocument) -> T) -> Result<T, String> {
+        let bytes = self.repository.load_json()?;
+        let document = parse_auth_document(bytes.as_deref())?;
+        Ok(read(&document))
+    }
+
+    fn update(&self, update: impl FnOnce(&mut AuthDocument)) -> Result<(), String> {
+        self.update_result(|document| update(document))
+    }
+
+    fn update_result<T>(&self, update: impl FnOnce(&mut AuthDocument) -> T) -> Result<T, String> {
+        let mut update = Some(update);
+        let mut output = None;
+        self.repository.transact_json(&mut |current| {
+            let mut document = parse_auth_document(current)?;
+            let apply = update.take().ok_or_else(|| {
+                "MCP OAuth repository invoked transaction callback twice".to_string()
+            })?;
+            output = Some(apply(&mut document));
+            let bytes = serialize_auth_document(&document)?;
+            Ok(Some(bytes))
+        })?;
+        output.ok_or_else(|| "MCP OAuth repository did not execute transaction".to_string())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ServerStore {
+    store: McpOAuthCredentialStore,
+    key: String,
+}
+
+impl ServerStore {
+    pub(crate) async fn load_record(&self) -> Result<Option<StoredCredentialsRecord>, AuthError> {
+        self.store
+            .read(|document| {
+                document
+                    .servers
+                    .get(&self.key)
+                    .and_then(|state| state.credentials.clone())
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+
+    pub(crate) async fn save_record(
+        &self,
+        credentials: StoredCredentialsRecord,
+    ) -> Result<(), AuthError> {
+        self.store
+            .update(|document| {
+                document
+                    .servers
+                    .entry(self.key.clone())
+                    .or_default()
+                    .credentials = Some(credentials);
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+
+    pub(crate) async fn clear_record(&self) -> Result<(), AuthError> {
+        self.store
+            .update(|document| {
+                document.servers.remove(&self.key);
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+
+    pub(crate) async fn replace_record_if_revision(
+        &self,
+        expected: [u8; 32],
+        credentials: StoredCredentialsRecord,
+    ) -> Result<bool, AuthError> {
+        self.store
+            .update_result(|document| {
+                let current = document
+                    .servers
+                    .get(&self.key)
+                    .and_then(|state| state.credentials.as_ref());
+                if store::credential_revision(current).ok() != Some(expected) {
+                    return false;
+                }
+                document
+                    .servers
+                    .entry(self.key.clone())
+                    .or_default()
+                    .credentials = Some(credentials);
+                true
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+}
+
+#[async_trait]
+impl CredentialStore for ServerStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        self.load_record()
+            .await?
+            .map(StoredCredentialsRecord::into_rmcp)
+            .transpose()
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        self.save_record(StoredCredentialsRecord::from_rmcp(&credentials)?)
+            .await
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.clear_record().await
+    }
+}
+
+#[async_trait]
+impl StateStore for ServerStore {
+    async fn save(
+        &self,
+        csrf_token: &str,
+        state: StoredAuthorizationState,
+    ) -> Result<(), AuthError> {
+        let state = StoredAuthorizationRecord::from_rmcp(&state)?;
+        self.store
+            .update(|document| {
+                document
+                    .servers
+                    .entry(self.key.clone())
+                    .or_default()
+                    .pending
+                    .insert(csrf_token.to_string(), state);
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+
+    async fn load(&self, csrf_token: &str) -> Result<Option<StoredAuthorizationState>, AuthError> {
+        self.store
+            .read(|document| {
+                document
+                    .servers
+                    .get(&self.key)
+                    .and_then(|state| state.pending.get(csrf_token).cloned())
+            })
+            .map_err(AuthError::CredentialStoreError)
+            .and_then(|state| state.map(StoredAuthorizationRecord::into_rmcp).transpose())
+    }
+
+    async fn delete(&self, csrf_token: &str) -> Result<(), AuthError> {
+        self.store
+            .update(|document| {
+                if let Some(state) = document.servers.get_mut(&self.key) {
+                    state.pending.remove(csrf_token);
+                }
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+}
+
+fn credential_key(name: &str, server_url: &str) -> Result<String, String> {
+    let mut url = url::Url::parse(server_url).map_err(|_| "Invalid MCP server URL".to_string())?;
+    url.set_fragment(None);
+    Ok(format!("{}|{}", name.replace('-', "_"), url))
+}
+
+fn parse_auth_document(bytes: Option<&[u8]>) -> Result<AuthDocument, String> {
+    let Some(bytes) = bytes else {
+        return Ok(AuthDocument::default());
+    };
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("MCP OAuth credential store exceeds 1 MiB".into());
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(AuthDocument::default());
+    }
+    AuthDocument::parse(bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
+}
+
+fn serialize_auth_document(document: &AuthDocument) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec_pretty(document)
+        .map_err(|_| "MCP OAuth credential serialization failed".to_string())?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("MCP OAuth credential store exceeds 1 MiB".into());
+    }
+    Ok(bytes)
+}
+
+fn with_file_bytes<T>(
+    path: &Path,
+    operation: impl FnOnce(Option<&[u8]>) -> Result<(T, Option<Vec<u8>>), String>,
+) -> Result<T, String> {
+    let parent = path.parent().ok_or("Invalid MCP OAuth credential path")?;
+    fs::create_dir_all(parent).map_err(store_io)?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(parent.join(".mcp-auth.json.lock"))
+        .map_err(store_io)?;
+    lock.lock_exclusive().map_err(store_io)?;
+    let current = read_auth_file_bytes(path)?;
+    let (result, next) = operation(current.as_deref())?;
+    if let Some(bytes) = next {
+        if bytes.len() as u64 > MAX_STORE_BYTES {
+            return Err("MCP OAuth credential store exceeds 1 MiB".into());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(store_io)?;
+        temp.write_all(&bytes).map_err(store_io)?;
+        temp.write_all(b"\n").map_err(store_io)?;
+        temp.as_file().sync_all().map_err(store_io)?;
+        temp.persist(path).map_err(|error| store_io(error.error))?;
+    }
+    Ok(result)
+}
+
+fn read_auth_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(store_io(error)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(store_io)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("MCP OAuth credential store exceeds 1 MiB".into());
+    }
+    Ok(Some(bytes))
+}
+
+fn store_io(error: std::io::Error) -> String {
+    format!("MCP OAuth credential I/O failed: {}", error.kind())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum McpOAuthError {
+    #[error("MCP OAuth operation cancelled")]
+    Cancelled,
+    #[error("MCP OAuth operation failed: {0}")]
+    Failed(String),
+    #[error("OAuth redirect does not match this sign-in")]
+    RedirectMismatch,
+}
+
+/// Plain data a host can show in a browser-oriented UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpOAuthRedirect {
+    pub authorization_url: String,
+    pub redirect_url: String,
+    pub state: String,
+}
+
+/// A started OAuth authorization-code flow. The host may receive the response
+/// through its own loopback listener or pass a full pasted redirect URL.
+pub struct McpOAuthSignIn {
+    state: rmcp::transport::auth::OAuthState,
+    redirect: McpOAuthRedirect,
+}
+
+impl McpOAuthSignIn {
+    /// Refreshes stored credentials without opening an authorization UI.
+    pub async fn refresh(
+        name: &str,
+        server_url: &str,
+        settings: &McpOAuthConfig,
+        store: McpOAuthCredentialStore,
+        signal: AbortSignal,
+    ) -> Result<(), McpOAuthError> {
+        validate_oauth_resource_url(server_url)?;
+        let server = store
+            .for_server(name, server_url)
+            .map_err(McpOAuthError::Failed)?;
+        let (mut manager, explicit_metadata) = tokio::select! {
+            biased;
+            () = signal.wait() => return Err(McpOAuthError::Cancelled),
+            result = new_authorization_manager(
+                server_url,
+                settings.auth_server_metadata_url.as_deref(),
+            ) => result.map_err(McpOAuthError::Failed)?,
+        };
+        manager.set_credential_store(server.clone());
+        manager.set_state_store(server);
+        manager.initialize_from_store().await.map_err(oauth_error)?;
+        configure_preregistered_refresh(&mut manager, settings, explicit_metadata)
+            .await
+            .map_err(McpOAuthError::Failed)?;
+        cancellable(&signal, manager.refresh_token())
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn start(
+        name: &str,
+        server_url: &str,
+        settings: &McpOAuthConfig,
+        store: McpOAuthCredentialStore,
+        redirect_url: &str,
+        challenge: Option<&str>,
+        signal: AbortSignal,
+    ) -> Result<(Self, McpOAuthRedirect), McpOAuthError> {
+        validate_oauth_resource_url(server_url)?;
+        validate_redirect_url(redirect_url)?;
+        let server = store
+            .for_server(name, server_url)
+            .map_err(McpOAuthError::Failed)?;
+        let (mut manager, explicit_metadata) = tokio::select! {
+            biased;
+            () = signal.wait() => return Err(McpOAuthError::Cancelled),
+            result = new_authorization_manager(
+                server_url,
+                settings.auth_server_metadata_url.as_deref(),
+            ) => result.map_err(McpOAuthError::Failed)?,
+        };
+        manager.set_credential_store(server.clone());
+        manager.set_state_store(server.clone());
+        let restored = manager.initialize_from_store().await.map_err(oauth_error)?;
+        let previous_scopes = if restored {
+            server
+                .load_record()
+                .await
+                .map_err(oauth_error)?
+                .map(|record| record.granted_scopes())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let metadata = match explicit_metadata {
+            Some(metadata) => metadata,
+            None => {
+                cancellable(&signal, manager.resolve_metadata_from_challenge(challenge))
+                    .await?
+                    .metadata
+            }
+        };
+        manager.set_metadata(metadata.clone());
+        let (actual_redirect, client_metadata_url) =
+            client_metadata_document(settings, redirect_url, server_url, &metadata)?;
+        let mut request = AuthorizationRequest::new(&actual_redirect)
+            .with_client_name(settings.client_name.as_deref().unwrap_or("pi"));
+        if let Some(scope) = &settings.scope {
+            request = request.with_scopes(scope.split_whitespace());
+        } else if !previous_scopes.is_empty() {
+            let mut merged = previous_scopes;
+            for scope in manager.select_scopes(None, &[]) {
+                if !merged.contains(&scope) {
+                    merged.push(scope);
+                }
+            }
+            request = request.with_scopes(merged);
+        }
+        if let Some(client_id) = &settings.client_id {
+            request = request.with_preregistered_client(client_id);
+            if let Some(secret) = &settings.client_secret {
+                request = request.with_client_secret(secret);
+            }
+        } else if let Some(client_metadata_url) = client_metadata_url {
+            request = request.with_client_metadata_url(client_metadata_url);
+        }
+        let session = tokio::select! {
+            biased;
+            () = signal.wait() => return Err(McpOAuthError::Cancelled),
+            result = AuthorizationSession::new(manager, request) => {
+                result.map_err(|(_, error)| oauth_error(error))?
+            }
+        };
+        let state = rmcp::transport::auth::OAuthState::Session(session);
+        let authorization_url = state.get_authorization_url().await.map_err(oauth_error)?;
+        let url = url::Url::parse(&authorization_url).map_err(|_| {
+            McpOAuthError::Failed("authorization server returned an invalid URL".into())
+        })?;
+        let state_value = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+            .ok_or_else(|| McpOAuthError::Failed("authorization URL omitted state".into()))?;
+        let actual_redirect = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "redirect_uri").then(|| value.into_owned()))
+            .unwrap_or_else(|| redirect_url.to_string());
+        let redirect = McpOAuthRedirect {
+            authorization_url,
+            redirect_url: actual_redirect,
+            state: state_value,
+        };
+        Ok((
+            Self {
+                state,
+                redirect: redirect.clone(),
+            },
+            redirect,
+        ))
+    }
+
+    pub async fn complete_redirect_url(
+        &mut self,
+        redirect_url: &str,
+        signal: AbortSignal,
+    ) -> Result<(), McpOAuthError> {
+        validate_redirect_response(redirect_url, &self.redirect)?;
+        cancellable(&signal, self.state.handle_callback_url(redirect_url)).await
+    }
+}
+
+fn client_metadata_document(
+    settings: &McpOAuthConfig,
+    redirect_url: &str,
+    server_url: &str,
+    metadata: &AuthorizationMetadata,
+) -> Result<(String, Option<String>), McpOAuthError> {
+    if settings.client_id.is_some() {
+        return Ok((redirect_url.to_string(), None));
+    }
+    let registration = settings.client_registration.unwrap_or_default();
+    if registration == McpOAuthClientRegistration::Cimd && !metadata_documents_list(redirect_url) {
+        return Err(McpOAuthError::Failed(
+            "CIMD requires a localhost or 127.0.0.1 /callback redirect".into(),
+        ));
+    }
+    let should_offer = match registration {
+        McpOAuthClientRegistration::Dcr => false,
+        McpOAuthClientRegistration::Cimd => true,
+        McpOAuthClientRegistration::Auto => {
+            settings.client_name.is_none() && metadata_documents_list(redirect_url)
+        }
+    };
+    if !should_offer {
+        return Ok((redirect_url.to_string(), None));
+    }
+    let supports_documents = metadata
+        .additional_fields
+        .get("client_id_metadata_document_supported")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && metadata
+            .additional_fields
+            .get("token_endpoint_auth_methods_supported")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|methods| methods.iter().any(|method| method == "none"));
+    if !supports_documents {
+        if registration == McpOAuthClientRegistration::Cimd {
+            return Err(McpOAuthError::Failed(
+                "authorization server does not support Client ID Metadata Documents for public clients".into(),
+            ));
+        }
+        return Ok((redirect_url.to_string(), None));
+    }
+    let supports_issuer = metadata
+        .additional_fields
+        .get("authorization_response_iss_parameter_supported")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if supports_issuer {
+        return Ok((
+            redirect_url.to_string(),
+            Some("https://pi.dev/oauth/client.json".into()),
+        ));
+    }
+    use base64::Engine;
+    use sha2::Digest;
+    let canonical_server = url::Url::parse(server_url)
+        .expect("validated OAuth server URL")
+        .to_string();
+    let digest = sha2::Sha256::digest(canonical_server.as_bytes());
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..9]);
+    let mut redirect = url::Url::parse(redirect_url).expect("validated redirect URL");
+    redirect.set_path(&format!("{}/{id}", redirect.path().trim_end_matches('/')));
+    Ok((
+        redirect.to_string(),
+        Some(format!("https://pi.dev/oauth/{id}/client.json")),
+    ))
+}
+
+fn metadata_documents_list(redirect_url: &str) -> bool {
+    url::Url::parse(redirect_url).ok().is_some_and(|url| {
+        matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && url.path() == "/callback"
+    })
+}
+
+fn validate_oauth_resource_url(server_url: &str) -> Result<(), McpOAuthError> {
+    let url = url::Url::parse(server_url)
+        .map_err(|_| McpOAuthError::Failed("invalid OAuth server URL".into()))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(McpOAuthError::Failed(
+            "OAuth server URL must be HTTPS or loopback HTTP without userinfo or fragment".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_redirect_url(redirect_url: &str) -> Result<(), McpOAuthError> {
+    let url = url::Url::parse(redirect_url).map_err(|_| McpOAuthError::RedirectMismatch)?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(McpOAuthError::RedirectMismatch);
+    }
+    Ok(())
+}
+
+fn validate_redirect_response(
+    response: &str,
+    authorization: &McpOAuthRedirect,
+) -> Result<(), McpOAuthError> {
+    let response = url::Url::parse(response).map_err(|_| McpOAuthError::RedirectMismatch)?;
+    let redirect = url::Url::parse(&authorization.redirect_url)
+        .map_err(|_| McpOAuthError::RedirectMismatch)?;
+    if response.origin() != redirect.origin() || response.path() != redirect.path() {
+        return Err(McpOAuthError::RedirectMismatch);
+    }
+    let state = response
+        .query_pairs()
+        .find_map(|(name, value)| (name == "state").then(|| value.into_owned()));
+    if state.as_deref() != Some(&authorization.state) {
+        return Err(McpOAuthError::RedirectMismatch);
+    }
+    Ok(())
+}
+
+async fn cancellable<T>(
+    signal: &AbortSignal,
+    future: impl Future<Output = Result<T, AuthError>>,
+) -> Result<T, McpOAuthError> {
+    tokio::select! {
+        biased;
+        () = signal.wait() => Err(McpOAuthError::Cancelled),
+        result = future => result.map_err(oauth_error),
+    }
+}
+
+fn oauth_error(error: AuthError) -> McpOAuthError {
+    // rmcp's OAuth diagnostics contain endpoint/status context but its credential
+    // structs redact tokens. Never include Debug output or response bodies here.
+    McpOAuthError::Failed(error.to_string())
+}
+
+pub(crate) async fn oauth_http_client(
+    name: &str,
+    server_url: &str,
+    settings: Option<&McpOAuthConfig>,
+    auth: &McpClientAuth,
+) -> Result<refresh::OAuthHttpClient, String> {
+    let server = auth.oauth_store.for_server(name, server_url)?;
+    let owners = auth.refresh_owners.for_server(server.key.clone());
+    let (mut manager, explicit_metadata) = new_authorization_manager(
+        server_url,
+        settings.and_then(|settings| settings.auth_server_metadata_url.as_deref()),
+    )
+    .await?;
+    manager.set_credential_store(server.clone());
+    manager.set_state_store(server.clone());
+    manager
+        .initialize_from_store()
+        .await
+        .map_err(|_| "OAuth credential state could not be loaded".to_string())?;
+    if let (Some(values), Some(settings)) = (&auth.local_values, settings)
+        && settings.client_secret.is_some()
+    {
+        return Ok(refresh::LocalOAuthClient::new(
+            manager,
+            server,
+            settings.clone(),
+            values.clone(),
+            explicit_metadata,
+            owners,
+        ));
+    }
+    if let Some(settings) = settings {
+        configure_preregistered_refresh(&mut manager, settings, explicit_metadata).await?;
+    }
+    // All OAuth modes have one reaction owner. The SDK still owns credentials and exchanges,
+    // but its AuthClient must not add a second hidden replay beneath this coordinator.
+    Ok(refresh::LocalOAuthClient::prepared(manager, server, owners))
+}
+
+async fn configure_preregistered_refresh(
+    manager: &mut AuthorizationManager,
+    settings: &McpOAuthConfig,
+    explicit_metadata: Option<AuthorizationMetadata>,
+) -> Result<(), String> {
+    let (Some(client_id), Some(client_secret)) = (&settings.client_id, &settings.client_secret)
+    else {
+        return Ok(());
+    };
+    if explicit_metadata.is_none() {
+        let metadata = manager
+            .resolve_metadata()
+            .await
+            .map_err(|_| "OAuth authorization-server discovery failed".to_string())?
+            .metadata;
+        manager.set_metadata(metadata);
+    }
+    let redirect = settings.callback_url.clone().unwrap_or_else(|| {
+        settings.callback_port.map_or_else(
+            || "http://127.0.0.1/callback".to_string(),
+            |port| format!("http://127.0.0.1:{port}/callback"),
+        )
+    });
+    let mut config = OAuthClientConfig::new(client_id, redirect)
+        .with_client_secret(client_secret)
+        .with_scopes(
+            settings
+                .scope
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+        );
+    config.application_type = Some("native".into());
+    manager
+        .configure_client(config)
+        .map_err(|_| "OAuth client configuration failed".to_string())
+}
+
+async fn new_authorization_manager(
+    server_url: &str,
+    metadata_url: Option<&str>,
+) -> Result<(AuthorizationManager, Option<AuthorizationMetadata>), String> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        crate::install_default_tls_provider();
+    }
+    let mut manager = AuthorizationManager::new(server_url)
+        .await
+        .map_err(|_| "invalid OAuth server URL".to_string())?;
+    let Some(metadata_url) = metadata_url else {
+        return Ok((manager, None));
+    };
+    let metadata_address = url::Url::parse(metadata_url)
+        .map_err(|_| "Invalid OAuth authorization-server metadata URL".to_string())?;
+    if !metadata_address.username().is_empty()
+        || metadata_address.password().is_some()
+        || metadata_address.fragment().is_some()
+        || (metadata_address.scheme() != "https"
+            && !(metadata_address.scheme() == "http"
+                && matches!(
+                    metadata_address.host_str(),
+                    Some("localhost" | "127.0.0.1" | "::1")
+                )))
+    {
+        return Err("Insecure OAuth authorization-server metadata URL".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "OAuth metadata client initialization failed".to_string())?;
+    let response = client
+        .get(metadata_url)
+        .send()
+        .await
+        .map_err(|_| "OAuth authorization-server metadata request failed".to_string())?;
+    if !response.status().is_success() {
+        return Err("OAuth authorization-server metadata request failed".into());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "OAuth authorization-server metadata response failed".to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("OAuth authorization-server metadata exceeds 1 MiB".into());
+    }
+    let metadata: AuthorizationMetadata = serde_json::from_slice(&bytes)
+        .map_err(|_| "Invalid OAuth authorization-server metadata".to_string())?;
+    for endpoint in [
+        Some(metadata.authorization_endpoint.as_str()),
+        Some(metadata.token_endpoint.as_str()),
+        metadata.registration_endpoint.as_deref(),
+        metadata.issuer.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let endpoint = url::Url::parse(endpoint)
+            .map_err(|_| "Invalid endpoint in OAuth authorization-server metadata".to_string())?;
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+            || (endpoint.scheme() != "https"
+                && !(endpoint.scheme() == "http"
+                    && matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "::1"))))
+        {
+            return Err("Insecure endpoint in OAuth authorization-server metadata".into());
+        }
+    }
+    manager.set_metadata(metadata.clone());
+    Ok((manager, Some(metadata)))
+}

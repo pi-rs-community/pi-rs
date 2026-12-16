@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::response::IntoResponse;
 use pi_core::AbortHandle;
-use pi_plugin_mcp::{
-    McpClientAuth, McpLibrary, McpOAuthClientRegistration, McpOAuthConfig, McpOAuthCredentialStore,
+use pi_mcp::{
+    McpClientAuth, McpOAuthClientRegistration, McpOAuthConfig, McpOAuthCredentialStore,
     McpOAuthError, McpOAuthSignIn, McpOAuthTokens, McpProviderTokenResolver, McpServerConfig,
     McpToolSet,
 };
+use pi_plugin_mcp::McpLibrary;
 use serde_json::{Value, json};
 
 #[test]
@@ -33,7 +34,7 @@ fn http_auth_configuration_is_validated_without_echoing_secrets() {
             }
         }
     }"#;
-    let entries = pi_plugin_mcp::config::parse_config(valid).unwrap();
+    let entries = pi_mcp::config::parse_config(valid).unwrap();
     assert_eq!(entries.len(), 2);
     let debug = format!(
         "{:?}",
@@ -64,7 +65,7 @@ fn http_auth_configuration_is_validated_without_echoing_secrets() {
         r#"{"mcpServers":{"server":{"url":"http://example.com","auth":{"provider":"secret-provider"}}}}"#,
         r#"{"mcpServers":{"server":{"command":"tool","oauth":{"clientSecret":"do-not-echo"}}}}"#,
     ] {
-        let error = pi_plugin_mcp::config::parse_config(invalid).unwrap_err();
+        let error = pi_mcp::config::parse_config(invalid).unwrap_err();
         assert!(!error.contains("do-not-echo"), "{error}");
         assert!(!error.contains("secret-client"), "{error}");
         assert!(!error.contains("secret-provider"), "{error}");

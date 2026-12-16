@@ -690,7 +690,8 @@ Notes:
 | `crates/pi`                                | Single-crate Rig-style programmable SDK (`providers::*`, `#[pi::tool]`, `Agent`, `AgentHarness`) |
 | `crates/pi-provider`                       | Vendor-neutral HTTP/SSE transport, `CredentialRepository`, and single-flight OAuth refresh     |
 | `plugins/providers/pi-provider-catalog`    | Domain-neutral built-in LLM catalog, routing, live refresh, and auth readiness                 |
-| `plugins/features/pi-plugin-mcp-session`   | Session-scoped MCP supervision, credential baselines, and dynamic server overlays              |
+| `crates/pi-mcp`                            | Domain-neutral MCP protocol, transports, OAuth, config, supervision, and `McpToolSet`          |
+| `plugins/features/pi-plugin-mcp`           | First-party MCP plugin (`McpLibrary`, `/mcp`), session supervision, and dynamic server overlays |
 | `plugins/features/pi-plugin-tool-images`   | Multimodal tool-result image conversion and model-profile resizing                             |
 | `domains/coding`                           | Coding defaults, resources, providers/tools and product generation assembly                    |
 | `crates/pi-eval`                           | Domain-neutral eval execution, grading, artifacts and comparisons                              |

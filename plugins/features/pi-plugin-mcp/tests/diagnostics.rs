@@ -4,8 +4,9 @@ use std::fs;
 use std::time::Duration;
 
 use pi_core::AbortHandle;
+use pi_mcp::{McpServerConfig, McpToolSet};
 use pi_plugin::{RegistriesBuilder, ToolContext, ToolUpdateSink};
-use pi_plugin_mcp::{McpLibrary, McpScope, McpServerConfig, McpToolSet};
+use pi_plugin_mcp::{McpLibrary, McpScope};
 use serde_json::json;
 
 fn raw(value: serde_json::Value) -> std::sync::Arc<serde_json::value::RawValue> {
@@ -32,7 +33,7 @@ fn config(mode: &str) -> McpServerConfig {
 fn library(dir: &std::path::Path, mode: &str) -> McpLibrary {
     let library = McpLibrary::new(dir, None, false);
     let config = config(mode);
-    let pi_plugin_mcp::McpTransport::Stdio {
+    let pi_mcp::McpTransport::Stdio {
         command, args, env, ..
     } = config.transport
     else {

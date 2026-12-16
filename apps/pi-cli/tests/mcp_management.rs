@@ -172,15 +172,14 @@ fn mcp_logout_uses_the_durable_store_without_touching_other_servers() {
         .status
         .success()
     );
-    let store =
-        pi_plugin_mcp::McpOAuthCredentialStore::new(root.path().join("agent/mcp-auth.json"));
+    let store = pi_mcp::McpOAuthCredentialStore::new(root.path().join("agent/mcp-auth.json"));
     for name in ["account", "other"] {
         store
             .save_tokens(
                 name,
                 "https://example.invalid/mcp",
                 "fixture",
-                pi_plugin_mcp::McpOAuthTokens {
+                pi_mcp::McpOAuthTokens {
                     access_token: "fixture-token".into(),
                     token_type: "Bearer".into(),
                     refresh_token: None,
