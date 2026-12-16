@@ -32,7 +32,7 @@ use pi_js_plugin::{
 };
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
+use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
 use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
@@ -149,8 +149,8 @@ pub struct ProductSessionFactory {
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     plugin_context_binding: PluginContextBinding,
     plugin_ui_bridge: Option<Arc<dyn PluginUiBridge>>,
-    mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
-    mcp_auth: pi_plugin_mcp::McpClientAuth,
+    mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
+    mcp_auth: pi_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
     generation_bindings: Vec<GenerationBinding>,
     presentation_mode: PresentationMode,
@@ -211,7 +211,7 @@ impl ProductSessionFactory {
         self
     }
 
-    pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
+    pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_mcp::McpOAuthHost>) -> Self {
         self.mcp_oauth_host = Some(host);
         self
     }

@@ -4,7 +4,7 @@
 //!
 //! The adapter owns ACP connection/session policy and delegates durable
 //! conversation state to [`pi_session`]. Per-session MCP servers are adapted
-//! through [`pi_plugin_mcp`] and injected with a transient generation overlay.
+//! through [`pi_mcp`] and injected with a transient generation overlay.
 
 mod permissions;
 
@@ -22,9 +22,7 @@ use pi_core::{
     AgentEvent, ContentBlock as PiContentBlock, Message, ModelId, ProviderId, StreamEvent,
     TextContent as PiTextContent, ThinkingLevel, UserMessage,
 };
-use pi_plugin_mcp::{
-    McpClientAuth, McpError, McpOAuthCredentialStore, McpServerConfig, McpToolSet,
-};
+use pi_mcp::{McpClientAuth, McpError, McpOAuthCredentialStore, McpServerConfig, McpToolSet};
 use pi_session::{
     AgentSessionEvent, GenerationHandle, InMemorySessionRepository, Session, SessionEntry,
     SessionGenerationOverlay, SessionHeader, SessionManager, SessionObservation, SessionRepository,

@@ -53,8 +53,8 @@ let session = pi.sessions()
 - `generation`: candidate generation orchestration (`ProductSessionFactory`) assembling candidate
   generations via `pi::GenerationBuilder`, staged product activation/rollback, declarative built-in
   tool/feature composition, and runtime inventory labels; built-in LLM catalog registration, MCP
-  session supervision, and tool-image normalization live in domain-neutral `pi-provider-catalog`,
-  `pi-plugin-mcp-session`, and `pi-plugin-tool-images`.
+  plugin/session supervision, and tool-image normalization live in domain-neutral `pi-provider-catalog`,
+  `pi-plugin-mcp`, and `pi-plugin-tool-images`.
 - `session`: Coding local shell execution (`CodingShellExecutor`) and summary compaction
   policy (`CodingCompactionPolicy`).
 

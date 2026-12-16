@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
-use pi_plugin_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
+use pi_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
 use serde_json::{Value, json};
 
 fn mcp_response(request: &Value) -> axum::response::Response {

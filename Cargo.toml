@@ -34,9 +34,9 @@ members = [
     "crates/pi-telemetry",
     "crates/pi-rpc",
     "crates/pi-acp",
+    "crates/pi-mcp",
     "plugins/features/pi-plugin-budget",
     "plugins/features/pi-plugin-mcp",
-    "plugins/features/pi-plugin-mcp-session",
     "plugins/features/pi-plugin-memory",
     "plugins/features/pi-plugin-tool-images",
     "plugins/features/pi-plugin-tool-search",
@@ -141,12 +141,12 @@ pi-eval = { path = "crates/pi-eval" }
 pi-telemetry = { path = "crates/pi-telemetry" }
 pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
+pi-mcp = { path = "crates/pi-mcp" }
 pi-daemon = { path = "domains/daemon" }
 pi-daemon-kernel = { path = "domains/daemon/kernel" }
 pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
-pi-plugin-mcp-session = { path = "plugins/features/pi-plugin-mcp-session" }
 pi-plugin-memory = { path = "plugins/features/pi-plugin-memory" }
 pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
 pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }

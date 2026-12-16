@@ -1,7 +1,8 @@
 use std::fs;
 
+use pi_mcp::McpToolSet;
 use pi_plugin::RegistriesBuilder;
-use pi_plugin_mcp::{McpLibrary, McpScope, McpToolSet};
+use pi_plugin_mcp::{McpLibrary, McpScope};
 
 #[tokio::test]
 async fn explicit_client_pool_does_not_load_local_config_or_register_management_commands() {

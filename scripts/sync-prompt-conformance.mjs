@@ -66,7 +66,7 @@ const mcpSchemas = [
 ].map((schema) => ({ schema: schema ?? null, expected: createMcpResultSchema(schema) }));
 const outputs = [
   [target, fixture],
-  [new URL("../plugins/features/pi-plugin-mcp/tests/fixtures/output-schemas.json", import.meta.url), mcpSchemas],
+  [new URL("../crates/pi-mcp/tests/fixtures/output-schemas.json", import.meta.url), mcpSchemas],
 ];
 for (const [path, value] of outputs) {
   const output = `${JSON.stringify(value, null, 2)}\n`;

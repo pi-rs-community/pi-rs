@@ -17,6 +17,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, PluginId, ToolResult};
+use pi_mcp::{
+    McpClientAuth, McpGenerationReadiness, McpOAuthCredentialStore, McpOAuthError, McpOAuthHost,
+    McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect, McpSupervisor,
+};
 use pi_plugin::{
     CommandContext, CommandOutcome, FrozenRegistries, ModelsContextAccess, NoticeLevel, Plugin,
     PluginContextEpoch, PluginContextError, PluginContextReplacement, PluginContextResult,
@@ -25,11 +29,7 @@ use pi_plugin::{
     SessionShutdownReason, SessionStartEvent, SessionStartReason, ToolContext, ToolUpdateSink,
     UiContextAccess, UiDialogRequest, UiDialogResponse,
 };
-use pi_plugin_mcp::{
-    McpClientAuth, McpGenerationReadiness, McpLibrary, McpOAuthCredentialStore, McpOAuthError,
-    McpOAuthHost, McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect, McpServerReadiness,
-    McpSupervisor,
-};
+use pi_plugin_mcp::{McpLibrary, McpServerReadiness};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

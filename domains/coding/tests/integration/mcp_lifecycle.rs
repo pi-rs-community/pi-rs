@@ -14,10 +14,11 @@ use axum::response::{IntoResponse, Response};
 use pi_agent::AgentOptions;
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
 use pi_core::{AbortHandle, ContentBlock, Message, ModelId, PluginId, ProviderId, TextContent};
+use pi_mcp::McpSupervisor;
 use pi_plugin::{
     ContextParts, EphemeralSessionRequest, Plugin, PluginContextScope, ToolContext, ToolUpdateSink,
 };
-use pi_plugin_mcp::{McpLibrary, McpSupervisor};
+use pi_plugin_mcp::McpLibrary;
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, AllocatedSessionTarget, CreateSessionOptions, ForkPosition,
@@ -947,7 +948,7 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     let fixture = ProductFixture::new(false).await;
     configure_slow_server(&fixture, false);
     let library = McpLibrary::new(&fixture.agent, Some(&fixture.project), false);
-    let owner = Arc::new(Mutex::new(None::<pi_plugin_mcp::WeakMcpSupervisor>));
+    let owner = Arc::new(Mutex::new(None::<pi_mcp::WeakMcpSupervisor>));
     let generations = Arc::new(AtomicUsize::new(0));
     let manager = SessionManager::new({
         let owner = owner.clone();

@@ -6,9 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_core::{AbortHandle, AbortSignal};
-use pi_plugin_mcp::{
-    McpOAuthError, McpOAuthHost, McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect,
-};
+use pi_mcp::{McpOAuthError, McpOAuthHost, McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;

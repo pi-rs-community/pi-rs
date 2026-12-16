@@ -234,7 +234,7 @@ pub struct DaemonSessionRunner {
     timer_ticker: Option<GlobalTimerTicker>,
     channel_driver: Option<Arc<ChannelPluginDriver>>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
-    mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
+    mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
     permission_config: Arc<std::sync::RwLock<PermissionConfig>>,
     configured_permission_mode: std::sync::RwLock<OwnerPermissionMode>,
     runtime_override_mode: std::sync::RwLock<Option<OwnerPermissionMode>>,
@@ -553,7 +553,7 @@ impl DaemonSessionRunner {
         self
     }
 
-    pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
+    pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_mcp::McpOAuthHost>) -> Self {
         self.mcp_oauth_host = Some(host);
         self.rebuild_managers();
         self
@@ -2305,7 +2305,7 @@ fn build_manager(
     settings: SettingsManager,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     js_plugin_host: Option<Arc<dyn JsPluginHost>>,
-    mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
+    mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
 ) -> SessionManager {
     let mut factory = ProductSessionFactory::new(config, project_trust, settings)
         .with_daemon_native_only(true)

@@ -25,7 +25,7 @@ pub(crate) async fn run_acp_stdio(
         result = pi_acp::serve_stdio(
             sessions.clone(),
             cli.acp_options(sessions_dir).mcp_oauth_store(
-                pi_plugin_mcp::McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json"))
+                pi_mcp::McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json"))
             ),
         ) => result.map_err(|error| error.to_string()),
         () = plugin_context_binding.wait_for_shutdown() => Ok(()),
