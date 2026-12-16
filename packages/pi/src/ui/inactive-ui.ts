@@ -1,5 +1,5 @@
 import type { PiExtensionUI } from "../protocol/api.js";
-import { piTheme } from "./component-adapter.js";
+import { piTheme } from "./pi-theme.js";
 
 /**
  * Fallback UI facade returned when `ctx.hasUI` is false (print / JSON / inactive contexts).

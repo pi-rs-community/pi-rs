@@ -2,8 +2,6 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
-import { z } from "zod";
-
 import type { NativeBinding, NativeExtensionContext } from "../protocol/native-types.js";
 import {
   currentNativeTarget,
@@ -13,13 +11,6 @@ import {
 import { PACKAGE_DIR, PACKAGE_VERSION, WORKSPACE_DIR } from "../shared/package-info.js";
 
 export type { NativeBinding, NativeExtensionContext };
-
-const nativeBindingSchema = z.looseObject({
-  runPi: z.custom<NativeBinding["runPi"]>(
-    (value) => typeof value === "function",
-    "runPi must be a function",
-  ),
-});
 
 const require = createRequire(import.meta.url);
 
@@ -39,13 +30,14 @@ function candidatePaths(platformArtifact: string): string[] {
 }
 
 function parseNativeBinding(value: unknown, path: string): NativeBinding {
-  const result = nativeBindingSchema.safeParse(value);
-  if (!result.success) {
-    throw new Error(`Native binding has an invalid shape (${path}): ${z.prettifyError(result.error)}`, {
-      cause: result.error,
-    });
+  if (
+    typeof value !== "object"
+    || value === null
+    || typeof Reflect.get(value, "runPi") !== "function"
+  ) {
+    throw new Error(`Native binding has an invalid shape (${path}): runPi must be a function`);
   }
-  return result.data;
+  return value as NativeBinding;
 }
 
 function loadDynamicLibrary(path: string): NativeBinding {
