@@ -1026,3 +1026,63 @@ async fn materialize_fast_paths_ephemeral_and_already_materialized_logs_without_
     append_release.send(Ok(())).unwrap();
     append_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn abort_during_async_operation_start_append_skips_provider_and_finishes_aborted() {
+    let (journal, controller) = DelayedJournal::new("abort-during-op-start");
+    let log = SessionLog::deferred(
+        SessionHeader::new("abort-during-op-start"),
+        Box::new(journal),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    log.materialize().await.unwrap();
+
+    let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        "provider must not run after abort".into(),
+    )]);
+    let requests = provider.provider();
+    let runtime = PiRuntime::builder().provider(provider).build().unwrap();
+    let session = Session::open_log(runtime, log, SessionOptions::default())
+        .await
+        .unwrap();
+
+    // Pause the async `OperationStarted` journal append inside `begin_text()`,
+    // then call `session.abort()` before `Agent::run` has started.
+    let (op_start_entered, op_start_release) = controller.arm_gate();
+    let run_task = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("cancel before provider").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), op_start_entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!session.is_idle());
+    session.abort();
+    op_start_release.send(Ok(())).unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), run_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let pi_session::PromptOutcome::Agent(agent_outcome) = outcome else {
+        panic!("expected aborted agent outcome after OperationStarted committed, got {outcome:?}");
+    };
+    assert_eq!(agent_outcome.stop, pi_agent::AgentLoopStop::Aborted);
+    assert!(
+        requests.requests().is_empty(),
+        "abort during async OperationStarted append must never invoke the provider"
+    );
+    assert!(session.is_idle());
+    assert!(
+        session
+            .history()
+            .find_open_operations(pi_session::MAIN_LANE, None)
+            .unwrap()
+            .is_empty(),
+        "aborted operation must commit OperationFinished cleanly"
+    );
+}

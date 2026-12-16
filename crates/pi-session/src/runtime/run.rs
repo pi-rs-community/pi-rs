@@ -335,11 +335,13 @@ impl Generation {
             },
             kind: RunOperationKind::Run,
         });
+        let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
         let recorded = match prepared {
-            PreparedSessionPrompt::Text(prepared) => prepared.run().await,
-            PreparedSessionPrompt::Messages(prepared) => prepared.run().await,
-            PreparedSessionPrompt::Continue(prepared) => prepared.run().await,
+            PreparedSessionPrompt::Text(prepared) => prepared.run_with_abort(abort).await,
+            PreparedSessionPrompt::Messages(prepared) => prepared.run_with_abort(abort).await,
+            PreparedSessionPrompt::Continue(prepared) => prepared.run_with_abort(abort).await,
         };
+        drop(_agent_cancel);
         let mut result = match recorded {
             Ok(outcome) => self.finish_prompt_locked(outcome).await,
             Err(error) => Err(SessionError::from(error)),
@@ -727,9 +729,9 @@ impl Generation {
                     retry_attempt = 0;
                     self.activity.set_retry_attempt(0);
                 }
-                if retry {
+                if retry && !self.activity.is_aborted() {
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
             }
@@ -769,7 +771,7 @@ impl Generation {
                     // its error outcome because no aborted response was started.
                     return Ok(outcome);
                 }
-                match self.runtime.continue_activity().await {
+                match self.continue_activity_with_cancellation().await {
                     Ok(retried) => {
                         continued_messages.append(&mut outcome.new_messages);
                         outcome = retried;
@@ -806,7 +808,7 @@ impl Generation {
             if !self.activity.is_aborted() && outcome.stop != AgentLoopStop::Aborted {
                 if !self.activity.is_stopped() && self.runtime.agent().has_queued_messages() {
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
                 let (abort, signal) = AbortHandle::new();
@@ -832,7 +834,7 @@ impl Generation {
                 if continuation? && !self.activity.is_aborted() && !self.activity.is_stopped() {
                     self.context_updates.reconcile()?;
                     continued_messages.append(&mut outcome.new_messages);
-                    outcome = self.runtime.continue_activity().await?;
+                    outcome = self.continue_activity_with_cancellation().await?;
                     continue;
                 }
             }
@@ -845,6 +847,13 @@ impl Generation {
             outcome.new_messages = continued_messages;
             return Ok(outcome);
         }
+    }
+
+    async fn continue_activity_with_cancellation(
+        &self,
+    ) -> Result<AgentLoopOutcome, pi_runtime::RuntimeError> {
+        let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
+        self.runtime.continue_activity_with_abort(abort).await
     }
 
     pub(super) async fn wait_for_retry_delay(&self, delay_ms: u64) -> bool {

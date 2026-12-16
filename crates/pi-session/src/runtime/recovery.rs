@@ -738,19 +738,22 @@ impl Generation {
             .await?;
 
         let recorded: Result<AgentLoopOutcome, SessionError> = if let Some(handle) = op.deferred {
+            let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
             self.runtime
-                .resume_deferred_activity(handle)
+                .resume_deferred_activity_with_abort(handle, abort)
                 .await
                 .map_err(SessionError::from)
         } else if let Some(tool_batch) = &op.tool_batch
             && tool_batch.unresolved
         {
             match self.build_tool_batch_recovery(&run_id, tool_batch) {
-                Ok((assistant, plans)) => self
-                    .runtime
-                    .resume_tool_batch_activity(assistant, plans)
-                    .await
-                    .map_err(SessionError::from),
+                Ok((assistant, plans)) => {
+                    let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
+                    self.runtime
+                        .resume_tool_batch_activity_with_abort(assistant, plans, abort)
+                        .await
+                        .map_err(SessionError::from)
+                }
                 Err(err) => Err(err),
             }
         } else {
@@ -766,8 +769,9 @@ impl Generation {
                     self.context_updates
                         .omit_failed_assistant(&assistant)
                         .await?;
+                    let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
                     self.runtime
-                        .continue_run()
+                        .continue_run_with_abort(abort)
                         .await
                         .map_err(SessionError::from)
                 }
@@ -787,11 +791,13 @@ impl Generation {
                         stop: AgentLoopStop::Completed,
                     })
                 }
-                _ => self
-                    .runtime
-                    .continue_run()
-                    .await
-                    .map_err(SessionError::from),
+                _ => {
+                    let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
+                    self.runtime
+                        .continue_run_with_abort(abort)
+                        .await
+                        .map_err(SessionError::from)
+                }
             }
         };
 
