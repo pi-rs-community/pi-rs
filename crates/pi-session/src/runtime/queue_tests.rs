@@ -13,7 +13,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
         .activity
         .begin(crate::runtime::activity::ActivityPhase::Running)
         .await;
-    let seed = Message::User(UserMessage::text("seed", 1));
+    let seed = Message::user(UserMessage::text("seed", 1));
     let run = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
@@ -22,8 +22,8 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     let arguments = (0..512).fold(serde_json::Value::Null, |value, _| {
         serde_json::Value::Array(vec![value])
     });
-    let deep = Message::User(UserMessage {
-        content: vec![ContentBlock::ToolCall(pi_core::ToolCall::new(
+    let deep = Message::user(UserMessage {
+        content: vec![ContentBlock::tool_call(pi_core::ToolCall::new(
             "call",
             "deep",
             crate::test_raw_json(arguments),
@@ -70,7 +70,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
             .activity
             .begin(crate::runtime::activity::ActivityPhase::Running)
             .await;
-        let input = Message::User(UserMessage::text("original", 1));
+        let input = Message::user(UserMessage::text("original", 1));
         let run = session
             .activity
             .begin_messages(1, std::slice::from_ref(&input))
@@ -81,8 +81,8 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
             .message_started(&input, &agent.downgrade())
             .await;
         session.activity.message_ended(&input, None).await.unwrap();
-        let queued = Message::User(UserMessage::text("queued", 2));
-        let other = Message::User(UserMessage::text("other", 3));
+        let queued = Message::user(UserMessage::text("queued", 2));
+        let other = Message::user(UserMessage::text("other", 3));
         let PromptOutcome::Queued { entry_id: id, .. } = session
             .activity
             .enqueue_message(agent, queued.clone(), QueueKind::FollowUp)
@@ -126,7 +126,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         session.clear_queue().await.unwrap();
         assert!(session.snapshot().queue.items.is_empty());
         if commit {
-            let patched = Message::User(UserMessage::text("hook-patched delivery", 2));
+            let patched = Message::user(UserMessage::text("hook-patched delivery", 2));
             let result = session
                 .activity
                 .message_ended(&patched, None)
@@ -797,13 +797,21 @@ impl SessionJournal for GatedJournal {
         self.inner.materialize(header, backlog).await
     }
 
-    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        durability: crate::CommitDurability,
+    ) -> Result<(), crate::HistoryError> {
         let gate = self.gate.lock().unwrap().take();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
             let _ = release.await;
         }
-        self.inner.append(batch).await
+        self.inner.append(batch, durability).await
+    }
+
+    async fn sync(&mut self) -> Result<(), crate::HistoryError> {
+        self.inner.sync().await
     }
 
     async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
@@ -836,7 +844,7 @@ async fn message_started_serializes_with_concurrent_edit_queue_and_never_commits
         .activity
         .begin(crate::runtime::activity::ActivityPhase::Running)
         .await;
-    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let seed = Message::user(UserMessage::text("seed-turn", 1));
     let run_id = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
@@ -848,8 +856,8 @@ async fn message_started_serializes_with_concurrent_edit_queue_and_never_commits
         .await;
     session.activity.message_ended(&seed, None).await.unwrap();
 
-    let f1 = Message::User(UserMessage::text("follow-up-1", 2));
-    let s1 = Message::User(UserMessage::text("steer-1", 3));
+    let f1 = Message::user(UserMessage::text("follow-up-1", 2));
+    let s1 = Message::user(UserMessage::text("steer-1", 3));
     let PromptOutcome::Queued {
         entry_id: id_f1, ..
     } = session
@@ -973,14 +981,14 @@ async fn resume_existing_run_serializes_with_concurrent_clear_queue() {
 
     let resumed_steer = ProvisionedEntry {
         id: "resumed-steer-id".into(),
-        entry: Arc::new(message_entry(Message::User(UserMessage::text(
+        entry: Arc::new(message_entry(Message::user(UserMessage::text(
             "resumed-steer",
             10,
         )))),
     };
     let resumed_follow = ProvisionedEntry {
         id: "resumed-follow-id".into(),
-        entry: Arc::new(message_entry(Message::User(UserMessage::text(
+        entry: Arc::new(message_entry(Message::user(UserMessage::text(
             "resumed-follow",
             11,
         )))),
@@ -1075,7 +1083,11 @@ impl SessionJournal for ResultGatedJournal {
         self.inner.materialize(header, backlog).await
     }
 
-    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), crate::HistoryError> {
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        durability: crate::CommitDurability,
+    ) -> Result<(), crate::HistoryError> {
         let gate = self.gate.lock().unwrap().take();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
@@ -1083,7 +1095,11 @@ impl SessionJournal for ResultGatedJournal {
                 result?;
             }
         }
-        self.inner.append(batch).await
+        self.inner.append(batch, durability).await
+    }
+
+    async fn sync(&mut self) -> Result<(), crate::HistoryError> {
+        self.inner.sync().await
     }
 
     async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
@@ -1116,7 +1132,7 @@ async fn finish_run_keeps_pending_messages_visible_during_slow_journal_io() {
         .activity
         .begin(crate::runtime::activity::ActivityPhase::Running)
         .await;
-    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let seed = Message::user(UserMessage::text("seed-turn", 1));
     let run_id = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
@@ -1128,7 +1144,7 @@ async fn finish_run_keeps_pending_messages_visible_during_slow_journal_io() {
         .await;
     session.activity.message_ended(&seed, None).await.unwrap();
 
-    let queued = Message::User(UserMessage::text("queued-during-finish", 2));
+    let queued = Message::user(UserMessage::text("queued-during-finish", 2));
     session
         .activity
         .enqueue_message(agent, queued, QueueKind::FollowUp)
@@ -1206,7 +1222,7 @@ async fn finish_run_publishes_cleared_queue_snapshot_when_requeue_write_fails() 
         .activity
         .begin(crate::runtime::activity::ActivityPhase::Running)
         .await;
-    let seed = Message::User(UserMessage::text("seed-turn", 1));
+    let seed = Message::user(UserMessage::text("seed-turn", 1));
     let run_id = session
         .activity
         .begin_messages(1, std::slice::from_ref(&seed))
@@ -1218,7 +1234,7 @@ async fn finish_run_publishes_cleared_queue_snapshot_when_requeue_write_fails() 
         .await;
     session.activity.message_ended(&seed, None).await.unwrap();
 
-    let queued = Message::User(UserMessage::text("queued-will-fail", 2));
+    let queued = Message::user(UserMessage::text("queued-will-fail", 2));
     session
         .activity
         .enqueue_message(agent, queued, QueueKind::FollowUp)

@@ -14,10 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
-use agent_client_protocol::{
-    Agent, ConnectTo, ConnectionTo, Responder, Stdio, on_receive_notification, on_receive_request,
-};
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::{ConnectionTo, Responder, schema as acp};
+use agent_client_protocol::{Agent, ConnectTo, Stdio, on_receive_notification, on_receive_request};
 use pi_agent::AgentLoopStop;
 use pi_core::{
     AgentEvent, ContentBlock as PiContentBlock, Message, ModelId, ProviderId, StreamEvent,
@@ -154,7 +153,7 @@ impl AcpServer {
         let cancel = Arc::clone(&state);
 
         let result = Agent
-            .builder()
+            .v1()
             .name(&state.options.agent_name)
             .on_receive_request(
                 async move |request: acp::InitializeRequest, responder, _connection| {
@@ -610,8 +609,14 @@ impl AcpState {
         sessions.sort_by_key(|stored| std::cmp::Reverse(stored.created_at));
         if let Some(cwd) = cwd {
             let expected = comparable_path(&cwd);
+            let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
             sessions.retain(|stored| {
-                stored.cwd.as_deref().map(comparable_path).as_ref() == Some(&expected)
+                stored.cwd.as_deref().is_some_and(|raw| {
+                    let resolved = canonical_cache
+                        .entry(raw.to_path_buf())
+                        .or_insert_with(|| comparable_path(raw));
+                    *resolved == expected
+                })
             });
         }
         let next_offset = offset.saturating_add(LIST_PAGE_SIZE);
@@ -730,7 +735,7 @@ impl AcpState {
         let mut permission_requests = managed.permission_requests.lock().await;
         let permissions_enabled = self.options.tool_permission_timeout.is_some();
         let mut permissions_open = permissions_enabled;
-        let messages = vec![Message::User(UserMessage {
+        let messages = vec![Message::user(UserMessage {
             content: request
                 .prompt
                 .into_iter()
@@ -841,7 +846,25 @@ impl AcpState {
         &self,
         session_id: &str,
     ) -> agent_client_protocol::Result<Option<StoredSession>> {
-        Ok(self.scan_sessions().await?.remove(session_id))
+        let summary = self
+            .options
+            .session_repository
+            .find_by_id(session_id)
+            .await
+            .map_err(internal_error)?;
+        Ok(summary.map(|summary| {
+            let cwd = summary
+                .wire_fields
+                .get("cwd")
+                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok());
+            let storage_key = summary.storage_key.unwrap_or_else(|| summary.id.clone());
+            StoredSession {
+                id: summary.id,
+                created_at: summary.created_at,
+                cwd,
+                storage_key,
+            }
+        }))
     }
 
     async fn scan_sessions(&self) -> agent_client_protocol::Result<HashMap<String, StoredSession>> {
@@ -909,7 +932,7 @@ async fn generation_overlay(
     });
     let tools = McpToolSet::connect_with_auth(configs, auth).await.map_err(|error| {
         if let McpError::AuthorizationRequired(required) = error {
-            acp::Error::auth_required().data(serde_json::json!({
+            agent_client_protocol::Error::auth_required().data(serde_json::json!({
                 "server": required.server,
                 "message": format!("{}; authorize externally, then retry ACP session creation. ACP does not open a browser or load local MCP definitions.", required.guidance())
             }))
@@ -1140,8 +1163,7 @@ fn project_event(
                     tool_call_id.as_str().to_string(),
                     acp::ToolCallUpdateFields::new()
                         .status(acp::ToolCallStatus::InProgress)
-                        .content(tool_result_content(&partial_result.content))
-                        .raw_output(tool_result_raw(partial_result)),
+                        .content(tool_result_content(&partial_result.content)),
                 ),
             )),
             AgentEvent::ToolExecutionEnd {
@@ -1417,7 +1439,7 @@ fn invalid_params(message: impl ToString) -> agent_client_protocol::Error {
 }
 
 fn internal_error(error: impl ToString) -> agent_client_protocol::Error {
-    agent_client_protocol::util::internal_error(error.to_string())
+    agent_client_protocol::Error::internal_error().data(error.to_string())
 }
 
 fn comparable_path(path: &Path) -> PathBuf {
@@ -1524,7 +1546,7 @@ mod tests {
         let server_task = tokio::spawn(server.serve(server_transport));
 
         Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: acp::SessionNotification, _connection| {
                     received
@@ -1655,6 +1677,7 @@ mod tests {
         let server_task = tokio::spawn(server.serve(server_transport));
 
         Client
+            .v1()
             .connect_with(client_transport, async |connection| {
                 connection
                     .send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
@@ -1828,7 +1851,7 @@ mod tests {
         let server_task = tokio::spawn(server.serve(server_transport));
 
         Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: acp::SessionNotification, _connection| {
                     received

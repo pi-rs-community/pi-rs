@@ -752,7 +752,7 @@ async fn run_prompt(
 }
 
 fn user_message(content: CustomMessageContent) -> Message {
-    Message::User(UserMessage {
+    Message::user(UserMessage {
         content: content.into_blocks(),
         timestamp_ms: now_ms(),
     })

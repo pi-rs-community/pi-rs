@@ -47,14 +47,12 @@ async fn queued_done_and_error_follow_each_content_delta_once() {
                 let reads = reads.clone();
                 async move {
                     let mut events = vec![
-                        Ok(StreamEvent::Start {
-                            metadata: ResponseMetadata::new(
-                                "scripted".into(),
-                                "test".into(),
-                                "scripted",
-                                1,
-                            ),
-                        }),
+                        Ok(StreamEvent::start(ResponseMetadata::new(
+                            "scripted".into(),
+                            "test".into(),
+                            "scripted",
+                            1,
+                        ))),
                         Ok(StreamEvent::TextStart { content_index: 0 }),
                         Ok(StreamEvent::TextDelta {
                             content_index: 0,
@@ -75,10 +73,7 @@ async fn queued_done_and_error_follow_each_content_delta_once() {
                             "must not poll after failure".into(),
                         )));
                     } else {
-                        events.push(Ok(StreamEvent::Done {
-                            reason: StopReason::Stop,
-                            usage: Usage::default(),
-                        }));
+                        events.push(Ok(StreamEvent::done(StopReason::Stop, Usage::default())));
                     }
                     Ok::<_, ProviderError>(AssistantResponse::Stream(Box::pin(
                         futures::stream::iter(events).inspect(move |_| {
@@ -196,14 +191,12 @@ async fn paused_delivery_bounds_provider_reads_and_retires_the_source_on_abort_o
                             read.fetch_add(1, Ordering::SeqCst);
                             async move {
                                 let event = match index {
-                                    0 => StreamEvent::Start {
-                                        metadata: ResponseMetadata::new(
-                                            "scripted".into(),
-                                            "test".into(),
-                                            "scripted",
-                                            1,
-                                        ),
-                                    },
+                                    0 => StreamEvent::start(ResponseMetadata::new(
+                                        "scripted".into(),
+                                        "test".into(),
+                                        "scripted",
+                                        1,
+                                    )),
                                     1 => StreamEvent::TextStart { content_index: 0 },
                                     _ => StreamEvent::TextDelta {
                                         content_index: 0,
@@ -364,33 +357,26 @@ async fn provider_progress_during_event_delivery_exposes_only_observed_usage() {
                         ..Usage::default()
                     };
                     let events = vec![
-                        StreamEvent::Start {
-                            metadata: ResponseMetadata::new(
-                                "scripted".into(),
-                                "test".into(),
-                                "scripted",
-                                1,
-                            ),
-                        },
+                        StreamEvent::start(ResponseMetadata::new(
+                            "scripted".into(),
+                            "test".into(),
+                            "scripted",
+                            1,
+                        )),
                         StreamEvent::TextStart { content_index: 0 },
                         StreamEvent::TextDelta {
                             content_index: 0,
                             delta: "observed".into(),
                         },
-                        StreamEvent::Metadata {
-                            patch: ResponseMetadataPatch {
-                                usage: Some(usage.clone()),
-                                ..Default::default()
-                            },
-                        },
+                        StreamEvent::metadata(ResponseMetadataPatch {
+                            usage: Some(usage.clone()),
+                            ..Default::default()
+                        }),
                         StreamEvent::TextEnd {
                             content_index: 0,
                             text_signature: None,
                         },
-                        StreamEvent::Done {
-                            reason: StopReason::Stop,
-                            usage,
-                        },
+                        StreamEvent::done(StopReason::Stop, usage),
                     ];
                     Ok::<_, ProviderError>(AssistantResponse::Stream(Box::pin(
                         futures::stream::unfold(
@@ -745,7 +731,7 @@ async fn registry_stream_preserves_content_updates_and_final_metadata() {
     };
     let provider_plugin = Arc::new(ScriptedProviderPlugin::scripted([ScriptedTurn::Events(
         vec![
-            StreamEvent::Start { metadata },
+            StreamEvent::start(metadata),
             StreamEvent::TextStart { content_index: 0 },
             StreamEvent::TextDelta {
                 content_index: 0,
@@ -755,10 +741,7 @@ async fn registry_stream_preserves_content_updates_and_final_metadata() {
                 content_index: 0,
                 text_signature: None,
             },
-            StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: usage.clone(),
-            },
+            StreamEvent::done(StopReason::Stop, usage.clone()),
         ],
     )]));
     let (plugins, provider_plugins, registries) = RegistriesBuilder::new()

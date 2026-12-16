@@ -632,7 +632,7 @@ fn legacy_skill_message_without_display_metadata_is_not_rewritten_by_the_tui() {
         "# Ask Matt\n\nChoose a workflow.\n",
         "</skill>\n\nhi"
     );
-    let message = Message::User(pi_core::UserMessage::text(expanded, 0));
+    let message = Message::user(pi_core::UserMessage::text(expanded, 0));
     let mut live = demo_app();
     live.transcript.items.clear();
 
@@ -673,7 +673,7 @@ fn extension_notice_is_visible_in_the_transcript() {
 #[test]
 fn transformed_user_message_displays_the_original_command_after_resume() {
     let message = pi_session::AgentMessage::with_display_text(
-        Message::User(pi_core::UserMessage::text(
+        Message::user(pi_core::UserMessage::text(
             "Run the private review prompt for accessibility",
             0,
         )),
@@ -1084,7 +1084,7 @@ fn assistant_interleaved_thinking_and_stop_reasons_match_legacy_pi() {
     let mut aborted_with_tool = aborted.clone();
     aborted_with_tool
         .content
-        .push(ContentBlock::ToolCall(pi_core::ToolCall {
+        .push(ContentBlock::tool_call(pi_core::ToolCall {
             id: ToolCallId::new("call-1"),
             namespace: None,
             name: "read".to_string(),
@@ -1660,7 +1660,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
         pi_session::SessionStore::from_opened(previous_opened, tokio::runtime::Handle::current())
             .unwrap();
     previous
-        .append_message(Message::User(pi_core::UserMessage::text(
+        .append_message(Message::user(pi_core::UserMessage::text(
             "First   user\n\tmessage",
             1,
         )))
@@ -1775,8 +1775,8 @@ fn incremental_layout_cache_reuses_light_appearance_and_preserves_render_output(
 #[test]
 fn latest_context_usage_matches_session_estimate_with_and_without_usage() {
     let messages_without_usage = vec![
-        Message::User(pi_core::UserMessage::text("hello world", 1)),
-        Message::User(pi_core::UserMessage::text("second message", 2)),
+        Message::user(pi_core::UserMessage::text("hello world", 1)),
+        Message::user(pi_core::UserMessage::text("second message", 2)),
     ];
     let expected_without = pi_session::estimate_context_tokens(
         &messages_without_usage
@@ -1791,7 +1791,7 @@ fn latest_context_usage_matches_session_estimate_with_and_without_usage() {
     );
 
     let messages_with_usage = vec![
-        Message::User(pi_core::UserMessage::text("first prompt", 1)),
+        Message::user(pi_core::UserMessage::text("first prompt", 1)),
         Message::assistant(pi_core::AssistantMessage {
             duration_ms: None,
             thinking_level: None,
@@ -1811,7 +1811,7 @@ fn latest_context_usage_matches_session_estimate_with_and_without_usage() {
             end_turn: None,
             timestamp_ms: 2,
         }),
-        Message::User(pi_core::UserMessage::text("trailing prompt", 3)),
+        Message::user(pi_core::UserMessage::text("trailing prompt", 3)),
     ];
     let expected_with = pi_session::estimate_context_tokens(
         &messages_with_usage
@@ -1868,13 +1868,13 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: edit_id,
             tool_name: "edit".to_string(),
-            result: pi_core::ToolResult {
+            result: Box::new(pi_core::ToolResult {
                 details: Some(raw_json(serde_json::json!({
                     "diff": " 1 fn main() {\n-2     let count = 1;\n+2     let count = 2;\n 3 }",
                     "firstChangedLine": 2
                 }))),
                 ..pi_core::ToolResult::text("Successfully replaced text in main.rs.")
-            },
+            }),
             is_error: false,
             duration_ms: Some(1),
         },
@@ -1915,13 +1915,13 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: hl_id,
             tool_name: "hashline_edit".to_string(),
-            result: pi_core::ToolResult {
+            result: Box::new(pi_core::ToolResult {
                 details: Some(raw_json(serde_json::json!({
                     "diff": "-1 pub fn old_api() {}\n+1 pub fn new_api() {}",
                     "firstChangedLine": 1
                 }))),
                 ..pi_core::ToolResult::text("Updated lib.rs")
-            },
+            }),
             is_error: false,
             duration_ms: Some(1),
         },
@@ -2017,7 +2017,7 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
         "</skill>\n\nReview src/tui.rs"
     );
     let wire = pi_session::AgentMessage::with_display_text(
-        Message::User(pi_core::UserMessage::text(expanded, 1)),
+        Message::user(pi_core::UserMessage::text(expanded, 1)),
         "/skill:code-review Review src/tui.rs",
     )
     .unwrap();
@@ -2041,7 +2041,7 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
     live.session.queue = QueueSnapshot::default();
     live.apply_session_event(AgentSessionEvent::Agent(Box::new(
         AgentEvent::MessageStart {
-            message: Message::User(pi_core::UserMessage::text(
+            message: Message::user(pi_core::UserMessage::text(
                 "/skill:code-review Review src/tui.rs",
                 1,
             )),

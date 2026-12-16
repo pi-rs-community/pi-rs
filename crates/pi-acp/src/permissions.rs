@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::{Client, ConnectionTo, schema::v1 as acp};
+use agent_client_protocol::Client;
+use agent_client_protocol::v1::{ConnectionTo, schema as acp};
 use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, PluginId, ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };

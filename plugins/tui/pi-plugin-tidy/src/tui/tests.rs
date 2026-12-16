@@ -435,6 +435,8 @@ fn tidy_tool_renderer_wraps_builtin_mcp_and_nested_calls_with_collapsible_sectio
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("c-bash"),
                 name: "bash".into(),
@@ -452,6 +454,8 @@ fn tidy_tool_renderer_wraps_builtin_mcp_and_nested_calls_with_collapsible_sectio
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("c-code"),
                 name: "codemode".into(),
@@ -516,6 +520,8 @@ fn tidy_user_message_hugs_aligns_copy_chip_and_skill_unifies() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "hello".into(),
             },
@@ -526,6 +532,8 @@ fn tidy_user_message_hugs_aligns_copy_chip_and_skill_unifies() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::SkillInvocation {
                 name: "review".into(),
                 content: "Review body".into(),
@@ -538,6 +546,8 @@ fn tidy_user_message_hugs_aligns_copy_chip_and_skill_unifies() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "check diff".into(),
             },
@@ -583,6 +593,8 @@ fn tidy_dedupes_repeated_errors_and_frames_shell_and_summaries() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Notice {
                 text: "Error: 429 rate limited".into(),
             },
@@ -593,6 +605,8 @@ fn tidy_dedupes_repeated_errors_and_frames_shell_and_summaries() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Notice {
                 text: "Error: 429 rate limited".into(),
             },
@@ -603,6 +617,8 @@ fn tidy_dedupes_repeated_errors_and_frames_shell_and_summaries() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Shell {
                 command: "echo hi".into(),
                 output: "hi\n".into(),
@@ -618,6 +634,8 @@ fn tidy_dedupes_repeated_errors_and_frames_shell_and_summaries() {
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::CompactionSummary {
                 tokens_before: 12000,
                 summary: "Compacted history".into(),
@@ -645,6 +663,8 @@ fn tidy_tool_groups_three_levels_running_delay_and_pinned_joints() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("t1"),
                 name: "read".into(),
@@ -662,6 +682,8 @@ fn tidy_tool_groups_three_levels_running_delay_and_pinned_joints() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("t2"),
                 name: "bash".into(),
@@ -724,6 +746,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "Explain #ff00aa".into(),
             },
@@ -734,6 +758,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: String::new(),
                 thinking: "checking file".into(),
@@ -749,6 +775,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("tool-1"),
                 name: "read".into(),
@@ -766,6 +794,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Color #ff00aa\n> Quoted line\n```rs\nlet x = 1;\n```".into(),
                 thinking: String::new(),
@@ -908,6 +938,8 @@ fn tidy_closed_frame_wrapped_blockquote_chip_falls_back_to_last_line_with_room()
     });
     let entries = vec![TranscriptEntry {
         index: 0,
+        item_version: 0,
+        meta_version: 0,
         kind: TranscriptEntryKind::Assistant {
             text: "> alpha beta gamma delta epsilon\n> tail".into(),
             thinking: String::new(),
@@ -955,6 +987,8 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "delegate".into(),
             },
@@ -965,6 +999,8 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("parent-cm"),
                 name: "codemode".into(),
@@ -984,6 +1020,8 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Custom {
                 entry: json!({
                     "customType": "billion-context:delegate-notification",
@@ -1002,6 +1040,8 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "All set".into(),
                 thinking: String::new(),
@@ -1373,6 +1413,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "first question".to_string(),
             },
@@ -1383,6 +1425,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 thinking: String::new(),
                 text: "First settled answer with `code`.".to_string(),
@@ -1394,6 +1438,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "second question".to_string(),
             },
@@ -1404,6 +1450,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 thinking: String::new(),
                 text: "Streaming reply".to_string(),
@@ -1549,6 +1597,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
     let entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User {
                 text: "看下 [用户链接](https://user.example)".into(),
             },
@@ -1556,6 +1606,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: String::new(),
                 thinking: "plan".into(),
@@ -1570,6 +1622,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("call_1"),
                 name: "bash".into(),
@@ -1587,6 +1641,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "[查看 Goofy 部署单 #38212465](https://goofy.example/38212465) · [查看 ppe_tool_switch_r3 频道](https://chat.example/ppe)".into(),
                 thinking: String::new(),
@@ -1661,6 +1717,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
     // 3. Multi-segment unframed assistant (Thinking + 2 Text segments) shifts and merges both.
     let seg_entries = vec![TranscriptEntry {
         index: 0,
+        item_version: 0,
+        meta_version: 0,
         kind: TranscriptEntryKind::Assistant {
             text: "First [A](https://a.example)\n\nSecond [B](https://b.example)".to_string(),
             thinking: "step 1".to_string(),
@@ -1708,11 +1766,15 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
     let open_entries = vec![
         TranscriptEntry {
             index: 0,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::User { text: "go".into() },
             meta: TranscriptEntryMeta::default(),
         },
         TranscriptEntry {
             index: 1,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Check [Spec](https://spec.example)".into(),
                 thinking: String::new(),
@@ -1729,6 +1791,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         },
         TranscriptEntry {
             index: 2,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("call_open"),
                 name: "bash".into(),
@@ -1746,6 +1810,8 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         },
         TranscriptEntry {
             index: 3,
+            item_version: 0,
+            meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Done".into(),
                 thinking: String::new(),

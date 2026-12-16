@@ -27,7 +27,8 @@ use pi_provider::{
     transform_messages,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 
 mod raw_payload_adapter {
     use std::sync::Arc;
@@ -119,9 +120,7 @@ impl ProviderPlugin for MistralPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in mistral_models() {
-            context.register_model(model)?;
-        }
+        context.register_shared_models(catalog::mistral_shared_models())?;
         Ok(())
     }
 }
@@ -627,15 +626,15 @@ fn mistral_stream(
     signal: AbortSignal,
 ) -> ProviderStream {
     Box::pin(stream! {
-        yield Ok(StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                provider,
-                model.clone(),
-                MISTRAL_CONVERSATIONS_API,
-                now_ms(),
-            ),
-        });
+        yield Ok(StreamEvent::start(ResponseMetadata::new(
+            provider,
+            model.clone(),
+            MISTRAL_CONVERSATIONS_API,
+            now_ms(),
+        )));
         let mut decoder = SseDecoder::new();
+        let mut sse_events = Vec::new();
+        let mut out_events = Vec::new();
         let mut state = MistralStreamState::new(model.as_str());
         loop {
             let next = tokio::select! {
@@ -644,11 +643,12 @@ fn mistral_stream(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    let events = match decoder.push(&bytes) {
-                        Ok(events) => events,
-                        Err(error) => { yield Err(map_transport_error(error)); return; }
-                    };
-                    for event in events {
+                    sse_events.clear();
+                    if let Err(error) = decoder.push_into(&bytes, &mut sse_events) {
+                        yield Err(map_transport_error(error));
+                        return;
+                    }
+                    for event in sse_events.drain(..) {
                         if event.data == "[DONE]" {
                             match state.finish() {
                                 Ok(events) => for event in events { yield Ok(event); },
@@ -656,8 +656,9 @@ fn mistral_stream(
                             }
                             return;
                         }
-                        match state.consume(&event.data) {
-                            Ok(events) => for event in events { yield Ok(event); },
+                        out_events.clear();
+                        match state.consume_into(&event.data, &mut out_events) {
+                            Ok(()) => for event in out_events.drain(..) { yield Ok(event); },
                             Err(error) => { yield Err(error); return; }
                         }
                     }
@@ -665,10 +666,13 @@ fn mistral_stream(
                 Some(Err(error)) => { yield Err(map_transport_error(error)); return; }
                 None => {
                     match decoder.finish() {
-                        Ok(Some(event)) if event.data != "[DONE]" => match state.consume(&event.data) {
-                            Ok(events) => for event in events { yield Ok(event); },
-                            Err(error) => { yield Err(error); return; }
-                        },
+                        Ok(Some(event)) if event.data != "[DONE]" => {
+                            out_events.clear();
+                            match state.consume_into(&event.data, &mut out_events) {
+                                Ok(()) => for event in out_events.drain(..) { yield Ok(event); },
+                                Err(error) => { yield Err(error); return; }
+                            }
+                        }
                         Ok(_) => {}
                         Err(error) => { yield Err(map_transport_error(error)); return; }
                     }
@@ -705,6 +709,32 @@ struct MistralStreamState {
     closed: bool,
 }
 
+#[derive(Deserialize)]
+struct FastMistralChunk<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    choices: Vec<FastMistralChoice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct FastMistralChoice<'a> {
+    finish_reason: Option<&'a str>,
+    #[serde(borrow)]
+    delta: Option<FastMistralDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct FastMistralDelta<'a> {
+    #[serde(borrow)]
+    content: Option<std::borrow::Cow<'a, str>>,
+    tool_calls: Option<&'a RawValue>,
+}
+
 impl MistralStreamState {
     fn new(model: &str) -> Self {
         Self {
@@ -719,11 +749,54 @@ impl MistralStreamState {
         }
     }
 
-    fn consume(&mut self, data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+    fn try_consume_fast_delta(&mut self, data: &str, events: &mut Vec<StreamEvent>) -> bool {
+        let Ok(chunk) = serde_json::from_str::<FastMistralChunk<'_>>(data) else {
+            return false;
+        };
+        if chunk.usage.is_some_and(|raw| raw.get() != "null") {
+            return false;
+        }
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return false;
+        };
+        if choice.finish_reason.is_some() {
+            return false;
+        }
+        let Some(delta) = choice.delta else {
+            return false;
+        };
+        if delta.tool_calls.is_some_and(|raw| raw.get() != "null") {
+            return false;
+        }
+        let response_id = chunk.id.map(std::borrow::Cow::into_owned);
+        let response_model = chunk
+            .model
+            .filter(|model| model.as_ref() != self.requested_model)
+            .map(std::borrow::Cow::into_owned);
+        if response_id.is_some() || response_model.is_some() {
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                response_id,
+                response_model,
+                ..ResponseMetadataPatch::default()
+            }));
+        }
+        if let Some(text) = delta.content {
+            self.push_delta(BlockKind::Text, &text, events);
+        }
+        true
+    }
+
+    fn consume_into(
+        &mut self,
+        data: &str,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.try_consume_fast_delta(data, events) {
+            return Ok(());
+        }
         let value: Value = serde_json::from_str(data).map_err(|error| {
             ProviderError::Protocol(format!("invalid Mistral SSE JSON: {error}"))
         })?;
-        let mut events = Vec::new();
         let response_id = value.get("id").and_then(Value::as_str).map(str::to_string);
         let response_model = value
             .get("model")
@@ -731,19 +804,17 @@ impl MistralStreamState {
             .filter(|model| *model != self.requested_model)
             .map(str::to_string);
         if response_id.is_some() || response_model.is_some() {
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    response_id,
-                    response_model,
-                    ..ResponseMetadataPatch::default()
-                },
-            });
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                response_id,
+                response_model,
+                ..ResponseMetadataPatch::default()
+            }));
         }
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
             self.usage = parse_usage(usage);
         }
         let Some(choice) = value.pointer("/choices/0") else {
-            return Ok(events);
+            return Ok(());
         };
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.raw_reason = Some(reason.to_string());
@@ -754,17 +825,15 @@ impl MistralStreamState {
                 "error" => StopReason::Error,
                 _ => StopReason::Error,
             });
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    raw_stop_reason: Some(reason.to_string()),
-                    ..ResponseMetadataPatch::default()
-                },
-            });
+            events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                raw_stop_reason: Some(reason.to_string()),
+                ..ResponseMetadataPatch::default()
+            }));
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
         if let Some(content) = delta.get("content").filter(|content| !content.is_null()) {
             match content {
-                Value::String(text) => self.push_delta(BlockKind::Text, text, &mut events),
+                Value::String(text) => self.push_delta(BlockKind::Text, text, events),
                 Value::Array(items) => {
                     for item in items {
                         match item.get("type").and_then(Value::as_str) {
@@ -776,12 +845,12 @@ impl MistralStreamState {
                                     .flatten()
                                     .filter_map(|part| part.get("text").and_then(Value::as_str))
                                     .collect::<String>();
-                                self.push_delta(BlockKind::Thinking, &text, &mut events);
+                                self.push_delta(BlockKind::Thinking, &text, events);
                             }
                             Some("text") => {
                                 let text =
                                     item.get("text").and_then(Value::as_str).unwrap_or_default();
-                                self.push_delta(BlockKind::Text, text, &mut events);
+                                self.push_delta(BlockKind::Text, text, events);
                             }
                             _ => {}
                         }
@@ -791,7 +860,7 @@ impl MistralStreamState {
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            self.close_active(&mut events);
+            self.close_active(events);
             for call in calls {
                 let source_index = call.get("index").and_then(Value::as_u64);
                 let supplied_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -842,7 +911,7 @@ impl MistralStreamState {
                 }
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     fn push_delta(&mut self, kind: BlockKind, delta: &str, events: &mut Vec<StreamEvent>) {
@@ -921,10 +990,7 @@ impl MistralStreamState {
                 thought_signature: None,
             });
         }
-        events.push(StreamEvent::Done {
-            reason,
-            usage: self.usage.clone(),
-        });
+        events.push(StreamEvent::done(reason, self.usage.clone()));
         Ok(events)
     }
 }
@@ -1150,7 +1216,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(self.response.as_bytes().to_vec())])),
+                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::copy_from_slice(
+                    self.response.as_bytes(),
+                ))])),
             })
         }
     }
@@ -1295,15 +1363,15 @@ mod tests {
         mid.model_spec.as_mut().unwrap().compat =
             Some(raw(json!({"supportsMidConvoSystemMessages": true})));
         mid.messages = vec![
-            Message::User(pi_core::UserMessage::text("turn 1", 1)),
-            Message::System(pi_core::SystemMessage {
+            Message::user(pi_core::UserMessage::text("turn 1", 1)),
+            Message::system(pi_core::SystemMessage {
                 content: vec![ContentBlock::Text(pi_core::TextContent::new("mid notice"))],
                 sections: Vec::new(),
                 tools_added: None,
                 tools_removed: None,
                 timestamp_ms: 2,
             }),
-            Message::User(pi_core::UserMessage::text("turn 2", 3)),
+            Message::user(pi_core::UserMessage::text("turn 2", 3)),
         ];
         let mid_body = request_body(&mid).unwrap();
         let msgs = mid_body["messages"].as_array().unwrap();

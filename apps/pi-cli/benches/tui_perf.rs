@@ -15,6 +15,9 @@ use pi_core::{
     AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
     ToolCallId, ToolResultMessage, Usage, UserMessage,
 };
+use pi_plugin::PluginId;
+use pi_plugin::ratatui::{TuiOverlayLauncher, TuiRegistryBuilder};
+use pi_plugin_tidy::TidyPlugin;
 use pi_session::{
     AgentMessage, MAIN_LANE, SessionEntry, SessionHeader, SessionMutation, SessionRecord,
 };
@@ -147,6 +150,60 @@ fn main() -> BenchResult {
         },
     )?);
 
+    let mut tidy_builder = TuiRegistryBuilder::new();
+    let tidy_plugin = TidyPlugin::default();
+    tidy_builder
+        .register_plugin(
+            PluginId::new("tidy"),
+            &tidy_plugin,
+            TuiOverlayLauncher::unavailable(),
+        )
+        .map_err(|err| format!("failed to register TidyPlugin for bench: {err}"))?;
+    let tidy_registry = Arc::new(tidy_builder.freeze());
+
+    for (label, fullscreen) in [
+        ("tui_tidy_300_turns_open_code_200_lines_fullscreen", true),
+        (
+            "tui_tidy_300_turns_open_code_200_lines_no_fullscreen",
+            false,
+        ),
+    ] {
+        let tidy_harness = std::cell::RefCell::new(
+            TranscriptBenchHarness::new(300, false, 120, 40)?
+                .with_fullscreen(fullscreen)?
+                .with_tui_registry(Arc::clone(&tidy_registry))?,
+        );
+        tidy_harness
+            .borrow_mut()
+            .seed_open_code_block_streaming(200)?;
+        let expected_len = 300 * 3 + 1;
+        report.push(measure_with_setup(
+            label,
+            config,
+            fixture_hash(format!("tui-tidy-open-code:v1:300:200:{fullscreen}:120x40")),
+            parameter_map(&[
+                ("history_turns", "300"),
+                ("open_code_lines", "200"),
+                ("fullscreen", if fullscreen { "true" } else { "false" }),
+                ("viewport", "120x40"),
+            ]),
+            || tidy_harness.borrow_mut().reset_streaming_tail(),
+            |_| {
+                tidy_harness
+                    .borrow_mut()
+                    .step_streaming_delta("let next_slot = acc.wrapping_add(1);\n")
+            },
+            |_, item_count| {
+                if *item_count != expected_len {
+                    return Err(format!(
+                        "expected {expected_len} transcript items, got {item_count}"
+                    ));
+                }
+                Ok(())
+            },
+        )?);
+    }
+
     for count in [256usize, 1_024] {
         let messages = build_mixed_messages(count);
         report.push(measure(
@@ -175,7 +232,7 @@ fn build_mixed_messages(count: usize) -> Vec<Message> {
     let tool_body = "line_of_output_for_context_estimation\n".repeat(108);
     (0..count)
         .map(|index| match index % 3 {
-            0 => Message::User(UserMessage::text(
+            0 => Message::user(UserMessage::text(
                 format!("Prompt turn {index}: inspect session layout and streaming delta cost."),
                 index as i64,
             )),
@@ -292,7 +349,7 @@ fn encode_session_entries(entries: usize, payload_bytes: usize) -> BenchResult<V
     for index in 0..entries {
         let id = format!("entry-{index:04}");
         let message = if index % 2 == 0 {
-            Message::User(UserMessage::text(
+            Message::user(UserMessage::text(
                 format!("user turn {index}: {payload}"),
                 TIMESTAMP_MS + index as i64,
             ))

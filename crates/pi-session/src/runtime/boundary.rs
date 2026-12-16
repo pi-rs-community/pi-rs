@@ -58,7 +58,7 @@ impl Generation {
         let committed = self
             .context_updates
             .append(
-                SessionEntry::ContextEdit(edit),
+                SessionEntry::context_edit(edit),
                 ContextActivation::KeepConfiguration,
             )
             .await?;
@@ -81,11 +81,11 @@ impl Generation {
                 }
                 SessionBoundaryDraftView::Custom(value) => SessionEntry::Custom(value.clone()),
                 SessionBoundaryDraftView::CustomMessage(value) => {
-                    SessionEntry::CustomMessage(value.clone())
+                    SessionEntry::CustomMessage(Box::new(value.clone()))
                 }
                 SessionBoundaryDraftView::ContextEdit(value) => {
                     crate::history::validate_context_edit(value, &path)?;
-                    SessionEntry::ContextEdit(value.clone())
+                    SessionEntry::context_edit(value.clone())
                 }
                 SessionBoundaryDraftView::Compaction(value) => {
                     let value = value.clone();
@@ -131,7 +131,7 @@ impl Generation {
                         &path,
                         self.context_updates.options(),
                     )?;
-                    SessionEntry::Compaction(compaction)
+                    SessionEntry::compaction(compaction)
                 }
             };
             let entry = normalize_entry_for_commit(&Arc::new(entry), timestamp_ms)?;

@@ -32,7 +32,7 @@ tool-images = ["dep:pi-plugin-tool-images"]
 async-trait.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
-pi-macros = { path = "../pi-macros" }
+pi-macros.workspace = true
 pi-plugin.workspace = true
 pi-plugin-anthropic = { workspace = true, optional = true }
 pi-plugin-google = { workspace = true, optional = true }

@@ -79,38 +79,41 @@ resolver = "2"
 [workspace.package]
 version = "2.0.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
-async-trait = "0.1.89"
-futures = "0.3.31"
-futures-core = "0.3.31"
-gcp_auth = "0.12.7"
-garde = { version = "0.22.0", features = ["derive"] }
-indexmap = { version = "2.14", features = ["serde"] }
-schemars = "1.2.1"
-serde = { version = "1.0.219", features = ["derive", "rc"] }
-serde_json = { version = "1.0.143", features = ["preserve_order"] }
-serde_stacker = "0.1"
-thiserror = "2.0.16"
-tokio = { version = "1.47.1", features = [
+async-trait = "0.1.92"
+bytes = "1.12.2"
+flate2 = "1.1"
+futures = "0.3.34"
+futures-core = "0.3.34"
+gcp_auth = { version = "0.13.1", default-features = false, features = ["ring"] }
+garde = { version = "0.23.0", features = ["derive"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
+memchr = "2.8.4"
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_stacker = "0.1.14"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = [
     "macros",
     "rt-multi-thread",
     "sync",
     "time",
 ] }
-tokio-util = "0.7.16"
-dotenvy = "0.15"
-libloading = "0.8.9"
-proptest = "1.11"
-similar = "2.7.0"
+tokio-util = "0.7.20"
+dotenvy = "0.15.7"
+libloading = "0.9.1"
+proptest = "1.12.0"
+similar = "3.3.0"
 ratatui-core = "0.1.2"
 ratatui-widgets = "0.3.2"
-reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-toml = "0.8.23"
-url = "2.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+toml = "1.2.3"
+url = "2.5.9"
 
 pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
@@ -189,3 +192,44 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep size-optimized defaults for the workspace while enabling full speed/SIMD
+# optimization on the CPU-bound JSON, session replay, and search hot crates.
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.pi-core]
+opt-level = 3
+
+[profile.release.package.pi-session-core]
+opt-level = 3
+
+[profile.release.package.pi-session-jsonl]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.grep-searcher]
+opt-level = 3
+
+[profile.release.package.grep-regex]
+opt-level = 3
+
+[profile.release.package.grep-matcher]
+opt-level = 3
+
+[profile.release.package.ignore]
+opt-level = 3
+
+[profile.release.package.pi-plugin-grep]
+opt-level = 3
+
+[profile.release.package.pi-plugin-find]
+opt-level = 3

@@ -123,6 +123,9 @@ impl Provider for CredentialProvider {
     fn model_availability(&self, model: &pi_core::AnyModelSpec) -> ProviderAvailability {
         self.initial.model_availability(model)
     }
+    fn chat_model_availability(&self, model: &pi_core::ModelSpec) -> ProviderAvailability {
+        self.initial.chat_model_availability(model)
+    }
     fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
         self.initial.classify_error(error)
     }

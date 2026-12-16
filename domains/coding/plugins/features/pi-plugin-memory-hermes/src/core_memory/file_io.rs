@@ -53,7 +53,13 @@ pub(crate) fn absolutize(base: &Path, path: PathBuf) -> PathBuf {
 }
 
 pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 pub(crate) fn fingerprint(path: &Path) -> Result<String, std::io::Error> {

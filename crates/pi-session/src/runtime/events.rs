@@ -359,6 +359,38 @@ impl AgentSessionEventHub {
         });
     }
 
+    /// Publishes a streaming delta without cloning `AgentStateSnapshot` when the
+    /// live `AssistantStream` is already installed on the session snapshot.
+    /// Returns `false` if the owning agent was already dropped before the stream
+    /// was installed.
+    pub(crate) fn publish_agent_message_update(
+        &self,
+        event: AgentEvent,
+        load_agent: impl FnOnce() -> Option<AgentStateSnapshot>,
+    ) -> bool {
+        let same_stream = match &event {
+            AgentEvent::MessageUpdate { stream, .. } => {
+                self.snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .agent
+                    .streaming_message
+                    .as_ref()
+                    == Some(stream)
+            }
+            _ => false,
+        };
+        if same_stream {
+            self.publish(AgentSessionEvent::Agent(Box::new(event)), |_| {});
+            return true;
+        }
+        let Some(agent) = load_agent() else {
+            return false;
+        };
+        self.publish_agent(event, agent);
+        true
+    }
+
     pub(crate) fn publish_agent_end(
         &self,
         messages: Vec<Message>,

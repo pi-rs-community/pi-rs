@@ -7,15 +7,15 @@ pub use capture::{ShellCapture, ShellCaptureRequest, ShellCaptureStatus, capture
 mod user_output;
 pub use operations::{ShellOperations, ShellOperationsRequest, execute_with_operations};
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use pi_core::AbortSignal;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -580,6 +580,24 @@ fn shell_path_exists(path: &Path) -> bool {
 }
 
 fn executable_on_path(name: &str) -> Option<PathBuf> {
+    type PathCacheKey = (Option<OsString>, String);
+    type PathCacheMap = HashMap<PathCacheKey, Option<PathBuf>>;
+    static PATH_CACHE: LazyLock<Mutex<PathCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let path_env = std::env::var_os("PATH");
+    let cache_key = (path_env, name.to_owned());
+    if let Ok(cache) = PATH_CACHE.lock()
+        && let Some(cached) = cache.get(&cache_key)
+    {
+        return cached.clone();
+    }
+    let resolved = resolve_executable_on_path_uncached(name);
+    if let Ok(mut cache) = PATH_CACHE.lock() {
+        cache.insert(cache_key, resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_executable_on_path_uncached(name: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         let where_executable = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -759,6 +777,11 @@ struct Utf8ChunkDecoder {
 
 impl Utf8ChunkDecoder {
     fn push(&mut self, bytes: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return text.to_owned();
+        }
         self.pending.extend_from_slice(bytes);
         let mut output = String::new();
         let mut consumed = 0;
@@ -800,7 +823,7 @@ impl Utf8ChunkDecoder {
 struct OutputCapture {
     tail: TailCapture,
     buffered: Vec<u8>,
-    full_output: Option<tokio::fs::File>,
+    full_output: Option<BufWriter<tokio::fs::File>>,
     full_output_path: Option<PathBuf>,
     received_bytes: usize,
     total_bytes: usize,
@@ -883,7 +906,7 @@ impl OutputCapture {
         let (output, path) = temporary
             .keep()
             .map_err(|error| ShellError::Process(error.error.to_string()))?;
-        let mut output = tokio::fs::File::from_std(output);
+        let mut output = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(output));
         output
             .write_all(&self.buffered)
             .await

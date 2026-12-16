@@ -68,7 +68,15 @@ fn file_snapshot(bytes: &[u8]) -> FileSnapshot {
         .then(|| std::str::from_utf8(bytes).ok().map(str::to_string))
         .flatten();
     FileSnapshot {
-        sha256: format!("{:x}", Sha256::digest(bytes)),
+        sha256: {
+            use std::fmt::Write as _;
+            let digest = Sha256::digest(bytes);
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        },
         text,
     }
 }

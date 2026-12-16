@@ -500,7 +500,7 @@ async fn open_websocket_body(
                 }
             };
             let outcome = websocket_event_outcome(data.parsed.as_ref(), &full_payload);
-            let bytes = format!("data: {}\n\n", data.text).into_bytes();
+            let bytes = pi_provider::Bytes::from(format!("data: {}\n\n", data.text));
             match outcome {
                 WebSocketEventOutcome::Continue => yield Ok(bytes),
                 WebSocketEventOutcome::Failed => {
@@ -967,7 +967,7 @@ mod tests {
             model: pi_core::ModelId::new("gpt-5.6-sol"),
             model_spec: Some(model_spec),
             system_prompt: "system".to_string(),
-            messages: vec![Message::User(pi_core::UserMessage {
+            messages: vec![Message::user(pi_core::UserMessage {
                 content: vec![ContentBlock::Text(pi_core::TextContent::new("hello"))],
                 timestamp_ms: 0,
             })],
@@ -1016,7 +1016,7 @@ mod tests {
             model: pi_core::ModelId::new("gpt-6-astra"),
             model_spec: Some(model_spec),
             system_prompt: "system".to_string(),
-            messages: vec![Message::User(pi_core::UserMessage {
+            messages: vec![Message::user(pi_core::UserMessage {
                 content: vec![ContentBlock::Text(pi_core::TextContent::new("hello"))],
                 timestamp_ms: 0,
             })],
@@ -1293,7 +1293,7 @@ mod tests {
                     content_type: Some("application/json".into()),
                     headers: vec![],
                     body: Box::pin(futures::stream::once(async {
-                        Ok(b"token_expired".to_vec())
+                        Ok(pi_provider::Bytes::from_static(b"token_expired"))
                     })),
                 });
             }
@@ -1465,7 +1465,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(futures::stream::once(async move { Ok(body) })),
+                body: Box::pin(futures::stream::once(async move {
+                    Ok(pi_provider::Bytes::from(body))
+                })),
             })
         }
     }
@@ -1618,7 +1620,7 @@ mod tests {
     }
 
     fn user_message(text: &str) -> Message {
-        Message::User(pi_core::UserMessage {
+        Message::user(pi_core::UserMessage {
             content: vec![ContentBlock::Text(TextContent::new(text))],
             timestamp_ms: 0,
         })

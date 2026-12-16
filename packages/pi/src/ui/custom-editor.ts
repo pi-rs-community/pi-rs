@@ -298,8 +298,7 @@ export class CustomEditor extends Editor {
 
     const followUpHandler = this.actionHandlers.get("app.message.followUp");
     if (followUpHandler && this.keybindings.matches(data, "app.message.followUp" as Keybinding)) {
-      const confirm = (this as { confirmAutocomplete?: () => string }).confirmAutocomplete;
-      if (typeof confirm === "function" && confirm.call(this) === "applied") {
+      if (this.confirmAutocomplete() === "applied") {
         return;
       }
       followUpHandler();

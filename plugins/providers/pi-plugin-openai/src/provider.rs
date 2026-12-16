@@ -21,7 +21,7 @@ use crate::request::{
     ResolvedOpenAiCompletionsCompat, affinity_headers_with_env, raw_payload_adapter,
     request_body_with_env,
 };
-use crate::stream::{ChunkState, consume_json};
+use crate::stream::{ChunkState, consume_json_into};
 
 const API_NAME: &str = "openai-completions";
 
@@ -164,10 +164,15 @@ impl Provider for OpenAiCompatibleProvider {
         let model = request.model;
         let mut body = response.body;
         let output = stream! {
-            yield Ok(StreamEvent::Start {
-                metadata: ResponseMetadata::new(provider_id, model.clone(), API_NAME, now_ms()),
-            });
+            yield Ok(StreamEvent::start(ResponseMetadata::new(
+                provider_id,
+                model.clone(),
+                API_NAME,
+                now_ms(),
+            )));
             let mut decoder = SseDecoder::new();
+            let mut sse_events = Vec::new();
+            let mut out_events = Vec::new();
             let mut state = ChunkState::for_model(supports_finish_reason, &model)
                 .with_grammar(grammar_properties)
                 .with_provider_context(&effective_provider_owned, is_openrouter, model_spec);
@@ -181,14 +186,12 @@ impl Provider for OpenAiCompatibleProvider {
                 };
                 match next {
                     Some(Ok(bytes)) => {
-                        let decoded = match decoder.push(&bytes) {
-                            Ok(events) => events,
-                            Err(error) => {
-                                yield Err(map_transport_error(error));
-                                return;
-                            }
-                        };
-                        for event in decoded {
+                        sse_events.clear();
+                        if let Err(error) = decoder.push_into(&bytes, &mut sse_events) {
+                            yield Err(map_transport_error(error));
+                            return;
+                        }
+                        for event in sse_events.drain(..) {
                             if event.data == "[DONE]" {
                                 match state.finish() {
                                     Ok(events) => for event in events { yield Ok(event); },
@@ -196,8 +199,9 @@ impl Provider for OpenAiCompatibleProvider {
                                 }
                                 return;
                             }
-                            match consume_json(&mut state, &event.data) {
-                                Ok(events) => for event in events { yield Ok(event); },
+                            out_events.clear();
+                            match consume_json_into(&mut state, &event.data, &mut out_events) {
+                                Ok(()) => for event in out_events.drain(..) { yield Ok(event); },
                                 Err(error) => { yield Err(error); return; }
                             }
                         }
@@ -209,8 +213,9 @@ impl Provider for OpenAiCompatibleProvider {
                     None => {
                         match decoder.finish() {
                             Ok(Some(event)) if event.data != "[DONE]" => {
-                                match consume_json(&mut state, &event.data) {
-                                    Ok(events) => for event in events { yield Ok(event); },
+                                out_events.clear();
+                                match consume_json_into(&mut state, &event.data, &mut out_events) {
+                                    Ok(()) => for event in out_events.drain(..) { yield Ok(event); },
                                     Err(error) => { yield Err(error); return; }
                                 }
                             }
@@ -374,7 +379,9 @@ mod tests {
                 status: 401,
                 content_type: Some("application/json".to_string()),
                 headers: vec![("x-request-id".to_string(), "req_auth".to_string())],
-                body: Box::pin(futures::stream::iter(vec![Ok(body.as_bytes().to_vec())])),
+                body: Box::pin(futures::stream::iter(vec![Ok(
+                    pi_provider::Bytes::copy_from_slice(body.as_bytes()),
+                )])),
             })
         }
     }

@@ -170,9 +170,12 @@ fn test_manager_with_repo(
 
 fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -182,14 +185,14 @@ fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: total_tokens,
                 total_tokens,
                 ..Usage::default()
             },
-        },
+        ),
     ])
 }
 
@@ -367,6 +370,7 @@ async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesyst
         async fn append(
             &mut self,
             mutations: &[crate::SessionMutation],
+            _durability: crate::CommitDurability,
         ) -> Result<(), crate::HistoryError> {
             let encoded_lines = crate::encode_mutations_jsonl(mutations)?;
             let chunk = std::str::from_utf8(&encoded_lines).unwrap();
@@ -870,7 +874,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     owner
         .current()
         .store()
-        .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
+        .append_session_record(crate::SessionEntry::compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -979,7 +983,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     owner
         .current()
         .store()
-        .append_session_record(crate::SessionEntry::Compaction(crate::CompactionEntry {
+        .append_session_record(crate::SessionEntry::compaction(crate::CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,

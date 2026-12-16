@@ -218,7 +218,7 @@ proptest! {
                         }
                     }
                     StoreOp::Compact => {
-                        let _ = log.append(SessionEntry::Compaction(CompactionEntry {
+                        let _ = log.append(SessionEntry::compaction(CompactionEntry {
                             first_kept_entry_id: None,
                             from_hook: None,
                             system_message: None,
@@ -274,7 +274,10 @@ proptest! {
             // Verify fork preserves valid pairing and unknown wire extensions.
             let mut fork_header = SessionHeader::new("forked-session");
             fork_header.parent_session_id = Some(log.id().to_string());
-            let (fork_header, _, fork_state) = log.prepare_fork(fork_header, &ForkOptions::default()).unwrap();
+            let (fork_header, _, fork_state) = log
+                .prepare_fork(fork_header, &ForkOptions::default())
+                .unwrap()
+                .into_parts();
             let forked = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
             let forked_ctx = forked.context().unwrap();
             assert_strict_projected_tool_pairing(&forked_ctx.provider_messages());

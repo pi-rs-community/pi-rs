@@ -9,7 +9,7 @@ mod oracle_tests;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pi::{
     PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
@@ -21,8 +21,7 @@ use serde_json::value::RawValue;
 
 use crate::raw_json::{encode_raw_json, parse_raw_json};
 
-#[cfg(test)]
-use render::ContextFile;
+pub(crate) use render::ContextFile;
 use render::build_system_prompt_sections;
 pub(crate) use render::{BuildSystemPromptOptions, build_system_prompt};
 pub(crate) use resources::{ResourceLoaderOptions, load_resources};
@@ -47,6 +46,9 @@ pub(crate) fn documentation_root() -> PathBuf {
         .unwrap_or_else(|_| pi_utils::path::absolute_from_current_dir(&root))
 }
 
+pub(crate) type SkillCatalogHandoff = Arc<Mutex<Option<(PathBuf, pi::skills::SkillCatalog)>>>;
+pub(crate) type ContextFilesCapture = Arc<Mutex<Option<Vec<ContextFile>>>>;
+
 /// Coding product adapter for Pi prompt assembly and project resource discovery.
 /// The runtime only sees the prepared renderer and its serialized inspection data.
 #[derive(Debug, Clone, Default)]
@@ -54,6 +56,8 @@ pub(crate) struct CodingSystemPrompt {
     options: BuildSystemPromptOptions,
     resources: Option<ResourceLoaderOptions>,
     skills: Option<pi::skills::SkillLoaderOptions>,
+    skill_handoff: Option<SkillCatalogHandoff>,
+    captured_context_files: Option<ContextFilesCapture>,
 }
 
 impl CodingSystemPrompt {
@@ -62,6 +66,8 @@ impl CodingSystemPrompt {
             options,
             resources: None,
             skills: None,
+            skill_handoff: None,
+            captured_context_files: None,
         }
     }
 
@@ -72,6 +78,16 @@ impl CodingSystemPrompt {
 
     pub(crate) fn skill_options(mut self, skills: Option<pi::skills::SkillLoaderOptions>) -> Self {
         self.skills = skills;
+        self
+    }
+
+    pub(crate) fn skill_handoff(mut self, handoff: Option<SkillCatalogHandoff>) -> Self {
+        self.skill_handoff = handoff;
+        self
+    }
+
+    pub(crate) fn captured_context_files(mut self, capture: ContextFilesCapture) -> Self {
+        self.captured_context_files = Some(capture);
         self
     }
 }
@@ -101,6 +117,11 @@ impl SystemPromptFactory for CodingSystemPrompt {
         let resource_options = if let Some(mut resources) = self.resources.clone() {
             resources.cwd = workspace.cwd().to_path_buf();
             let loaded = load_resources(&resources);
+            if let Some(capture) = &self.captured_context_files
+                && let Ok(mut guard) = capture.lock()
+            {
+                *guard = Some(loaded.context_files.clone());
+            }
             diagnostics.extend(loaded.diagnostics.clone());
             loaded.apply_to_prompt(&mut options);
             Some(encode_raw_json(&resources)?)
@@ -109,13 +130,18 @@ impl SystemPromptFactory for CodingSystemPrompt {
         };
         if let Some(mut skill_options) = self.skills.clone() {
             skill_options.cwd = workspace.cwd().to_path_buf();
-            let loaded = pi::skills::SkillsPlugin::load(skill_options);
-            options.skills = loaded
+            let catalog = pi::skills::SkillCatalog::load(&skill_options);
+            options.skills = catalog
                 .skills()
                 .iter()
                 .filter(|skill| !skill.is_inline())
-                .map(|skill| loaded.prompt_entry(skill))
+                .map(|skill| catalog.prompt_entry(skill))
                 .collect();
+            if let Some(handoff) = &self.skill_handoff
+                && let Ok(mut guard) = handoff.lock()
+            {
+                *guard = Some((skill_options.cwd, catalog));
+            }
         }
         let contributions = options
             .context_files

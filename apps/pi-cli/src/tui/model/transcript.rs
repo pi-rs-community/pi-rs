@@ -360,6 +360,20 @@ impl TranscriptMetaStore {
         self.bump_generation();
     }
 
+    /// Bumps the per-item metadata version (and store generation) without altering
+    /// unrelated entries, used for single-item fold/preview updates.
+    pub(in crate::tui) fn bump_version_at(&mut self, index: usize) {
+        let v = self.alloc_version();
+        match self.entries.get_mut(&index) {
+            Some((version, _)) => *version = v,
+            None => {
+                self.entries
+                    .insert(index, (v, TranscriptItemMeta::default()));
+            }
+        }
+        self.bump_generation();
+    }
+
     pub(in crate::tui) fn remove(&mut self, index: &usize) -> Option<TranscriptItemMeta> {
         let removed = self.entries.remove(index).map(|(_, meta)| meta)?;
         self.bump_generation();
@@ -932,53 +946,7 @@ pub(in crate::tui) fn session_entry_token_usage(entry: &SessionEntry) -> u64 {
 pub(in crate::tui) fn latest_context_usage(
     messages: &[Message],
 ) -> pi_session::ContextUsageEstimate {
-    let usage_info = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            let Message::Assistant(assistant) = message else {
-                return None;
-            };
-            if matches!(
-                assistant.stop_reason,
-                StopReason::Aborted | StopReason::Error
-            ) {
-                return None;
-            }
-            let tokens = pi_session::calculate_context_tokens(&assistant.usage);
-            (tokens > 0).then_some((index, tokens))
-        });
-    let Some((index, usage_tokens)) = usage_info else {
-        let converted = messages
-            .iter()
-            .cloned()
-            .map(|message| {
-                pi_session::AgentMessage::from_message(message)
-                    .expect("runtime messages fit the session wire format")
-            })
-            .collect::<Vec<_>>();
-        return pi_session::estimate_context_tokens(&converted);
-    };
-    let trailing_tokens = if index + 1 >= messages.len() {
-        0
-    } else {
-        let trailing = messages[index + 1..]
-            .iter()
-            .cloned()
-            .map(|message| {
-                pi_session::AgentMessage::from_message(message)
-                    .expect("runtime messages fit the session wire format")
-            })
-            .collect::<Vec<_>>();
-        pi_session::estimate_context_tokens(&trailing).tokens
-    };
-    pi_session::ContextUsageEstimate {
-        tokens: usage_tokens.saturating_add(trailing_tokens),
-        usage_tokens,
-        trailing_tokens,
-        last_usage_index: Some(index),
-    }
+    pi_session::estimate_message_context_tokens(messages)
 }
 
 pub(in crate::tui) fn format_tool_input(value: &serde_json::Value) -> Option<String> {

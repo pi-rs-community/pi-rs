@@ -102,8 +102,7 @@ pub(crate) mod bench_support {
                 .has_terminal_background
                 .set(palette.has_background());
             app.viewport.terminal_colors.set(palette.terminal_colors);
-            let terminal = Terminal::new(TestBackend::new(width, height))
-                .map_err(|error| error.to_string())?;
+            let Ok(terminal) = Terminal::new(TestBackend::new(width, height));
             let mut harness = Self {
                 app,
                 terminal,
@@ -115,12 +114,12 @@ pub(crate) mod bench_support {
         }
 
         fn warm_cache(&mut self) -> Result<(), String> {
-            let area = self.terminal.size().map_err(|error| error.to_string())?;
+            let Ok(area) = self.terminal.size();
             let _ =
                 view::extension_surface_areas(Rect::new(0, 0, area.width, area.height), &self.app);
-            self.terminal
-                .draw(|frame| view::draw(frame, &self.app, self.palette))
-                .map_err(|error| error.to_string())?;
+            let Ok(_) = self
+                .terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette));
             Ok(())
         }
 
@@ -141,23 +140,22 @@ pub(crate) mod bench_support {
             {
                 text.push_str(delta);
             }
-            let area = self.terminal.size().map_err(|error| error.to_string())?;
+            let Ok(area) = self.terminal.size();
             let _ = std::hint::black_box(view::extension_surface_areas(
                 Rect::new(0, 0, area.width, area.height),
                 &self.app,
             ));
-            self.terminal
-                .draw(|frame| view::draw(frame, &self.app, self.palette))
-                .map_err(|error| error.to_string())?;
+            let Ok(_) = self
+                .terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette));
             Ok(self.app.transcript.items.len())
         }
 
         pub fn draw_cached_frame(&mut self) -> Result<usize, String> {
             self.app.advance_animation();
-            let completed = self
+            let Ok(completed) = self
                 .terminal
-                .draw(|frame| view::draw(frame, &self.app, self.palette))
-                .map_err(|error| error.to_string())?;
+                .draw(|frame| view::draw(frame, &self.app, self.palette));
             let areas = view::ui_areas(completed.area, &self.app);
             let surface = ScreenTextSurface::capture(completed.buffer);
             std::hint::black_box(&areas);
@@ -169,10 +167,9 @@ pub(crate) mod bench_support {
         /// interaction) and verifies transcript layout cache stays hit without rebuild.
         pub fn step_plugin_chrome_tick(&mut self) -> Result<usize, String> {
             self.app.host.chrome_ui_revision = self.app.host.chrome_ui_revision.wrapping_add(1);
-            let completed = self
+            let Ok(completed) = self
                 .terminal
-                .draw(|frame| view::draw(frame, &self.app, self.palette))
-                .map_err(|error| error.to_string())?;
+                .draw(|frame| view::draw(frame, &self.app, self.palette));
             Ok(usize::from(completed.area.width) * usize::from(completed.area.height))
         }
 
@@ -189,6 +186,43 @@ pub(crate) mod bench_support {
                 ));
             }
             body.push_str("Streaming tail paragraph:");
+            self.base_streaming_text = body;
+            self.reset_streaming_tail()
+        }
+
+        /// Installs a Ratatui [`pi_plugin::ratatui::TuiRegistry`] (e.g. `TidyPlugin`) and warms
+        /// the transcript layout cache.
+        pub fn with_tui_registry(
+            mut self,
+            registry: std::sync::Arc<pi_plugin::ratatui::TuiRegistry>,
+        ) -> Result<Self, String> {
+            self.app.host.tui_registry = registry;
+            self.warm_cache()?;
+            Ok(self)
+        }
+
+        /// Switches between fullscreen alternate-screen mode (`true`) and `--no-fullscreen` inline
+        /// viewport mode (`false`), re-warming layout caches.
+        pub fn with_fullscreen(mut self, fullscreen: bool) -> Result<Self, String> {
+            self.app.viewport.fullscreen = fullscreen;
+            self.warm_cache()?;
+            Ok(self)
+        }
+
+        /// Seeds the streaming assistant tail with an unclosed fenced Rust code block containing
+        /// `open_code_lines` lines to benchmark incremental syntax highlighting + Tidy rendering.
+        pub fn seed_open_code_block_streaming(
+            &mut self,
+            open_code_lines: usize,
+        ) -> Result<(), String> {
+            let mut body = String::from(
+                "### Streaming Refactor\n\nApplying incremental highlight pass across the open code block:\n\n```rust\n",
+            );
+            for line in 0..open_code_lines {
+                body.push_str(&format!(
+                    "pub fn compute_frame_slot_{line}(acc: usize, delta: usize) -> usize {{ acc.wrapping_add(delta ^ {line}) }}\n"
+                ));
+            }
             self.base_streaming_text = body;
             self.reset_streaming_tail()
         }

@@ -46,7 +46,7 @@ pub(super) fn compaction_request(
 ) -> RuntimeCompletionRequest {
     RuntimeCompletionRequest {
         system_prompt: request.system_prompt,
-        messages: vec![Message::User(UserMessage::text(
+        messages: vec![Message::user(UserMessage::text(
             request.prompt,
             crate::now_ms(),
         ))],

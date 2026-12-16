@@ -516,7 +516,7 @@ pub(crate) struct TidySettingsOverlay {
 impl TidySettingsOverlay {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(ui_state: Arc<TidyUiState>, settings_path_label: Option<String>) -> Self {
-        let initial = ui_state.config();
+        let initial = (*ui_state.config()).clone();
         let location = settings_path_label.unwrap_or_else(|| "~/.pi/agent/tidy.json".into());
         let entry = TidySettingsScopeEntry {
             info: TidySettingsScopeInfo::writable("default", "default")
@@ -540,7 +540,7 @@ impl TidySettingsOverlay {
     }
 
     pub(crate) fn from_scopes(ui_state: Arc<TidyUiState>, resolved: ResolvedTidyScopes) -> Self {
-        let effective_initial = ui_state.config();
+        let effective_initial = (*ui_state.config()).clone();
         let initial_idx = resolved
             .initial_idx
             .min(resolved.entries.len().saturating_sub(1));

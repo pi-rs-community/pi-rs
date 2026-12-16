@@ -51,7 +51,7 @@ matching platform package.
 
 ### Run from source
 
-For repository contributors with access, the project pins Rust 1.98.0 through
+For repository contributors with access, the project pins Rust 1.100.1 through
 `rust-toolchain.toml`:
 
 ```bash
@@ -435,7 +435,7 @@ instead of the global agent directory. Repository contributors can find the nati
 
 Development spans two layers: the Rust workspace owns the agent runtime and terminal product, while
 this package provides the TypeScript launcher and Pi-compatible JavaScript extension host. Node.js
-20 or newer is required; the repository pins Rust 1.98.0 through `rust-toolchain.toml`.
+20 or newer is required; the repository pins Rust 1.100.1 through `rust-toolchain.toml`.
 
 Build the native bridge for the current machine, then start the complete Node-hosted product:
 

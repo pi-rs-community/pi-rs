@@ -202,7 +202,7 @@ impl ContextUpdates {
             .append_entry(
                 crate::ProvisionedEntry {
                     id: summary_entry_id,
-                    entry: Arc::new(SessionEntry::BranchSummary(summary)),
+                    entry: Arc::new(SessionEntry::branch_summary(summary)),
                 },
                 crate::MAIN_LANE,
             )
@@ -297,7 +297,7 @@ impl ContextUpdates {
             targets
                 .into_iter()
                 .map(|target_id| {
-                    SessionEntry::ContextEdit(crate::ContextEditEntry {
+                    SessionEntry::context_edit(crate::ContextEditEntry {
                         target_id,
                         replacement: None,
                     })

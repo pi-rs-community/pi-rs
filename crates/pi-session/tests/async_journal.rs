@@ -242,7 +242,11 @@ impl SessionJournal for DelayedJournal {
         Ok(true)
     }
 
-    async fn append(&mut self, batch: &[SessionMutation]) -> Result<(), HistoryError> {
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        _durability: pi_session::CommitDurability,
+    ) -> Result<(), HistoryError> {
         if !self.is_materialized() {
             return Err(HistoryError::Storage(
                 "append called before materialize".to_string(),
@@ -273,7 +277,7 @@ async fn commit_survives_caller_cancellation() {
 
     let (mut entered, release) = controller.arm_gate();
     {
-        let commit = log.append_message(Message::User(UserMessage::text("must survive drop", 1)));
+        let commit = log.append_message(Message::user(UserMessage::text("must survive drop", 1)));
         tokio::pin!(commit);
         let received = tokio::select! {
             _ = &mut commit => panic!("commit must wait on journal gate"),
@@ -314,7 +318,7 @@ async fn reads_do_not_wait_for_journal_io() {
     )
     .unwrap();
 
-    log.append_message(Message::User(UserMessage::text("first", 1)))
+    log.append_message(Message::user(UserMessage::text("first", 1)))
         .await
         .unwrap();
     assert_eq!(log.sequence(), 1);
@@ -323,7 +327,7 @@ async fn reads_do_not_wait_for_journal_io() {
     let writer = tokio::spawn({
         let log = log.clone();
         async move {
-            log.append_message(Message::User(UserMessage::text("second", 2)))
+            log.append_message(Message::user(UserMessage::text("second", 2)))
                 .await
         }
     });
@@ -360,7 +364,7 @@ async fn failed_append_leaves_state_unchanged_and_retryable() {
     // Failed materialize leaves deferred session unmaterialized and empty.
     controller.fail_next_materialize();
     let err = log
-        .append_message(Message::User(UserMessage::text("first", 1)))
+        .append_message(Message::user(UserMessage::text("first", 1)))
         .await
         .unwrap_err();
     assert!(matches!(err, HistoryError::Storage(_)));
@@ -371,7 +375,7 @@ async fn failed_append_leaves_state_unchanged_and_retryable() {
 
     // Retry materialize succeeds cleanly.
     let first_id = log
-        .append_message(Message::User(UserMessage::text("first", 1)))
+        .append_message(Message::user(UserMessage::text("first", 1)))
         .await
         .unwrap();
     assert!(log.is_materialized());
@@ -381,7 +385,7 @@ async fn failed_append_leaves_state_unchanged_and_retryable() {
     // Failed append leaves in-memory state untouched.
     controller.fail_next_append();
     let err = log
-        .append_message(Message::User(UserMessage::text("second", 2)))
+        .append_message(Message::user(UserMessage::text("second", 2)))
         .await
         .unwrap_err();
     assert!(matches!(err, HistoryError::Storage(_)));
@@ -391,7 +395,7 @@ async fn failed_append_leaves_state_unchanged_and_retryable() {
 
     // Retry append succeeds cleanly with sequence 2.
     let second_id = log
-        .append_message(Message::User(UserMessage::text("second", 2)))
+        .append_message(Message::user(UserMessage::text("second", 2)))
         .await
         .unwrap();
     assert_eq!(log.sequence(), 2);
@@ -411,7 +415,7 @@ async fn concurrent_commits_are_serialized_in_order() {
     )
     .unwrap();
 
-    log.append_message(Message::User(UserMessage::text("seed", 1)))
+    log.append_message(Message::user(UserMessage::text("seed", 1)))
         .await
         .unwrap();
 
@@ -1086,4 +1090,599 @@ async fn abort_during_async_operation_start_append_skips_provider_and_finishes_a
             .is_empty(),
         "aborted operation must commit OperationFinished cleanly"
     );
+}
+
+#[tokio::test]
+async fn ephemeral_store_commits_synchronously_and_serializes_concurrent_writers() {
+    let store = SessionStore::ephemeral(
+        SessionHeader::new("ephemeral-fast-path"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+
+    // Concurrent commits on an ephemeral store remain strictly serialized with unique sequences.
+    let mut handles = Vec::new();
+    for worker in 0..8usize {
+        let store = store.clone();
+        handles.push(tokio::spawn(async move {
+            let mut receipts = Vec::new();
+            for step in 0..16usize {
+                let text = format!("worker-{worker}-step-{step}");
+                let (id, receipt) = store
+                    .commit_with(move |state| {
+                        state.prepare_append_message(Message::user(UserMessage::text(
+                            text,
+                            (worker * 100 + step) as i64,
+                        )))
+                    })
+                    .await
+                    .unwrap();
+                assert!(!receipt.materialized_now);
+                receipts.push((id, receipt.sequence));
+            }
+            receipts
+        }));
+    }
+
+    let mut sequences = Vec::new();
+    for handle in handles {
+        for (_id, seq) in handle.await.unwrap() {
+            sequences.push(seq);
+        }
+    }
+    sequences.sort_unstable();
+    let expected: Vec<u64> = (1..=128).collect();
+    assert_eq!(sequences, expected);
+    assert!(!store.is_materialized());
+    assert_eq!(store.sequence(), 128);
+    assert_eq!(store.shared_document().unwrap().messages().len(), 128);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedAppend {
+    durability: pi_session::CommitDurability,
+    kinds: Vec<String>,
+}
+
+#[derive(Default)]
+struct DurabilityProbeState {
+    materialized: AtomicBool,
+    appends: Mutex<Vec<RecordedAppend>>,
+    sync_calls: AtomicUsize,
+}
+
+struct DurabilityProbeJournal {
+    location: SessionLocation,
+    state: Arc<DurabilityProbeState>,
+}
+
+impl DurabilityProbeJournal {
+    fn materialized(id: &str) -> (Self, Arc<DurabilityProbeState>) {
+        let state = Arc::new(DurabilityProbeState {
+            materialized: AtomicBool::new(true),
+            appends: Mutex::new(Vec::new()),
+            sync_calls: AtomicUsize::new(0),
+        });
+        (
+            Self {
+                location: SessionLocation::Memory {
+                    key: format!("probe://{id}"),
+                },
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn deferred(id: &str) -> (Self, Arc<DurabilityProbeState>) {
+        let state = Arc::new(DurabilityProbeState {
+            materialized: AtomicBool::new(false),
+            appends: Mutex::new(Vec::new()),
+            sync_calls: AtomicUsize::new(0),
+        });
+        (
+            Self {
+                location: SessionLocation::Memory {
+                    key: format!("probe://{id}"),
+                },
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+fn classify_mutation(mutation: &SessionMutation) -> String {
+    match mutation {
+        SessionMutation::Entry { record, .. } => match record.entry.as_ref() {
+            SessionEntry::Message(message) => match message.message.as_standard() {
+                Some(Message::User(_)) => "entry:user".to_string(),
+                Some(Message::Assistant(_)) => "entry:assistant".to_string(),
+                Some(Message::ToolResult(tr)) => format!("entry:tool_result:{}", tr.tool_name),
+                Some(Message::System(_)) => "entry:system".to_string(),
+                _ => "entry:other_msg".to_string(),
+            },
+            SessionEntry::ModelChange(_) => "entry:model_change".to_string(),
+            SessionEntry::ThinkingLevelChange(_) => "entry:thinking_change".to_string(),
+            SessionEntry::ActiveToolsChange(_) => "entry:active_tools".to_string(),
+            _ => "entry:other".to_string(),
+        },
+        SessionMutation::Record { record } => match record.record.as_ref() {
+            pi_session::LaneRecordEntry::OperationStarted { .. } => "record:op_started".to_string(),
+            pi_session::LaneRecordEntry::StepAttempt { .. } => "record:step_attempt".to_string(),
+            pi_session::LaneRecordEntry::ToolStarted { tool_name, .. } => {
+                format!("record:tool_started:{tool_name}")
+            }
+            pi_session::LaneRecordEntry::OperationFinished { .. } => {
+                "record:op_finished".to_string()
+            }
+            _ => "record:other".to_string(),
+        },
+        SessionMutation::Lane { .. } => "lane".to_string(),
+        SessionMutation::Fact { .. } => "fact".to_string(),
+    }
+}
+
+#[async_trait]
+impl SessionJournal for DurabilityProbeJournal {
+    fn location(&self) -> &SessionLocation {
+        &self.location
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.state.materialized.load(Ordering::Acquire)
+    }
+
+    async fn materialize(
+        &mut self,
+        _header: &SessionHeader,
+        _backlog: &[SessionMutation],
+    ) -> Result<bool, HistoryError> {
+        Ok(!self.state.materialized.swap(true, Ordering::AcqRel))
+    }
+
+    async fn append(
+        &mut self,
+        batch: &[SessionMutation],
+        durability: pi_session::CommitDurability,
+    ) -> Result<(), HistoryError> {
+        let kinds = batch.iter().map(classify_mutation).collect();
+        self.state
+            .appends
+            .lock()
+            .unwrap()
+            .push(RecordedAppend { durability, kinds });
+        Ok(())
+    }
+
+    async fn sync(&mut self) -> Result<(), HistoryError> {
+        self.state.sync_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+struct ReplayClassifiedTool {
+    name: &'static str,
+    replay: pi_core::ToolReplay,
+}
+
+#[async_trait]
+impl Tool for ReplayClassifiedTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_string(),
+            label: self.name.to_string(),
+            description: self.name.to_string(),
+            parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+
+    fn replay_policy(&self) -> pi_core::ToolReplay {
+        self.replay
+    }
+
+    async fn execute(
+        &self,
+        _context: ToolContext,
+        _tool_call_id: ToolCallId,
+        _input: Arc<serde_json::value::RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::text(format!("ok:{}", self.name)))
+    }
+}
+
+struct ReplayToolsPlugin {
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+#[pi_plugin::plugin]
+impl Plugin for ReplayToolsPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("replay-tools-plugin")
+    }
+
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        for tool in &self.tools {
+            registry.register_tool(Arc::clone(tool))?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn single_turn_prompt_uses_two_durable_boundaries_and_syncs_on_close() {
+    use pi_session::CommitDurability;
+
+    let (journal, probe) = DurabilityProbeJournal::materialized("prompt-durability");
+    let opened = pi_session::OpenedJournal::from_loaded(
+        pi_session::LoadedSessionJournal {
+            header: SessionHeader::new("prompt-durability"),
+            mutations: Vec::new(),
+            modified_at_ms: Some(1.0),
+        },
+        Box::new(journal),
+    );
+    let runtime = PiRuntime::builder()
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            "hello".to_string(),
+        )]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::open_standalone(runtime, opened, SessionOptions::default())
+        .await
+        .unwrap();
+    // Clear initial configuration appends from open_standalone.
+    probe.appends.lock().unwrap().clear();
+
+    session.prompt("ping").await.unwrap();
+    let appends = probe.appends.lock().unwrap().clone();
+    assert_eq!(
+        appends,
+        vec![
+            RecordedAppend {
+                durability: CommitDurability::Buffered,
+                kinds: vec!["record:op_started".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Buffered,
+                kinds: vec!["entry:user".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Buffered,
+                kinds: vec!["record:step_attempt".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Durable,
+                kinds: vec!["entry:assistant".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Durable,
+                kinds: vec!["record:op_finished".to_string()],
+            },
+        ]
+    );
+    let durable_count = appends
+        .iter()
+        .filter(|item| item.durability == CommitDurability::Durable)
+        .count();
+    assert_eq!(durable_count, 2);
+
+    assert_eq!(probe.sync_calls.load(Ordering::Acquire), 0);
+    session.close().await.unwrap();
+    assert_eq!(probe.sync_calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn deferred_session_first_prompt_still_materializes_on_user_message() {
+    use pi_session::CommitDurability;
+
+    let (journal, probe) = DurabilityProbeJournal::deferred("deferred-first-prompt");
+    let runtime = PiRuntime::builder()
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            "first reply".to_string(),
+        )]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::create_standalone(
+        runtime,
+        SessionPersistenceConfig::Journal(Box::new(journal)),
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!probe.materialized.load(Ordering::Acquire));
+
+    session.prompt("first user message").await.unwrap();
+    assert!(probe.materialized.load(Ordering::Acquire));
+    // OperationStarted + User materialized together; subsequent appends are StepAttempt, Assistant, OperationFinished.
+    let appends = probe.appends.lock().unwrap().clone();
+    assert_eq!(
+        appends,
+        vec![
+            RecordedAppend {
+                durability: CommitDurability::Buffered,
+                kinds: vec!["record:step_attempt".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Durable,
+                kinds: vec!["entry:assistant".to_string()],
+            },
+            RecordedAppend {
+                durability: CommitDurability::Durable,
+                kinds: vec!["record:op_finished".to_string()],
+            },
+        ]
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_safe_tools_batch_tool_started_and_buffer_tool_phase() {
+    use pi_session::CommitDurability;
+
+    let (journal, probe) = DurabilityProbeJournal::materialized("safe-tools-batch");
+    let opened = pi_session::OpenedJournal::from_loaded(
+        pi_session::LoadedSessionJournal {
+            header: SessionHeader::new("safe-tools-batch"),
+            mutations: Vec::new(),
+            modified_at_ms: Some(1.0),
+        },
+        Box::new(journal),
+    );
+    let plugin = ReplayToolsPlugin {
+        tools: vec![Arc::new(ReplayClassifiedTool {
+            name: "read_mock",
+            replay: pi_core::ToolReplay::Safe,
+        })],
+    };
+    let tool_calls = (0..4)
+        .map(|i| {
+            ToolCall::new(
+                format!("call-{i}"),
+                "read_mock",
+                pi_core::json::parse_raw_value(b"{}").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let runtime = PiRuntime::builder()
+        .plugin(plugin)
+        .provider(ScriptedProviderPlugin::scripted([
+            ScriptedTurn::ToolCalls(tool_calls),
+            ScriptedTurn::Text("done".to_string()),
+        ]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::open_standalone(runtime, opened, SessionOptions::default())
+        .await
+        .unwrap();
+    probe.appends.lock().unwrap().clear();
+
+    session.prompt("read four files").await.unwrap();
+    let appends = probe.appends.lock().unwrap().clone();
+
+    // Find the batched ToolStarted commit.
+    let tool_started_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| {
+            a.kinds
+                .iter()
+                .any(|k| k.starts_with("record:tool_started:"))
+        })
+        .collect();
+    assert_eq!(
+        tool_started_appends.len(),
+        1,
+        "all 4 parallel safe tools must commit ToolStarted in a single batch"
+    );
+    assert_eq!(
+        tool_started_appends[0].durability,
+        CommitDurability::Buffered
+    );
+    assert_eq!(tool_started_appends[0].kinds.len(), 4);
+
+    // Every read-only ToolResult must also be Buffered.
+    let tool_result_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| a.kinds.iter().any(|k| k.starts_with("entry:tool_result:")))
+        .collect();
+    assert_eq!(tool_result_appends.len(), 4);
+    assert!(
+        tool_result_appends
+            .iter()
+            .all(|a| a.durability == CommitDurability::Buffered)
+    );
+    // Across the entire 2-turn tool loop, only Assistant#1, Assistant#2, and
+    // OperationFinished should be Durable (3 total, 0 in tool phase).
+    let durable_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| a.durability == CommitDurability::Durable)
+        .collect();
+    assert_eq!(
+        durable_appends.len(),
+        3,
+        "unexpected Durable appends: {durable_appends:#?}"
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_parallel_tools_upgrade_batch_start_and_side_effect_result_to_durable() {
+    use pi_session::CommitDurability;
+
+    let (journal, probe) = DurabilityProbeJournal::materialized("mixed-tools-batch");
+    let opened = pi_session::OpenedJournal::from_loaded(
+        pi_session::LoadedSessionJournal {
+            header: SessionHeader::new("mixed-tools-batch"),
+            mutations: Vec::new(),
+            modified_at_ms: Some(1.0),
+        },
+        Box::new(journal),
+    );
+    let plugin = ReplayToolsPlugin {
+        tools: vec![
+            Arc::new(ReplayClassifiedTool {
+                name: "read_mock",
+                replay: pi_core::ToolReplay::Safe,
+            }),
+            Arc::new(ReplayClassifiedTool {
+                name: "edit_mock",
+                replay: pi_core::ToolReplay::Never,
+            }),
+        ],
+    };
+    let tool_calls = vec![
+        ToolCall::new(
+            "safe-1",
+            "read_mock",
+            pi_core::json::parse_raw_value(b"{}").unwrap(),
+        ),
+        ToolCall::new(
+            "unsafe-1",
+            "edit_mock",
+            pi_core::json::parse_raw_value(b"{}").unwrap(),
+        ),
+        ToolCall::new(
+            "safe-2",
+            "read_mock",
+            pi_core::json::parse_raw_value(b"{}").unwrap(),
+        ),
+    ];
+    let runtime = PiRuntime::builder()
+        .plugin(plugin)
+        .provider(ScriptedProviderPlugin::scripted([
+            ScriptedTurn::ToolCalls(tool_calls),
+            ScriptedTurn::Text("edited".to_string()),
+        ]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::open_standalone(runtime, opened, SessionOptions::default())
+        .await
+        .unwrap();
+    probe.appends.lock().unwrap().clear();
+
+    session.prompt("read and edit").await.unwrap();
+    let appends = probe.appends.lock().unwrap().clone();
+
+    let tool_started_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| {
+            a.kinds
+                .iter()
+                .any(|k| k.starts_with("record:tool_started:"))
+        })
+        .collect();
+    assert_eq!(tool_started_appends.len(), 1);
+    assert_eq!(
+        tool_started_appends[0].durability,
+        CommitDurability::Durable,
+        "any non-safe tool in the wave upgrades the ToolStarted batch to Durable"
+    );
+    assert_eq!(tool_started_appends[0].kinds.len(), 3);
+
+    let tool_result_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| a.kinds.iter().any(|k| k.starts_with("entry:tool_result:")))
+        .collect();
+    assert_eq!(tool_result_appends.len(), 3);
+    // Intermediate results buffer while the last result of a wave containing any
+    // non-safe tool commits Durable once for the entire wave.
+    assert!(
+        tool_result_appends[..2]
+            .iter()
+            .all(|a| a.durability == CommitDurability::Buffered)
+    );
+    assert_eq!(tool_result_appends[2].durability, CommitDurability::Durable);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_side_effect_tools_batch_durability_to_single_wave_sync() {
+    use pi_session::CommitDurability;
+
+    let (journal, probe) = DurabilityProbeJournal::materialized("parallel-edits-batch");
+    let opened = pi_session::OpenedJournal::from_loaded(
+        pi_session::LoadedSessionJournal {
+            header: SessionHeader::new("parallel-edits-batch"),
+            mutations: Vec::new(),
+            modified_at_ms: Some(1.0),
+        },
+        Box::new(journal),
+    );
+    let plugin = ReplayToolsPlugin {
+        tools: vec![Arc::new(ReplayClassifiedTool {
+            name: "edit_mock",
+            replay: pi_core::ToolReplay::Never,
+        })],
+    };
+    let tool_calls = (0..3)
+        .map(|i| {
+            ToolCall::new(
+                format!("edit-{i}"),
+                "edit_mock",
+                pi_core::json::parse_raw_value(b"{}").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let runtime = PiRuntime::builder()
+        .plugin(plugin)
+        .provider(ScriptedProviderPlugin::scripted([
+            ScriptedTurn::ToolCalls(tool_calls),
+            ScriptedTurn::Text("all edited".to_string()),
+        ]))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::open_standalone(runtime, opened, SessionOptions::default())
+        .await
+        .unwrap();
+    probe.appends.lock().unwrap().clear();
+
+    session.prompt("three parallel edits").await.unwrap();
+    let appends = probe.appends.lock().unwrap().clone();
+
+    let tool_result_appends: Vec<&RecordedAppend> = appends
+        .iter()
+        .filter(|a| a.kinds == vec!["entry:tool_result:edit_mock"])
+        .collect();
+    assert_eq!(tool_result_appends.len(), 3);
+    assert_eq!(
+        tool_result_appends[0].durability,
+        CommitDurability::Buffered
+    );
+    assert_eq!(
+        tool_result_appends[1].durability,
+        CommitDurability::Buffered
+    );
+    assert_eq!(tool_result_appends[2].durability, CommitDurability::Durable);
+    session.close().await.unwrap();
 }

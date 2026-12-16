@@ -20,7 +20,7 @@ harness = false
 pi-plugin = { workspace = true, features = ["native", "ratatui", "channel"] }
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
-base64 = "0.22"
+base64 = "0.23.1"
 chrono = "0.4.42"
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -65,7 +65,7 @@ rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 similar.workspace = true
-termina = "0.3.3"
+termina = "0.4.0"
 tempfile = "3.21.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "signal", "net"] }
@@ -82,5 +82,6 @@ axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true
+pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
 reqwest.workspace = true
 pi-test-support.workspace = true

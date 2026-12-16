@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep_searcher::{
+    BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch,
+};
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
@@ -19,7 +21,7 @@ use pi_tool_support::{
     require_str, require_tool_cwd, resolve_to_cwd, spec, truncate_lines_by_bytes,
 };
 use serde_json::{Map, Value, json, value::RawValue};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -274,21 +276,21 @@ async fn execute_grep(
             .get("hashline")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let matcher = build_matcher(&pattern, literal, ignore_case)?;
-    let metadata = std::fs::metadata(&path)
-        .map_err(|_| execution(format!("Path not found: {}", path.display())))?;
-    context.signal().check().map_err(|_| ToolError::Aborted)?;
-    let search_is_directory = metadata.is_dir();
-    if !search_is_directory && !metadata.is_file() {
-        return Err(execution(format!(
-            "Path is not a file or directory: {}",
-            path.display()
-        )));
-    }
     let signal = context.signal().clone();
     let result = tokio::task::spawn_blocking(move || {
+        let matcher = build_matcher(&pattern, literal, ignore_case)?;
+        let metadata = std::fs::metadata(&path)
+            .map_err(|_| execution(format!("Path not found: {}", path.display())))?;
+        signal.check().map_err(|_| ToolError::Aborted)?;
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(execution(format!(
+                "Path is not a file or directory: {}",
+                path.display()
+            )));
+        }
         search_files(
             &path,
+            &metadata,
             glob.as_deref(),
             &matcher,
             SearchOptions {
@@ -368,15 +370,49 @@ struct SearchOutcome {
     output_line_count: usize,
 }
 
+fn path_targets_git_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::Normal(name) if name == ".git"))
+}
+
+fn build_searcher(context_lines: usize) -> Searcher {
+    // SAFETY: `MmapChoice::auto()` follows ripgrep's standard fast-path heuristic for
+    // regular files on local filesystems while falling back to buffered reads otherwise.
+    let mmap = unsafe { MmapChoice::auto() };
+    SearcherBuilder::new()
+        .line_number(true)
+        .before_context(context_lines)
+        .after_context(context_lines)
+        .binary_detection(BinaryDetection::quit(b'\0'))
+        .memory_map(mmap)
+        .build()
+}
+
+struct WorkerBatchFlush<'a> {
+    local: Vec<FileMatchBatch>,
+    shared: &'a Mutex<Vec<FileMatchBatch>>,
+}
+
+impl Drop for WorkerBatchFlush<'_> {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            self.shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .append(&mut self.local);
+        }
+    }
+}
+
 fn search_files(
     path: &Path,
+    metadata: &std::fs::Metadata,
     glob: Option<&str>,
     matcher: &RegexMatcher,
     options: SearchOptions,
     signal: &pi_core::AbortSignal,
 ) -> Result<SearchOutcome, ToolError> {
     let mut outcome = SearchOutcome::default();
-    let metadata = std::fs::metadata(path).map_err(|error| execution(error.to_string()))?;
     let override_root = if metadata.is_dir() {
         path
     } else {
@@ -400,12 +436,7 @@ fn search_files(
         .transpose()?;
 
     if metadata.is_file() {
-        let mut searcher = SearcherBuilder::new()
-            .line_number(true)
-            .before_context(options.context_lines)
-            .after_context(options.context_lines)
-            .binary_detection(BinaryDetection::quit(b'\0'))
-            .build();
+        let mut searcher = build_searcher(options.context_lines);
         // Like rg, explicitly named files are searched even when a glob would exclude them.
         search_single_file(path, matcher, options, signal, &mut searcher, &mut outcome)?;
     } else {
@@ -415,7 +446,8 @@ fn search_files(
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            .clamp(1, 8);
+            .clamp(1, 16);
+        let skip_git_dirs = !path_targets_git_dir(path);
         let mut builder = WalkBuilder::new(path);
         builder
             .threads(threads)
@@ -423,6 +455,13 @@ fn search_files(
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true);
+        if skip_git_dirs {
+            builder.filter_entry(|entry| {
+                !(entry.depth() > 0
+                    && entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && entry.file_name() == ".git")
+            });
+        }
         if let Some(overrides) = overrides {
             builder.overrides(overrides);
         }
@@ -436,12 +475,11 @@ fn search_files(
         let batches_ref = &batches;
 
         builder.build_parallel().run(|| {
-            let mut searcher = SearcherBuilder::new()
-                .line_number(true)
-                .before_context(options.context_lines)
-                .after_context(options.context_lines)
-                .binary_detection(BinaryDetection::quit(b'\0'))
-                .build();
+            let mut searcher = build_searcher(options.context_lines);
+            let mut local_batches = WorkerBatchFlush {
+                local: Vec::new(),
+                shared: batches_ref,
+            };
             Box::new(move |entry| {
                 if signal.is_aborted() {
                     let mut guard = first_error_ref
@@ -481,10 +519,7 @@ fn search_files(
                         let contributed = batch
                             .match_count
                             .saturating_add(usize::from(batch.had_extra_match));
-                        batches_ref
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(batch);
+                        local_batches.local.push(batch);
                         let total = approx_matches_ref.fetch_add(contributed, Ordering::Relaxed)
                             + contributed;
                         if total > options.limit {
@@ -583,7 +618,7 @@ struct PerFileSink<'a> {
     match_count: usize,
     had_extra_match: bool,
     trailing_context_end: Option<u64>,
-    had_bom: bool,
+    line1_raw_for_bom: Option<(usize, String)>,
 }
 
 impl PerFileSink<'_> {
@@ -598,8 +633,11 @@ impl PerFileSink<'_> {
         if below_limit || in_window {
             let text = String::from_utf8_lossy(bytes);
             let line = sanitize_line(&text);
-            let (body, truncated) =
-                format_line(line, line_number, self.options.hashline, self.had_bom);
+            let (body, truncated) = format_line(line, line_number, self.options.hashline, false);
+            let entry_idx = self.entries.len();
+            if self.options.hashline && line_number == 1 {
+                self.line1_raw_for_bom = Some((entry_idx, line.to_string()));
+            }
             self.entries.push(FileEntry {
                 line_number,
                 is_match,
@@ -624,6 +662,20 @@ impl PerFileSink<'_> {
                     .is_some_and(|end| line_number < end)
         }
     }
+}
+
+fn file_starts_with_utf8_bom(file: &Path) -> std::io::Result<bool> {
+    let mut handle = std::fs::File::open(file)?;
+    let mut buf = [0u8; 3];
+    let mut total = 0;
+    while total < 3 {
+        let n = handle.read(&mut buf[total..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        total += n;
+    }
+    Ok(buf == *b"\xef\xbb\xbf")
 }
 
 impl Sink for PerFileSink<'_> {
@@ -667,25 +719,26 @@ fn collect_file_matches(
         match_count: 0,
         had_extra_match: false,
         trailing_context_end: None,
-        had_bom: false,
+        line1_raw_for_bom: None,
     };
-    let result = if options.hashline {
-        let opened = std::fs::File::open(file).map_err(|error| execution(error.to_string()))?;
-        let mut reader = BufReader::new(opened);
-        sink.had_bom = reader
-            .fill_buf()
-            .map_err(|error| execution(error.to_string()))?
-            .starts_with(b"\xef\xbb\xbf");
-        searcher.search_reader(matcher, reader, &mut sink)
-    } else {
-        searcher.search_path(matcher, file, &mut sink)
-    };
-    result.map_err(|error| execution(format!("{}: {error}", file.display())))?;
+    searcher
+        .search_path(matcher, file, &mut sink)
+        .map_err(|error| execution(format!("{}: {error}", file.display())))?;
     if signal.is_aborted() {
         return Err(ToolError::Aborted);
     }
     if sink.entries.is_empty() && !sink.had_extra_match {
         return Ok(None);
+    }
+    // Only probe UTF-8 BOM when hashline mode actually matched line 1, avoiding extra file
+    // opens across every non-matching file in the repository.
+    if let Some((entry_idx, raw_line)) = sink.line1_raw_for_bom
+        && file_starts_with_utf8_bom(file)
+            .map_err(|error| execution(format!("{}: {error}", file.display())))?
+    {
+        let (body, truncated) = format_line(&raw_line, 1, true, true);
+        sink.entries[entry_idx].body = body;
+        sink.entries[entry_idx].truncated = truncated;
     }
     Ok(Some(FileMatchBatch {
         display_path: format_path(file, search_root, true),
@@ -869,6 +922,32 @@ fn truncate_line(line: &str) -> (String, bool) {
 mod tests {
     use super::*;
     use pi_core::AbortHandle;
+
+    #[tokio::test]
+    async fn skips_git_dir_by_default_but_searches_when_explicitly_targeted() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(git_dir.join("config"), "secret_git_marker = true\n").unwrap();
+        std::fs::write(dir.path().join("src.rs"), "pub fn visible() {}\n").unwrap();
+
+        let default_res = run_grep(dir.path(), json!({"pattern": "secret_git_marker"})).await;
+        assert_eq!(result_text(&default_res), "No matches found");
+
+        let explicit_dir_res = run_grep(
+            dir.path(),
+            json!({"pattern": "secret_git_marker", "path": ".git"}),
+        )
+        .await;
+        assert!(result_text(&explicit_dir_res).contains("config:1: secret_git_marker = true"));
+
+        let explicit_file_res = run_grep(
+            dir.path(),
+            json!({"pattern": "secret_git_marker", "path": ".git/config"}),
+        )
+        .await;
+        assert!(result_text(&explicit_file_res).contains("config:1: secret_git_marker = true"));
+    }
 
     #[tokio::test]
     async fn hashline_output_requires_configured_extension() {

@@ -123,7 +123,7 @@ async fn assert_reload_keeps_current_state(materialized: bool) {
     session
         .queue()
         .enqueue_message(
-            Message::User(UserMessage::text("queued input", 1)),
+            Message::user(UserMessage::text("queued input", 1)),
             QueueKind::NextRun,
         )
         .await

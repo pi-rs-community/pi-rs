@@ -40,14 +40,14 @@ async fn tool_event_results_preserve_legacy_structured_content() {
                 tool_call_id,
                 tool_name,
                 args: raw_json_value(&input["args"]),
-                partial_result: result,
+                partial_result: Box::new(result),
             }
         } else {
             AgentEvent::ToolExecutionEnd {
                 duration_ms: input.get("durationMs").and_then(Value::as_u64),
                 tool_call_id,
                 tool_name,
-                result,
+                result: Box::new(result),
                 is_error: false,
             }
         };

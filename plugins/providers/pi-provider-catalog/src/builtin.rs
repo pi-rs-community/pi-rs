@@ -27,11 +27,12 @@ use super::oauth::{
 };
 use super::refresh::legacy_radius_gateway_config;
 
+#[derive(Clone)]
 pub struct BuiltinProviderSet {
     pub(super) transport: Arc<dyn HttpTransport>,
     codex_transport_options: CodexTransportOptions,
     pub(super) stored_credentials: BTreeMap<String, StoredCredential>,
-    pub(super) openrouter_catalog: Vec<pi_core::ModelSpec>,
+    pub(super) openrouter_catalog: Arc<[Arc<pi_core::ModelSpec>]>,
     pub(super) radius_catalogs: BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
     pub(super) radius_dynamic_all: BTreeMap<String, Option<Vec<pi_core::AnyModelSpec>>>,
     pub(super) refreshed_radius: BTreeMap<String, Vec<pi_core::ModelSpec>>,
@@ -188,7 +189,7 @@ impl BuiltinProviderSet {
         Ok(Self {
             transport,
             codex_transport_options,
-            openrouter_catalog: pi_plugin_openrouter::openrouter_models(),
+            openrouter_catalog: pi_plugin_openrouter::openrouter_shared_models(),
             radius_catalogs,
             radius_dynamic_all,
             refreshed_radius: BTreeMap::new(),
@@ -326,12 +327,16 @@ impl BuiltinProviderSet {
             .entry(config.primary_provider.clone())
             .or_default();
         for (id, variables) in environments {
+            let stored = self.stored_credentials.get(&id);
             let explicit = config.selected_api_key(&id);
-            let available = explicit.as_ref().is_some_and(|key| !key.trim().is_empty())
+            let mut available = explicit.as_ref().is_some_and(|key| !key.trim().is_empty())
                 || variables.iter().any(|key| config.lookup_env(key).is_some())
-                || self.stored_credentials.get(&id).is_some_and(|credential| {
+                || stored.is_some_and(|credential| {
                     (!credential.is_oauth() || id != "openai") && credential.secret().is_some()
                 });
+            if id.starts_with("cloudflare-") {
+                available &= cloudflare_route_configured(&id, stored, config);
+            }
             let environment = variables
                 .into_iter()
                 .map(|key| (key, CredentialKind::ApiKey))
@@ -520,7 +525,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     xai_source: Arc<dyn pi_provider::CredentialSource>,
     stored_credentials: &BTreeMap<String, StoredCredential>,
     stored_copilot: Option<(String, GitHubCopilotStoredMetadata)>,
-    openrouter_catalog: Vec<pi_core::ModelSpec>,
+    openrouter_catalog: Arc<[Arc<pi_core::ModelSpec>]>,
 ) -> S {
     let openai_key = config
         .selected_api_key("openai")
@@ -768,15 +773,15 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
-            OpenRouterPlugin::new_with_transport(openrouter_initial.clone(), Arc::clone(&transport))
-                .map(|plugin| {
-                    plugin
-                        .with_catalog(openrouter_catalog.clone())
-                        .with_credential_source(
-                            Arc::clone(&openrouter_source),
-                            Arc::clone(&transport),
-                        )
-                })
+            OpenRouterPlugin::with_shared_catalog_and_transport(
+                openrouter_initial.clone(),
+                Arc::clone(&openrouter_catalog),
+                Arc::clone(&transport),
+            )
+            .map(|plugin| {
+                plugin
+                    .with_credential_source(Arc::clone(&openrouter_source), Arc::clone(&transport))
+            })
         }
     });
 
@@ -849,16 +854,7 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
                 .iter()
                 .any(|key| config.lookup_env(key).is_some());
         if definition.id.starts_with("cloudflare-") {
-            for key in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
-                if key == "CLOUDFLARE_GATEWAY_ID" && definition.id != "cloudflare-ai-gateway" {
-                    continue;
-                }
-                available &= stored
-                    .and_then(StoredCredential::environment)
-                    .and_then(|env| env.get(key))
-                    .is_some()
-                    || config.lookup_env(key).is_some();
-            }
+            available &= cloudflare_route_configured(&definition.id, stored, config);
         }
         let source: Arc<dyn pi_provider::CredentialSource> = Arc::new(
             AuthCredentialSource::new(config.credentials.clone(), &definition.id)
@@ -1015,30 +1011,37 @@ fn initial_radius_catalogs(
         ("Radius".to_owned(), default_gateway, default_models),
     );
     dynamic_all.insert("radius".to_owned(), default_all);
-    let mut model_options = pi_plugin_models::ModelsPluginOptions::programmatic();
-    if let Some((label, content)) = &config.models_document {
-        model_options = model_options.with_models_document(label, content);
-    }
-    for (id, value) in &config.provider_model_configs {
-        model_options = model_options.extension_provider_config(id.clone(), value.clone());
-    }
-    if let Ok(models_file) = pi_plugin_models::ModelsPlugin::load(model_options) {
-        for (id, name, base_url) in models_file.radius_oauth_providers() {
-            let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
-            let legacy = legacy_radius_gateway_config(stored_credentials, id.as_str());
-            let initial = pi_plugin_gateways::radius::resolve_radius_models(
-                id.as_str(),
-                &gateway,
-                config.radius_cached_models.get(id.as_str()).cloned(),
-                legacy.as_ref(),
-            );
-            let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
-                id.as_str(),
-                config.radius_cached_all_models.get(id.as_str()).cloned(),
-                legacy.as_ref(),
-            );
-            catalogs.insert(id.to_string(), (name, gateway, initial));
-            dynamic_all.insert(id.to_string(), initial_all);
+    let models_may_declare_radius = !config.provider_model_configs.is_empty()
+        || config
+            .models_document
+            .as_ref()
+            .is_some_and(|(_, content)| content.contains("radius"));
+    if models_may_declare_radius {
+        let mut model_options = pi_plugin_models::ModelsPluginOptions::programmatic();
+        if let Some((label, content)) = &config.models_document {
+            model_options = model_options.with_models_document(label, content);
+        }
+        for (id, value) in &config.provider_model_configs {
+            model_options = model_options.extension_provider_config(id.clone(), value.clone());
+        }
+        if let Ok(models_file) = pi_plugin_models::ModelsPlugin::load(model_options) {
+            for (id, name, base_url) in models_file.radius_oauth_providers() {
+                let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
+                let legacy = legacy_radius_gateway_config(stored_credentials, id.as_str());
+                let initial = pi_plugin_gateways::radius::resolve_radius_models(
+                    id.as_str(),
+                    &gateway,
+                    config.radius_cached_models.get(id.as_str()).cloned(),
+                    legacy.as_ref(),
+                );
+                let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+                    id.as_str(),
+                    config.radius_cached_all_models.get(id.as_str()).cloned(),
+                    legacy.as_ref(),
+                );
+                catalogs.insert(id.to_string(), (name, gateway, initial));
+                dynamic_all.insert(id.to_string(), initial_all);
+            }
         }
     }
     (catalogs, dynamic_all)
@@ -1070,6 +1073,9 @@ fn is_dedicated_builtin_provider(
 fn configured_transport(
     config: &ProviderCatalogConfig,
 ) -> Result<Arc<dyn HttpTransport>, RuntimeError> {
+    if let Some(transport) = &config.shared_transport {
+        return Ok(Arc::clone(transport));
+    }
     let mut transport_config = config.transport_config.clone();
     if transport_config.proxy.is_none() {
         transport_config.proxy = config.http_proxy.clone();
@@ -1091,6 +1097,27 @@ fn builtin_source(
         provider,
         config.selected_api_key(provider),
     )
+}
+
+fn cloudflare_route_configured(
+    provider_id: &str,
+    stored: Option<&StoredCredential>,
+    config: &ProviderCatalogConfig,
+) -> bool {
+    for key in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        if key == "CLOUDFLARE_GATEWAY_ID" && provider_id != "cloudflare-ai-gateway" {
+            continue;
+        }
+        let present = stored
+            .and_then(StoredCredential::environment)
+            .and_then(|env| env.get(key))
+            .is_some()
+            || config.lookup_env(key).is_some();
+        if !present {
+            return false;
+        }
+    }
+    true
 }
 
 fn stored_secret(

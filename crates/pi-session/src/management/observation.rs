@@ -96,6 +96,40 @@ impl SessionObservation {
         self.version
     }
 
+    /// Non-blocking drain of the next immediately buffered update (event or reset).
+    /// Returns `None` when no update is immediately ready (call [`Self::recv`] to
+    /// await further updates or observe channel termination).
+    pub fn try_recv(&mut self) -> Option<SessionUpdate> {
+        loop {
+            if let Some(reset) = self.synchronize() {
+                return Some(reset);
+            }
+            match self.subscription.events.try_recv() {
+                Ok(event) => {
+                    if let Some(reset) = self.synchronize() {
+                        return Some(reset);
+                    }
+                    if event.revision > self.version.revision {
+                        self.version.revision = event.revision;
+                        return Some(SessionUpdate::Event {
+                            version: self.version,
+                            event: event.event,
+                        });
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(missed_events)) => {
+                    if let Some(reset) = self.synchronize() {
+                        return Some(reset);
+                    }
+                    return Some(self.reset(SessionResetReason::Lagged { missed_events }));
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return None,
+            }
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<SessionUpdate> {
         loop {
             if let Some(reset) = self.synchronize() {

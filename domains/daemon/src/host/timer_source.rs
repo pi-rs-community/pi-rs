@@ -1,12 +1,56 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
 use pi_daemon_kernel::{DaemonError, DueTimerJob, DueTimerSource, TimerRunOutcome};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_cwd,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkspacesStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl WorkspacesStamp {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CachedPresets {
+    loaded: bool,
+    stamp: Option<WorkspacesStamp>,
+    disk_presets: Vec<NamedWorkspacePreset>,
+}
 
 /// Coding-domain [`DueTimerSource`] scanning `<agent_dir>/schedule` and trusted project
 /// `.pi/schedule` stores via [`pi_plugin_schedule::claim_due_jobs`], keeping per-job OS `flock`
@@ -18,6 +62,7 @@ pub struct CodingTimerSource {
     project_trust: ProjectTrustService,
     extra_project_store_roots: Vec<PathBuf>,
     extra_presets: BTreeMap<String, NamedWorkspacePreset>,
+    cached_presets: Arc<Mutex<CachedPresets>>,
 }
 
 impl std::fmt::Debug for CodingTimerSource {
@@ -42,6 +87,7 @@ impl CodingTimerSource {
             project_trust,
             extra_project_store_roots: Vec::new(),
             extra_presets: BTreeMap::new(),
+            cached_presets: Arc::new(Mutex::new(CachedPresets::default())),
         }
     }
 
@@ -90,11 +136,34 @@ impl CodingTimerSource {
         // 3. Configured workspace presets (`<agent_dir>/workspaces.json` + programmatic presets)
         //    whose project root is trusted for `.pi` resource access.
         let mut presets: Vec<NamedWorkspacePreset> = self.extra_presets.values().cloned().collect();
-        if let Ok(Some(doc)) =
-            WorkspacesDocument::load_file(&self.agent_dir.join(WORKSPACES_FILE_NAME))
-        {
-            presets.extend(doc.workspaces().iter().cloned());
-        }
+        let workspaces_path = self.agent_dir.join(WORKSPACES_FILE_NAME);
+        let current_stamp = fs::metadata(&workspaces_path)
+            .ok()
+            .map(|meta| WorkspacesStamp::from_metadata(&meta));
+        let disk_presets = {
+            let mut guard = self
+                .cached_presets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.loaded && guard.stamp == current_stamp {
+                guard.disk_presets.clone()
+            } else {
+                let loaded = if current_stamp.is_some() {
+                    WorkspacesDocument::load_file(&workspaces_path)
+                        .ok()
+                        .flatten()
+                        .map(|doc| doc.workspaces().to_vec())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                guard.loaded = true;
+                guard.stamp = current_stamp;
+                guard.disk_presets = loaded.clone();
+                loaded
+            }
+        };
+        presets.extend(disk_presets);
         for preset in presets {
             if let Ok(cwd) = resolve_preset_cwd(&preset, &self.agent_dir) {
                 cwd_to_preset_name

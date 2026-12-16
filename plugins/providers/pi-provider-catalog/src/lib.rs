@@ -21,7 +21,9 @@ pub use builtin::{BuiltinProviderSet, ProviderPluginSink};
 pub use check::{
     AuthCheckDefaults, AuthCheckOptions, AuthCheckResult, AuthCheckStatus, check_provider_auth,
 };
-pub use config::{DEFAULT_PRIMARY_BASE_URL, DEFAULT_PRIMARY_PROVIDER, ProviderCatalogConfig};
+pub use config::{
+    DEFAULT_PRIMARY_BASE_URL, DEFAULT_PRIMARY_PROVIDER, ProviderCatalogConfig, RadiusCacheWriter,
+};
 pub use dynamic::{
     DynamicProviderCandidate, DynamicProviderOverlay, DynamicProviderPreparation,
     DynamicProviderSeed,

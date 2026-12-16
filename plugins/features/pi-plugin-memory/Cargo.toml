@@ -13,11 +13,10 @@ fs2 = "0.4.3"
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
 pi-utils.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 tempfile = "3.21.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

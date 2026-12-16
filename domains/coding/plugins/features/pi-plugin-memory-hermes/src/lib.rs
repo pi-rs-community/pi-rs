@@ -364,18 +364,20 @@ impl Plugin for HermesMemoryPlugin {
         context: AgentPluginContext,
         event: pi_plugin::ToolResultEvent,
     ) -> Result<pi_plugin::ToolResultPatch, PluginError> {
-        let validated_args = parse_json::<serde_json::Value>(&event.validated_args)
-            .map_err(|error| PluginError::Failure(error.to_string()))?;
         if !event.result.is_error
             && matches!(event.tool_call.name.as_str(), "read" | "read_file")
             && let Some(cwd) = context.cwd()
-            && let Some(path) = validated_args
+        {
+            let validated_args = parse_json::<serde_json::Value>(&event.validated_args)
+                .map_err(|error| PluginError::Failure(error.to_string()))?;
+            if let Some(path) = validated_args
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-            && let Ok(path) = pi_tool_support::resolve_read_path(&cwd, path)
-        {
-            for target in self.skills.curator_targets(&cwd) {
-                curator::observe_read(&target.root, &path);
+                && let Ok(path) = pi_tool_support::resolve_read_path(&cwd, path)
+            {
+                for target in self.skills.curator_targets(&cwd) {
+                    curator::observe_read(&target.root, &path);
+                }
             }
         }
         Ok(pi_plugin::ToolResultPatch::default())
@@ -503,8 +505,16 @@ impl Plugin for HermesMemoryPlugin {
             .require_cwd()
             .map_err(|error| PluginError::Failure(error.to_string()))?;
         self.skills.bind_project(&cwd);
-        self.core_memory.start_session().map_err(session_error)?;
-        sync_markdown_memories(&self.core_memory, &self.index).map_err(session_error)?;
+        let core_memory = Arc::clone(&self.core_memory);
+        let index = Arc::clone(&self.index);
+        tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            core_memory.start_session()?;
+            sync_markdown_memories(&core_memory, &index)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| PluginError::Failure(format!("memory start sync failed: {error}")))?
+        .map_err(session_error)?;
         if self.coordinator.has_external() {
             let init = ProviderInitContext {
                 session_id: context.identity().id.clone(),
@@ -670,10 +680,15 @@ impl Plugin for HermesMemoryPlugin {
                 .await;
             }
         }
-        if let Ok(snapshot) = context.session.snapshot() {
-            let _ = self.index.index_snapshot(&snapshot);
-        }
-        let _ = self.index.checkpoint();
+        let snapshot = context.session.snapshot().ok();
+        let index = Arc::clone(&self.index);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(snapshot) = snapshot {
+                let _ = index.index_snapshot(&snapshot);
+            }
+            let _ = index.checkpoint();
+        })
+        .await;
         self.review.remove_session(&context.identity().id);
         self.foreground_runs
             .lock()

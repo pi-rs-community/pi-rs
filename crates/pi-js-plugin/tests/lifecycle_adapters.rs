@@ -706,7 +706,7 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
             BeforeAgentStartEvent {
                 prompt_state: None,
                 system_prompt: "base prompt".to_string(),
-                input_messages: vec![Message::User(UserMessage {
+                input_messages: vec![Message::user(UserMessage {
                     content: vec![
                         ContentBlock::Text(TextContent::new("flux: review")),
                         ContentBlock::Image(ImageContent {
@@ -959,7 +959,7 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
             &run_id,
             &signal,
             MessageEndEvent {
-                message: Message::User(UserMessage::text("original", 1)),
+                message: Message::user(UserMessage::text("original", 1)),
             },
         )
         .await;
@@ -1376,7 +1376,7 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
     let (_, signal) = AbortHandle::new();
 
     let mut message = assistant("deep turn");
-    message.content.push(ContentBlock::ToolCall(ToolCall {
+    message.content.push(ContentBlock::tool_call(ToolCall {
         id: ToolCallId::new("tool-call"),
         name: "deep".to_string(),
         arguments: raw_json(nested_value(DEPTH)),

@@ -9,9 +9,12 @@ pub(crate) struct JournalWriter {
     identity: same_file::Handle,
     stamp: FileStamp,
     pending_tail_repair: PendingTailRepair,
+    needs_sync: bool,
     retired: bool,
     #[cfg(test)]
     pub(crate) append_opens: usize,
+    #[cfg(test)]
+    pub(crate) sync_count: usize,
     #[cfg(test)]
     pub(crate) fail_sync: bool,
 }
@@ -63,12 +66,12 @@ impl JournalWriter {
         path: &Path,
         pending_tail_repair: PendingTailRepair,
     ) -> io::Result<Self> {
-        Ok(Self::new(
-            None,
-            same_file::Handle::from_path(path)?,
-            &std::fs::metadata(path)?,
-            pending_tail_repair,
-        ))
+        let identity = same_file::Handle::from_path(path)?;
+        #[cfg(unix)]
+        let metadata = identity.as_file().metadata()?;
+        #[cfg(not(unix))]
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self::new(None, identity, &metadata, pending_tail_repair))
     }
 
     /// The supplied file must have been opened in append mode.
@@ -114,9 +117,12 @@ impl JournalWriter {
             identity,
             stamp: FileStamp::read(metadata),
             pending_tail_repair,
+            needs_sync: false,
             retired: false,
             #[cfg(test)]
             append_opens: 0,
+            #[cfg(test)]
+            sync_count: 0,
             #[cfg(test)]
             fail_sync: false,
         }
@@ -134,26 +140,24 @@ impl JournalWriter {
     ) -> io::Result<()> {
         if self.retired
             || self.identity != *expected
-            || FileStamp::read(&std::fs::metadata(path)?) != self.stamp
-            || !path_has_expected_identity(expected, path)?
-            || self
-                .file
-                .as_ref()
-                .is_some_and(|file| !file_has_expected_identity(expected, file).unwrap_or(false))
+            || !path_matches_stamp(&self.identity, path, &self.stamp)?
+            || self.file.as_ref().is_some_and(|file| {
+                !file_matches_stamp(&self.identity, file, &self.stamp).unwrap_or(false)
+            })
         {
             return Err(changed_file());
         }
         Ok(())
     }
 
-    pub(crate) fn append(&mut self, path: &Path, encoded: &[u8]) -> io::Result<()> {
+    pub(crate) fn append(&mut self, path: &Path, encoded: &[u8], sync: bool) -> io::Result<()> {
         if self.retired {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "session journal writer is permanently closed",
             ));
         }
-        let result = self.append_checked(path, encoded);
+        let result = self.append_checked(path, encoded, sync);
         if result.is_err() {
             // A failed write/sync may have left a prefix on disk. Never retry
             // that batch internally or keep using an unchecked descriptor.
@@ -162,10 +166,58 @@ impl JournalWriter {
         result
     }
 
-    fn append_checked(&mut self, path: &Path, encoded: &[u8]) -> io::Result<()> {
-        if FileStamp::read(&std::fs::metadata(path)?) != self.stamp
-            || !path_has_expected_identity(&self.identity, path)?
+    pub(crate) fn sync(&mut self, path: &Path) -> io::Result<()> {
+        if self.retired {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session journal writer is permanently closed",
+            ));
+        }
+        if !self.needs_sync {
+            return Ok(());
+        }
+        let result = self.sync_checked(path);
+        if result.is_err() {
+            self.file = None;
+        }
+        result
+    }
+
+    fn sync_checked(&mut self, path: &Path) -> io::Result<()> {
+        if !path_matches_stamp(&self.identity, path, &self.stamp)? {
+            return Err(changed_file());
+        }
+        #[cfg(not(unix))]
         {
+            self.file = None;
+        }
+        if self.file.is_none() {
+            let file = OpenOptions::new().append(true).open(path)?;
+            if !file_matches_stamp(&self.identity, &file, &self.stamp)? {
+                return Err(changed_file());
+            }
+            self.file = Some(file);
+        }
+        let file = self.file.as_mut().expect("journal writer was opened");
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_sync) {
+            return Err(io::Error::other("injected journal sync failure"));
+        }
+        file.sync_data()?;
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+        let next = FileStamp::read(&file.metadata()?);
+        if next != self.stamp || !path_matches_stamp(&self.identity, path, &next)? {
+            return Err(changed_file());
+        }
+        self.needs_sync = false;
+        Ok(())
+    }
+
+    fn append_checked(&mut self, path: &Path, encoded: &[u8], sync: bool) -> io::Result<()> {
+        if !path_matches_stamp(&self.identity, path, &self.stamp)? {
             return Err(changed_file());
         }
 
@@ -175,17 +227,17 @@ impl JournalWriter {
             // truncate-capable handle before acquiring append access.
             self.file = None;
             let repair_file = OpenOptions::new().write(true).open(path)?;
-            if FileStamp::read(&repair_file.metadata()?) != self.stamp
-                || !file_has_expected_identity(&self.identity, &repair_file)?
-            {
+            if !file_matches_stamp(&self.identity, &repair_file, &self.stamp)? {
                 return Err(changed_file());
             }
             repair_file.set_len(valid_len)?;
             repair_file.sync_data()?;
-            let repaired = FileStamp::read(&repair_file.metadata()?);
-            if FileStamp::read(&std::fs::metadata(path)?) != repaired
-                || !path_has_expected_identity(&self.identity, path)?
+            #[cfg(test)]
             {
+                self.sync_count += 1;
+            }
+            let repaired = FileStamp::read(&repair_file.metadata()?);
+            if !path_matches_stamp(&self.identity, path, &repaired)? {
                 return Err(changed_file());
             }
             self.stamp = repaired;
@@ -202,9 +254,7 @@ impl JournalWriter {
             {
                 self.append_opens += 1;
             }
-            if FileStamp::read(&file.metadata()?) != self.stamp
-                || !file_has_expected_identity(&self.identity, &file)?
-            {
+            if !file_matches_stamp(&self.identity, &file, &self.stamp)? {
                 return Err(changed_file());
             }
             self.file = Some(file);
@@ -221,24 +271,34 @@ impl JournalWriter {
         if self.pending_tail_repair != PendingTailRepair::None {
             self.pending_tail_repair = PendingTailRepair::None;
             let repaired = FileStamp::read(&file.metadata()?);
-            if FileStamp::read(&std::fs::metadata(path)?) != repaired
-                || !path_has_expected_identity(&self.identity, path)?
-            {
+            if !path_matches_stamp(&self.identity, path, &repaired)? {
                 return Err(changed_file());
             }
             self.stamp = repaired;
             file.sync_data()?;
+            #[cfg(test)]
+            {
+                self.sync_count += 1;
+            }
         }
         file.write_all(encoded)?;
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_sync) {
-            return Err(io::Error::other("injected journal sync failure"));
+        if sync {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_sync) {
+                return Err(io::Error::other("injected journal sync failure"));
+            }
+            file.sync_data()?;
+            #[cfg(test)]
+            {
+                self.sync_count += 1;
+            }
+            self.needs_sync = false;
+        } else {
+            self.needs_sync = true;
         }
-        file.sync_data()?;
         let next = FileStamp::read(&file.metadata()?);
         if next.len != self.stamp.len.saturating_add(encoded.len() as u64)
-            || FileStamp::read(&std::fs::metadata(path)?) != next
-            || !path_has_expected_identity(&self.identity, path)?
+            || !path_matches_stamp(&self.identity, path, &next)?
         {
             return Err(changed_file());
         }
@@ -250,12 +310,59 @@ impl JournalWriter {
     pub(crate) fn has_handle(&self) -> bool {
         self.file.is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn needs_sync(&self) -> bool {
+        self.needs_sync
+    }
 }
 
+fn path_matches_stamp(
+    identity: &same_file::Handle,
+    path: &Path,
+    expected_stamp: &FileStamp,
+) -> io::Result<bool> {
+    if FileStamp::read(&std::fs::metadata(path)?) != *expected_stamp {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        // On Unix, `FileStamp` already verifies `(dev, ino)` from the same
+        // `stat` call, avoiding an extra `open`/`fstat`/`close` via `same_file`.
+        let _ = identity;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        path_has_expected_identity(identity, path)
+    }
+}
+
+fn file_matches_stamp(
+    identity: &same_file::Handle,
+    file: &File,
+    expected_stamp: &FileStamp,
+) -> io::Result<bool> {
+    if FileStamp::read(&file.metadata()?) != *expected_stamp {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        let _ = identity;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        file_has_expected_identity(identity, file)
+    }
+}
+
+#[cfg(not(unix))]
 fn file_has_expected_identity(expected: &same_file::Handle, file: &File) -> io::Result<bool> {
     Ok(same_file::Handle::from_file(file.try_clone()?)? == *expected)
 }
 
+#[cfg(not(unix))]
 fn path_has_expected_identity(expected: &same_file::Handle, path: &Path) -> io::Result<bool> {
     Ok(same_file::Handle::from_path(path)? == *expected)
 }

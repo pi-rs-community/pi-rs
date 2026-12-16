@@ -513,3 +513,78 @@ async fn offline_prepare_with_catalog_skips_openrouter_network_refresh() {
     assert!(diagnostics.is_empty());
     assert!(prepared.stored_credentials.contains_key("openrouter"));
 }
+
+#[tokio::test]
+async fn online_prepare_with_catalog_serves_baseline_without_blocking_on_hanging_endpoints() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hanging_base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    // Accept connections and hold them open without replying so a blocking client would wait 15s.
+    let _holder = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            sockets.push(socket);
+        }
+    });
+
+    let store = CredentialStore::new()
+        .with_api_key("openrouter", "online-swr-test-key")
+        .with_api_key("radius", "online-radius-test-key");
+    let config = ProviderCatalogConfig::from_store(store)
+        .with_offline(false)
+        .with_provider_model_config(
+            "openrouter",
+            json!({
+                "baseUrl": hanging_base
+            }),
+        );
+    let started = std::time::Instant::now();
+    let (prepared, diagnostics) = BuiltinProviderSet::prepare_with_catalog(&config, None)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "online prepare_with_catalog blocked for {elapsed:?} instead of returning baseline via SWR"
+    );
+    assert!(diagnostics.is_empty());
+    assert!(!prepared.openrouter_catalog.is_empty());
+}
+
+#[tokio::test]
+async fn cloudflare_auth_check_requires_route_identifiers_even_with_specialized_models() {
+    use crate::{AuthCheckDefaults, AuthCheckOptions, AuthCheckStatus, check_provider_auth};
+
+    let key_only = ProviderCatalogConfig::from_store(CredentialStore::new())
+        .with_offline(true)
+        .with_env_lookup(Arc::new(|name: &str| {
+            (name == "CLOUDFLARE_API_KEY").then(|| "fixture-secret".to_owned())
+        }));
+    let full = ProviderCatalogConfig::from_store(CredentialStore::new())
+        .with_offline(true)
+        .with_env_lookup(Arc::new(|name: &str| match name {
+            "CLOUDFLARE_API_KEY" => Some("fixture-secret".to_owned()),
+            "CLOUDFLARE_ACCOUNT_ID" => Some("fixture-account".to_owned()),
+            "CLOUDFLARE_GATEWAY_ID" => Some("fixture-gateway".to_owned()),
+            _ => None,
+        }));
+
+    for provider in ["cloudflare-workers-ai", "cloudflare-ai-gateway"] {
+        let options = AuthCheckOptions {
+            provider: Some(provider.to_owned()),
+            ..Default::default()
+        };
+        let missing_route =
+            check_provider_auth(&key_only, &AuthCheckDefaults::default(), &options).await;
+        assert_eq!(
+            missing_route.status,
+            AuthCheckStatus::NotReady,
+            "{provider} must not be ready without route identifiers"
+        );
+        let ready = check_provider_auth(&full, &AuthCheckDefaults::default(), &options).await;
+        assert_eq!(
+            ready.status,
+            AuthCheckStatus::Ready,
+            "{provider} must be ready when key and route identifiers are present"
+        );
+    }
+}

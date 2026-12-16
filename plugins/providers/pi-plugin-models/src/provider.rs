@@ -36,12 +36,13 @@ use crate::config::{PreparedModel, PreparedOverride, PreparedProvider};
 use crate::resolver::{ConfigValueResolver, ResolveError};
 
 pub(crate) struct ModelsJsonProvider {
-    configured: PreparedProvider,
+    configured: Arc<PreparedProvider>,
     fallback: Option<Arc<dyn Provider>>,
     fallback_apis: HashSet<String>,
     resolver: Arc<ConfigValueResolver>,
     transport: Arc<dyn HttpTransport>,
     credentials: Option<crate::ModelCredentialSource>,
+    chat_passthrough: bool,
 }
 
 struct ResolvedRequestConfig {
@@ -68,12 +69,31 @@ impl ModelsJsonProvider {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_transport(
         configured: PreparedProvider,
         fallback: Option<Arc<dyn Provider>>,
         fallback_apis: HashSet<String>,
         resolver: Arc<ConfigValueResolver>,
         transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self::with_shared_transport(
+            Arc::new(configured),
+            fallback,
+            fallback_apis,
+            resolver,
+            transport,
+            false,
+        )
+    }
+
+    pub(crate) fn with_shared_transport(
+        configured: Arc<PreparedProvider>,
+        fallback: Option<Arc<dyn Provider>>,
+        fallback_apis: HashSet<String>,
+        resolver: Arc<ConfigValueResolver>,
+        transport: Arc<dyn HttpTransport>,
+        chat_passthrough: bool,
     ) -> Self {
         Self {
             configured,
@@ -82,6 +102,7 @@ impl ModelsJsonProvider {
             resolver,
             transport,
             credentials: None,
+            chat_passthrough,
         }
     }
 
@@ -384,6 +405,23 @@ impl Provider for ModelsJsonProvider {
         }
     }
 
+    fn chat_model_availability(&self, model: &pi_core::ModelSpec) -> ProviderAvailability {
+        let configured = self.configured.runtime_api_key.is_some()
+            || self
+                .configured
+                .api_key
+                .as_deref()
+                .is_some_and(|key| self.resolver.is_configured(key));
+        if !configured {
+            self.fallback.as_ref().map_or_else(
+                || self.availability(),
+                |provider| provider.chat_model_availability(model),
+            )
+        } else {
+            self.availability()
+        }
+    }
+
     fn model_availability(&self, model: &pi_core::AnyModelSpec) -> ProviderAvailability {
         let configured = self.configured.runtime_api_key.is_some()
             || self
@@ -545,6 +583,35 @@ impl Provider for ModelsJsonProvider {
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ProviderStream, ProviderError> {
+        if self.chat_passthrough
+            && let Some(fallback) = &self.fallback
+        {
+            let cost = if let Some(spec) = request.model_spec.as_ref() {
+                if request.max_output_tokens.is_none() {
+                    request.max_output_tokens = Some(spec.max_tokens);
+                }
+                if matches!(
+                    spec.api.as_str(),
+                    "openai-completions"
+                        | OPENAI_RESPONSES_API
+                        | AZURE_OPENAI_RESPONSES_API
+                        | OPENAI_CODEX_RESPONSES_API
+                ) {
+                    let mut sampling_params = pi_provider::resolve_sampling_params(
+                        Some(spec),
+                        request.thinking_level,
+                        &BTreeMap::new(),
+                    );
+                    sampling_params.extend(std::mem::take(&mut request.sampling_params));
+                    request.sampling_params = sampling_params;
+                }
+                Some(spec.cost.clone())
+            } else {
+                None
+            };
+            let stream = fallback.stream(request, context, signal).await?;
+            return Ok(apply_cost(stream, cost));
+        }
         let model = self.model(&request.model);
         let model_override = self.model_override(&request.model);
         let api = model
@@ -1048,9 +1115,9 @@ mod tests {
             _context: ProviderCallContext,
             _signal: AbortSignal,
         ) -> Result<ProviderStream, ProviderError> {
-            Ok(Box::pin(stream::iter([Ok(StreamEvent::Done {
-                reason: StopReason::Stop,
-                usage: Usage {
+            Ok(Box::pin(stream::iter([Ok(StreamEvent::done(
+                StopReason::Stop,
+                Usage {
                     input: 100,
                     output: 20,
                     cache_read: 40,
@@ -1059,7 +1126,7 @@ mod tests {
                     total_tokens: 240,
                     ..Usage::default()
                 },
-            })])))
+            ))])))
         }
     }
 
@@ -1898,7 +1965,7 @@ mod tests {
                     ResponseMetadata::new(model.provider.clone(), model.id.clone(), &model.api, 1);
                 let text = format!("redeemed:{}", handle.id);
                 Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(StreamEvent::Start { metadata: meta }),
+                    Ok(StreamEvent::start(meta)),
                     Ok(StreamEvent::TextStart { content_index: 0 }),
                     Ok(StreamEvent::TextDelta {
                         content_index: 0,
@@ -1908,10 +1975,7 @@ mod tests {
                         content_index: 0,
                         text_signature: None,
                     }),
-                    Ok(StreamEvent::Done {
-                        reason: StopReason::Stop,
-                        usage: Usage::default(),
-                    }),
+                    Ok(StreamEvent::done(StopReason::Stop, Usage::default())),
                 ])))
             }
             async fn cancel_deferred(

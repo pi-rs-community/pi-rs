@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use pi_core::{AbortSignal, AgentEvent, Message, RunId, StopReason};
 use pi_plugin::{
-    AgentEndEvent, AgentStartEvent, MessageEndEvent, MessageStartEvent, MessageUpdateEvent,
-    PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent,
-    TurnEndEvent, TurnStartEvent,
+    AgentEndEvent, AgentHook, AgentStartEvent, MessageEndEvent, MessageStartEvent,
+    MessageUpdateEvent, PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent, TurnEndEvent, TurnStartEvent,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
@@ -80,7 +80,9 @@ impl AgentEventDispatcher {
                 state.snapshot.streaming_message = None;
             }
             AgentEvent::MessageUpdate { stream, .. } => {
-                state.snapshot.streaming_message = Some(stream.clone())
+                if state.snapshot.streaming_message.as_ref() != Some(stream) {
+                    state.snapshot.streaming_message = Some(stream.clone());
+                }
             }
             AgentEvent::MessageEnd { message } => {
                 state.snapshot.streaming_message = None;
@@ -118,34 +120,40 @@ impl AgentEventDispatcher {
         match event {
             AgentEvent::AgentStart => {
                 self.turn_index.store(0, Ordering::Relaxed);
-                self.plugins
-                    .agent_start(&self.run_id, signal, AgentStartEvent)
-                    .await;
+                if self.plugins.has_hooks(AgentHook::AgentStart) {
+                    self.plugins
+                        .agent_start(&self.run_id, signal, AgentStartEvent)
+                        .await;
+                }
                 None
             }
             AgentEvent::AgentEnd { messages } => {
-                self.plugins
-                    .agent_end(
-                        &self.run_id,
-                        signal,
-                        AgentEndEvent {
-                            messages: messages.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::AgentEnd) {
+                    self.plugins
+                        .agent_end(
+                            &self.run_id,
+                            signal,
+                            AgentEndEvent {
+                                messages: messages.clone(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
             AgentEvent::TurnStart => {
-                self.plugins
-                    .turn_start(
-                        &self.run_id,
-                        signal,
-                        TurnStartEvent {
-                            turn_index: self.turn_index.load(Ordering::Relaxed),
-                            timestamp_ms: now_ms(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::TurnStart) {
+                    self.plugins
+                        .turn_start(
+                            &self.run_id,
+                            signal,
+                            TurnStartEvent {
+                                turn_index: self.turn_index.load(Ordering::Relaxed),
+                                timestamp_ms: now_ms(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
             AgentEvent::TurnEnd {
@@ -153,75 +161,88 @@ impl AgentEventDispatcher {
                 tool_results,
             } => {
                 let turn_index = self.turn_index.load(Ordering::Relaxed);
-                self.plugins
-                    .turn_end(
-                        &self.run_id,
-                        signal,
-                        TurnEndEvent {
-                            boundary: None,
-                            message_entry_id: None,
-                            tool_result_entry_ids: Vec::new(),
-                            turn_index,
-                            message: Arc::clone(message),
-                            tool_results: tool_results.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::TurnEnd) {
+                    self.plugins
+                        .turn_end(
+                            &self.run_id,
+                            signal,
+                            TurnEndEvent {
+                                boundary: None,
+                                message_entry_id: None,
+                                tool_result_entry_ids: Vec::new(),
+                                turn_index,
+                                message: Arc::clone(message),
+                                tool_results: tool_results.clone(),
+                            },
+                        )
+                        .await;
+                }
                 self.turn_index.fetch_add(1, Ordering::Relaxed);
                 None
             }
             AgentEvent::MessageStart { message } => {
-                self.plugins
-                    .message_start(
-                        &self.run_id,
-                        signal,
-                        MessageStartEvent {
-                            message: message.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::MessageStart) {
+                    self.plugins
+                        .message_start(
+                            &self.run_id,
+                            signal,
+                            MessageStartEvent {
+                                message: message.clone(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
             AgentEvent::MessageUpdate { stream, update } => {
-                self.plugins
-                    .message_update(
-                        &self.run_id,
-                        signal,
-                        MessageUpdateEvent {
-                            stream: stream.clone(),
-                            update: update.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::MessageUpdate) {
+                    self.plugins
+                        .message_update(
+                            &self.run_id,
+                            signal,
+                            MessageUpdateEvent {
+                                stream: stream.clone(),
+                                update: update.clone(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
-            AgentEvent::MessageEnd { message } => Some(
-                self.plugins
-                    .message_end(
-                        &self.run_id,
-                        signal,
-                        MessageEndEvent {
-                            message: message.clone(),
-                        },
-                    )
-                    .await,
-            ),
+            AgentEvent::MessageEnd { message } => {
+                if !self.plugins.has_hooks(AgentHook::MessageEnd) {
+                    return None;
+                }
+                Some(
+                    self.plugins
+                        .message_end(
+                            &self.run_id,
+                            signal,
+                            MessageEndEvent {
+                                message: message.clone(),
+                            },
+                        )
+                        .await,
+                )
+            }
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
                 args,
             } => {
-                self.plugins
-                    .tool_execution_start(
-                        &self.run_id,
-                        signal,
-                        ToolExecutionStartEvent {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            args: args.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::ToolExecutionStart) {
+                    self.plugins
+                        .tool_execution_start(
+                            &self.run_id,
+                            signal,
+                            ToolExecutionStartEvent {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                args: args.clone(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
             AgentEvent::ToolExecutionUpdate {
@@ -230,18 +251,20 @@ impl AgentEventDispatcher {
                 args,
                 partial_result,
             } => {
-                self.plugins
-                    .tool_execution_update(
-                        &self.run_id,
-                        signal,
-                        ToolExecutionUpdateEvent {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            args: args.clone(),
-                            partial_result: partial_result.clone(),
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::ToolExecutionUpdate) {
+                    self.plugins
+                        .tool_execution_update(
+                            &self.run_id,
+                            signal,
+                            ToolExecutionUpdateEvent {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                args: args.clone(),
+                                partial_result: (**partial_result).clone(),
+                            },
+                        )
+                        .await;
+                }
                 None
             }
             AgentEvent::ToolExecutionEnd {
@@ -251,19 +274,21 @@ impl AgentEventDispatcher {
                 is_error,
                 duration_ms,
             } => {
-                self.plugins
-                    .tool_execution_end(
-                        &self.run_id,
-                        signal,
-                        ToolExecutionEndEvent {
-                            duration_ms: *duration_ms,
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            result: result.clone(),
-                            is_error: *is_error,
-                        },
-                    )
-                    .await;
+                if self.plugins.has_hooks(AgentHook::ToolExecutionEnd) {
+                    self.plugins
+                        .tool_execution_end(
+                            &self.run_id,
+                            signal,
+                            ToolExecutionEndEvent {
+                                duration_ms: *duration_ms,
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                result: (**result).clone(),
+                                is_error: *is_error,
+                            },
+                        )
+                        .await;
+                }
                 None
             }
         }
@@ -351,14 +376,13 @@ impl AgentEventSink for AgentEventDispatcher {
                 .tool_additions(names, &state.snapshot.active_tools);
             state.snapshot.active_tools.extend(additions);
         }
-        let listeners = self
-            .listeners
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(_, listener)| Arc::clone(listener))
-            .collect::<Vec<_>>();
-        for listener in listeners {
+        let listeners = Arc::clone(
+            &self
+                .listeners
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, listener) in listeners.iter() {
             listener.on_event(event.clone(), signal.clone()).await?;
         }
         Ok(event)

@@ -7,7 +7,7 @@ mod catalog;
 mod oauth;
 pub use account_catalog::{personalize_catalog, refresh_account_catalog};
 
-pub use catalog::openrouter_models;
+pub use catalog::{openrouter_models, openrouter_shared_models};
 pub use oauth::{
     OAuthCredential as OpenRouterOAuthCredential, OAuthLogin as OpenRouterOAuthLogin,
     start_oauth as start_openrouter_oauth,
@@ -29,7 +29,7 @@ pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 pub struct OpenRouterPlugin {
     provider: Arc<dyn Provider>,
-    models: Vec<pi_core::ModelSpec>,
+    models: Arc<[Arc<pi_core::ModelSpec>]>,
 }
 
 impl OpenRouterPlugin {
@@ -56,8 +56,24 @@ impl OpenRouterPlugin {
     }
 
     pub fn with_catalog(mut self, models: Vec<pi_core::ModelSpec>) -> Self {
+        self.models = models.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    pub fn with_shared_catalog(mut self, models: Arc<[Arc<pi_core::ModelSpec>]>) -> Self {
         self.models = models;
         self
+    }
+
+    pub fn with_shared_catalog_and_transport(
+        api_key: Option<String>,
+        models: Arc<[Arc<pi_core::ModelSpec>]>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, ProviderError> {
+        Ok(Self {
+            provider: Arc::new(OpenRouterProvider::with_transport(api_key, transport)?),
+            models,
+        })
     }
 
     pub fn discover() -> Result<Self, ProviderError> {
@@ -82,10 +98,7 @@ impl OpenRouterPlugin {
         api_key: Option<String>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, ProviderError> {
-        Ok(Self {
-            provider: Arc::new(OpenRouterProvider::with_transport(api_key, transport)?),
-            models: openrouter_models(),
-        })
+        Self::with_shared_catalog_and_transport(api_key, openrouter_shared_models(), transport)
     }
 }
 
@@ -97,9 +110,7 @@ impl ProviderPlugin for OpenRouterPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
-        for model in &self.models {
-            context.register_model(model.clone())?;
-        }
+        context.register_shared_models(&self.models)?;
         Ok(())
     }
 }

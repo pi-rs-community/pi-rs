@@ -89,11 +89,21 @@ fn fuzzy_view(text: &str) -> Cow<'_, str> {
 }
 
 fn apply_replacements(content: &str, replacements: &[Replacement], offset: usize) -> String {
-    let mut result = content.to_string();
-    for replacement in replacements.iter().rev() {
-        let start = replacement.index - offset;
-        result.replace_range(start..start + replacement.length, &replacement.new_text);
+    let mut out_len = content.len();
+    for replacement in replacements {
+        out_len = out_len
+            .saturating_sub(replacement.length)
+            .saturating_add(replacement.new_text.len());
     }
+    let mut result = String::with_capacity(out_len);
+    let mut cursor = 0usize;
+    for replacement in replacements {
+        let start = replacement.index - offset;
+        result.push_str(&content[cursor..start]);
+        result.push_str(&replacement.new_text);
+        cursor = start + replacement.length;
+    }
+    result.push_str(&content[cursor..]);
     result
 }
 
@@ -182,28 +192,45 @@ pub(super) fn apply_edits(
             }));
         }
     }
-    let fuzzy_content = fuzzy_view(content);
-    let use_fuzzy = edits.iter().any(|edit| {
-        !content.contains(&edit.old_text)
-            && fuzzy_content.contains(fuzzy_view(&edit.old_text).as_ref())
+    // Exact-first fast path: compute fuzzy view lazily via OnceCell (borrowed when clean ASCII).
+    let fuzzy_content_cell: std::cell::OnceCell<Cow<'_, str>> = std::cell::OnceCell::new();
+    let get_fuzzy_content = || -> &str {
+        fuzzy_content_cell
+            .get_or_init(|| fuzzy_view(content))
+            .as_ref()
+    };
+    let exact_positions: Vec<Option<usize>> = edits
+        .iter()
+        .map(|edit| content.find(&edit.old_text))
+        .collect();
+    let use_fuzzy = edits.iter().zip(&exact_positions).any(|(edit, exact)| {
+        exact.is_none() && get_fuzzy_content().contains(fuzzy_view(&edit.old_text).as_ref())
     });
-    let base = if use_fuzzy {
-        fuzzy_content.as_ref()
+    let base: &str = if use_fuzzy {
+        get_fuzzy_content()
     } else {
         content
     };
-    let mut matched = Vec::new();
+    let mut matched = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
         let fuzzy_old = fuzzy_view(&edit.old_text);
         // Exact-first still applies when another edit selected the fuzzy view.
-        let found = base
-            .find(&edit.old_text)
-            .map(|index| (index, edit.old_text.len()))
-            .or_else(|| {
-                fuzzy_content
-                    .find(fuzzy_old.as_ref())
-                    .map(|index| (index, fuzzy_old.len()))
-            });
+        let found = if !use_fuzzy {
+            exact_positions[i]
+                .map(|index| (index, edit.old_text.len()))
+                .or_else(|| {
+                    get_fuzzy_content()
+                        .find(fuzzy_old.as_ref())
+                        .map(|index| (index, fuzzy_old.len()))
+                })
+        } else {
+            base.find(&edit.old_text)
+                .map(|index| (index, edit.old_text.len()))
+                .or_else(|| {
+                    base.find(fuzzy_old.as_ref())
+                        .map(|index| (index, fuzzy_old.len()))
+                })
+        };
         let Some((index, length)) = found else {
             return Err(execution(if edits.len() == 1 {
                 format!(
@@ -216,10 +243,11 @@ pub(super) fn apply_edits(
             }));
         };
         // Pi counts fuzzy-equivalent occurrences even when the match was exact.
+        let fuzzy_haystack = get_fuzzy_content();
         let count = if fuzzy_old.is_empty() {
-            fuzzy_content.encode_utf16().count().saturating_sub(1)
+            fuzzy_haystack.encode_utf16().count().saturating_sub(1)
         } else {
-            fuzzy_content.matches(fuzzy_old.as_ref()).count()
+            fuzzy_haystack.matches(fuzzy_old.as_ref()).count()
         };
         if count > 1 {
             return Err(execution(if edits.len() == 1 {
@@ -252,7 +280,7 @@ pub(super) fn apply_edits(
     }
     let replacements = matched.into_iter().map(|(_, r)| r).collect();
     let replacements = if use_fuzzy {
-        widen_to_lines(content, base, replacements)?
+        widen_to_lines(content, get_fuzzy_content(), replacements)?
     } else {
         replacements
     };

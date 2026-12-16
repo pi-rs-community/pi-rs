@@ -472,7 +472,7 @@ async fn prompt_and_structured_messages_share_completion_and_release_failed_admi
     session.prompt("prompt").await.unwrap();
     // The same text would be intercepted by the input hook through `prompt`.
     session
-        .run_messages(vec![Message::User(UserMessage::text("handled", 1))])
+        .run_messages(vec![Message::user(UserMessage::text("handled", 1))])
         .await
         .unwrap();
     assert_eq!(settled.load(Ordering::SeqCst), 3);

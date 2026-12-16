@@ -444,13 +444,15 @@ impl InitialModelRequest {
         runtime: &PiRuntime,
     ) -> Result<InitialModelSelection, InitialModelResolveError> {
         let state = runtime.agent().state();
-        InitialModelResolver::new(
-            runtime.available_models(),
-            SessionModel {
+        let registries = runtime.registries();
+        let models = registries.model_runtime().available_model_refs();
+        InitialModelRefResolver {
+            models: &models,
+            runtime_default: SessionModel {
                 provider: state.provider_id,
                 model_id: state.model_id,
             },
-        )
+        }
         .resolve(self)
     }
 
@@ -501,11 +503,13 @@ pub enum InitialModelResolveError {
 /// settings default, first catalog model, then the runtime's configured
 /// fallback. Loading models and resolving credentials remain responsibilities
 /// of provider/catalog plugins.
+#[cfg(test)]
 struct InitialModelResolver {
     models: Vec<ModelSpec>,
     runtime_default: SessionModel,
 }
 
+#[cfg(test)]
 impl InitialModelResolver {
     fn new(models: Vec<ModelSpec>, runtime_default: SessionModel) -> Self {
         Self {
@@ -514,6 +518,25 @@ impl InitialModelResolver {
         }
     }
 
+    fn resolve(
+        &self,
+        request: InitialModelRequest,
+    ) -> Result<InitialModelSelection, InitialModelResolveError> {
+        let refs = self.models.iter().collect::<Vec<_>>();
+        InitialModelRefResolver {
+            models: &refs,
+            runtime_default: self.runtime_default.clone(),
+        }
+        .resolve(request)
+    }
+}
+
+struct InitialModelRefResolver<'a> {
+    models: &'a [&'a ModelSpec],
+    runtime_default: SessionModel,
+}
+
+impl<'a> InitialModelRefResolver<'a> {
     fn resolve(
         &self,
         request: InitialModelRequest,
@@ -626,8 +649,8 @@ impl InitialModelResolver {
         }
     }
 
-    fn requested_matches<'a>(
-        &'a self,
+    fn requested_matches(
+        &self,
         requested_provider: Option<&ProviderId>,
         reference: &str,
     ) -> Vec<&'a ModelSpec> {
@@ -636,6 +659,7 @@ impl InitialModelResolver {
             return self
                 .models
                 .iter()
+                .copied()
                 .filter(|model| {
                     eq_ignore_case(model.provider.as_str(), provider.as_str())
                         && model_matches(model, model_reference)
@@ -652,6 +676,7 @@ impl InitialModelResolver {
             let provider_matches = self
                 .models
                 .iter()
+                .copied()
                 .filter(|model| {
                     eq_ignore_case(model.provider.as_str(), provider_reference)
                         && model_matches(model, model_reference)
@@ -667,6 +692,7 @@ impl InitialModelResolver {
         // matching Pi's provider/model inference fallback.
         self.models
             .iter()
+            .copied()
             .filter(|model| {
                 model_matches(model, reference)
                     || eq_ignore_case(&format!("{}/{}", model.provider, model.id), reference)

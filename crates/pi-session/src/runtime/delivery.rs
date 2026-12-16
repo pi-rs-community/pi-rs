@@ -103,7 +103,7 @@ impl Generation {
                     ));
                 }
                 let (text, blocks) = user_content(content);
-                let message = Message::User(UserMessage {
+                let message = Message::user(UserMessage {
                     content: blocks.clone(),
                     timestamp_ms: crate::now_ms(),
                 });

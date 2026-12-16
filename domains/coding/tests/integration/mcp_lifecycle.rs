@@ -396,7 +396,7 @@ async fn invoke(session: &Session, expected_connection: &str) {
                 origin: "mcp-lifecycle-test".into(),
                 inherit_history: false,
                 history_tail: None,
-                messages: vec![Message::User(pi_core::UserMessage::text(
+                messages: vec![Message::user(pi_core::UserMessage::text(
                     "invoke fixture",
                     1,
                 ))],

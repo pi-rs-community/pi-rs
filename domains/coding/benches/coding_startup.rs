@@ -106,6 +106,38 @@ fn main() -> BenchResult {
         |fixture, session_path| verify_unsaved_session(fixture, session_path),
     )?);
 
+    let hanging_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let hanging_base = format!("http://{}/api/v1", hanging_listener.local_addr()?);
+    std::thread::spawn(move || {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = hanging_listener.accept() {
+            sockets.push(socket);
+        }
+    });
+    report.push(measure_with_setup(
+        "create_session_online_stub_swr",
+        config,
+        fixture_hash("coding-startup:v1:online-stub-swr"),
+        parameter_map(&[("offline", "false"), ("openrouter_stub", "hanging")]),
+        || {
+            let mut fixture = StartupFixture::create(false, 12, 0)?;
+            fixture.config.offline = false;
+            fs::write(
+                fixture.agent_dir.join("models.json"),
+                serde_json::to_string(&json!({
+                    "providers": {
+                        "openrouter": {
+                            "baseUrl": hanging_base
+                        }
+                    }
+                }))?,
+            )?;
+            Ok(fixture)
+        },
+        |fixture| run_create_session(&executor, fixture, false),
+        |fixture, session_path| verify_unsaved_session(fixture, session_path),
+    )?);
+
     report.finish()
 }
 

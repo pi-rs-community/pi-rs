@@ -488,7 +488,7 @@ async fn historical_candidates_include_header_all_branches_lanes_and_accepted_re
     assert!(!log.is_materialized());
     assert!(repo.open("history-candidates").await.is_err());
 
-    let user = AgentMessage::from_message(pi_core::Message::User(pi_core::UserMessage::text(
+    let user = AgentMessage::from_message(pi_core::Message::user(pi_core::UserMessage::text(
         "interrupted",
         1,
     )))

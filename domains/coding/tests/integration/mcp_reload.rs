@@ -313,7 +313,7 @@ impl McpFixture {
             origin: "mcp-reload-test".into(),
             inherit_history: false,
             history_tail: None,
-            messages: vec![pi_core::Message::User(pi_core::UserMessage::text(
+            messages: vec![pi_core::Message::user(pi_core::UserMessage::text(
                 "call", 1,
             ))],
             tools: vec![name.into()],

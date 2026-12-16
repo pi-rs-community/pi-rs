@@ -9,7 +9,7 @@
 //!      and `TranscriptMiddleware`) from the same shared `Arc<Self>` instance, and `/demo-overlay`
 //!      launches an interactive `TuiOverlay` through the host's `TuiOverlayLauncher`.
 //! 2. Under `not(feature = "ratatui")` (headless host):
-//!    - The exact same `native-ratatui` `cdylib` loads cleanly via `pi_plugin_create_v47` and
+//!    - The exact same `native-ratatui` `cdylib` loads cleanly via `pi_plugin_create_v48` and
 //!      executes `/demo-overlay` in headless mode.
 
 use std::path::{Path, PathBuf};
@@ -317,7 +317,7 @@ async fn headless_host_loads_ratatui_native_cdylib_and_runs_core_command() {
     let runtime = loaded
         .apply_runtime(PiRuntime::builder())
         .build()
-        .expect("headless host loads Ratatui cdylib via pi_plugin_create_v47");
+        .expect("headless host loads Ratatui cdylib via pi_plugin_create_v48");
 
     let demo_cmd = runtime
         .registries()

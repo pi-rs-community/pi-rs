@@ -401,7 +401,7 @@ mod tests {
     async fn post_bytes_returns_flat_bounded_json_and_metadata() {
         static CRYPTO: std::sync::Once = std::sync::Once::new();
         CRYPTO.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            crate::install_default_tls_provider();
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri: Arc<str> = Arc::from(format!("http://{}/mcp", listener.local_addr().unwrap()));

@@ -21,7 +21,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
                 origin: "mcp-auth-handoff-test".into(),
                 inherit_history: false,
                 history_tail: None,
-                messages: vec![Message::User(pi_core::UserMessage::text(
+                messages: vec![Message::user(pi_core::UserMessage::text(
                     "invoke fixture",
                     1,
                 ))],

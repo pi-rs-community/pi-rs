@@ -80,9 +80,25 @@ struct ProbeStore {
     runtime_last_started: Option<Instant>,
 }
 
+/// Fast deterministic 64-bit FNV-1a hash for lock-free cwd debounce comparisons.
+#[inline]
+fn hash_cwd(cwd: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in cwd.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// Thread-safe coordinator for debounced background probes.
 pub struct ProbeManager {
     state: RwLock<ProbeStore>,
+    epoch_origin: Instant,
+    git_last_started_ms: AtomicU64,
+    git_last_cwd_hash: AtomicU64,
+    runtime_last_started_ms: AtomicU64,
+    runtime_last_cwd_hash: AtomicU64,
     git_in_flight: Arc<AtomicBool>,
     runtime_in_flight: Arc<AtomicBool>,
     revision: AtomicU64,
@@ -95,6 +111,11 @@ impl Default for ProbeManager {
     fn default() -> Self {
         Self {
             state: RwLock::new(ProbeStore::default()),
+            epoch_origin: Instant::now(),
+            git_last_started_ms: AtomicU64::new(0),
+            git_last_cwd_hash: AtomicU64::new(0),
+            runtime_last_started_ms: AtomicU64::new(0),
+            runtime_last_cwd_hash: AtomicU64::new(0),
             git_in_flight: Arc::new(AtomicBool::new(false)),
             runtime_in_flight: Arc::new(AtomicBool::new(false)),
             revision: AtomicU64::new(0),
@@ -177,16 +198,26 @@ impl ProbeManager {
             .clone()
     }
 
+    #[inline]
+    fn elapsed_stamp_ms(&self, now: Instant) -> u64 {
+        (now.saturating_duration_since(self.epoch_origin).as_millis() as u64).saturating_add(1)
+    }
+
     /// Directly injects a Git snapshot (primarily for deterministic tests).
     #[cfg(all(test, feature = "ratatui"))]
     pub(crate) fn set_git_snapshot_for_test(&self, snapshot: Option<GitProbeSnapshot>) {
+        let now = Instant::now();
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(ref snap) = snapshot {
             guard.git_last_cwd = snap.cwd.clone();
-            guard.git_last_started = Some(Instant::now());
+            guard.git_last_started = Some(now);
+            self.git_last_cwd_hash
+                .store(hash_cwd(&snap.cwd), Ordering::Relaxed);
+            self.git_last_started_ms
+                .store(self.elapsed_stamp_ms(now), Ordering::Release);
         }
         guard.git = snapshot.map(Arc::new);
         self.revision.fetch_add(1, Ordering::Relaxed);
@@ -195,13 +226,18 @@ impl ProbeManager {
     /// Directly injects a Runtime snapshot (primarily for deterministic tests).
     #[cfg(all(test, feature = "ratatui"))]
     pub(crate) fn set_runtime_snapshot_for_test(&self, snapshot: Option<RuntimeProbeSnapshot>) {
+        let now = Instant::now();
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(ref snap) = snapshot {
             guard.runtime_last_cwd = snap.cwd.clone();
-            guard.runtime_last_started = Some(Instant::now());
+            guard.runtime_last_started = Some(now);
+            self.runtime_last_cwd_hash
+                .store(hash_cwd(&snap.cwd), Ordering::Relaxed);
+            self.runtime_last_started_ms
+                .store(self.elapsed_stamp_ms(now), Ordering::Release);
         }
         guard.runtime = snapshot.map(Arc::new);
         self.revision.fetch_add(1, Ordering::Relaxed);
@@ -213,6 +249,17 @@ impl ProbeManager {
             return;
         }
         let now = Instant::now();
+        let now_ms = self.elapsed_stamp_ms(now);
+        let cwd_hash = hash_cwd(cwd);
+        if !force {
+            let last_ms = self.git_last_started_ms.load(Ordering::Acquire);
+            if last_ms != 0
+                && now_ms.saturating_sub(last_ms) < GIT_DEBOUNCE.as_millis() as u64
+                && self.git_last_cwd_hash.load(Ordering::Relaxed) == cwd_hash
+            {
+                return;
+            }
+        }
         let in_flight_guard = {
             let mut guard = self
                 .state
@@ -234,6 +281,8 @@ impl ProbeManager {
             }
             guard.git_last_cwd = cwd.to_string();
             guard.git_last_started = Some(now);
+            self.git_last_cwd_hash.store(cwd_hash, Ordering::Relaxed);
+            self.git_last_started_ms.store(now_ms, Ordering::Release);
             InFlightGuard(Arc::clone(&self.git_in_flight))
         };
 
@@ -255,7 +304,7 @@ impl ProbeManager {
                     .state
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.git_last_cwd == cwd_owned {
+                if guard.git_last_cwd == cwd_owned && guard.git.as_deref() != result.as_deref() {
                     guard.git = result;
                     manager.revision.fetch_add(1, Ordering::Relaxed);
                     updated = true;
@@ -281,6 +330,15 @@ impl ProbeManager {
             return;
         }
         let now = Instant::now();
+        let now_ms = self.elapsed_stamp_ms(now);
+        let cwd_hash = hash_cwd(cwd);
+        let last_ms = self.runtime_last_started_ms.load(Ordering::Acquire);
+        if last_ms != 0
+            && now_ms.saturating_sub(last_ms) < RUNTIME_CACHE_TTL.as_millis() as u64
+            && self.runtime_last_cwd_hash.load(Ordering::Relaxed) == cwd_hash
+        {
+            return;
+        }
         let in_flight_guard = {
             let mut guard = self
                 .state
@@ -302,6 +360,10 @@ impl ProbeManager {
             }
             guard.runtime_last_cwd = cwd.to_string();
             guard.runtime_last_started = Some(now);
+            self.runtime_last_cwd_hash
+                .store(cwd_hash, Ordering::Relaxed);
+            self.runtime_last_started_ms
+                .store(now_ms, Ordering::Release);
             InFlightGuard(Arc::clone(&self.runtime_in_flight))
         };
 
@@ -323,7 +385,9 @@ impl ProbeManager {
                     .state
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.runtime_last_cwd == cwd_owned {
+                if guard.runtime_last_cwd == cwd_owned
+                    && guard.runtime.as_deref() != result.as_deref()
+                {
                     guard.runtime = result;
                     manager.revision.fetch_add(1, Ordering::Relaxed);
                     updated = true;

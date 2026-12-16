@@ -309,7 +309,7 @@ fn assert_stored_history(session: &Session, original: &BTreeMap<String, Value>) 
 
 async fn add_unknown_history(log: &pi_session::SessionStore) {
     let mut user =
-        serde_json::to_value(Message::User(UserMessage::text("historical annotation", 2))).unwrap();
+        serde_json::to_value(Message::user(UserMessage::text("historical annotation", 2))).unwrap();
     user["extensionMetadata"] = json!({"nested": ["preserve", 7]});
     log.append_message(AgentMessage::custom(raw_json(&user)).unwrap())
         .await

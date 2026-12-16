@@ -1,10 +1,11 @@
 //! Stable, implementation-independent values shared by Pi session storage and
 //! session lifecycle plugins.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -60,7 +61,11 @@ enum AgentMessageKind {
     Standard {
         message: Message,
         original: Option<Arc<RawValue>>,
-        display_text_cache: OnceLock<Option<String>>,
+    },
+    StandardWithDisplay {
+        message: Message,
+        original: Arc<RawValue>,
+        display_text: Box<str>,
     },
     Custom {
         role: String,
@@ -80,23 +85,43 @@ impl AgentMessage {
             message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
                 original: None,
-                display_text_cache: OnceLock::new(),
             }))),
         }
     }
 
+    fn from_standard_raw(message: Message, raw: Arc<RawValue>) -> Self {
+        let json = raw.get();
+        if (json.contains("piRs") || json.contains("\\u"))
+            && let Some(display_text) = display_text_from_raw(&raw)
+        {
+            return Self(Arc::new(AgentMessageKind::StandardWithDisplay {
+                message,
+                original: raw,
+                display_text: display_text.into_boxed_str(),
+            }));
+        }
+        Self(Arc::new(AgentMessageKind::Standard {
+            message,
+            original: Some(raw),
+        }))
+    }
+
     pub fn custom(raw: Arc<RawValue>) -> Result<Self, SessionWireError> {
+        if let Some(role) = Message::peek_standard_role(raw.get())
+            && role != "custom"
+        {
+            let message = Message::deserialize_raw_with_role(role, raw.as_ref())
+                .map_err(invalid_json_payload)?;
+            return Ok(Self::from_standard_raw(message, raw));
+        }
         let MessageHead { role } = deserialize_raw(raw.as_ref())?;
         if matches!(
             role.as_str(),
             "system" | "user" | "assistant" | "toolResult"
         ) {
-            let message = deserialize_raw(raw.as_ref())?;
-            Ok(Self(Arc::new(AgentMessageKind::Standard {
-                message,
-                original: Some(raw),
-                display_text_cache: OnceLock::new(),
-            })))
+            let message = Message::deserialize_raw_with_role(role.as_str(), raw.as_ref())
+                .map_err(invalid_json_payload)?;
+            Ok(Self::from_standard_raw(message, raw))
         } else {
             Ok(Self(Arc::new(AgentMessageKind::Custom { role, raw })))
         }
@@ -115,34 +140,23 @@ impl AgentMessage {
 
     pub fn role(&self) -> &str {
         match self.0.as_ref() {
-            AgentMessageKind::Standard {
-                message: Message::System(_),
-                ..
-            } => "system",
-            AgentMessageKind::Standard {
-                message: Message::User(_),
-                ..
-            } => "user",
-            AgentMessageKind::Standard {
-                message: Message::Assistant(_),
-                ..
-            } => "assistant",
-            AgentMessageKind::Standard {
-                message: Message::ToolResult(_),
-                ..
-            } => "toolResult",
-            AgentMessageKind::Standard {
-                message: Message::Custom(_),
-                ..
-            } => "custom",
+            AgentMessageKind::Standard { message, .. }
+            | AgentMessageKind::StandardWithDisplay { message, .. } => match message {
+                Message::System(_) => "system",
+                Message::User(_) => "user",
+                Message::Assistant(_) => "assistant",
+                Message::ToolResult(_) => "toolResult",
+                Message::Custom(_) => "custom",
+            },
             AgentMessageKind::Custom { role, .. } => role,
         }
     }
 
     pub fn as_standard(&self) -> Option<&Message> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard { message, .. } => Some(message),
-            _ => None,
+            AgentMessageKind::Standard { message, .. }
+            | AgentMessageKind::StandardWithDisplay { message, .. } => Some(message),
+            AgentMessageKind::Custom { .. } => None,
         }
     }
 
@@ -169,18 +183,19 @@ impl AgentMessage {
             AgentMessageKind::Standard {
                 message,
                 original: Some(raw),
-                display_text_cache,
-            } => {
-                let cache = OnceLock::new();
-                if let Some(cached) = display_text_cache.get() {
-                    let _ = cache.set(cached.clone());
-                }
-                Ok(Self(Arc::new(AgentMessageKind::Standard {
-                    message: message.clone(),
-                    original: Some(Arc::from(raw.as_ref().to_owned())),
-                    display_text_cache: cache,
-                })))
-            }
+            } => Ok(Self(Arc::new(AgentMessageKind::Standard {
+                message: message.clone(),
+                original: Some(Arc::from(raw.as_ref().to_owned())),
+            }))),
+            AgentMessageKind::StandardWithDisplay {
+                message,
+                original,
+                display_text,
+            } => Ok(Self(Arc::new(AgentMessageKind::StandardWithDisplay {
+                message: message.clone(),
+                original: Arc::from(original.as_ref().to_owned()),
+                display_text: display_text.clone(),
+            }))),
             AgentMessageKind::Standard { original: None, .. } => Ok(self.clone()),
             AgentMessageKind::Custom { role, raw } => {
                 Ok(Self(Arc::new(AgentMessageKind::Custom {
@@ -202,25 +217,25 @@ impl AgentMessage {
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Metadata {
-            display_text: String,
+        struct Metadata<'a> {
+            display_text: &'a str,
         }
+        let display_text = display_text.into();
         let raw = serialize_raw(&message)?;
         let metadata = serialize_raw(&Metadata {
-            display_text: display_text.into(),
+            display_text: &display_text,
         })?;
-        Self::custom(rewrite_object_member(&raw, "piRs", &metadata)?)
+        let rewritten = rewrite_object_member(&raw, "piRs", &metadata)?;
+        Ok(Self(Arc::new(AgentMessageKind::StandardWithDisplay {
+            message,
+            original: rewritten,
+            display_text: display_text.into_boxed_str(),
+        })))
     }
 
     pub fn display_text(&self) -> Option<&str> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard {
-                original,
-                display_text_cache,
-                ..
-            } => display_text_cache
-                .get_or_init(|| original.as_ref().and_then(display_text_from_raw))
-                .as_deref(),
+            AgentMessageKind::StandardWithDisplay { display_text, .. } => Some(display_text),
             _ => None,
         }
     }
@@ -228,6 +243,7 @@ impl AgentMessage {
     fn wire_raw(&self) -> Option<&Arc<RawValue>> {
         match self.0.as_ref() {
             AgentMessageKind::Standard { original, .. } => original.as_ref(),
+            AgentMessageKind::StandardWithDisplay { original, .. } => Some(original),
             AgentMessageKind::Custom { raw, .. } => Some(raw),
         }
     }
@@ -245,14 +261,12 @@ impl AgentMessage {
 
 impl PartialEq for AgentMessage {
     fn eq(&self, other: &Self) -> bool {
-        match (self.0.as_ref(), other.0.as_ref()) {
-            (
-                AgentMessageKind::Standard { message: a, .. },
-                AgentMessageKind::Standard { message: b, .. },
-            ) => a == b,
-            (AgentMessageKind::Custom { raw: a, .. }, AgentMessageKind::Custom { raw: b, .. }) => {
-                a.get() == b.get()
-            }
+        match (self.as_standard(), other.as_standard()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => match (self.as_custom(), other.as_custom()) {
+                (Some(a), Some(b)) => a.get() == b.get(),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -261,12 +275,13 @@ impl PartialEq for AgentMessage {
 impl Serialize for AgentMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard {
-                message, original, ..
-            } => match original {
+            AgentMessageKind::Standard { message, original } => match original {
                 Some(raw) => raw.serialize(serializer),
                 None => message.serialize(serializer),
             },
+            AgentMessageKind::StandardWithDisplay { original, .. } => {
+                original.serialize(serializer)
+            }
             AgentMessageKind::Custom { raw, .. } => raw.serialize(serializer),
         }
     }
@@ -676,14 +691,14 @@ impl ContextEditEntry {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEntry {
     Message(MessageEntry),
-    CustomMessage(CustomMessageEntry),
+    CustomMessage(Box<CustomMessageEntry>),
     ModelChange(ModelChangeEntry),
     ThinkingLevelChange(ThinkingLevelEntry),
     ActiveToolsChange(ActiveToolsEntry),
-    Compaction(CompactionEntry),
-    BranchSummary(BranchSummaryEntry),
+    Compaction(Box<CompactionEntry>),
+    BranchSummary(Box<BranchSummaryEntry>),
     Custom(CustomEntry),
-    ContextEdit(ContextEditEntry),
+    ContextEdit(Box<ContextEditEntry>),
 }
 
 fn decode_session_entry(raw: &RawValue) -> Result<SessionEntry, SessionWireError> {
@@ -696,7 +711,9 @@ fn decode_session_entry(raw: &RawValue) -> Result<SessionEntry, SessionWireError
     let head: EntryHead = deserialize_raw(raw)?;
     match head.entry_type {
         SessionEntryType::Message => deserialize_raw(raw).map(SessionEntry::Message),
-        SessionEntryType::CustomMessage => deserialize_raw(raw).map(SessionEntry::CustomMessage),
+        SessionEntryType::CustomMessage => {
+            deserialize_raw(raw).map(|entry| SessionEntry::CustomMessage(Box::new(entry)))
+        }
         SessionEntryType::ModelChange => deserialize_raw(raw).map(SessionEntry::ModelChange),
         SessionEntryType::ThinkingLevelChange => {
             deserialize_raw(raw).map(SessionEntry::ThinkingLevelChange)
@@ -704,10 +721,16 @@ fn decode_session_entry(raw: &RawValue) -> Result<SessionEntry, SessionWireError
         SessionEntryType::ActiveToolsChange => {
             deserialize_raw(raw).map(SessionEntry::ActiveToolsChange)
         }
-        SessionEntryType::Compaction => deserialize_raw(raw).map(SessionEntry::Compaction),
-        SessionEntryType::BranchSummary => deserialize_raw(raw).map(SessionEntry::BranchSummary),
+        SessionEntryType::Compaction => {
+            deserialize_raw(raw).map(|entry| SessionEntry::Compaction(Box::new(entry)))
+        }
+        SessionEntryType::BranchSummary => {
+            deserialize_raw(raw).map(|entry| SessionEntry::BranchSummary(Box::new(entry)))
+        }
         SessionEntryType::Custom => deserialize_raw(raw).map(SessionEntry::Custom),
-        SessionEntryType::ContextEdit => deserialize_raw(raw).map(SessionEntry::ContextEdit),
+        SessionEntryType::ContextEdit => {
+            deserialize_raw(raw).map(|entry| SessionEntry::ContextEdit(Box::new(entry)))
+        }
     }
 }
 
@@ -727,12 +750,24 @@ impl SessionEntry {
     }
 
     pub fn custom_message(message: CustomMessage) -> Self {
-        Self::CustomMessage(CustomMessageEntry {
+        Self::CustomMessage(Box::new(CustomMessageEntry {
             custom_type: message.custom_type,
             content: message.content,
             display: message.display,
             details: message.details,
-        })
+        }))
+    }
+
+    pub fn compaction(entry: CompactionEntry) -> Self {
+        Self::Compaction(Box::new(entry))
+    }
+
+    pub fn branch_summary(entry: BranchSummaryEntry) -> Self {
+        Self::BranchSummary(Box::new(entry))
+    }
+
+    pub fn context_edit(entry: ContextEditEntry) -> Self {
+        Self::ContextEdit(Box::new(entry))
     }
 
     pub fn clone_custom_message(message: &CustomMessage) -> Self {
@@ -835,54 +870,241 @@ impl<'de> Deserialize<'de> for SessionRecord {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionRecordKnown<'a> {
-    id: &'a str,
-    seq: u64,
-    parent_id: &'a Option<String>,
-    #[serde(rename = "timestamp", with = "super::iso_timestamp_ms")]
-    timestamp_ms: i64,
-    #[serde(flatten)]
-    entry: &'a SessionEntry,
+struct TimestampField(i64);
+
+impl Serialize for TimestampField {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        super::iso_timestamp_ms::serialize(&self.0, serializer)
+    }
+}
+
+fn is_known_entry_emitted_key(entry: &SessionEntry, key: &str) -> bool {
+    match entry {
+        SessionEntry::Message(value) => key == "message" || (value.terminate && key == "terminate"),
+        SessionEntry::CustomMessage(value) => {
+            matches!(key, "customType" | "content" | "display")
+                || (value.details.is_some() && key == "details")
+        }
+        SessionEntry::ModelChange(_) => matches!(key, "provider" | "modelId"),
+        SessionEntry::ThinkingLevelChange(_) => key == "thinkingLevel",
+        SessionEntry::ActiveToolsChange(_) => key == "activeToolNames",
+        SessionEntry::Compaction(value) => {
+            matches!(key, "summary" | "retainedTail" | "tokensBefore")
+                || (value.first_kept_entry_id.is_some() && key == "firstKeptEntryId")
+                || (value.from_hook.is_some() && key == "fromHook")
+                || (value.system_message.is_some() && key == "systemMessage")
+                || (!value.retained_entry_ids.is_empty() && key == "retainedEntryIds")
+                || (value.details.is_some() && key == "details")
+                || (value.usage.is_some() && key == "usage")
+        }
+        SessionEntry::BranchSummary(value) => {
+            matches!(key, "fromId" | "summary")
+                || (value.from_hook.is_some() && key == "fromHook")
+                || (value.details.is_some() && key == "details")
+                || (value.usage.is_some() && key == "usage")
+        }
+        SessionEntry::Custom(value) => {
+            key == "customType" || (value.data.is_some() && key == "data")
+        }
+        SessionEntry::ContextEdit(_) => matches!(key, "targetId" | "replacement"),
+    }
+}
+
+fn serialize_entry_fields<M: SerializeMap>(
+    entry: &SessionEntry,
+    map: &mut M,
+) -> Result<(), M::Error> {
+    match entry {
+        SessionEntry::Message(value) => {
+            map.serialize_entry("type", "message")?;
+            map.serialize_entry("message", &value.message)?;
+            if value.terminate {
+                map.serialize_entry("terminate", &true)?;
+            }
+        }
+        SessionEntry::CustomMessage(value) => {
+            map.serialize_entry("type", "custom_message")?;
+            map.serialize_entry("customType", &value.custom_type)?;
+            map.serialize_entry("content", &value.content)?;
+            map.serialize_entry("display", &value.display)?;
+            if let Some(details) = &value.details {
+                map.serialize_entry("details", details.as_ref())?;
+            }
+        }
+        SessionEntry::ModelChange(value) => {
+            map.serialize_entry("type", "model_change")?;
+            map.serialize_entry("provider", &value.provider)?;
+            map.serialize_entry("modelId", &value.model_id)?;
+        }
+        SessionEntry::ThinkingLevelChange(value) => {
+            map.serialize_entry("type", "thinking_level_change")?;
+            map.serialize_entry("thinkingLevel", &value.thinking_level)?;
+        }
+        SessionEntry::ActiveToolsChange(value) => {
+            map.serialize_entry("type", "active_tools_change")?;
+            map.serialize_entry("activeToolNames", &value.active_tool_names)?;
+        }
+        SessionEntry::Compaction(value) => {
+            map.serialize_entry("type", "compaction")?;
+            if let Some(first_kept_entry_id) = &value.first_kept_entry_id {
+                map.serialize_entry("firstKeptEntryId", first_kept_entry_id)?;
+            }
+            if let Some(from_hook) = &value.from_hook {
+                map.serialize_entry("fromHook", from_hook)?;
+            }
+            if let Some(system_message) = &value.system_message {
+                map.serialize_entry("systemMessage", system_message)?;
+            }
+            map.serialize_entry("summary", &value.summary)?;
+            map.serialize_entry("retainedTail", &value.retained_tail)?;
+            if !value.retained_entry_ids.is_empty() {
+                map.serialize_entry("retainedEntryIds", &value.retained_entry_ids)?;
+            }
+            map.serialize_entry("tokensBefore", &value.tokens_before)?;
+            if let Some(details) = &value.details {
+                map.serialize_entry("details", details.as_ref())?;
+            }
+            if let Some(usage) = &value.usage {
+                map.serialize_entry("usage", usage)?;
+            }
+        }
+        SessionEntry::BranchSummary(value) => {
+            map.serialize_entry("type", "branch_summary")?;
+            if let Some(from_hook) = &value.from_hook {
+                map.serialize_entry("fromHook", from_hook)?;
+            }
+            map.serialize_entry("fromId", &value.from_id)?;
+            map.serialize_entry("summary", &value.summary)?;
+            if let Some(details) = &value.details {
+                map.serialize_entry("details", details.as_ref())?;
+            }
+            if let Some(usage) = &value.usage {
+                map.serialize_entry("usage", usage)?;
+            }
+        }
+        SessionEntry::Custom(value) => {
+            map.serialize_entry("type", "custom")?;
+            map.serialize_entry("customType", &value.custom_type)?;
+            if let Some(data) = &value.data {
+                map.serialize_entry("data", data.as_ref())?;
+            }
+        }
+        SessionEntry::ContextEdit(value) => {
+            map.serialize_entry("type", "context_edit")?;
+            map.serialize_entry("targetId", &value.target_id)?;
+            map.serialize_entry("replacement", &value.replacement)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `raw` contains any top-level JSON member that would not
+/// already be emitted by standard [`SessionRecord`] / [`SessionEntry`] fields.
+#[doc(hidden)]
+pub fn raw_has_unknown_entry_keys(
+    raw: &RawValue,
+    entry: &SessionEntry,
+) -> Result<bool, SessionWireError> {
+    struct KeyStr<'de>(Cow<'de, str>);
+
+    impl<'de> Deserialize<'de> for KeyStr<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+                type Value = KeyStr<'de>;
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a JSON object key")
+                }
+                fn visit_borrowed_str<E: serde::de::Error>(
+                    self,
+                    value: &'de str,
+                ) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Borrowed(value)))
+                }
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(value.to_owned())))
+                }
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    value: String,
+                ) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(value)))
+                }
+            }
+            deserializer.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct UnknownKeyVisitor<'a>(&'a SessionEntry);
+
+    impl<'de> serde::de::Visitor<'de> for UnknownKeyVisitor<'_> {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut has_unknown = false;
+            while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                if !has_unknown {
+                    let name = key.0.as_ref();
+                    if !matches!(
+                        name,
+                        "kind" | "lane" | "id" | "seq" | "parentId" | "timestamp" | "type"
+                    ) && !is_known_entry_emitted_key(self.0, name)
+                    {
+                        has_unknown = true;
+                    }
+                }
+            }
+            Ok(has_unknown)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let has_unknown = serde::de::Deserializer::deserialize_map(&mut de, UnknownKeyVisitor(entry))
+        .map_err(invalid_json_payload)?;
+    de.end().map_err(invalid_json_payload)?;
+    Ok(has_unknown)
+}
+
+impl SessionRecord {
+    /// Streams this record's JSON object members directly into `map` without
+    /// intermediate serialization, reparsing, or `#[serde(flatten)]` buffering.
+    #[doc(hidden)]
+    pub fn serialize_record_fields<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        if let Some(raw) = &self.raw {
+            let unknown = raw_object(raw).map_err(serde::ser::Error::custom)?;
+            for member in unknown.0 {
+                let name = member.name.as_str();
+                if matches!(
+                    name,
+                    "kind" | "lane" | "id" | "seq" | "parentId" | "timestamp" | "type"
+                ) || is_known_entry_emitted_key(self.entry.as_ref(), name)
+                {
+                    continue;
+                }
+                map.serialize_entry(name, member.value.as_ref())?;
+            }
+        }
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("seq", &self.seq)?;
+        map.serialize_entry("parentId", &self.parent_id)?;
+        map.serialize_entry("timestamp", &TimestampField(self.timestamp_ms))?;
+        serialize_entry_fields(self.entry.as_ref(), map)
+    }
 }
 
 impl Serialize for SessionRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let known = serialize_raw(&SessionRecordKnown {
-            id: &self.id,
-            seq: self.seq,
-            parent_id: &self.parent_id,
-            timestamp_ms: self.timestamp_ms,
-            entry: self.entry.as_ref(),
-        })
-        .map_err(serde::ser::Error::custom)?;
-        let known = raw_object(&known).map_err(serde::ser::Error::custom)?;
-        let known_names = known
-            .0
-            .iter()
-            .map(|member| member.name.as_str())
-            .collect::<HashSet<_>>();
-        let unknown = self
-            .raw
-            .as_ref()
-            .map(|raw| raw_object(raw).map_err(serde::ser::Error::custom))
-            .transpose()?;
-        let unknown_len = unknown.as_ref().map_or(0, |object| object.0.len());
-        let mut map = serializer.serialize_map(Some(known.0.len() + unknown_len))?;
-        if let Some(unknown) = unknown {
-            for member in unknown.0 {
-                if matches!(member.name.as_str(), "kind" | "lane")
-                    || known_names.contains(member.name.as_str())
-                {
-                    continue;
-                }
-                map.serialize_entry(&member.name, member.value.as_ref())?;
-            }
-        }
-        for member in known.0 {
-            map.serialize_entry(&member.name, member.value.as_ref())?;
-        }
+        let mut map = serializer.serialize_map(None)?;
+        self.serialize_record_fields(&mut map)?;
         map.end()
     }
 }

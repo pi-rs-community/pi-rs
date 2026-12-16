@@ -173,6 +173,41 @@ impl CachedDaemonSession {
 /// Backward-compatible type alias preserved for callers migrating from `pi_coding::CodingDaemonSessionRunner`.
 pub type CodingDaemonSessionRunner = DaemonSessionRunner;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreadBindingFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ThreadBindingFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
 /// Coding-domain daemon session runner executing [`pi_daemon_kernel::InboxClaim`]s against
 /// `idle_ttl`-cached [`Session`]s with lazy `workspace_enter` worktrees and native-only
 /// JavaScript extension fallback.
@@ -225,6 +260,7 @@ pub struct DaemonSessionRunner {
     cache: Arc<Mutex<HashMap<ThreadKey, CachedDaemonSession>>>,
     thread_turn_gates: Mutex<HashMap<ThreadKey, Arc<tokio::sync::Mutex<()>>>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
+    thread_binding_cache: Mutex<HashMap<PathBuf, (ThreadBindingFileStamp, PersistedThreadBinding)>>,
     adopted_locators: Mutex<HashMap<ThreadKey, PathBuf>>,
     pending_model_overrides: Mutex<HashMap<ThreadKey, (String, String)>>,
     pending_workspace_overrides: Mutex<HashMap<ThreadKey, Option<String>>>,
@@ -253,6 +289,10 @@ impl DaemonSessionRunner {
         // Disable `pi-plugin-memory-hermes` unconditionally for Daemon sessions;
         // `DaemonHomeMemory` + `persona::load_frozen_daemon_prefix` own Daemon memory.
         config.features.memory = false;
+        // Boundary sync fsyncs durable turn/side-effect commits while avoiding
+        // per-append overhead; idle eviction and graceful shutdown explicitly
+        // flush `SessionStore::sync()` via `Generation::shutdown_with`.
+        config.session_sync_policy = pi_coding::SyncPolicy::Boundary;
         fs::create_dir_all(&config.agent_dir)?;
 
         let daemon_root = config.agent_dir.join("daemon");
@@ -470,6 +510,7 @@ impl DaemonSessionRunner {
             cache,
             thread_turn_gates: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
+            thread_binding_cache: Mutex::new(HashMap::new()),
             adopted_locators: Mutex::new(HashMap::new()),
             pending_model_overrides: Mutex::new(HashMap::new()),
             pending_workspace_overrides: Mutex::new(HashMap::new()),
@@ -1047,12 +1088,18 @@ impl DaemonSessionRunner {
                 session_locator.display()
             ))
         })?;
-        let doc = pi_session_jsonl::read_jsonl(&canonical).map_err(|err| {
-            DaemonError::InvalidInput(format!(
-                "invalid Pi v4 session {}: {err}",
-                canonical.display()
-            ))
-        })?;
+        let read_path = canonical.clone();
+        let doc = tokio::task::spawn_blocking(move || pi_session_jsonl::read_jsonl(&read_path))
+            .await
+            .map_err(|err| {
+                DaemonError::TransientStorage(format!("adopt_session blocking task failed: {err}"))
+            })?
+            .map_err(|err| {
+                DaemonError::InvalidInput(format!(
+                    "invalid Pi v4 session {}: {err}",
+                    canonical.display()
+                ))
+            })?;
         let _ = self.release_session_lease(thread).await;
         self.adopted_locators
             .lock()
@@ -1783,15 +1830,53 @@ impl DaemonSessionRunner {
                 .as_file()
                 .set_permissions(fs::Permissions::from_mode(0o600));
         }
-        temp.persist(path)
+        temp.persist(&path)
             .map_err(|err| DaemonError::Io(err.error))?;
+        if let Ok(meta) = fs::metadata(&path) {
+            self.thread_binding_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    path,
+                    (
+                        ThreadBindingFileStamp::from_metadata(&meta),
+                        binding.clone(),
+                    ),
+                );
+        }
         Ok(())
+    }
+
+    fn load_thread_binding_by_path(&self, binding_path: &Path) -> Option<PersistedThreadBinding> {
+        let Ok(meta) = fs::metadata(binding_path) else {
+            self.thread_binding_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(binding_path);
+            return None;
+        };
+        let stamp = ThreadBindingFileStamp::from_metadata(&meta);
+        if let Some((cached_stamp, cached)) = self
+            .thread_binding_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(binding_path)
+            && *cached_stamp == stamp
+        {
+            return Some(cached.clone());
+        }
+        let raw = fs::read_to_string(binding_path).ok()?;
+        let binding = serde_json::from_str::<PersistedThreadBinding>(&raw).ok()?;
+        self.thread_binding_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(binding_path.to_path_buf(), (stamp, binding.clone()));
+        Some(binding)
     }
 
     fn load_thread_binding(&self, thread: &ThreadKey) -> Option<PersistedThreadBinding> {
         let binding_path = self.thread_binding_path_for_thread(thread);
-        let raw = fs::read_to_string(&binding_path).ok()?;
-        serde_json::from_str::<PersistedThreadBinding>(&raw).ok()
+        self.load_thread_binding_by_path(&binding_path)
     }
 
     pub(super) fn mark_thread_manual_model_override(&self, thread: &ThreadKey, manual: bool) {

@@ -16,7 +16,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
 
-sha2 = "0.10"
+sha2 = "0.11.3"
 tempfile = "3.21.0"
 trash = "5.2"
 

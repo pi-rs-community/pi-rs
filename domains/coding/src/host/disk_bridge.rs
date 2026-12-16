@@ -2,9 +2,10 @@
 //! `auth.json`, `workspaces.json`, and `.pi/mcp.json` from disk and feeds
 //! pure values/traits into the SDK.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use pi::provider::{CredentialRepository, process_env_lookup};
 use pi::providers::catalog::{BuiltinProviderSet, ProviderCatalogConfig};
@@ -31,10 +32,11 @@ use crate::host::settings::{codex_transport_options, provider_transport_config};
 use crate::{Config, expand_tilde_path};
 
 /// Loads `<agent_dir>` disk files and ambient host environment into a programmable
-/// [`ProviderCatalogConfig`].
+/// [`ProviderCatalogConfig`], optionally reusing a cached [`pi::provider::HttpTransport`].
 pub(crate) fn load_provider_catalog_config(
     config: &Config,
     settings: &SettingsValues,
+    shared_transport: Option<Arc<dyn pi::provider::HttpTransport>>,
 ) -> ProviderCatalogConfig {
     let env_lookup = process_env_lookup();
     let transport_config = provider_transport_config(settings).with_env_overrides(&env_lookup);
@@ -48,6 +50,30 @@ pub(crate) fn load_provider_catalog_config(
         .with_codex_transport_options(codex_transport_options(settings))
         .with_http_proxy(settings.http_proxy.clone())
         .with_offline(config.offline);
+
+    if let Some(transport) = shared_transport {
+        catalog = catalog.with_shared_transport(transport);
+    }
+
+    let writer_dir = config.agent_dir.clone();
+    catalog = catalog.with_radius_cache_writer(Arc::new(move |provider_id, models| {
+        let dir = writer_dir.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+                    &dir,
+                    &provider_id,
+                    &models,
+                );
+            });
+        } else {
+            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+                &dir,
+                &provider_id,
+                &models,
+            );
+        }
+    }));
 
     let models_path = config.agent_dir.join("models.json");
     match std::fs::read_to_string(&models_path) {
@@ -104,38 +130,89 @@ impl pi::provider::HttpTransport for OfflineNoopTransport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ModelsJsonStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ModelsJsonStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+type RadiusGatewayDiskCache = HashMap<PathBuf, (Option<ModelsJsonStamp>, BTreeMap<String, String>)>;
+
 pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<String, String> {
+    static CACHE: OnceLock<Mutex<RadiusGatewayDiskCache>> = OnceLock::new();
+    let models_path = agent_dir.join("models.json");
+    let stamp = std::fs::metadata(&models_path)
+        .ok()
+        .map(|meta| ModelsJsonStamp::from_metadata(&meta));
     let mut gateways = BTreeMap::from([(
         "radius".to_owned(),
         pi_plugin_gateways::radius::radius_gateway_url(),
     )]);
+    let Some(stamp) = stamp else {
+        return gateways;
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_stamp, cached_extra)) = guard.get(&models_path)
+            && *cached_stamp == Some(stamp)
+        {
+            gateways.extend(cached_extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+            return gateways;
+        }
+    }
+    let mut extra = BTreeMap::new();
     if let Ok(models) = pi_plugin_models::ModelsPlugin::load_with_transport(
         pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
         Arc::new(OfflineNoopTransport),
     ) {
         for (id, _, base_url) in models.radius_oauth_providers() {
-            gateways.insert(
+            extra.insert(
                 id.to_string(),
                 pi_plugin_gateways::radius::gateway_from_base_url(&base_url),
             );
         }
     }
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(models_path, (Some(stamp), extra.clone()));
+    }
+    gateways.extend(extra);
     gateways
 }
 
 fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
-    let mut cached = BTreeMap::new();
-    if !agent_dir.join("models-store.json").is_file() {
-        return cached;
-    }
-    for id in configured_radius_gateways_on_disk(agent_dir).into_keys() {
-        if let Some(models) =
-            pi_plugin_gateways::radius::read_models_store_all_models(agent_dir, &id)
-        {
-            cached.insert(id, models);
-        }
-    }
-    cached
+    pi_plugin_gateways::radius::read_all_models_store_all_models(agent_dir)
 }
 
 /// Supplies Coding's durable `<agent_dir>/mcp-auth.json` store and `<agent_dir>/auth.json`
@@ -161,6 +238,15 @@ pub(crate) struct CodingMcpInput<'a> {
     pub client_auth: &'a McpClientAuth,
     pub oauth_host: Option<&'a Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     pub session_cache: &'a McpSessionCache,
+}
+
+pub(crate) fn empty_prepared_mcp() -> PreparedMcpSessionGeneration {
+    PreparedMcpSessionGeneration {
+        plugin: None,
+        freshness: None,
+        tool_selection: BTreeMap::new(),
+        selection_binding: McpToolSelectionBinding::default(),
+    }
 }
 
 pub(crate) async fn prepare_coding_mcp(
@@ -218,27 +304,60 @@ pub(crate) async fn prepare_coding_mcp(
 /// Subdirectory under `<agent_dir>` containing local JSON Schema files for configuration editors.
 pub const AGENT_SCHEMAS_DIR_NAME: &str = "schemas";
 
+fn cached_agent_schemas() -> &'static [(&'static str, String); 2] {
+    static SCHEMAS: std::sync::OnceLock<[(&'static str, String); 2]> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        let render = |schema: &serde_json::Value| {
+            let mut rendered =
+                serde_json::to_string_pretty(schema).expect("built-in JSON schema must serialize");
+            rendered.push('\n');
+            rendered
+        };
+        [
+            (
+                pi_settings::SETTINGS_SCHEMA_FILE_NAME,
+                render(&pi_settings::settings_json_schema()),
+            ),
+            (
+                WORKSPACES_SCHEMA_FILE_NAME,
+                render(&workspaces_json_schema()),
+            ),
+        ]
+    })
+}
+
+/// Schedules [`sync_agent_schemas`] once per `<agent_dir>` per process on a background
+/// blocking worker so startup never blocks on schema JSON serialization or disk reads.
+pub fn spawn_sync_agent_schemas(agent_dir: PathBuf) {
+    static SYNCED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let inserted = SYNCED_DIRS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(agent_dir.clone());
+    if !inserted {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = sync_agent_schemas(&agent_dir);
+        });
+    } else {
+        let _ = sync_agent_schemas(&agent_dir);
+    }
+}
+
 /// Idempotently materializes `<agent_dir>/schemas/{settings,workspaces}.schema.json`
 /// so `<agent_dir>/settings.json`, `<cwd>/.pi/settings.json`, and `<agent_dir>/workspaces.json`
 /// can reference local `$schema` paths offline.
 pub fn sync_agent_schemas(agent_dir: &Path) -> std::io::Result<()> {
     let schemas_dir = agent_dir.join(AGENT_SCHEMAS_DIR_NAME);
     std::fs::create_dir_all(&schemas_dir)?;
-    let artifacts = [
-        (
-            pi_settings::SETTINGS_SCHEMA_FILE_NAME,
-            pi_settings::settings_json_schema(),
-        ),
-        (WORKSPACES_SCHEMA_FILE_NAME, workspaces_json_schema()),
-    ];
-    for (filename, schema) in artifacts {
-        let mut rendered = serde_json::to_string_pretty(&schema)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        rendered.push('\n');
+    for (filename, rendered) in cached_agent_schemas() {
         let path = schemas_dir.join(filename);
         let unchanged = std::fs::read_to_string(&path)
             .ok()
-            .is_some_and(|existing| existing == rendered);
+            .is_some_and(|existing| existing == *rendered);
         if !unchanged {
             std::fs::write(&path, rendered)?;
         }
@@ -625,7 +744,8 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         .map(|diag| diag.message.clone())
         .collect();
 
-    let catalog_config = load_provider_catalog_config(config, &settings.values).with_offline(true);
+    let catalog_config =
+        load_provider_catalog_config(config, &settings.values, None).with_offline(true);
     if let Some(error) = &catalog_config.models_read_error {
         diagnostics.push(error.clone());
     }

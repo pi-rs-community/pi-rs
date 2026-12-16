@@ -159,7 +159,7 @@ pub struct ToolResult {
     pub content: Vec<ContentBlock>,
     pub structured_content: Option<Arc<RawValue>>,
     pub details: Option<Arc<RawValue>>,
-    pub usage: Option<Usage>,
+    pub usage: Option<Box<Usage>>,
     pub added_tool_names: Option<Vec<String>>,
     pub is_error: bool,
     pub terminate: bool,

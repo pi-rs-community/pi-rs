@@ -6,6 +6,7 @@ mod tests;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ pub(crate) use schema::classify_sqlite_error;
 struct DaemonStoreInner {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    immediate_tx_count: AtomicU64,
 }
 
 /// Read-only inspection summary of `<agent_dir>/daemon/state.db` without acquiring `daemon.lock`.
@@ -96,6 +98,7 @@ impl DaemonStore {
             inner: Arc::new(DaemonStoreInner {
                 db_path,
                 conn: Mutex::new(conn),
+                immediate_tx_count: AtomicU64::new(0),
             }),
         })
     }
@@ -232,6 +235,11 @@ impl DaemonStore {
         &self.inner.db_path
     }
 
+    /// Total number of `BEGIN IMMEDIATE` write transactions opened on this store handle.
+    pub fn immediate_tx_count(&self) -> u64 {
+        self.inner.immediate_tx_count.load(Ordering::Relaxed)
+    }
+
     pub fn schema_version(&self) -> Result<i32, DaemonError> {
         self.with_conn(|conn| {
             conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
@@ -255,6 +263,9 @@ impl DaemonStore {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
+        self.inner
+            .immediate_tx_count
+            .fetch_add(1, Ordering::Relaxed);
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)

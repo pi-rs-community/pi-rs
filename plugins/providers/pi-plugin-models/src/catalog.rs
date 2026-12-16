@@ -3,12 +3,62 @@
 //! Regenerate with `python3 scripts/sync-specialized-model-catalog.py` and verify
 //! with its `--check` mode. The generator reads only checked-in files.
 
-use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
-pub(crate) fn builtin_model_configs() -> BTreeMap<String, Value> {
-    serde_json::from_str(include_str!("data/specialized.json"))
-        .expect("checked-in specialized model catalog")
+use pi_core::{AnyModelSpec, ModelType, ProviderId};
+use serde_json::Value;
+
+use crate::config::{PreparedProvider, compile_extension_provider};
+
+pub(crate) struct CompiledBuiltinSpecialized {
+    pub provider: Arc<PreparedProvider>,
+    pub classifier_models: Arc<[Arc<AnyModelSpec>]>,
+    pub image_models: Arc<[Arc<AnyModelSpec>]>,
+}
+
+pub(crate) fn builtin_compiled_specialized()
+-> &'static BTreeMap<ProviderId, CompiledBuiltinSpecialized> {
+    static CATALOG: OnceLock<BTreeMap<ProviderId, CompiledBuiltinSpecialized>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        use std::io::Read;
+        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/specialized.json.gz"));
+        let mut json = Vec::with_capacity(64 * 1024);
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut json)
+            .expect("decompress checked-in specialized model catalog");
+        let raw: BTreeMap<String, Value> =
+            serde_json::from_slice(&json).expect("checked-in specialized model catalog");
+        let empty_keys = BTreeMap::new();
+        raw.into_iter()
+            .map(|(provider, config)| {
+                let id = ProviderId::new(provider);
+                let mut compiled = compile_extension_provider(&id, config, &empty_keys)
+                    .expect("checked-in specialized model catalog must compile");
+                compiled.replace_models = false;
+                let classifier_models: Arc<[Arc<AnyModelSpec>]> = compiled
+                    .models
+                    .iter()
+                    .filter(|model| model.kind == ModelType::Classifier)
+                    .map(|model| Arc::new(model.catalog()))
+                    .collect();
+                let image_models: Arc<[Arc<AnyModelSpec>]> = compiled
+                    .models
+                    .iter()
+                    .filter(|model| model.kind == ModelType::Image)
+                    .map(|model| Arc::new(model.catalog()))
+                    .collect();
+                (
+                    id,
+                    CompiledBuiltinSpecialized {
+                        provider: Arc::new(compiled),
+                        classifier_models,
+                        image_models,
+                    },
+                )
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -92,7 +142,16 @@ mod tests {
         assert!(matches!(image, AnyModelSpec::Image(model)
             if model.api == "openrouter-images"
                 && model.output == vec![pi_core::ModelInput::Image]
-                && model.input_limits.unwrap().images.unwrap().resize.unwrap().max_width == Some(2000)));
+                && model
+                    .input_limits
+                    .as_deref()
+                    .unwrap()
+                    .images
+                    .unwrap()
+                    .resize
+                    .unwrap()
+                    .max_width
+                    == Some(2000)));
         assert!(
             runtime
                 .model_of_type(
@@ -194,7 +253,7 @@ mod tests {
                     {"image_url":{"url":"data:image/png;base64,cG5n"}}
                 ]}}]})
             };
-            let bytes = response.to_string().into_bytes();
+            let bytes = pi_provider::Bytes::from(response.to_string());
             Ok(HttpResponse {
                 status: 200,
                 content_type: Some("application/json".into()),

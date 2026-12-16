@@ -569,14 +569,12 @@ pub fn stream_response(
     signal: AbortSignal,
 ) -> ProviderStream {
     Box::pin(stream! {
-        yield Ok(StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                provider,
-                model,
-                BEDROCK_CONVERSE_STREAM_API,
-                now_ms(),
-            ),
-        });
+        yield Ok(StreamEvent::start(ResponseMetadata::new(
+            provider,
+            model,
+            BEDROCK_CONVERSE_STREAM_API,
+            now_ms(),
+        )));
         let mut decoder = EventStreamDecoder::default();
         let mut state = BedrockStreamState::new(cost);
         loop {
@@ -709,12 +707,10 @@ impl BedrockStreamState {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 self.stop_reason = Some(map_stop_reason(raw)?);
-                events.push(StreamEvent::Metadata {
-                    patch: ResponseMetadataPatch {
-                        raw_stop_reason: Some(raw.to_string()),
-                        ..ResponseMetadataPatch::default()
-                    },
-                });
+                events.push(StreamEvent::metadata(ResponseMetadataPatch {
+                    raw_stop_reason: Some(raw.to_string()),
+                    ..ResponseMetadataPatch::default()
+                }));
             }
             "metadata" => {
                 self.usage = Some(parse_usage(&value));
@@ -898,7 +894,7 @@ impl BedrockStreamState {
             .collect::<Vec<_>>();
         let mut usage = self.usage.take().unwrap_or_default();
         usage.cost = self.cost.calculate(&usage);
-        events.push(StreamEvent::Done { reason, usage });
+        events.push(StreamEvent::done(reason, usage));
         self.done = true;
         Ok(events)
     }
@@ -1079,7 +1075,7 @@ mod tests {
         let mut request = request();
         request
             .messages
-            .push(Message::User(pi_core::UserMessage::text("history", 1)));
+            .push(Message::user(pi_core::UserMessage::text("history", 1)));
         request.cache_retention = Some(pi_plugin::CacheRetention::None);
         assert!(
             !request_body(&request)

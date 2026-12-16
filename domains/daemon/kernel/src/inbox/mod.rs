@@ -487,6 +487,18 @@ impl DurableInbox {
         })
     }
 
+    /// Returns the earliest `ready_at_ms` among pending inbox events, if any.
+    pub fn next_pending_ready_at_ms(&self) -> Result<Option<i64>, DaemonError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT MIN(ready_at_ms) FROM inbox_events WHERE status = 'pending'",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(classify_sqlite_error)
+        })
+    }
+
     /// Claims the oldest ready pending Inbox batch whose `ThreadKey` has no active lease,
     /// provided total active claims across all threads is strictly below `max_active`.
     pub fn claim_next_ready(
@@ -495,6 +507,25 @@ impl DurableInbox {
         max_active: usize,
     ) -> Result<Option<InboxClaim>, DaemonError> {
         if max_active == 0 {
+            return Ok(None);
+        }
+
+        // Fast read-only precheck avoids opening a `BEGIN IMMEDIATE` write transaction
+        // on idle ticks when no ready pending inbox events exist.
+        let has_ready = self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM inbox_events
+                    WHERE status = 'pending'
+                      AND ready_at_ms <= ?1
+                )",
+                params![now_ms],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(classify_sqlite_error)
+        })?;
+        if !has_ready {
             return Ok(None);
         }
 

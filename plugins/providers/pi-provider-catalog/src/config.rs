@@ -4,7 +4,8 @@ use std::sync::Arc;
 use pi_core::{AnyModelSpec, ModelSpec, ProviderId};
 use pi_plugin_openai::{CodexCredentials, CodexTransportOptions};
 use pi_provider::{
-    CredentialRepository, CredentialStore, EnvLookup, ReqwestTransportConfig, StoredCredential,
+    CredentialRepository, CredentialStore, EnvLookup, HttpTransport, ReqwestTransportConfig,
+    StoredCredential,
 };
 use pi_runtime::{ResourceDiagnostic, RuntimeError};
 use serde_json::Value;
@@ -13,6 +14,10 @@ use super::BuiltinProviderSet;
 
 pub const DEFAULT_PRIMARY_PROVIDER: &str = "openai-compatible";
 pub const DEFAULT_PRIMARY_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Callback invoked when a background Radius catalog refresh succeeds so disk-backed hosts
+/// can persist the refreshed models asynchronously without coupling `pi-provider-catalog` to disk.
+pub type RadiusCacheWriter = Arc<dyn Fn(String, Vec<AnyModelSpec>) + Send + Sync>;
 
 /// Pure programmable configuration for assembling the built-in LLM provider catalog and
 /// `ModelsPlugin` routing layer. Contains only values and trait ports—no filesystem paths.
@@ -29,6 +34,8 @@ pub struct ProviderCatalogConfig {
     pub codex_credentials: CodexCredentials,
     pub radius_cached_models: BTreeMap<String, Vec<ModelSpec>>,
     pub radius_cached_all_models: BTreeMap<String, Vec<AnyModelSpec>>,
+    pub radius_cache_writer: Option<RadiusCacheWriter>,
+    pub shared_transport: Option<Arc<dyn HttpTransport>>,
     pub env_lookup: Option<EnvLookup>,
     pub ambient_cloud_credentials: bool,
     pub transport_config: ReqwestTransportConfig,
@@ -80,6 +87,8 @@ impl ProviderCatalogConfig {
             codex_credentials: CodexCredentials::default(),
             radius_cached_models: BTreeMap::new(),
             radius_cached_all_models: BTreeMap::new(),
+            radius_cache_writer: None,
+            shared_transport: None,
             env_lookup: None,
             ambient_cloud_credentials: false,
             transport_config: ReqwestTransportConfig::default(),
@@ -196,6 +205,16 @@ impl ProviderCatalogConfig {
             })
             .collect();
         self.radius_cached_all_models = cached_models;
+        self
+    }
+
+    pub fn with_radius_cache_writer(mut self, writer: RadiusCacheWriter) -> Self {
+        self.radius_cache_writer = Some(writer);
+        self
+    }
+
+    pub fn with_shared_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.shared_transport = Some(transport);
         self
     }
 

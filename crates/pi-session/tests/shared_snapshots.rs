@@ -24,7 +24,7 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
     let journal = repo.create(&header).await.unwrap();
     let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let original_id = log
-        .append_message(Message::User(UserMessage::text("seed", 0)))
+        .append_message(Message::user(UserMessage::text("seed", 0)))
         .await
         .unwrap();
     let session_runtime = runtime([streamed_turn(32)]);
@@ -125,14 +125,12 @@ fn runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
 
 fn streamed_turn(deltas: usize) -> ScriptedTurn {
     let mut events = vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                1,
-            ),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            1,
+        )),
         StreamEvent::TextStart { content_index: 0 },
     ];
     events.extend((0..deltas).map(|_| StreamEvent::TextDelta {
@@ -144,10 +142,7 @@ fn streamed_turn(deltas: usize) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage::default(),
-        },
+        StreamEvent::done(StopReason::Stop, Usage::default()),
     ]);
     ScriptedTurn::Events(events)
 }
@@ -230,10 +225,10 @@ async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() 
     )
     .unwrap();
     let root = log
-        .append_message(Message::User(UserMessage::text("root", 0)))
+        .append_message(Message::user(UserMessage::text("root", 0)))
         .await
         .unwrap();
-    let tail = Message::User(UserMessage::text("tail", 1));
+    let tail = Message::user(UserMessage::text("tail", 1));
     let leaf = log.append_message(tail.clone()).await.unwrap();
     let session = Session::open_store(runtime([]), log, Default::default())
         .await
@@ -390,7 +385,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        let original = Message::User(UserMessage::text("original input", 0));
+        let original = Message::user(UserMessage::text("original input", 0));
         let target_id = log.append_message(original.clone()).await.unwrap();
         let settled = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -432,7 +427,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
         );
         assert_eq!(
             updated.agent.messages[0],
-            Message::User(UserMessage::text("rewritten input", 0))
+            Message::user(UserMessage::text("rewritten input", 0))
         );
         assert!(updated.revision > old.revision);
         assert!(!Arc::ptr_eq(&old.agent.messages, &updated.agent.messages));

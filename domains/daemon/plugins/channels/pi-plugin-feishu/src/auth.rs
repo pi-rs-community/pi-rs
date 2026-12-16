@@ -188,6 +188,8 @@ impl FeishuAuthClient {
             .resolve_app_secret()
             .map_err(|error| FeishuApiError::Config(error.to_string()))?;
 
+        // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)

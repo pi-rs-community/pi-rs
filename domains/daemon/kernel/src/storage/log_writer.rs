@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -12,6 +13,16 @@ use crate::storage::PrivateDaemonDir;
 const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_LOG_MAX_ARCHIVES: usize = 3;
 const REDACTED_PLACEHOLDER: &str = "<redacted>";
+const ASYNC_LOG_CHANNEL_CAPACITY: usize = 512;
+
+enum AsyncLogCommand {
+    Entry {
+        level: ChannelLogLevel,
+        component: String,
+        message: String,
+    },
+    Flush(mpsc::Sender<()>),
+}
 
 /// Size-based rotation configuration for [`DaemonLogWriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +70,7 @@ struct DaemonLogWriterState {
 #[derive(Debug, Clone)]
 pub struct DaemonLogWriter {
     inner: Arc<Mutex<DaemonLogWriterState>>,
+    async_tx: Arc<Mutex<Option<SyncSender<AsyncLogCommand>>>>,
 }
 
 impl DaemonLogWriter {
@@ -85,7 +97,91 @@ impl DaemonLogWriter {
                 current_bytes,
                 secrets: Vec::new(),
             })),
+            async_tx: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn ensure_async_worker(&self) -> SyncSender<AsyncLogCommand> {
+        let mut guard = self
+            .async_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = guard.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::sync_channel::<AsyncLogCommand>(ASYNC_LOG_CHANNEL_CAPACITY);
+        let inner = Arc::clone(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("pi-daemon-log".to_owned())
+            .spawn(move || {
+                let mut batch: Vec<(ChannelLogLevel, String, String)> = Vec::with_capacity(32);
+                while let Ok(cmd) = rx.recv() {
+                    let mut flush_waiters: Vec<mpsc::Sender<()>> = Vec::new();
+                    match cmd {
+                        AsyncLogCommand::Entry {
+                            level,
+                            component,
+                            message,
+                        } => batch.push((level, component, message)),
+                        AsyncLogCommand::Flush(ack) => flush_waiters.push(ack),
+                    }
+                    while batch.len() < 64 {
+                        match rx.try_recv() {
+                            Ok(AsyncLogCommand::Entry {
+                                level,
+                                component,
+                                message,
+                            }) => batch.push((level, component, message)),
+                            Ok(AsyncLogCommand::Flush(ack)) => flush_waiters.push(ack),
+                            Err(_) => break,
+                        }
+                    }
+                    if !batch.is_empty() {
+                        let _ = write_batch_locked(&inner, &batch);
+                        batch.clear();
+                    }
+                    for waiter in flush_waiters {
+                        let _ = waiter.send(());
+                    }
+                }
+            });
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    /// Enqueues a log entry onto a dedicated background writer thread that batches disk flushes,
+    /// avoiding blocking Tokio worker threads during daemon runtime activity.
+    pub fn write_entry_async(&self, level: ChannelLogLevel, component: &str, message: &str) {
+        let tx = self.ensure_async_worker();
+        let cmd = AsyncLogCommand::Entry {
+            level,
+            component: component.to_owned(),
+            message: message.to_owned(),
+        };
+        if let Err(mpsc::TrySendError::Full(AsyncLogCommand::Entry {
+            level,
+            component,
+            message,
+        })) = tx.try_send(cmd)
+        {
+            // Backpressure fallback: never silently drop critical audit lines.
+            let _ = self.try_write_entry(level, &component, &message);
+        }
+    }
+
+    /// Waits for all entries queued via [`Self::write_entry_async`] to be written and flushed.
+    pub fn flush(&self) {
+        let tx = self
+            .async_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(AsyncLogCommand::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
     }
 
     /// Returns the active log file path (`<agent_dir>/daemon/daemon.log`).
@@ -129,36 +225,63 @@ impl DaemonLogWriter {
         component: &str,
         message: &str,
     ) -> Result<(), DaemonError> {
+        self.flush();
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redacted = redact_sensitive_text(message, &guard.secrets);
-        let line = format_log_line(level, component, &redacted);
-        let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-
-        if guard.file.is_none() {
-            let file = open_private_log_append(&guard.log_path)?;
-            guard.current_bytes = file.metadata()?.len();
-            guard.file = Some(file);
-        }
-
-        if guard.current_bytes > 0
-            && guard.current_bytes.saturating_add(line_bytes) > guard.options.max_bytes
-        {
-            rotate_locked(&mut guard)?;
-        }
-
-        let file = guard.file.as_mut().ok_or_else(|| {
-            DaemonError::Io(std::io::Error::other(
-                "daemon log handle unexpectedly absent",
-            ))
-        })?;
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
-        guard.current_bytes = guard.current_bytes.saturating_add(line_bytes);
-        Ok(())
+        write_single_entry_locked(&mut guard, level, component, message, true)
     }
+}
+
+fn write_batch_locked(
+    inner: &Mutex<DaemonLogWriterState>,
+    batch: &[(ChannelLogLevel, String, String)],
+) -> Result<(), DaemonError> {
+    let mut guard = inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last_idx = batch.len().saturating_sub(1);
+    for (idx, (level, component, message)) in batch.iter().enumerate() {
+        write_single_entry_locked(&mut guard, *level, component, message, idx == last_idx)?;
+    }
+    Ok(())
+}
+
+fn write_single_entry_locked(
+    guard: &mut DaemonLogWriterState,
+    level: ChannelLogLevel,
+    component: &str,
+    message: &str,
+    flush_file: bool,
+) -> Result<(), DaemonError> {
+    let redacted = redact_sensitive_text_sorted(message, &guard.secrets);
+    let line = format_log_line(level, component, &redacted);
+    let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
+
+    if guard.file.is_none() {
+        let file = open_private_log_append(&guard.log_path)?;
+        guard.current_bytes = file.metadata()?.len();
+        guard.file = Some(file);
+    }
+
+    if guard.current_bytes > 0
+        && guard.current_bytes.saturating_add(line_bytes) > guard.options.max_bytes
+    {
+        rotate_locked(guard)?;
+    }
+
+    let file = guard.file.as_mut().ok_or_else(|| {
+        DaemonError::Io(std::io::Error::other(
+            "daemon log handle unexpectedly absent",
+        ))
+    })?;
+    file.write_all(line.as_bytes())?;
+    if flush_file {
+        file.flush()?;
+    }
+    guard.current_bytes = guard.current_bytes.saturating_add(line_bytes);
+    Ok(())
 }
 
 impl ChannelLogSink for DaemonLogWriter {
@@ -170,6 +293,9 @@ impl ChannelLogSink for DaemonLogWriter {
 /// Scrubs registered secrets (exact substring match) and common credential/token patterns
 /// (`Bearer <token>`, `t-<token>`, `sk-<token>`, and secret/token key-value pairs) in linear time.
 pub fn redact_sensitive_text(message: &str, registered_secrets: &[String]) -> String {
+    if registered_secrets.is_empty() {
+        return scan_and_redact_patterns(message);
+    }
     let mut normalized_secrets: Vec<&str> = registered_secrets
         .iter()
         .map(String::as_str)
@@ -179,13 +305,28 @@ pub fn redact_sensitive_text(message: &str, registered_secrets: &[String]) -> St
     normalized_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     normalized_secrets.dedup();
 
-    let mut working = message.to_owned();
+    let mut working = std::borrow::Cow::Borrowed(message);
     for secret in normalized_secrets {
         if working.contains(secret) {
-            working = working.replace(secret, REDACTED_PLACEHOLDER);
+            working = std::borrow::Cow::Owned(working.replace(secret, REDACTED_PLACEHOLDER));
         }
     }
 
+    scan_and_redact_patterns(&working)
+}
+
+/// Fast path when `sorted_secrets` are already trimmed, deduplicated, and sorted by descending length.
+fn redact_sensitive_text_sorted(message: &str, sorted_secrets: &[String]) -> String {
+    if sorted_secrets.is_empty() {
+        return scan_and_redact_patterns(message);
+    }
+    let mut working = std::borrow::Cow::Borrowed(message);
+    for secret in sorted_secrets {
+        if working.contains(secret.as_str()) {
+            working =
+                std::borrow::Cow::Owned(working.replace(secret.as_str(), REDACTED_PLACEHOLDER));
+        }
+    }
     scan_and_redact_patterns(&working)
 }
 

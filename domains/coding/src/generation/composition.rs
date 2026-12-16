@@ -260,19 +260,23 @@ impl GenerationComponents<'_> {
         let mut subagent_options = SubagentLoaderOptions::new(&config.cwd, &config.agent_dir);
         subagent_options.project_trusted = project_trusted;
 
-        let mut model_options = builtin_providers.model_options(catalog_config);
-        if let Some(dynamic_providers) = dynamic_providers {
-            for (provider, provider_config) in dynamic_providers.provider_configs() {
-                model_options = model_options.extension_provider_config(provider, provider_config);
+        let model_options = models_snapshot.is_none().then(|| {
+            let mut model_options = builtin_providers.model_options(catalog_config);
+            if let Some(dynamic_providers) = dynamic_providers {
+                for (provider, provider_config) in dynamic_providers.provider_configs() {
+                    model_options =
+                        model_options.extension_provider_config(provider, provider_config);
+                }
+                for (provider, (source, available)) in dynamic_providers.oauth_sources() {
+                    model_options = model_options.credential_source(
+                        provider.clone(),
+                        Arc::clone(source),
+                        *available,
+                    );
+                }
             }
-            for (provider, (source, available)) in dynamic_providers.oauth_sources() {
-                model_options = model_options.credential_source(
-                    provider.clone(),
-                    Arc::clone(source),
-                    *available,
-                );
-            }
-        }
+            model_options
+        });
         let bash_options = BashToolOptions::new(
             settings.values.shell_path.as_deref().map(expand_tilde_path),
             settings.values.shell_command_prefix.clone(),
@@ -311,8 +315,8 @@ impl GenerationComponents<'_> {
         let mut builder = if let Some(snapshot) = models_snapshot {
             builder.provider_factory(move || snapshot.clone())
         } else {
+            let model_options = model_options.expect("model options prepared when snapshot absent");
             builder.try_provider({
-                let model_options = model_options.clone();
                 let transport = Arc::clone(&transport);
                 move || {
                     ModelsPlugin::load_with_transport(model_options.clone(), Arc::clone(&transport))
@@ -397,18 +401,34 @@ impl GenerationComponents<'_> {
         let captured_skills: Arc<
             Mutex<(Vec<StartupResourceEntry>, Vec<StartupResourceDiagnostic>)>,
         > = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let prepared_skills: crate::prompt::SkillCatalogHandoff = Arc::new(Mutex::new(None));
         if features.skills {
             builder = builder.plugin_factory({
                 let skill_options = skill_options.clone();
                 let skill_activity_observer = skill_activity_observer.clone();
                 let captured_skills = Arc::clone(&captured_skills);
+                let prepared_skills = Arc::clone(&prepared_skills);
                 move || {
-                    let plugin = match &skill_prompt_projector {
-                        Some(projector) => SkillsPlugin::load_with_prompt_projector(
+                    let reused_catalog = prepared_skills
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .and_then(|(prepared_cwd, catalog)| {
+                            (prepared_cwd == skill_options.cwd).then_some(catalog)
+                        });
+                    let plugin = match (reused_catalog, &skill_prompt_projector) {
+                        (Some(catalog), Some(projector)) => {
+                            SkillsPlugin::from_catalog(catalog, skill_options.enable_commands)
+                                .with_prompt_projector(projector.clone())
+                        }
+                        (Some(catalog), None) => {
+                            SkillsPlugin::from_catalog(catalog, skill_options.enable_commands)
+                        }
+                        (None, Some(projector)) => SkillsPlugin::load_with_prompt_projector(
                             skill_options.clone(),
                             projector.clone(),
                         ),
-                        None => SkillsPlugin::load(skill_options.clone()),
+                        (None, None) => SkillsPlugin::load(skill_options.clone()),
                     };
                     let entries = plugin
                         .skills()
@@ -619,6 +639,8 @@ impl GenerationComponents<'_> {
 
         let active_tools = initial_configured_tools(config, settings, features, memory_flags);
 
+        let captured_context_files: crate::prompt::ContextFilesCapture = Arc::new(Mutex::new(None));
+
         let runtime = builder
             .thinking_level(settings_thinking_level(
                 config.thinking,
@@ -637,6 +659,8 @@ impl GenerationComponents<'_> {
                 CodingSystemPrompt::new(Default::default())
                     .resources(resources.clone())
                     .skill_options(features.skills.then(|| skill_options.clone()))
+                    .skill_handoff(features.skills.then(|| Arc::clone(&prepared_skills)))
+                    .captured_context_files(Arc::clone(&captured_context_files))
                     .into(),
             )
             .build()?;
@@ -652,9 +676,11 @@ impl GenerationComponents<'_> {
         .select(&runtime)
         .map_err(|error| RuntimeError::Build(error.to_string()))?;
 
-        let loaded_context = crate::prompt::resources::load_resources(&resources);
-        let context_files = loaded_context
-            .context_files
+        let context_files = captured_context_files
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .unwrap_or_else(|| crate::prompt::resources::load_resources(&resources).context_files)
             .into_iter()
             .map(|file| StartupResourceEntry {
                 scope: infer_resource_scope(&file.path, &config.cwd, &config.agent_dir),

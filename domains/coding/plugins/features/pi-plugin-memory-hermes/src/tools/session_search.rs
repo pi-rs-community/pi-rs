@@ -135,6 +135,7 @@ impl Tool for SessionSearchTool {
                 .get("markdown")
                 .and_then(Value::as_str)
                 .filter(|markdown| !markdown.trim().is_empty())
+                .map(str::to_string)
             else {
                 return Ok(tool_json(
                     "markdown is required",
@@ -142,17 +143,11 @@ impl Tool for SessionSearchTool {
                     false,
                 ));
             };
-            return anchor_search::execute(markdown, self.index.session_roots())
+            let roots = self.index.session_roots().to_vec();
+            return tokio::task::spawn_blocking(move || anchor_search::execute(&markdown, &roots))
+                .await
+                .map_err(|error| ToolError::Execution(format!("anchor search failed: {error}")))?
                 .map_err(ToolError::Execution);
-        }
-
-        let stats = self.index.session_stats().map_err(store_error)?;
-        if stats.total_sessions == 0 && stats.total_messages == 0 {
-            return Ok(tool_json(
-                "No sessions indexed yet. Run /memory-index-sessions to import past sessions.",
-                json!({"success":false,"message":"No sessions indexed yet. Run /memory-index-sessions to import past sessions."}),
-                false,
-            ));
         }
 
         let role_filter_raw = optional_string(&input, "role_filter")
@@ -199,7 +194,26 @@ impl Tool for SessionSearchTool {
             snippet_chars,
         };
 
-        match self.index.query_sessions(&request).map_err(store_error)? {
+        let index = Arc::clone(&self.index);
+        let query_outcome = tokio::task::spawn_blocking(move || {
+            let stats = index.session_stats()?;
+            if stats.total_sessions == 0 && stats.total_messages == 0 {
+                return Ok(None);
+            }
+            index.query_sessions(&request).map(Some)
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("session_search task failed: {error}")))?
+        .map_err(store_error)?;
+        let Some(query_result) = query_outcome else {
+            return Ok(tool_json(
+                "No sessions indexed yet. Run /memory-index-sessions to import past sessions.",
+                json!({"success":false,"message":"No sessions indexed yet. Run /memory-index-sessions to import past sessions."}),
+                false,
+            ));
+        };
+
+        match query_result {
             SessionQueryResult::NotFound { message } => Ok(tool_json(
                 message.clone(),
                 json!({"success":false,"message":message}),

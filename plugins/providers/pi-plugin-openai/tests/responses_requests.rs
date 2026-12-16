@@ -147,7 +147,7 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
         "sessionAffinityFormat": "openrouter"
     })));
     req.system_prompt = "summarize".into();
-    req.messages = vec![pi_core::Message::User(pi_core::UserMessage::text(
+    req.messages = vec![pi_core::Message::user(pi_core::UserMessage::text(
         "history", 1,
     ))];
     let transport = Arc::new(Capture::default());
@@ -455,7 +455,9 @@ impl HttpTransport for BackgroundMockTransport {
             status,
             content_type: Some(content_type.to_string()),
             headers: Vec::new(),
-            body: Box::pin(futures::stream::iter(vec![Ok(payload.into_bytes())])),
+            body: Box::pin(futures::stream::iter(vec![Ok(pi_provider::Bytes::from(
+                payload,
+            ))])),
         })
     }
 
@@ -479,7 +481,9 @@ impl HttpTransport for BackgroundMockTransport {
             status,
             content_type: Some(content_type.to_string()),
             headers: Vec::new(),
-            body: Box::pin(futures::stream::iter(vec![Ok(payload.into_bytes())])),
+            body: Box::pin(futures::stream::iter(vec![Ok(pi_provider::Bytes::from(
+                payload,
+            ))])),
         })
     }
 }
@@ -598,7 +602,7 @@ async fn background_mode_injects_store_true_emits_deferred_handle_polls_get_unti
     let handle = events
         .iter()
         .find_map(|ev| match ev {
-            StreamEvent::Metadata { patch } => patch.deferred.clone(),
+            StreamEvent::Metadata { patch } => patch.deferred.as_deref().cloned(),
             _ => None,
         })
         .expect("expected DeferredHandle metadata patch");

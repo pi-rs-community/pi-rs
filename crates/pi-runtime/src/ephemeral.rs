@@ -508,7 +508,7 @@ fn digest_history(messages: Vec<Message>, tail: usize) -> Vec<Message> {
             ));
         }
     }
-    let digest = Message::User(pi_core::UserMessage::text(
+    let digest = Message::user(pi_core::UserMessage::text(
         format!(
             "[Earlier conversation digest; recent messages follow verbatim.]\n{}",
             lines.join("\n")

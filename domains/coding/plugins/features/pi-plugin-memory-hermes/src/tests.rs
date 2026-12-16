@@ -123,9 +123,12 @@ fn create() -> ScriptedTurn {
 
 fn call_with_usage(name: &str, args: serde_json::Value, usage: Usage) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         StreamEvent::ToolCallStart {
             content_index: 0,
             id: ToolCallId::new(format!("private-{name}")),
@@ -139,18 +142,18 @@ fn call_with_usage(name: &str, args: serde_json::Value, usage: Usage) -> Scripte
             content_index: 0,
             thought_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::ToolUse,
-            usage,
-        },
+        StreamEvent::done(StopReason::ToolUse, usage),
     ])
 }
 
 fn text_with_usage(text: &str, usage: Usage) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "test".into(), "scripted", 0),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "test".into(),
+            "scripted",
+            0,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -160,10 +163,7 @@ fn text_with_usage(text: &str, usage: Usage) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage,
-        },
+        StreamEvent::done(StopReason::Stop, usage),
     ])
 }
 

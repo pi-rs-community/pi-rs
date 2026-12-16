@@ -8,8 +8,7 @@ use pi_core::{
 };
 use pi_session::{
     AgentMessage, EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent,
-    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionState,
-    SessionStore,
+    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionStore,
 };
 use pi_test_support::raw_json_value;
 use tempfile::TempDir;
@@ -100,7 +99,7 @@ impl SessionFixture {
         for turn in 0..turns {
             let timestamp = i64::try_from(turn).unwrap_or(i64::MAX);
             let call_id = ToolCallId::new(format!("call-{turn}"));
-            entries.push(session_entry(Message::User(UserMessage::text(
+            entries.push(session_entry(Message::user(UserMessage::text(
                 format!("request-{turn}:{payload}"),
                 timestamp,
             ))));
@@ -108,7 +107,7 @@ impl SessionFixture {
                 duration_ms: None,
                 thinking_level: None,
                 provider_thinking_level: None,
-                content: vec![ContentBlock::ToolCall(ToolCall {
+                content: vec![ContentBlock::tool_call(ToolCall {
                     id: call_id.clone(),
                     name: "read".to_string(),
                     arguments: raw_json_value(
@@ -193,7 +192,7 @@ impl SessionFixture {
             let timestamp = i64::try_from(turn).unwrap_or(i64::MAX);
             let call_id = ToolCallId::new(format!("mixed-call-{turn}"));
             executor.block_on(log.append_batch([
-                session_entry(Message::User(UserMessage::text(
+                session_entry(Message::user(UserMessage::text(
                     format!("request-{turn}:{payload}"),
                     timestamp,
                 ))),
@@ -201,7 +200,7 @@ impl SessionFixture {
                     duration_ms: None,
                     thinking_level: None,
                     provider_thinking_level: None,
-                    content: vec![ContentBlock::ToolCall(ToolCall {
+                    content: vec![ContentBlock::tool_call(ToolCall {
                         id: call_id.clone(),
                         name: "read".to_string(),
                         arguments: raw_json_value(
@@ -264,8 +263,8 @@ impl SessionFixture {
         let opened = executor
             .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
-        let state = SessionState::from_loaded(&opened.loaded).map_err(|error| error.to_string())?;
-        let document = state.document(&opened.loaded.header);
+        let (header, state) = opened.into_state().map_err(|error| error.to_string())?;
+        let document = state.document(&header);
         let branch = document.branch().map_err(|error| error.to_string())?;
         if branch.len() != self.expected_entries {
             return Err(format!(

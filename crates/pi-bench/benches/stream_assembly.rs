@@ -3,9 +3,10 @@ use std::hint::black_box;
 use pi_agent::StreamAssembler;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{
-    ContentMetadata, ModelId, ProviderId, ResponseMetadata, StopReason, StreamEvent, ToolCallId,
-    Usage,
+    AgentEvent, ContentMetadata, ModelId, ProviderId, ResponseMetadata, StopReason, StreamEvent,
+    ToolCallId, Usage,
 };
+use pi_rpc::json_wire::agent_event_json;
 use pi_test_support::raw_json_member;
 
 fn main() -> BenchResult<()> {
@@ -14,6 +15,7 @@ fn main() -> BenchResult<()> {
 
     report.push(stream_case("text_256x64", 256, 64, false, config)?);
     report.push(stream_case("mixed_256x64", 256, 64, true, config)?);
+    report.push(rpc_stream_case("rpc_stream_2000x100", 2000, 100, config)?);
     report.finish()
 }
 
@@ -39,14 +41,12 @@ fn stream_case(
 }
 
 fn stream_fixture(delta_count: usize, delta_bytes: usize, mixed_content: bool) -> Vec<StreamEvent> {
-    let mut events = vec![StreamEvent::Start {
-        metadata: ResponseMetadata::new(
-            ProviderId::new("scripted"),
-            ModelId::new("bench"),
-            "scripted",
-            1,
-        ),
-    }];
+    let mut events = vec![StreamEvent::start(ResponseMetadata::new(
+        ProviderId::new("scripted"),
+        ModelId::new("bench"),
+        "scripted",
+        1,
+    ))];
     let mut content_index = 0;
 
     if mixed_content {
@@ -100,14 +100,14 @@ fn stream_fixture(delta_count: usize, delta_bytes: usize, mixed_content: bool) -
         });
     }
 
-    events.push(StreamEvent::Done {
-        reason: if mixed_content {
+    events.push(StreamEvent::done(
+        if mixed_content {
             StopReason::ToolUse
         } else {
             StopReason::Stop
         },
-        usage: Usage::default(),
-    });
+        Usage::default(),
+    ));
     events
 }
 
@@ -138,5 +138,60 @@ fn verify_stream(events: &[StreamEvent], mixed_content: bool) -> Result<(), Stri
         }
     }
     black_box(message);
+    Ok(())
+}
+
+fn rpc_stream_case(
+    name: &str,
+    delta_count: usize,
+    delta_bytes: usize,
+    config: BenchConfig,
+) -> BenchResult<pi_bench::BenchmarkCase> {
+    let events = stream_fixture(delta_count, delta_bytes, false);
+    verify_rpc_stream(&events, delta_count)?;
+    let identity = format!("rpc_stream:v1:{delta_count}:{delta_bytes}");
+    let parameters = parameter_map(&[
+        ("delta_count", delta_count),
+        ("delta_bytes", delta_bytes),
+        ("event_count", events.len()),
+    ]);
+
+    measure(name, config, fixture_hash(identity), parameters, || {
+        verify_rpc_stream(black_box(&events), delta_count)
+    })
+}
+
+fn verify_rpc_stream(events: &[StreamEvent], delta_count: usize) -> Result<(), String> {
+    let mut assembler = StreamAssembler::new();
+    let stream = assembler.stream();
+    let mut emitted_bytes = 0usize;
+    let mut emitted_events = 0usize;
+    for event in events.iter().cloned() {
+        let is_done = matches!(event, StreamEvent::Done { .. });
+        let update = assembler
+            .push(event.clone())
+            .map_err(|error| error.to_string())?;
+        let projected_event = update
+            .update
+            .or_else(|| (update.started || is_done).then(|| std::sync::Arc::new(event)));
+        if let Some(stream_event) = projected_event
+            && let Some(value) = agent_event_json(AgentEvent::MessageUpdate {
+                stream: stream.clone(),
+                update: stream_event,
+            })?
+        {
+            let line = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+            emitted_bytes += line.len();
+            emitted_events += 1;
+        }
+    }
+    let message = assembler.finish().map_err(|error| error.to_string())?;
+    let expected_events = delta_count + 4; // start, text_start, N*text_delta, text_end, done
+    if emitted_events != expected_events {
+        return Err(format!(
+            "emitted {emitted_events} RPC events, expected {expected_events}"
+        ));
+    }
+    black_box((message, emitted_bytes));
     Ok(())
 }

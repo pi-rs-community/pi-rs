@@ -18,6 +18,7 @@ mod vm;
 mod workers;
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ use output::{Output, preview};
 use raw_bridge::RawBridge;
 use source::Source;
 use store::transaction::CodemodeStore;
-use vm::{Outcome, Reply, VmInput};
+use vm::{Outcome, Reply, VmInput, VmMessage};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 pub use presentation::CodemodePresenter;
@@ -62,6 +63,34 @@ OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
+
+/// Tracks sessions whose replay directory has already been verified clean on settlement,
+/// avoiding redundant filesystem checks on every subsequent turn when codemode was not invoked.
+#[derive(Debug, Default, Clone)]
+struct OrphanPruneTracker {
+    clean_sessions: Arc<Mutex<HashSet<String>>>,
+}
+
+impl OrphanPruneTracker {
+    fn mark_dirty(&self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.clean_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
+    }
+
+    fn should_prune_and_mark_clean(&self, session_id: &str) -> bool {
+        self.clean_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned())
+    }
+}
+
+static ORPHAN_PRUNE_TRACKER: std::sync::LazyLock<OrphanPruneTracker> =
+    std::sync::LazyLock::new(OrphanPruneTracker::default);
 
 /// Independently reusable feature. A new VM is created for every tool call;
 /// only successful explicit `store()` writes survive through session entries.
@@ -123,10 +152,10 @@ impl Plugin for ConfiguredCodemodePlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(Arc::new(CodemodeTool {
-            options: self.options.clone(),
-            replay_store: self.replay_store.clone(),
-        }))?;
+        context.register_tool(Arc::new(CodemodeTool::new(
+            self.options.clone(),
+            self.replay_store.clone(),
+        )))?;
         context.register_tool_presenter(Arc::new(CodemodePresenter));
         Ok(())
     }
@@ -151,6 +180,9 @@ fn prune_settled_session_orphans(
     if session_id.is_empty() {
         return;
     }
+    if explicit_store.is_none() && !ORPHAN_PRUNE_TRACKER.should_prune_and_mark_clean(&session_id) {
+        return;
+    }
     if let Some(store) = explicit_store {
         store.prune_session_orphans(&session_id);
         return;
@@ -164,26 +196,61 @@ fn prune_settled_session_orphans(
 }
 
 pub fn codemode_tool() -> Arc<dyn Tool> {
-    Arc::new(CodemodeTool {
-        options: CodemodeOptions::default(),
-        replay_store: None,
-    })
+    Arc::new(CodemodeTool::new(CodemodeOptions::default(), None))
 }
 
 pub fn codemode_tool_with_replay_store(
     options: CodemodeOptions,
     replay_store: Arc<dyn CodemodeReplayStore>,
 ) -> Arc<dyn Tool> {
-    Arc::new(CodemodeTool {
-        options,
-        replay_store: Some(replay_store),
-    })
+    Arc::new(CodemodeTool::new(options, Some(replay_store)))
 }
 
 struct CodemodeTool {
     options: CodemodeOptions,
     #[allow(dead_code)]
     replay_store: Option<Arc<dyn CodemodeReplayStore>>,
+    loadout_cache: Mutex<Option<(u64, ToolLoadoutChanges)>>,
+}
+
+impl CodemodeTool {
+    fn new(options: CodemodeOptions, replay_store: Option<Arc<dyn CodemodeReplayStore>>) -> Self {
+        Self {
+            options,
+            replay_store,
+            loadout_cache: Mutex::new(None),
+        }
+    }
+}
+
+fn loadout_fingerprint(loadout: &ToolLoadout) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    let hash_infos = |infos: &[pi_plugin::ToolInfo], hasher: &mut std::hash::DefaultHasher| {
+        infos.len().hash(hasher);
+        for info in infos {
+            info.spec.name.hash(hasher);
+            info.spec.description.hash(hasher);
+            info.spec.parameters.get().hash(hasher);
+            info.spec
+                .output_schema
+                .as_deref()
+                .map(RawValue::get)
+                .hash(hasher);
+            info.spec.prompt_guidelines.hash(hasher);
+            (info.discovery.exposure as u8).hash(hasher);
+            if let Some(ns) = &info.discovery.namespace {
+                true.hash(hasher);
+                ns.name.hash(hasher);
+                ns.description.hash(hasher);
+                ns.instructions.hash(hasher);
+            } else {
+                false.hash(hasher);
+            }
+        }
+    };
+    hash_infos(&loadout.declared, &mut hasher);
+    hash_infos(&loadout.callable, &mut hasher);
+    hasher.finish()
 }
 
 #[async_trait]
@@ -207,12 +274,28 @@ impl Tool for CodemodeTool {
     }
 
     fn prepare_loadout(&self, loadout: &ToolLoadout) -> ToolLoadoutChanges {
+        let fingerprint = loadout_fingerprint(loadout);
+        if let Some((cached_fp, cached)) = self
+            .loadout_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_fp == fingerprint
+        {
+            return cached.clone();
+        }
         let (descriptions, hidden_declarations) =
             prompt::prepare_descriptions(&loadout.declared, &loadout.callable, &self.options);
-        ToolLoadoutChanges {
+        let changes = ToolLoadoutChanges {
             descriptions,
             hidden_declarations,
-        }
+        };
+        *self
+            .loadout_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((fingerprint, changes.clone()));
+        changes
     }
 
     fn model_only(&self) -> bool {
@@ -241,6 +324,9 @@ impl Tool for CodemodeTool {
         let source = parse_input(&input)?;
         let catalog = Arc::new(Catalog::new(context.nested_tools()).map_err(ToolError::Execution)?);
         let store = store::read(&context)?;
+        if let Ok(session_id) = context.session.id() {
+            ORPHAN_PRUNE_TRACKER.mark_dirty(&session_id);
+        }
         let replay_binding = resolve_replay_binding(self.replay_store.as_ref(), &context, &id);
         run(
             context,
@@ -286,10 +372,16 @@ where
     Ok(value)
 }
 
-struct CancelOnDrop(AbortHandle);
+struct CancelOnDrop {
+    abort: AbortHandle,
+    wake_tx: mpsc::Sender<VmMessage>,
+    wake_task: tokio::task::JoinHandle<()>,
+}
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort.abort();
+        let _ = self.wake_tx.send(VmMessage::Wake);
+        self.wake_task.abort();
     }
 }
 
@@ -523,9 +615,25 @@ async fn run(
     let timeout = source.timeout;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let (abort, signal) = AbortHandle::new();
-    let cancel = CancelOnDrop(abort);
     let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let (replies_tx, replies) = mpsc::channel();
+    let wake_task = {
+        let wake_tx = replies_tx.clone();
+        let wake_signal = signal.clone();
+        let wake_parent = context.signal().clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = wake_signal.wait() => {}
+                _ = wake_parent.wait() => {}
+            }
+            let _ = wake_tx.send(VmMessage::Wake);
+        })
+    };
+    let cancel = CancelOnDrop {
+        abort,
+        wake_tx: replies_tx.clone(),
+        wake_task,
+    };
     let output = Arc::new(Mutex::new(Output::default()));
     let input = VmInput {
         source,
@@ -542,30 +650,34 @@ async fn run(
         deterministic: vm_deterministic,
         globals_override: vm_globals_override,
     };
-    // QuickJS checks native-stack distance itself, so run it on a dedicated, explicitly bounded
-    // OS stack rather than inheriting Tokio's platform/runtime-dependent blocking-thread stack.
-    // The blocking task joins that worker: dropping the async handle cannot release the admission
-    // permit or detach VM cleanup while native execution is still active.
-    let mut worker = tokio::task::spawn_blocking(move || {
-        match std::thread::Builder::new()
-            .name("pi-codemode-vm".into())
-            .stack_size(vm::WORKER_STACK_SIZE)
-            .spawn(move || {
-                let _permit = permit;
-                vm::execute(input)
-            }) {
-            Ok(worker) => worker.join().unwrap_or_else(|_| Outcome {
-                error: Some("Script sandbox failed: Script worker panicked".into()),
-                writes: None,
-            }),
-            Err(error) => Outcome {
-                error: Some(format!(
-                    "Script sandbox failed: Script worker failed: {error}"
-                )),
-                writes: None,
-            },
-        }
-    });
+    // QuickJS checks native-stack distance itself, so run it on a single explicitly-sized
+    // OS thread delivering its Outcome over a oneshot channel (avoiding a double-hop
+    // Tokio blocking thread wrapping std::thread::spawn). The OS thread owns `_permit`,
+    // so dropping this future cannot release admission while native execution is active.
+    let (worker_tx, mut worker) = tokio::sync::oneshot::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("pi-codemode-vm".into())
+        .stack_size(vm::WORKER_STACK_SIZE)
+        .spawn(move || {
+            let _permit = permit;
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm::execute(input)))
+                    .unwrap_or_else(|_| Outcome {
+                        error: Some("Script sandbox failed: Script worker panicked".into()),
+                        writes: None,
+                    });
+            let _ = worker_tx.send(outcome);
+        })
+    {
+        let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+        let _ = err_tx.send(Outcome {
+            error: Some(format!(
+                "Script sandbox failed: Script worker failed: {error}"
+            )),
+            writes: None,
+        });
+        worker = err_rx;
+    }
     let mut pending: FuturesUnordered<PendingCallFuture> = FuturesUnordered::new();
     let closing = Arc::new(AtomicBool::new(false));
     let mut calls = Vec::<Value>::new();
@@ -661,11 +773,11 @@ async fn run(
                         }
                         let projected = settled.reply.into_projected();
                         let reply_res = capture_reply_result(settled.request_id, projected);
-                        let _ = replies_tx.send(Reply {
+                        let _ = replies_tx.send(VmMessage::Reply(Reply {
                             id: settled.request_id,
                             result: reply_res,
                             settled_at_ms: Some(settled.now_ms),
-                        });
+                        }));
                     }
 
                     // Once all settled records are drained, resolve any already-emitted mid-flight Admitted calls.
@@ -745,11 +857,11 @@ async fn run(
                                     ))?;
                                     next_delivery_seq = next_delivery_seq.saturating_add(1);
                                 }
-                                let _ = replies_tx.send(Reply {
+                                let _ = replies_tx.send(VmMessage::Reply(Reply {
                                     id: req_id,
                                     result: Err(err_msg),
                                     settled_at_ms: Some(settled_now),
-                                });
+                                }));
                             }
                         }
                     }
@@ -812,7 +924,7 @@ async fn run(
                 let step_usage = result
                     .as_ref()
                     .ok()
-                    .and_then(|nested| nested.result.usage.clone());
+                    .and_then(|nested| nested.result.usage.as_deref().cloned());
                 record_completion(&mut calls, &mut usage, index, elapsed, &result, false, model);
                 let projected = project(result).map_err(|error| {
                     if error.is_empty() {
@@ -844,11 +956,11 @@ async fn run(
                     next_delivery_seq = next_delivery_seq.saturating_add(1);
                 }
                 let result = capture_reply_result(request_id, projected);
-                let _ = replies_tx.send(Reply {
+                let _ = replies_tx.send(VmMessage::Reply(Reply {
                     id: request_id,
                     result,
                     settled_at_ms: vm_deterministic.map(|_| settled_now),
-                });
+                }));
             }
             finished = &mut worker => {
                 let vm_outcome = finished.unwrap_or_else(|error| Outcome {
@@ -944,7 +1056,7 @@ async fn run(
         structured_content: None,
         content,
         details: Some(raw(&details)),
-        usage,
+        usage: usage.map(Box::new),
         added_tool_names: None,
         is_error: outcome.error.is_some(),
         terminate: false,
@@ -976,7 +1088,7 @@ fn dispatch_live_request(
     model_call_count: &mut usize,
     calls: &mut Vec<Value>,
     updates: &ToolUpdateSink,
-    replies_tx: &mpsc::Sender<Reply>,
+    replies_tx: &mpsc::Sender<VmMessage>,
     pending: &mut FuturesUnordered<PendingCallFuture>,
     active_log: &mut Option<(ReplayBinding, Box<dyn CodemodeReplayLog>)>,
     next_delivery_seq: &mut u32,
@@ -1007,11 +1119,11 @@ fn dispatch_live_request(
             *next_delivery_seq = next_delivery_seq.saturating_add(1);
         }
         let result = capture_reply_result(request.id, projected);
-        let _ = replies_tx.send(Reply {
+        let _ = replies_tx.send(VmMessage::Reply(Reply {
             id: request.id,
             result,
             settled_at_ms: active_log.as_ref().map(|_| settled_now),
-        });
+        }));
         return Ok(());
     }
 
@@ -1120,7 +1232,7 @@ fn record_completion(
     match result {
         Ok(nested) => {
             call["id"] = json!(nested.call_id);
-            add_usage(usage, nested.result.usage.as_ref());
+            add_usage(usage, nested.result.usage.as_deref());
             let model_result = model
                 .then_some(&nested.structured_content)
                 .and_then(Option::as_ref)

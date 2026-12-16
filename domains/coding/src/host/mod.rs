@@ -14,7 +14,8 @@ pub use disk_bridge::{
     AGENT_SCHEMAS_DIR_NAME, OfflineModelCatalogEntry, OfflineModelCatalogSnapshot,
     ResolvedCodingWorkspace, load_coding_workspace, load_offline_model_catalog, mcp_client_auth,
     resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
-    resolve_workspace_preset_name, sync_agent_schemas, workspace_settings_context,
+    resolve_workspace_preset_name, spawn_sync_agent_schemas, sync_agent_schemas,
+    workspace_settings_context,
 };
 pub use features::Features;
 pub(crate) use features_command::FeaturesPlugin;

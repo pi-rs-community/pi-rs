@@ -47,7 +47,7 @@ fn agent_message(message: Message) -> AgentMessage {
 }
 
 fn user(text: &str) -> AgentMessage {
-    agent_message(Message::User(UserMessage::text(text, 0)))
+    agent_message(Message::user(UserMessage::text(text, 0)))
 }
 
 fn assistant(text: &str, total_tokens: u64) -> AgentMessage {
@@ -248,7 +248,7 @@ fn raw_estimate_uses_usage_regardless_of_a_newer_prefix_timestamp() {
         })))
         .unwrap(),
         assistant_at("retained answer", 9_500, 100),
-        agent_message(Message::User(UserMessage::text("x".repeat(4_000), 300))),
+        agent_message(Message::user(UserMessage::text("x".repeat(4_000), 300))),
     ];
 
     let estimate = estimate_context_tokens(&messages);
@@ -351,7 +351,7 @@ fn cut_point_never_starts_at_a_tool_result() {
 fn preparation_carries_previous_summary_and_retained_tail() {
     let previous = record(
         0,
-        SessionEntry::Compaction(CompactionEntry {
+        SessionEntry::compaction(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -407,7 +407,7 @@ fn preparation_requires_compactable_history_after_the_latest_compaction() {
     );
     let latest = record(
         0,
-        SessionEntry::Compaction(CompactionEntry {
+        SessionEntry::compaction(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -436,7 +436,7 @@ fn retained_pre_compaction_usage_is_not_treated_as_current_usage() {
     let retained = assistant("small retained answer", 100_000);
     let entries = vec![record(
         0,
-        SessionEntry::Compaction(CompactionEntry {
+        SessionEntry::compaction(CompactionEntry {
             first_kept_entry_id: None,
             from_hook: None,
             system_message: None,
@@ -463,7 +463,7 @@ fn post_compaction_assistant_usage_restores_current_context_accounting() {
     let entries = vec![
         record(
             0,
-            SessionEntry::Compaction(CompactionEntry {
+            SessionEntry::compaction(CompactionEntry {
                 first_kept_entry_id: None,
                 from_hook: None,
                 system_message: None,
@@ -477,7 +477,7 @@ fn post_compaction_assistant_usage_restores_current_context_accounting() {
         ),
         message_record(
             1,
-            agent_message(Message::User(UserMessage::text("continue", 3))),
+            agent_message(Message::user(UserMessage::text("continue", 3))),
         ),
         message_record(2, assistant_at("fresh", 250, 4)),
     ];
@@ -537,14 +537,12 @@ fn summary_serialization_matches_legacy_visible_text_and_utf16_limits() {
 async fn incomplete_or_tool_call_summaries_are_rejected() {
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     let truncated = ScriptedTurn::Events(vec![
-        pi_core::StreamEvent::Start {
-            metadata: pi_core::ResponseMetadata::new(
-                ProviderId::new("scripted"),
-                ModelId::new("test"),
-                "scripted",
-                0,
-            ),
-        },
+        pi_core::StreamEvent::start(pi_core::ResponseMetadata::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            "scripted",
+            0,
+        )),
         pi_core::StreamEvent::TextStart { content_index: 0 },
         pi_core::StreamEvent::TextDelta {
             content_index: 0,
@@ -554,10 +552,7 @@ async fn incomplete_or_tool_call_summaries_are_rejected() {
             content_index: 0,
             text_signature: None,
         },
-        pi_core::StreamEvent::Done {
-            reason: StopReason::Length,
-            usage: Usage::default(),
-        },
+        pi_core::StreamEvent::done(StopReason::Length, Usage::default()),
     ]);
     for (turn, expected) in [
         (
@@ -918,7 +913,7 @@ async fn generic_split_turn_summarizes_without_interpreting_coding_tools() {
     let mut calling = assistant("", 50);
     if let Some(Message::Assistant(message)) = calling.as_standard() {
         let mut value = (**message).clone();
-        value.content = vec![ContentBlock::ToolCall(ToolCall::new(
+        value.content = vec![ContentBlock::tool_call(ToolCall::new(
             "call-1",
             "edit",
             crate::test_raw_json(json!({"path":"src/lib.rs"})),

@@ -55,6 +55,41 @@ fn is_conversation_mutation(mutation: &SessionMutation) -> bool {
     )
 }
 
+/// A validated fork snapshot produced by [`SessionState::prepare_fork`].
+///
+/// Bundles the target [`SessionHeader`], materialized [`SessionMutation`] log,
+/// and already-replayed [`SessionState`] so persistence backends can stream the
+/// snapshot without cloning it and [`crate::OpenedJournal`] / `SessionStore` can adopt
+/// the validated state without replaying it a second time.
+#[derive(Debug)]
+pub struct PreparedFork {
+    header: SessionHeader,
+    mutations: Vec<SessionMutation>,
+    state: SessionState,
+}
+
+impl PreparedFork {
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
+    }
+
+    pub fn mutations(&self) -> &[SessionMutation] {
+        &self.mutations
+    }
+
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub fn into_parts(self) -> (SessionHeader, Vec<SessionMutation>, SessionState) {
+        (self.header, self.mutations, self.state)
+    }
+
+    pub(crate) fn into_header_and_state(self) -> (SessionHeader, SessionState) {
+        (self.header, self.state)
+    }
+}
+
 /// A validated batch of [`SessionMutation`]s bound to a specific [`SessionState`]
 /// base sequence.
 ///
@@ -108,8 +143,13 @@ pub struct SessionState {
     entries: Vec<SharedSessionRecord>,
     entries_by_id: HashMap<String, usize>,
     records: Vec<SharedLaneRecord>,
+    records_by_operation: HashMap<String, Vec<usize>>,
     open_operation_indices: HashMap<String, Vec<usize>>,
     lanes: Vec<LanePointer>,
+    /// Cached latest `ActiveToolsChange` entry index on `MAIN_LANE`.
+    /// `None` means stale (e.g., after moving `MAIN_LANE` via tree navigation).
+    /// `Some(None)` means no `ActiveToolsChange` exists on `MAIN_LANE`.
+    main_lane_active_tools: Option<Option<usize>>,
     log: Vec<StoredLogItem>,
     stats: SessionStats,
     name: Option<String>,
@@ -184,11 +224,13 @@ impl Default for SessionState {
             entries: Vec::new(),
             entries_by_id: HashMap::new(),
             records: Vec::new(),
+            records_by_operation: HashMap::new(),
             open_operation_indices: HashMap::new(),
             lanes: vec![LanePointer {
                 lane: MAIN_LANE.to_string(),
                 leaf_id: None,
             }],
+            main_lane_active_tools: Some(None),
             log: Vec::new(),
             stats: SessionStats::default(),
             name: None,
@@ -296,10 +338,20 @@ impl SessionState {
     }
 
     pub(crate) fn require_lane(&self, lane: &str) -> Result<Option<String>, HistoryError> {
+        self.require_lane_ref(lane)
+            .map(|leaf| leaf.map(str::to_owned))
+    }
+
+    fn require_lane_ref(&self, lane: &str) -> Result<Option<&str>, HistoryError> {
+        if let Some(first) = self.lanes.first()
+            && first.lane == lane
+        {
+            return Ok(first.leaf_id.as_deref());
+        }
         self.lanes
             .iter()
             .find(|pointer| pointer.lane == lane)
-            .map(|pointer| pointer.leaf_id.clone())
+            .map(|pointer| pointer.leaf_id.as_deref())
             .ok_or_else(|| HistoryError::InvalidLane(format!("lane not found: {lane}")))
     }
 
@@ -320,7 +372,9 @@ impl SessionState {
     }
 
     pub(crate) fn validate_unused_id(&self, id: &str) -> Result<(), HistoryError> {
-        if self.entries_by_id.contains_key(id) || self.record_ids.contains(id) {
+        if self.entries_by_id.contains_key(id)
+            || (!self.record_ids.is_empty() && self.record_ids.contains(id))
+        {
             return Err(HistoryError::AlreadyExists(id.to_string()));
         }
         Ok(())
@@ -371,8 +425,8 @@ impl SessionState {
     ) -> Result<(), HistoryError> {
         self.validate_unused_id(&record.id)?;
         if let Some(lane) = lane {
-            let leaf = self.require_lane(lane)?;
-            if record.parent_id != leaf {
+            let leaf = self.require_lane_ref(lane)?;
+            if record.parent_id.as_deref() != leaf {
                 return Err(HistoryError::InvalidEntry(format!(
                     "entry {} does not chain to lane {lane}",
                     record.id
@@ -380,6 +434,10 @@ impl SessionState {
             }
         }
         if let Some(parent_id) = &record.parent_id
+            && !self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.id == *parent_id)
             && !self.entries_by_id.contains_key(parent_id)
         {
             return Err(HistoryError::InvalidEntry(format!(
@@ -595,8 +653,7 @@ impl SessionState {
         self.validate_next_sequence(seq)?;
         match mutation {
             SessionMutation::Entry { lane, record } => {
-                self.validate_entry_mutation(lane.as_deref(), &record)?;
-                self.apply_entry(seq, lane, record);
+                self.validate_and_apply_entry(seq, lane, record)?;
             }
             SessionMutation::Record { record } => {
                 self.validate_record_mutation(&record)?;
@@ -614,6 +671,92 @@ impl SessionState {
         Ok(())
     }
 
+    fn validate_and_apply_entry(
+        &mut self,
+        seq: u64,
+        lane: Option<String>,
+        record: SharedSessionRecord,
+    ) -> Result<(), HistoryError> {
+        if !self.record_ids.is_empty() && self.record_ids.contains(&record.id) {
+            return Err(HistoryError::AlreadyExists(record.id.clone()));
+        }
+        if let Some(lane) = lane.as_deref() {
+            let leaf = self.require_lane_ref(lane)?;
+            if record.parent_id.as_deref() != leaf {
+                return Err(HistoryError::InvalidEntry(format!(
+                    "entry {} does not chain to lane {lane}",
+                    record.id
+                )));
+            }
+        }
+        if let Some(parent_id) = &record.parent_id
+            && !self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.id == *parent_id)
+            && !self.entries_by_id.contains_key(parent_id)
+        {
+            return Err(HistoryError::InvalidEntry(format!(
+                "entry {} references missing parent {parent_id}",
+                record.id
+            )));
+        }
+        if needs_ancestry_validation(record.entry.as_ref()) {
+            if self.entries_by_id.contains_key(&record.id) {
+                return Err(HistoryError::AlreadyExists(record.id.clone()));
+            }
+            let branch = self.branch_entries_at(record.parent_id.as_deref())?;
+            validate_entry_ancestry(&record, &branch)?;
+        }
+        let entry_index = self.entries.len();
+        match self.entries_by_id.entry(record.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(HistoryError::AlreadyExists(record.id.clone()));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entry_index);
+            }
+        }
+        self.sequence = seq;
+        if is_conversation_entry(record.entry.as_ref()) {
+            self.has_conversation = true;
+        }
+        if matches!(record.entry.as_ref(), SessionEntry::Message(_)) {
+            self.stats.message_count = self.stats.message_count.saturating_add(1);
+        }
+        if let Some(usage) = crate::usage::session_entry_usage(record.entry.as_ref()) {
+            self.add_usage(&SessionUsage::from(usage));
+        }
+        if let Some(lane) = &lane {
+            if lane == MAIN_LANE
+                && matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_))
+            {
+                self.main_lane_active_tools = Some(Some(entry_index));
+            }
+            let pointer = if let Some(first) = self.lanes.first_mut()
+                && first.lane == *lane
+            {
+                first
+            } else {
+                self.lanes
+                    .iter_mut()
+                    .find(|pointer| pointer.lane == *lane)
+                    .expect("validated mutation lane must remain present")
+            };
+            match &mut pointer.leaf_id {
+                Some(existing) => existing.clone_from(&record.id),
+                None => pointer.leaf_id = Some(record.id.clone()),
+            }
+        }
+        self.entries.push(record);
+        self.log.push(StoredLogItem::Entry {
+            seq,
+            entry_index,
+            lane,
+        });
+        Ok(())
+    }
+
     fn apply_entry(&mut self, seq: u64, lane: Option<String>, record: SharedSessionRecord) {
         self.sequence = seq;
         if is_conversation_entry(record.entry.as_ref()) {
@@ -628,11 +771,25 @@ impl SessionState {
         let entry_index = self.entries.len();
         let entry_id = record.id.clone();
         if let Some(lane) = &lane {
-            self.lanes
-                .iter_mut()
-                .find(|pointer| pointer.lane == *lane)
-                .expect("validated mutation lane must remain present")
-                .leaf_id = Some(entry_id.clone());
+            if lane == MAIN_LANE
+                && matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_))
+            {
+                self.main_lane_active_tools = Some(Some(entry_index));
+            }
+            let pointer = if let Some(first) = self.lanes.first_mut()
+                && first.lane == *lane
+            {
+                first
+            } else {
+                self.lanes
+                    .iter_mut()
+                    .find(|pointer| pointer.lane == *lane)
+                    .expect("validated mutation lane must remain present")
+            };
+            match &mut pointer.leaf_id {
+                Some(existing) => existing.clone_from(&entry_id),
+                None => pointer.leaf_id = Some(entry_id.clone()),
+            }
         }
         self.entries.push(record);
         self.entries_by_id.insert(entry_id, entry_index);
@@ -654,6 +811,14 @@ impl SessionState {
             self.add_usage(&usage.usage);
         }
         let record_index = self.records.len();
+        let operation_key = if matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::OperationStarted { .. }
+        ) {
+            Some(record.id.clone())
+        } else {
+            record.record.run_id().map(str::to_owned)
+        };
         let started_lane = matches!(
             record.record.as_ref(),
             LaneRecordEntry::OperationStarted { .. }
@@ -666,6 +831,12 @@ impl SessionState {
             _ => None,
         };
         self.records.push(record);
+        if let Some(run_id) = operation_key {
+            self.records_by_operation
+                .entry(run_id)
+                .or_default()
+                .push(record_index);
+        }
         if let Some(lane) = started_lane {
             self.open_operation_indices
                 .entry(lane)
@@ -693,6 +864,9 @@ impl SessionState {
 
     fn apply_lane(&mut self, seq: u64, lane: String, leaf_id: Option<String>) {
         self.sequence = seq;
+        if lane == MAIN_LANE {
+            self.main_lane_active_tools = if leaf_id.is_none() { Some(None) } else { None };
+        }
         if let Some(pointer) = self.lanes.iter_mut().find(|pointer| pointer.lane == lane) {
             pointer.leaf_id.clone_from(&leaf_id);
         } else {
@@ -773,10 +947,17 @@ impl SessionState {
             entry: normalize_entry_for_commit(&provisioned.entry, timestamp_ms)?,
             raw: None,
         });
-        let batch = self.validate(vec![SessionMutation::Entry {
-            lane: Some(lane.to_string()),
-            record: Arc::clone(&record),
-        }])?;
+        if needs_ancestry_validation(record.entry.as_ref()) {
+            let branch = self.branch_entries_at(record.parent_id.as_deref())?;
+            validate_entry_ancestry(&record, &branch)?;
+        }
+        let batch = ValidatedBatch {
+            base_sequence: self.sequence,
+            mutations: vec![SessionMutation::Entry {
+                lane: Some(lane.to_string()),
+                record: Arc::clone(&record),
+            }],
+        };
         Ok((record, batch))
     }
 
@@ -1267,6 +1448,14 @@ impl SessionState {
         &self,
         header: &SessionHeader,
     ) -> Result<Option<Vec<String>>, HistoryError> {
+        if let Some(cached) = self.main_lane_active_tools {
+            if let Some(index) = cached
+                && let SessionEntry::ActiveToolsChange(change) = self.entries[index].entry.as_ref()
+            {
+                return Ok(Some(change.active_tool_names.clone()));
+            }
+            return header.initial_active_tools();
+        }
         let latest = self.find_entries_on_branch(&BranchQuery {
             entries: EntryQuery {
                 entry_type: Some(SessionEntryType::ActiveToolsChange),
@@ -1352,17 +1541,38 @@ impl SessionState {
         validate_record_query(query)?;
         validate_limit(query.limit)?;
         validate_cursor(query.after_seq)?;
+        let limit = query.limit.unwrap_or(usize::MAX);
+        let mut results = Vec::new();
+        if let Some(run_id) = query.run_id.as_deref() {
+            let Some(indices) = self.records_by_operation.get(run_id) else {
+                return Ok(results);
+            };
+            let iter: Box<dyn Iterator<Item = &usize> + '_> = match query.order {
+                EntryOrder::OldestFirst => Box::new(indices.iter()),
+                EntryOrder::NewestFirst => Box::new(indices.iter().rev()),
+            };
+            for &index in iter {
+                let record = &self.records[index];
+                if !matches_record_query(record, query) {
+                    continue;
+                }
+                results.push(record.clone());
+                if results.len() == limit {
+                    break;
+                }
+            }
+            return Ok(results);
+        }
         let source: Box<dyn Iterator<Item = &SharedLaneRecord> + '_> = match query.order {
             EntryOrder::OldestFirst => Box::new(self.records.iter()),
             EntryOrder::NewestFirst => Box::new(self.records.iter().rev()),
         };
-        let mut results = Vec::new();
         for record in source {
             if !matches_record_query(record, query) {
                 continue;
             }
             results.push(record.clone());
-            if results.len() == query.limit.unwrap_or(usize::MAX) {
+            if results.len() == limit {
                 break;
             }
         }
@@ -1493,15 +1703,21 @@ impl SessionState {
         })
     }
 
+    /// Returns the cached immutable document if already up to date with `self.log`.
+    /// Callers holding a read lock can hit this fast path without taking a write lock.
+    pub fn cached_shared_document(&self, header: &SessionHeader) -> Option<Arc<SessionDocument>> {
+        self.document_cache
+            .as_ref()
+            .filter(|document| document.log.len() == self.log.len() && &document.header == header)
+            .map(Arc::clone)
+    }
+
     /// Returns the immutable document for the current mutation revision.
     /// Refreshes an unretained view from the new journal suffix. Retained
     /// views stay immutable and require a fresh materialization instead.
     pub fn shared_document(&mut self, header: &SessionHeader) -> Arc<SessionDocument> {
-        if let Some(document) = &self.document_cache
-            && document.log.len() == self.log.len()
-            && &document.header == header
-        {
-            return Arc::clone(document);
+        if let Some(document) = self.cached_shared_document(header) {
+            return document;
         }
         let document = if let Some(mut cached) = self.document_cache.take()
             && let Some(document) = Arc::get_mut(&mut cached)
@@ -1613,7 +1829,7 @@ impl SessionState {
         source_header: &SessionHeader,
         mut target_header: SessionHeader,
         options: &ForkOptions,
-    ) -> Result<(SessionHeader, Vec<SessionMutation>, SessionState), HistoryError> {
+    ) -> Result<PreparedFork, HistoryError> {
         if let Some(tools) = source_header.initial_active_tools()? {
             target_header.set_initial_active_tools(tools)?;
         }
@@ -1646,11 +1862,19 @@ impl SessionState {
                 raw: record.raw.clone(),
             });
         }
-        let mut validation_state = SessionState::new();
+        let mut validation_state = SessionState::with_replay_capacities(
+            mutations.len(),
+            mutations.len(),
+            mutations.len() / 2,
+        );
         for mutation in &mutations {
             validation_state.apply_mutation(mutation.clone())?;
         }
-        Ok((target_header, mutations, validation_state))
+        Ok(PreparedFork {
+            header: target_header,
+            mutations,
+            state: validation_state,
+        })
     }
 
     /// Projects the complete active main-lane branch as standalone mutations.
@@ -1745,7 +1969,40 @@ impl SessionState {
         &'a self,
         start: &str,
     ) -> Result<Vec<&'a SharedSessionRecord>, HistoryError> {
-        self.ancestors(start)?.collect()
+        let mut idx = *self
+            .entries_by_id
+            .get(start)
+            .ok_or_else(|| HistoryError::NotFound(start.to_string()))?;
+        let mut path = Vec::with_capacity(idx + 1);
+        loop {
+            let entry = &self.entries[idx];
+            path.push(entry);
+            let Some(parent_id) = entry.parent_id.as_deref() else {
+                return Ok(path);
+            };
+            if idx > 0 && self.entries[idx - 1].id == parent_id {
+                idx -= 1;
+                continue;
+            }
+            let mut visited = HashSet::with_capacity(path.len() + 16);
+            for seen in &path {
+                visited.insert(seen.id.as_str());
+            }
+            let mut next = Some(parent_id);
+            while let Some(id) = next {
+                if !visited.insert(id) {
+                    return Err(HistoryError::InvalidEntry(format!(
+                        "session branch contains a cycle at {id}"
+                    )));
+                }
+                let entry = self
+                    .entry_by_id(id)
+                    .ok_or_else(|| HistoryError::InvalidEntry(format!("entry not found: {id}")))?;
+                path.push(entry);
+                next = entry.parent_id.as_deref();
+            }
+            return Ok(path);
+        }
     }
 
     fn ancestors(&self, start: &str) -> Result<Ancestors<'_>, HistoryError> {
@@ -2090,7 +2347,7 @@ mod tests {
                     parent_id: None,
                     timestamp_ms: 10,
                     entry: Arc::new(SessionEntry::message(
-                        AgentMessage::from_message(Message::User(UserMessage::text("hello", 10)))
+                        AgentMessage::from_message(Message::user(UserMessage::text("hello", 10)))
                             .unwrap(),
                     )),
                     raw: None,
@@ -2171,7 +2428,7 @@ mod tests {
 
         // User message counts as conversation.
         let (_id, user_batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("hi", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("hi", 2)))
             .unwrap();
         assert!(user_batch.contains_conversation());
         state.apply(user_batch);
@@ -2209,7 +2466,7 @@ mod tests {
         let hdr = header();
         let mut state = SessionState::new();
         let (first, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("hello", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("hello", 1)))
             .unwrap();
         state.apply(b1);
         let b2 = state
@@ -2297,7 +2554,10 @@ mod tests {
                     started("second"),
                 ])
                 .unwrap();
-            journal.append(batch.mutations()).await.unwrap();
+            journal
+                .append(batch.mutations(), crate::CommitDurability::Durable)
+                .await
+                .unwrap();
             state.apply(batch);
 
             assert_eq!(
@@ -2333,7 +2593,7 @@ mod tests {
                 let (mut records, batch) = guard
                     .prepare_batch_records_internal(
                         [(
-                            Arc::new(message_entry(Message::User(UserMessage::text(
+                            Arc::new(message_entry(Message::user(UserMessage::text(
                                 "delayed child",
                                 1,
                             )))),
@@ -2354,7 +2614,7 @@ mod tests {
             let (mut records, batch) = guard
                 .prepare_batch_records_internal(
                     [(
-                        Arc::new(message_entry(Message::User(UserMessage::text("parent", 2)))),
+                        Arc::new(message_entry(Message::user(UserMessage::text("parent", 2)))),
                         None,
                     )],
                     false,
@@ -2377,7 +2637,7 @@ mod tests {
         let mut state = SessionState::new();
         let (ids, batch) = state
             .prepare_append_batch((0..4096).map(|i| {
-                message_entry(Message::User(UserMessage::text(format!("message-{i}"), i)))
+                message_entry(Message::user(UserMessage::text(format!("message-{i}"), i)))
             }))
             .unwrap();
         state.apply(batch);
@@ -2450,7 +2710,7 @@ mod tests {
             state.prepare_append_custom_entry("boundary", None).unwrap();
         state.apply(boundary_batch);
         let (last, last_batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("after custom", 4097)))
+            .prepare_append_message(Message::user(UserMessage::text("after custom", 4097)))
             .unwrap();
         state.apply(last_batch);
         let filtered = BranchQuery {
@@ -2473,7 +2733,7 @@ mod tests {
         let hdr = header();
         let mut state = SessionState::new();
         let (_id, batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("first", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("first", 1)))
             .unwrap();
         state.apply(batch);
 
@@ -2483,7 +2743,7 @@ mod tests {
         assert_eq!(first.messages().len(), 1);
 
         let (_id, batch2) = state
-            .prepare_append_message(Message::User(UserMessage::text("second", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("second", 2)))
             .unwrap();
         state.apply(batch2);
         let next_revision = state.shared_document(&hdr);
@@ -2500,7 +2760,7 @@ mod tests {
         let previous = Arc::downgrade(&state.shared_document(&hdr));
 
         let (_id, batch) = state
-            .prepare_append_message(Message::User(UserMessage::text("next", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("next", 1)))
             .unwrap();
         state.apply(batch);
         let current = state.shared_document(&hdr);
@@ -2514,17 +2774,17 @@ mod tests {
         let hdr = header();
         let mut state = SessionState::new();
         let (first, b1) = state
-            .prepare_append_message(Message::User(UserMessage::text("first", 1)))
+            .prepare_append_message(Message::user(UserMessage::text("first", 1)))
             .unwrap();
         state.apply(b1);
         let (second, b2) = state
-            .prepare_append_message(Message::User(UserMessage::text("second", 2)))
+            .prepare_append_message(Message::user(UserMessage::text("second", 2)))
             .unwrap();
         state.apply(b2);
         let b3 = state.prepare_branch(Some(&first)).unwrap();
         state.apply(b3);
         let (sibling, b4) = state
-            .prepare_append_message(Message::User(UserMessage::text("sibling", 3)))
+            .prepare_append_message(Message::user(UserMessage::text("sibling", 3)))
             .unwrap();
         state.apply(b4);
 

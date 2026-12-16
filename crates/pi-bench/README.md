@@ -7,10 +7,10 @@ P0 covers:
 
 - assistant stream assembly with dense text and mixed thinking/tool-call events;
 - Pi v4 JSONL reopen, active-branch reconstruction, and provider projection at three sizes;
-- incremental session commits after 64 through 16,384 existing entries, using deferred
-  persistence to isolate validation and in-memory apply cost from filesystem sync latency, plus
-  independently owned document snapshots, warm shared snapshots, and shared-view refreshes after
-  mutation at the same sizes as read-path controls;
+- incremental session commits after 64 through 16,384 existing entries, using an ephemeral
+  `SessionStore` (zero external journal I/O) to isolate validation and in-memory apply cost from
+  filesystem sync latency, plus independently owned document snapshots, warm shared snapshots, and
+  shared-view refreshes after mutation at the same sizes as read-path controls;
 - successful factory-backed generation reload and failed-reload retention.
 
 `session_stream` measures the complete Agent-to-Session event bridge with 64, 1,024 and 4,096
@@ -21,12 +21,18 @@ does not exercise this bridge.
 
 `session_io` covers durable 1/4/16-entry batches with first and retained writers, long and short
 forks, newest-50 branch queries, 4/16-item queue clears, fresh session allocation and explicit ID
-lookup. It also separates a restored session's first prompt, its next turn, and open plus first
-prompt with four native `turn_end` hooks. Configuration is already persisted in those fixtures, so
+lookup. It also separates a restored session's first prompt, its next turn (`Strict` and `Boundary`
+sync policies), open plus first prompt with four native `turn_end` hooks, and 8-way parallel tool
+turns (`ToolReplay::Safe` under `Strict` vs `Boundary`, plus side-effecting `ToolReplay::Never`
+under `Strict`). Configuration is already persisted in those fixtures, so
 the first prompt includes acquiring write access. File creation, seeding and verification happen
 outside the timer, and only one fixture remains alive at a time. Verification reopens persisted
 results; queue checks restore a fresh runtime. Outer record timestamps are fixed while timed writes
-use the real clock. Every successful durable batch retains its `sync_data` guarantee.
+use the real clock. Every `Strict` durable batch retains its `sync_data` guarantee; `Boundary`
+workloads flush `sync_data` at `Assistant`, side-effecting `ToolStarted`/`ToolResult` (batched once
+per concurrent wave), and `OperationFinished` boundaries while writing intermediate records
+(`OperationStarted`, `User`, `StepAttempt`, dynamic `System`, and `ToolReplay::Safe` records)
+directly into the OS page cache.
 Run with `cargo bench -p pi-bench --bench session_io`; avoid concurrent builds during measurements.
 New allocations are pure path/ID construction, and explicit lookup still reads headers. Their
 performance results must be interpreted separately.
@@ -173,5 +179,77 @@ not silently turn a populated-directory benchmark into an empty-directory benchm
 The expanded audit covered 274 cases plus focused checks, retaining 29740 accepted primary raw
 samples. A single rename regression candidate did not recur in a separate 50-sample alternating
 comparison. Filesystem timings varied between runs; the operation counts and durability regressions
-provide independent evidence. The permanent `session_io` suite retains 23 representative workloads
-with setup and verification outside timing for future comparisons.
+provide independent evidence. The permanent `session_io` suite originally retained 23
+representative workloads and now covers 27 workloads (adding `Boundary` sync-policy and 8-way
+parallel tool cases), with setup and verification outside timing for future comparisons.
+
+## `pi-rs` vs `pi-ts` baseline
+
+Same-machine release measurements on Apple Silicon (`aarch64-macos`) comparing `pi-rs` against
+TypeScript Pi (`pi-ts`, `legacy/pi` bundled production build on Node.js) with identical fixtures
+and default warmup/sample counts (no concurrent builds during measurement):
+
+### Direct comparison (`pi-ts` baseline vs `pi-rs`)
+
+| Workload | `pi-ts` p50 | `pi-rs` p50 | `pi-rs` p95 | Comparison |
+| --- | ---: | ---: | ---: | ---: |
+| `session_io` / `branch_newest_50_of_16384` | 583.46 µs | 2.62 µs | 3.54 µs | 222.3× faster |
+| `tui_perf` / `tui_latest_context_usage_256_messages` | 2.58 µs | 42 ns | 83 ns | 61.5× faster |
+| `tui_perf` / `tui_latest_context_usage_1024_messages` | 2.50 µs | 42 ns | 42 ns | 59.5× faster |
+| CLI `--help` cold start | 168.55 ms | 7.26 ms | 7.87 ms | 23.2× faster |
+| CLI `--version` cold start | 140.27 ms | 7.04 ms | 9.12 ms | 19.9× faster |
+| Peak RSS (`--help`) | 111.9 MiB | 9.9 MiB | — | 11.3× smaller |
+| `session_io` / `allocate_new_with_1000_sessions` | 14.71 µs | 1.58 µs | 1.88 µs | 9.3× faster |
+| `session_io` / `fork_16384_from_16384` | 91.99 ms | 19.25 ms | 22.32 ms | 4.8× faster |
+| `tui_perf` / `tui_discover_sessions_20_project_200_other` | 12.88 ms | 3.24 ms | 3.62 ms | 4.0× faster |
+| `skills_discovery` / `discover_skills_400` | 71.00 ms | 21.55 ms | 22.98 ms | 3.3× faster |
+| `coding_startup` / `create_session_empty_project` | 4.54 ms | 1.51 ms | 1.74 ms | 3.0× faster |
+| `coding_startup` / `create_session_1000_existing_sessions` | 4.49 ms | 1.78 ms | 3.27 ms | 2.5× faster |
+| `coding_startup` / `create_session_with_400_skills` | 68.95 ms | 27.91 ms | 32.17 ms | 2.5× faster |
+| `skills_discovery` / `discover_skills_64` | 8.78 ms | 4.27 ms | 4.87 ms | 2.1× faster |
+| `tool_search_io` / `find_glob_rs_1000_files` | 10.64 ms | 5.45 ms | 6.57 ms | 2.0× faster |
+| `coding_startup` / `create_session_with_auth_json` | 3.90 ms | 2.11 ms | 2.54 ms | 1.8× faster |
+| `tool_search_io` / `find_glob_miss_1000_files` | 9.86 ms | 5.54 ms | 6.67 ms | 1.8× faster |
+| `session_resume` / `resume_large` (12,288 entries) | 19.59 ms | 12.86 ms | 13.35 ms | 1.5× faster |
+| `tui_perf` / `tui_incremental_streaming_markdown_20_blocks` | 181.79 µs | 123.12 µs | 138.54 µs | 1.5× faster |
+| `session_resume` / `resume_medium` (3,072 entries) | 4.75 ms | 3.73 ms | 4.59 ms | 1.3× faster |
+| `session_commit` / `append_after_16384_entries` | 792 ns | 625 ns | 1.88 µs | 1.3× faster |
+| `skills_discovery` / `before_agent_start_400_skills` | 247.88 µs | 197.83 µs | 248.42 µs | 1.3× faster |
+| `session_io` / `resolve_known-999_with_1000_sessions` | 49.82 ms | 43.38 ms | 48.26 ms | 1.1× faster |
+| `session_io` / `resolve_missing_with_1000_sessions` | 47.90 ms | 44.03 ms | 44.55 ms | 1.09× faster |
+| `session_resume` / `resume_small` (192 entries) | 407.38 µs | 416.33 µs | 681.12 µs | 1.02× slower |
+| `tool_search_io` / `grep_literal_miss_1000_files` | 49.78 ms | 54.86 ms | 70.82 ms | 1.10× slower |
+| `tool_search_io` / `grep_regex_matches_1000_files` | 43.16 ms | 51.67 ms | 75.22 ms | 1.20× slower |
+
+Methodology notes:
+- `fork_16384_from_16384` in `pi-rs` includes atomic staging, `sync_data`, and rename; `pi-ts`
+  writes directly via `writeFileSync` without `fsync`.
+- `tool_search_io` in `pi-ts` shells out to external `fd`/`rg` binaries; `pi-rs` runs embedded
+  `ignore` and `grep-searcher` in-process with zero external process spawn (`grep` timings on
+  1,000 tiny temp files are dominated by macOS APFS `open()`/`read()` latency).
+- `tui_incremental_streaming_markdown_20_blocks` in `pi-rs` times full `120×40` Ratatui frame
+  layout and draw; `pi-ts` times `Markdown.setText` + `Markdown.render(120)`.
+- `coding_startup` measures warm in-process session creation and excludes Node.js cold process
+  startup (~140 ms).
+
+### Additional `pi-rs` runtime workloads
+
+| Suite | Case | p50 | p95 | mean |
+| --- | --- | ---: | ---: | ---: |
+| `stream_assembly` | `text_256x64` / `mixed_256x64` | 13.08 µs / 11.21 µs | 17.83 / 14.50 µs | 13.80 / 11.80 µs |
+| `stream_assembly` | `rpc_stream_2000x100` | 3.57 ms | 3.77 ms | 3.59 ms |
+| `generation_reload` | `reload_success_16_factories` / `reload_failure` | 4.92 µs / 916 ns | 6.75 / 1.00 µs | 5.29 µs / 946 ns |
+| `session_commit` | `shared_snapshot` / `refresh_shared_snapshot` (16k) | 41 ns / 625 ns | 42 ns / 834 ns | 26 ns / 705 ns |
+| `session_resume` | `indexed_branch` / `indexed_context` / `projection` (12k) | 87.29 µs / 166.21 µs / 119.17 µs | 95.83 / 196.71 / 131.04 µs | 87.84 / 172.24 / 122.79 µs |
+| `session_resume` | `resume_mixed_large` (12k mixed entries) | 10.79 ms | 13.14 ms | 10.92 ms |
+| `session_io` | `prompt_4096_hooks_4_next_turn` (`Strict` vs `Boundary`) | 15.98 ms vs 7.94 ms | 17.91 vs 8.08 ms | -50.3% with `Boundary` |
+| `session_io` | `parallel_readonly_tools_8` (`Strict` vs `Boundary`) | 49.76 ms vs 9.93 ms | 53.22 vs 11.19 ms | -80.0% with `Boundary` |
+| `session_stream` | `stream_256_deltas_after_4096_messages` | 17.33 ms | 19.09 ms | 17.26 ms |
+| `plugin_context` | `native_16_hooks_4096_messages` | 16.92 µs | 21.42 µs | 18.37 µs |
+| `plugin_context` | `js-encode-only_16_hooks_4096_messages` | 2.17 ms | 2.44 ms | 2.23 ms |
+| `coding_startup` | `create_session_online_stub_swr` (hanging remote catalog) | 4.21 ms | 5.76 ms | 4.43 ms |
+| `tui_perf` | `tui_streaming_delta_dark_256_pairs` | 131.79 µs | 147.62 µs | 133.76 µs |
+| `tui_perf` | `tui_draw_cached_frame_256_pairs` | 110.62 µs | 123.21 µs | 112.55 µs |
+| `tui_perf` | `tui_plugin_chrome_tick_256_pairs` | 91.92 µs | 109.88 µs | 93.51 µs |
+| `tui_perf` | `tui_tidy_300_turns_open_code_200_lines_fullscreen` / `no_fullscreen` | 673.71 µs / 674.12 µs | 973.00 / 761.79 µs | 690.97 / 685.69 µs |
+| Release binary | `target/release/pi` (stripped, 0 dynamic exports) | 50.27 MiB | — | — |

@@ -293,7 +293,15 @@ impl Tool for MemoryTool {
             ));
         }
         let _cwd = pi_tool_support::require_tool_cwd(&context)?;
-        let result = self.execute_memory(run.as_deref(), &input)?;
+        let tool = Self {
+            core_memory: Arc::clone(&self.core_memory),
+            index: Arc::clone(&self.index),
+            runs: Arc::clone(&self.runs),
+        };
+        let result =
+            tokio::task::spawn_blocking(move || tool.execute_memory(run.as_deref(), &input))
+                .await
+                .map_err(|error| ToolError::Execution(format!("memory task failed: {error}")))??;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         Ok(result)
     }

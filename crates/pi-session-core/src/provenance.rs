@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn recent_turns_start_at_a_user_boundary_and_keep_complete_groups() {
         let user = |text| {
-            AgentMessage::from_message(Message::User(pi_core::UserMessage::text(text, 0))).unwrap()
+            AgentMessage::from_message(Message::user(pi_core::UserMessage::text(text, 0))).unwrap()
         };
         let note = |text| {
             AgentMessage::custom(crate::test_raw_json(

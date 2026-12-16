@@ -291,12 +291,39 @@ impl Plugin for StarlinePlugin {
 
     async fn message_end(
         &self,
-        context: AgentPluginContext,
+        _context: AgentPluginContext,
         event: MessageEndEvent,
     ) -> std::result::Result<MessageEndPatch, PluginError> {
-        let usage = context.session.context_usage().ok().flatten();
-        self.runtime_state
-            .on_message_end(&event.message, usage, runtime_state::now_epoch_ms());
+        let live_usage = match &event.message {
+            pi_core::Message::Assistant(assistant)
+                if !matches!(
+                    assistant.stop_reason,
+                    pi_core::StopReason::Error | pi_core::StopReason::Aborted
+                ) =>
+            {
+                let tokens = if assistant.usage.total_tokens > 0 {
+                    assistant.usage.total_tokens
+                } else {
+                    assistant
+                        .usage
+                        .input
+                        .saturating_add(assistant.usage.output)
+                        .saturating_add(assistant.usage.cache_read)
+                        .saturating_add(assistant.usage.cache_write)
+                };
+                (tokens > 0).then_some(pi_plugin::ContextUsage {
+                    tokens: Some(tokens),
+                    context_window: 0,
+                    percent: None,
+                })
+            }
+            _ => None,
+        };
+        self.runtime_state.on_message_end(
+            &event.message,
+            live_usage,
+            runtime_state::now_epoch_ms(),
+        );
         Ok(MessageEndPatch::default())
     }
 

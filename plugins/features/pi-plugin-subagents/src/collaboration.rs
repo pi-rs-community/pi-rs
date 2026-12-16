@@ -132,6 +132,12 @@ pub(crate) fn consumed_event_ids_from_messages(messages: &[Message]) -> HashSet<
     consumed
 }
 
+pub(crate) fn has_consumed_projections(messages: &[Message], consumed: &HashSet<String>) -> bool {
+    messages.iter().any(|message| {
+        projection_source_record_id(message).is_some_and(|id| consumed.contains(&id))
+    })
+}
+
 pub(crate) fn remove_consumed_projections(
     messages: Vec<Message>,
     consumed: &HashSet<String>,
@@ -236,7 +242,7 @@ mod tests {
             details: Some(raw_json(
                 &json!({"messages":[{"id":"event-1","message":"ready"}]}),
             )),
-            usage: Some(Usage::default()),
+            usage: Some(Box::new(Usage::default())),
             added_tool_names: None,
             is_error: false,
             timestamp_ms: 2,

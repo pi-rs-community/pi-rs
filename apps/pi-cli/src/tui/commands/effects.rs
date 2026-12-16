@@ -233,8 +233,11 @@ pub(in crate::tui) async fn run_effect(
                 .await
                 .map_err(|error| error.to_string())?
         } else {
-            let mut options =
-                pi_coding::jsonl_session_options(requested).map_err(|error| error.to_string())?;
+            let mut options = pi_coding::jsonl_session_options_with_sync_policy(
+                requested,
+                pi_coding::SyncPolicy::Boundary,
+            )
+            .map_err(|error| error.to_string())?;
             if let Some(workspace) = session.catalog().env().workspace() {
                 options = options
                     .with_workspace(workspace.spec())

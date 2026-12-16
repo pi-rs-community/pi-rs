@@ -8,10 +8,11 @@
 mod ranker;
 
 pub use ranker::{
-    Bm25Ranker, ToolSearchDocument, ToolSearchMatch, create_tool_search_document, tokenize,
+    Bm25Corpus, Bm25Ranker, ToolSearchDocument, ToolSearchMatch, create_tool_search_document,
+    tokenize,
 };
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
@@ -188,10 +189,62 @@ impl Plugin for ToolSearchPlugin {
 
 /// A standalone tool for hosts that assemble a registry without `ToolSearchPlugin`.
 pub fn tool_search_tool() -> Arc<dyn Tool> {
-    Arc::new(ToolSearchTool)
+    Arc::new(ToolSearchTool::default())
 }
 
-struct ToolSearchTool;
+struct CachedCorpusEntry {
+    name: String,
+    description: String,
+    parameters: Arc<RawValue>,
+    namespace: Option<pi_plugin::ToolNamespace>,
+}
+
+struct CachedSearchCorpus {
+    entries: Vec<CachedCorpusEntry>,
+    corpus: Arc<Bm25Corpus>,
+}
+
+impl CachedSearchCorpus {
+    fn matches(&self, candidates: &[pi_plugin::ToolInfo]) -> bool {
+        self.entries.len() == candidates.len()
+            && self
+                .entries
+                .iter()
+                .zip(candidates)
+                .all(|(cached, candidate)| {
+                    cached.name == candidate.spec.name
+                        && cached.description == candidate.spec.description
+                        && (Arc::ptr_eq(&cached.parameters, &candidate.spec.parameters)
+                            || cached.parameters.get() == candidate.spec.parameters.get())
+                        && cached.namespace == candidate.discovery.namespace
+                })
+    }
+
+    fn build(candidates: &[pi_plugin::ToolInfo]) -> Self {
+        let documents = candidates
+            .iter()
+            .map(|tool| create_tool_search_document(&tool.spec, tool.discovery.namespace.as_ref()))
+            .collect::<Vec<_>>();
+        let entries = candidates
+            .iter()
+            .map(|tool| CachedCorpusEntry {
+                name: tool.spec.name.clone(),
+                description: tool.spec.description.clone(),
+                parameters: Arc::clone(&tool.spec.parameters),
+                namespace: tool.discovery.namespace.clone(),
+            })
+            .collect();
+        Self {
+            entries,
+            corpus: Arc::new(Bm25Corpus::from_documents(&documents)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolSearchTool {
+    corpus_cache: Mutex<Option<CachedSearchCorpus>>,
+}
 
 #[async_trait]
 impl Tool for ToolSearchTool {
@@ -246,11 +299,23 @@ impl Tool for ToolSearchTool {
         let input = decode_input(&input)?;
         let (query, limit) = parse_input(&input)?;
         let candidates = context.discoverable_tools();
-        let documents = candidates
-            .iter()
-            .map(|tool| create_tool_search_document(&tool.spec, tool.discovery.namespace.as_ref()))
-            .collect::<Vec<_>>();
-        let matches = Bm25Ranker::default().rank(query, &documents, limit);
+        let corpus = {
+            let mut guard = self
+                .corpus_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.matches(candidates)
+            {
+                Arc::clone(&cached.corpus)
+            } else {
+                let built = CachedSearchCorpus::build(candidates);
+                let corpus = Arc::clone(&built.corpus);
+                *guard = Some(built);
+                corpus
+            }
+        };
+        let matches = Bm25Ranker::default().rank_corpus(query, &corpus, limit);
         let loaded = matches
             .iter()
             .map(|found| found.name.clone())

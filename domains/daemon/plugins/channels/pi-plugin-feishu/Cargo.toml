@@ -20,7 +20,7 @@ default = []
 native = ["pi-plugin/native"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23.1"
 futures.workspace = true
 pi-plugin = { workspace = true, features = ["channel"] }
 reqwest = { workspace = true, features = ["multipart"] }

@@ -13,6 +13,12 @@ fn validate_json(value: &impl serde::Serialize) -> Result<(), HistoryError> {
 
 pub(crate) fn validate_provisioned_entry(value: &ProvisionedEntry) -> Result<(), HistoryError> {
     validate_entry_payload(&value.entry)?;
+    // Standard and custom `Message` entries only carry validated finite floats,
+    // validated `RawValue`s, strings, integers, and enums, so `serde_json`
+    // serialization is infallible once `validate_entry_payload` succeeds.
+    if matches!(value.entry.as_ref(), SessionEntry::Message(_)) {
+        return Ok(());
+    }
     validate_json(value)
 }
 
@@ -253,7 +259,7 @@ mod tests {
             .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
-                    entry: shared_entry(SessionEntry::message(agent_message(Message::User(
+                    entry: shared_entry(SessionEntry::message(agent_message(Message::user(
                         UserMessage::text("root", 1),
                     )))),
                 },
@@ -393,7 +399,7 @@ mod tests {
             .prepare_append_provisioned_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
-                    entry: shared_entry(SessionEntry::message(agent_message(Message::User(
+                    entry: shared_entry(SessionEntry::message(agent_message(Message::user(
                         UserMessage::text("root", 1),
                     )))),
                 },

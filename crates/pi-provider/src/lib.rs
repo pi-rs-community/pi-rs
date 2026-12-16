@@ -23,6 +23,7 @@ pub use auth_source::{
     resolve_configured_api_key, resolve_configured_api_key_with,
 };
 pub use auth_store::{CredentialRepository, CredentialStore, StoredCredential, raw_metadata};
+pub use bytes::Bytes;
 pub use constrained_sampling::{
     GrammarInputBuffer, GrammarSampling, grammar_tool_input_properties, resolve_grammar_sampling,
     resolve_json_schema_sampling, resolve_json_schema_sampling_with,
@@ -61,5 +62,5 @@ pub use transport::{
     TransportRetryOverride, collect_body_limited, ensure_default_tls_provider,
     get_with_provider_hooks, get_with_provider_hooks_and_retry_override,
     post_json_with_provider_hooks, post_json_with_provider_hooks_and_retry_override,
-    read_error_response,
+    read_error_response, shared_reqwest_client,
 };

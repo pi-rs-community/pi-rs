@@ -238,7 +238,7 @@ impl ToolResultPatch {
             result.details = Some(details);
         }
         if let Some(usage) = self.usage {
-            result.usage = Some(usage);
+            result.usage = Some(Box::new(usage));
         }
         if let Some(added_tool_names) = self.added_tool_names {
             result.added_tool_names = Some(added_tool_names);

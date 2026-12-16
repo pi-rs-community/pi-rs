@@ -7,8 +7,8 @@ use pi_core::{
     ToolExecutionMode, ToolReplay, ToolResult, ToolResultMessage,
 };
 use pi_plugin::{
-    FrozenRegistries, PluginDriver, Tool, ToolCallEvent, ToolContext, ToolResultEvent,
-    ToolUpdateSink,
+    FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent, ToolContext,
+    ToolResultEvent, ToolUpdateSink,
 };
 
 use crate::AgentEventSink;
@@ -35,6 +35,19 @@ pub trait ToolIntentSink: Send + Sync {
     }
 
     async fn record_tool_started(&self, intent: ToolExecutionIntent) -> Result<String, String>;
+
+    /// Persists start intents for a concurrent launch wave in a single batch.
+    /// The default implementation delegates sequentially to [`Self::record_tool_started`].
+    async fn record_tool_batch_started(
+        &self,
+        intents: Vec<ToolExecutionIntent>,
+    ) -> Result<Vec<String>, String> {
+        let mut ids = Vec::with_capacity(intents.len());
+        for intent in intents {
+            ids.push(self.record_tool_started(intent).await?);
+        }
+        Ok(ids)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +104,7 @@ enum PreparedToolCall {
         context: ToolContext,
         args: Arc<serde_json::value::RawValue>,
         lifetime: InvocationLifetime,
+        intent_recorded: bool,
     },
     Immediate {
         source_index: usize,
@@ -120,12 +134,26 @@ pub struct ToolScheduler {
     nested_gate: Arc<tokio::sync::RwLock<()>>,
     parent_call_id: Option<pi_core::ToolCallId>,
     sequential_nested: bool,
-    nested_catalog: Option<Arc<Vec<pi_plugin::ToolInfo>>>,
+    nested_catalog: Option<LazyToolCatalog>,
     nested_assistant: Option<Arc<AssistantMessage>>,
     intent_sink: Option<Arc<dyn ToolIntentSink>>,
 }
 
 impl ToolScheduler {
+    fn lazy_nested_catalog(&self, active_tools: &[String]) -> LazyToolCatalog {
+        let registries = Arc::clone(&self.registries);
+        let active: Arc<[String]> = Arc::from(active_tools);
+        LazyToolCatalog::lazy(move || registries.nested_tools(&active))
+    }
+
+    fn lazy_discoverable_catalog(&self, active_tools: &[String]) -> LazyToolCatalog {
+        if !self.registries.has_deferred_tools() {
+            return LazyToolCatalog::empty();
+        }
+        let registries = Arc::clone(&self.registries);
+        let active: Arc<[String]> = Arc::from(active_tools);
+        LazyToolCatalog::lazy(move || registries.discoverable_tools(&active))
+    }
     pub fn new(
         registries: Arc<FrozenRegistries>,
         plugins: Arc<PluginDriver>,
@@ -167,16 +195,13 @@ impl ToolScheduler {
     ) -> Result<ExecutedToolBatch, SchedulerError> {
         let force_sequential = mode == ToolExecutionMode::Sequential
             || calls.iter().any(|call| {
-                self.registries
-                    .tool(&call.name)
-                    .is_some_and(|tool| tool.spec().execution_mode == ToolExecutionMode::Sequential)
+                self.registries.tool_execution_mode(&call.name)
+                    == Some(ToolExecutionMode::Sequential)
             });
 
         let scheduler = Self {
             sequential_nested: mode == ToolExecutionMode::Sequential,
-            nested_catalog: Some(Arc::new(
-                self.registries.nested_tools(&context.active_tools),
-            )),
+            nested_catalog: Some(self.lazy_nested_catalog(&context.active_tools)),
             nested_assistant: Some(Arc::new(assistant.clone())),
             ..self.clone()
         };
@@ -226,17 +251,14 @@ impl ToolScheduler {
                 ToolCallRecoveryPlan::ReplaySafe { call, .. }
                 | ToolCallRecoveryPlan::FailInterrupted { call, .. }
                 | ToolCallRecoveryPlan::ExecuteFresh { call } => {
-                    self.registries.tool(&call.name).is_some_and(|tool| {
-                        tool.spec().execution_mode == ToolExecutionMode::Sequential
-                    })
+                    self.registries.tool_execution_mode(&call.name)
+                        == Some(ToolExecutionMode::Sequential)
                 }
             });
 
         let scheduler = Self {
             sequential_nested: mode == ToolExecutionMode::Sequential,
-            nested_catalog: Some(Arc::new(
-                self.registries.nested_tools(&context.active_tools),
-            )),
+            nested_catalog: Some(self.lazy_nested_catalog(&context.active_tools)),
             nested_assistant: Some(Arc::new(assistant.clone())),
             ..self.clone()
         };
@@ -497,6 +519,16 @@ impl ToolScheduler {
             }
         }
 
+        for finalized in self
+            .record_initial_wave_intents(&mut prepared_ready, &signal)
+            .await
+        {
+            self.emit_end(&finalized, &signal, Arc::clone(&events))
+                .await?;
+            let index = finalized.source_index;
+            outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+        }
+
         let mut ready = FuturesUnordered::new();
         for prepared in prepared_ready {
             ready.push(self.execute_prepared(
@@ -584,7 +616,7 @@ impl ToolScheduler {
         let mut tool_context =
             ToolContext::with_plugin_context(lifetime.signal(), self.plugins.context_parts())
                 .with_run_id(run_id.clone())
-                .with_discoverable_tools(self.registries.discoverable_tools(discovery_active));
+                .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
         if self.parent_call_id.is_none() {
             let nested_tools = self.nested_catalog.clone().unwrap_or_default();
             let executor = InvocationNestedExecutor::new(
@@ -598,9 +630,9 @@ impl ToolScheduler {
                 signal.clone(),
                 &lifetime,
                 events,
-                Arc::clone(&nested_tools),
+                nested_tools.clone(),
             );
-            tool_context = tool_context.with_nested_executor(nested_tools, Arc::new(executor));
+            tool_context = tool_context.with_lazy_nested_executor(nested_tools, Arc::new(executor));
         }
 
         // Read-only policy recheck: honor `block`/`terminate` (e.g. permissions, signal fence,
@@ -643,6 +675,7 @@ impl ToolScheduler {
                         context: tool_context,
                         args: effective_args,
                         lifetime,
+                        intent_recorded: false,
                     }
                 }
             }
@@ -778,6 +811,16 @@ impl ToolScheduler {
             if signal.is_aborted() {
                 break;
             }
+        }
+
+        for finalized in self
+            .record_initial_wave_intents(&mut prepared_ready, &signal)
+            .await
+        {
+            self.emit_end(&finalized, &signal, Arc::clone(&events))
+                .await?;
+            let index = finalized.source_index;
+            outcomes[index] = Some(finalized);
         }
 
         // FuturesUnordered preserves completion-order end events. The indexed
@@ -928,7 +971,7 @@ impl ToolScheduler {
         let mut tool_context =
             ToolContext::with_plugin_context(lifetime.signal(), self.plugins.context_parts())
                 .with_run_id(run_id.clone())
-                .with_discoverable_tools(self.registries.discoverable_tools(discovery_active));
+                .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
         // The first slice supports a model-issued compositor calling ordinary
         // tools. Further nesting needs an explicit reentrant scheduling model;
         // it must never silently bypass a sequential tool's exclusive lease.
@@ -945,9 +988,9 @@ impl ToolScheduler {
                 signal.clone(),
                 &lifetime,
                 events,
-                Arc::clone(&nested_tools),
+                nested_tools.clone(),
             );
-            tool_context = tool_context.with_nested_executor(nested_tools, Arc::new(executor));
+            tool_context = tool_context.with_lazy_nested_executor(nested_tools, Arc::new(executor));
         }
         let raw_args = call.arguments.clone();
         let prepared = tokio::select! {
@@ -1032,6 +1075,7 @@ impl ToolScheduler {
                         context: tool_context,
                         args: patched_args,
                         lifetime,
+                        intent_recorded: false,
                     }
                 }
             }
@@ -1044,6 +1088,78 @@ impl ToolScheduler {
                         "Extension failed, blocking execution: {error}"
                     )),
                 }
+            }
+        }
+    }
+
+    async fn record_initial_wave_intents(
+        &self,
+        prepared_ready: &mut Vec<PreparedToolCall>,
+        signal: &AbortSignal,
+    ) -> Vec<FinalizedToolCall> {
+        if self.parent_call_id.is_some() || signal.is_aborted() {
+            return Vec::new();
+        }
+        let Some(intent_sink) = &self.intent_sink else {
+            return Vec::new();
+        };
+        let wave_len = prepared_ready.len().min(self.max_parallel_tools);
+        if wave_len <= 1 {
+            return Vec::new();
+        }
+        let intents = prepared_ready[..wave_len]
+            .iter()
+            .filter_map(|prepared| match prepared {
+                PreparedToolCall::Ready {
+                    source_index,
+                    call,
+                    tool,
+                    args,
+                    ..
+                } => Some(ToolExecutionIntent {
+                    tool_index: *source_index,
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    effective_args: Arc::clone(args),
+                    replay: tool.replay_policy(),
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        match intent_sink.record_tool_batch_started(intents).await {
+            Ok(_) => {
+                for prepared in &mut prepared_ready[..wave_len] {
+                    if let PreparedToolCall::Ready {
+                        intent_recorded, ..
+                    } = prepared
+                    {
+                        *intent_recorded = true;
+                    }
+                }
+                Vec::new()
+            }
+            Err(error) => {
+                let mut failed = Vec::with_capacity(wave_len);
+                for prepared in prepared_ready.drain(..wave_len) {
+                    if let PreparedToolCall::Ready {
+                        source_index,
+                        call,
+                        lifetime,
+                        ..
+                    } = prepared
+                    {
+                        lifetime.settle().await;
+                        failed.push(FinalizedToolCall {
+                            source_index,
+                            call,
+                            result: failed_tool_result(format!(
+                                "Failed to persist tool start intent: {error}"
+                            )),
+                            duration_ms: None,
+                        });
+                    }
+                }
+                failed
             }
         }
     }
@@ -1085,11 +1201,12 @@ impl ToolScheduler {
                     context,
                     args,
                     lifetime,
+                    intent_recorded,
                 } => {
                     if signal.is_aborted() {
                         lifetime.close();
                         let mut aborted_result = failed_tool_result("Operation aborted");
-                        aborted_result.usage = lifetime.settle().await;
+                        aborted_result.usage = lifetime.settle().await.map(Box::new);
                         drop(lifetime);
                         (
                             source_index,
@@ -1100,7 +1217,8 @@ impl ToolScheduler {
                             true,
                             Some(0),
                         )
-                    } else if self.parent_call_id.is_none()
+                    } else if !intent_recorded
+                        && self.parent_call_id.is_none()
                         && let Some(intent_sink) = &self.intent_sink
                         && let Err(error) = intent_sink
                             .record_tool_started(ToolExecutionIntent {
@@ -1173,7 +1291,7 @@ impl ToolScheduler {
                         drop(execution);
                         let nested_usage = lifetime.settle().await;
                         if interrupted {
-                            result.usage = nested_usage;
+                            result.usage = nested_usage.map(Box::new);
                         }
                         // Dropping the execution future closes its update sink. Drain
                         // updates accepted before settlement; sends after settlement fail
@@ -1250,7 +1368,7 @@ impl ToolScheduler {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     args: call.arguments.clone(),
-                    partial_result,
+                    partial_result: Box::new(partial_result),
                 },
                 signal.clone(),
             )
@@ -1268,7 +1386,7 @@ impl ToolScheduler {
                 AgentEvent::ToolExecutionEnd {
                     tool_call_id: finalized.call.id.clone(),
                     tool_name: finalized.call.name.clone(),
-                    result: finalized.result.clone(),
+                    result: Box::new(finalized.result.clone()),
                     is_error: finalized.result.is_error,
                     duration_ms: finalized.duration_ms,
                 },
@@ -2293,5 +2411,251 @@ mod tests {
                 .iter()
                 .any(|entry| entry == "execute:call-2")
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_initial_wave_records_tool_intents_in_one_batch() {
+        struct RecordingIntentSink {
+            batches: Mutex<Vec<Vec<String>>>,
+            singles: Mutex<Vec<String>>,
+            fail_batch: bool,
+        }
+
+        #[async_trait]
+        impl ToolIntentSink for RecordingIntentSink {
+            async fn record_tool_started(
+                &self,
+                intent: ToolExecutionIntent,
+            ) -> Result<String, String> {
+                self.singles
+                    .lock()
+                    .unwrap()
+                    .push(intent.tool_call_id.to_string());
+                Ok(format!("single-{}", intent.tool_call_id))
+            }
+
+            async fn record_tool_batch_started(
+                &self,
+                intents: Vec<ToolExecutionIntent>,
+            ) -> Result<Vec<String>, String> {
+                let ids: Vec<String> = intents
+                    .iter()
+                    .map(|intent| intent.tool_call_id.to_string())
+                    .collect();
+                self.batches.lock().unwrap().push(ids.clone());
+                if self.fail_batch {
+                    return Err("batch journal write failed".to_string());
+                }
+                Ok(ids.into_iter().map(|id| format!("batch-{id}")).collect())
+            }
+        }
+
+        // 1. 4 parallel tools with max_parallel_tools=8 -> single batch of 4, zero single calls.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingIntentSink {
+            batches: Mutex::new(Vec::new()),
+            singles: Mutex::new(Vec::new()),
+            fail_batch: false,
+        });
+        let sched = scheduler(Arc::clone(&log))
+            .with_intent_sink(Some(Arc::clone(&sink) as Arc<dyn ToolIntentSink>));
+        let (_abort, signal) = AbortHandle::new();
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::clone(&log),
+            abort_after_result: None,
+        });
+        let outcome = sched
+            .execute_batch(
+                &RunId::new("run-batch-4"),
+                &assistant(),
+                context(),
+                vec![
+                    ToolCall::new("c0", "one", raw_json("{}")),
+                    ToolCall::new("c1", "two", raw_json("{}")),
+                    ToolCall::new("c2", "one", raw_json("{}")),
+                    ToolCall::new("c3", "two", raw_json("{}")),
+                ],
+                ToolExecutionMode::Parallel,
+                signal,
+                events,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.messages.len(), 4);
+        assert!(outcome.messages.iter().all(|m| !m.is_error));
+        assert_eq!(
+            *sink.batches.lock().unwrap(),
+            vec![vec!["c0", "c1", "c2", "c3"]]
+        );
+        assert!(sink.singles.lock().unwrap().is_empty());
+
+        // 2. Batch persistence failure prevents every tool in that wave from executing.
+        let fail_log = Arc::new(Mutex::new(Vec::new()));
+        let fail_sink = Arc::new(RecordingIntentSink {
+            batches: Mutex::new(Vec::new()),
+            singles: Mutex::new(Vec::new()),
+            fail_batch: true,
+        });
+        let fail_sched = scheduler(Arc::clone(&fail_log))
+            .with_intent_sink(Some(Arc::clone(&fail_sink) as Arc<dyn ToolIntentSink>));
+        let (_abort, signal) = AbortHandle::new();
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::clone(&fail_log),
+            abort_after_result: None,
+        });
+        let fail_outcome = fail_sched
+            .execute_batch(
+                &RunId::new("run-batch-fail"),
+                &assistant(),
+                context(),
+                vec![
+                    ToolCall::new("f0", "one", raw_json("{}")),
+                    ToolCall::new("f1", "two", raw_json("{}")),
+                ],
+                ToolExecutionMode::Parallel,
+                signal,
+                events,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_outcome.messages.len(), 2);
+        assert!(fail_outcome.messages.iter().all(|m| m.is_error));
+        assert!(fail_outcome.messages.iter().all(|m| {
+            format!("{:?}", m.content)
+                .contains("Failed to persist tool start intent: batch journal write failed")
+        }));
+        assert!(
+            !fail_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.starts_with("execute:"))
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_wave_respects_max_parallel_tools_and_skips_overflow_on_abort() {
+        struct AbortingTool {
+            abort: AbortHandle,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Tool for AbortingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    output_schema: None,
+                    constrained_sampling: None,
+                    name: "aborting".to_string(),
+                    label: "aborting".to_string(),
+                    description: "aborting".to_string(),
+                    parameters: raw_json(r#"{"type":"object"}"#),
+                    execution_mode: ToolExecutionMode::Parallel,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                tool_call_id: pi_core::ToolCallId,
+                _input: Arc<RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("execute:{tool_call_id}"));
+                self.abort.abort();
+                Ok(ToolResult::text("done"))
+            }
+        }
+
+        struct CountingSink {
+            batches: Mutex<Vec<Vec<String>>>,
+            singles: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ToolIntentSink for CountingSink {
+            async fn record_tool_started(
+                &self,
+                intent: ToolExecutionIntent,
+            ) -> Result<String, String> {
+                self.singles
+                    .lock()
+                    .unwrap()
+                    .push(intent.tool_call_id.to_string());
+                Ok(format!("single-{}", intent.tool_call_id))
+            }
+
+            async fn record_tool_batch_started(
+                &self,
+                intents: Vec<ToolExecutionIntent>,
+            ) -> Result<Vec<String>, String> {
+                let ids: Vec<String> = intents
+                    .iter()
+                    .map(|intent| intent.tool_call_id.to_string())
+                    .collect();
+                self.batches.lock().unwrap().push(ids.clone());
+                Ok(ids.into_iter().map(|id| format!("batch-{id}")).collect())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (abort, signal) = AbortHandle::new();
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AbortingTool {
+            abort,
+            log: Arc::clone(&log),
+        })];
+        let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(RecordingPlugin {
+            tools,
+            log: Arc::clone(&log),
+            patched_added_tool_names: None,
+            observed_contexts: None,
+        })];
+        let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
+        let sink = Arc::new(CountingSink {
+            batches: Mutex::new(Vec::new()),
+            singles: Mutex::new(Vec::new()),
+        });
+        let sched = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 2)
+            .with_intent_sink(Some(Arc::clone(&sink) as Arc<dyn ToolIntentSink>));
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::clone(&log),
+            abort_after_result: None,
+        });
+        let ctx = Arc::new(AgentContext {
+            active_tools: vec!["aborting".to_string()],
+            ..(*context()).clone()
+        });
+
+        let outcome = sched
+            .execute_batch(
+                &RunId::new("run-wave-cap"),
+                &assistant(),
+                ctx,
+                vec![
+                    ToolCall::new("w0", "aborting", raw_json("{}")),
+                    ToolCall::new("w1", "aborting", raw_json("{}")),
+                    ToolCall::new("w2", "aborting", raw_json("{}")),
+                    ToolCall::new("w3", "aborting", raw_json("{}")),
+                ],
+                ToolExecutionMode::Parallel,
+                signal,
+                events,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.messages.len(), 4);
+        // Only the initial wave of 2 was batch-recorded; w2/w3 were aborted before starting.
+        assert_eq!(*sink.batches.lock().unwrap(), vec![vec!["w0", "w1"]]);
+        assert!(sink.singles.lock().unwrap().is_empty());
+        assert!(outcome.messages[2].is_error);
+        assert!(outcome.messages[3].is_error);
     }
 }

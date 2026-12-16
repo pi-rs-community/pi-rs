@@ -699,6 +699,10 @@ fn linkify_bare_urls(pieces: Vec<InlinePiece>) -> Vec<InlinePiece> {
 }
 
 fn push_linkified_run(run: InlineRun, pieces: &mut Vec<InlinePiece>) {
+    if !run.text.contains("://") {
+        pieces.push(InlinePiece::Run(run));
+        return;
+    }
     let mut cursor = 0;
     for candidate in BARE_WEB_URL.find_iter(&run.text) {
         let end = trimmed_bare_url_end(&run.text, candidate.start(), candidate.end());
@@ -722,7 +726,9 @@ fn push_linkified_run(run: InlineRun, pieces: &mut Vec<InlinePiece>) {
         cursor = end;
     }
 
-    if cursor < run.text.len() {
+    if cursor == 0 {
+        pieces.push(InlinePiece::Run(run));
+    } else if cursor < run.text.len() {
         pieces.push(InlinePiece::Run(InlineRun {
             text: run.text[cursor..].to_owned(),
             style: run.style,

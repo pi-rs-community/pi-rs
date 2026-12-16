@@ -121,7 +121,7 @@ async fn seed(path: &Path, total_tokens: u64, model: &str) {
     .await
     .unwrap();
     for label in ["old", "recent"] {
-        log.append_message(Message::User(UserMessage::text(
+        log.append_message(Message::user(UserMessage::text(
             format!("{label}{}", "x".repeat(400)),
             1,
         )))
@@ -142,9 +142,12 @@ async fn seed(path: &Path, total_tokens: u64, model: &str) {
 
 fn answer(text: &str, tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
-        StreamEvent::Start {
-            metadata: ResponseMetadata::new("scripted".into(), "small".into(), "scripted", 3),
-        },
+        StreamEvent::start(ResponseMetadata::new(
+            "scripted".into(),
+            "small".into(),
+            "scripted",
+            3,
+        )),
         StreamEvent::TextStart { content_index: 0 },
         StreamEvent::TextDelta {
             content_index: 0,
@@ -154,14 +157,14 @@ fn answer(text: &str, tokens: u64) -> ScriptedTurn {
             content_index: 0,
             text_signature: None,
         },
-        StreamEvent::Done {
-            reason: StopReason::Stop,
-            usage: Usage {
+        StreamEvent::done(
+            StopReason::Stop,
+            Usage {
                 input: tokens,
                 total_tokens: tokens,
                 ..Usage::default()
             },
-        },
+        ),
     ])
 }
 

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::AssistantMessage;
+use crate::{AssistantMessage, ContentBlock, Usage};
 
 /// Stable identity for one assistant response while it is streaming.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -40,6 +40,20 @@ impl fmt::Display for AssistantStreamId {
 #[doc(hidden)]
 pub trait AssistantStreamView: Send + Sync {
     fn snapshot(&self) -> Option<AssistantMessage>;
+
+    /// Returns the live token usage in O(1) without materializing the full message.
+    fn usage(&self) -> Option<Usage> {
+        self.snapshot().map(|message| message.usage)
+    }
+
+    /// Materializes only the single content block at `content_index` without
+    /// cloning unrelated blocks in the stream.
+    fn content_block(&self, content_index: usize) -> Option<ContentBlock> {
+        self.snapshot().and_then(|mut message| {
+            (content_index < message.content.len())
+                .then(|| message.content.swap_remove(content_index))
+        })
+    }
 }
 
 /// Cloneable handle to the one live accumulator for an assistant response.
@@ -64,6 +78,14 @@ impl AssistantStream {
 
     pub fn snapshot(&self) -> Option<AssistantMessage> {
         self.view.snapshot()
+    }
+
+    pub fn usage(&self) -> Option<Usage> {
+        self.view.usage()
+    }
+
+    pub fn content_block(&self, content_index: usize) -> Option<ContentBlock> {
+        self.view.content_block(content_index)
     }
 }
 

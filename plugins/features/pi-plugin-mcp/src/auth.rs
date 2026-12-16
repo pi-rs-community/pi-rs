@@ -318,6 +318,45 @@ impl McpOAuthCredentialStore {
         })?
     }
 
+    /// Computes per-server OAuth credential revisions in a single `mcp-auth.json` read.
+    /// Each entry produces the exact same SHA-256 digest as [`Self::credentials_revision`]
+    /// called for that single `(name, url)` identity.
+    pub(crate) fn credentials_revisions_batch(
+        &self,
+        identities: &[(String, String)],
+    ) -> Result<BTreeMap<(String, String), [u8; 32]>, String> {
+        use sha2::{Digest, Sha256};
+        if identities.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keyed = identities
+            .iter()
+            .map(|(name, url)| Ok(((name.clone(), url.clone()), credential_key(name, url)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let empty_digest: [u8; 32] = Sha256::digest(b"{}").into();
+        self.read(|document| {
+            let mut out = BTreeMap::new();
+            for (identity, key) in keyed {
+                let revision = match document
+                    .servers
+                    .get(&key)
+                    .and_then(|state| state.credentials.as_ref())
+                    .filter(|credentials| credentials.token_response().is_some())
+                {
+                    Some(credentials) => {
+                        let single = BTreeMap::from([(&key, credentials)]);
+                        serde_json::to_vec(&single)
+                            .map(|bytes| Sha256::digest(bytes).into())
+                            .map_err(|_| "MCP OAuth credential revision failed".to_string())?
+                    }
+                    None => empty_digest,
+                };
+                out.insert(identity, revision);
+            }
+            Ok(out)
+        })?
+    }
+
     pub fn save_tokens(
         &self,
         name: &str,
@@ -991,7 +1030,7 @@ async fn new_authorization_manager(
     metadata_url: Option<&str>,
 ) -> Result<(AuthorizationManager, Option<AuthorizationMetadata>), String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_default_tls_provider();
     }
     let mut manager = AuthorizationManager::new(server_url)
         .await

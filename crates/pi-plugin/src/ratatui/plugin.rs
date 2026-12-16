@@ -407,6 +407,48 @@ impl TuiRegistry {
         hasher.finish()
     }
 
+    /// Revision hash across per-item renderers ONLY (`MarkdownMiddleware`, `ToolWidgetRenderer`,
+    /// `MessageWidgetRenderer`), excluding [`TranscriptMiddleware::state_revision`].
+    ///
+    /// Allows transcript-level layout interactions (turn/group folding, appended custom entries)
+    /// to re-run middleware orchestration without wiping per-item render caches.
+    pub fn item_render_revision(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        for (owner, mw) in self.markdown_middlewares.iter() {
+            owner.hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| mw.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
+        }
+        for (owner, r) in self.tool_renderers.iter() {
+            owner.hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| r.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
+        }
+        for (owner, r) in self.message_renderers.iter() {
+            owner.hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| r.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Revision hash across [`MarkdownMiddleware`]s ONLY (for streaming Markdown caches).
+    pub fn markdown_revision(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        for (owner, mw) in self.markdown_middlewares.iter() {
+            owner.hash(&mut hasher);
+            let rev = catch_unwind(AssertUnwindSafe(|| mw.revision())).unwrap_or(0);
+            rev.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Revision hash across registered [`TuiRegionWidget`]s (chrome/header/footer/editor bars).
     pub fn region_revision(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;

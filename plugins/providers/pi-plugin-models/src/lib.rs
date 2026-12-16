@@ -6,7 +6,7 @@ mod operations;
 mod provider;
 mod resolver;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,6 +38,8 @@ pub struct ModelsPluginOptions {
     pub extension_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
     models_document: Option<(String, String)>,
     base_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
+    include_builtin_specialized: bool,
+    excluded_builtin_specialized: BTreeSet<ProviderId>,
     credential_sources: BTreeMap<ProviderId, ModelCredentialSource>,
     credential_source_factory: Option<Arc<CredentialSourceFactory>>,
 }
@@ -75,6 +77,8 @@ impl ModelsPluginOptions {
             extension_provider_configs: BTreeMap::new(),
             models_document: None,
             base_provider_configs: BTreeMap::new(),
+            include_builtin_specialized: false,
+            excluded_builtin_specialized: BTreeSet::new(),
             credential_sources: BTreeMap::new(),
             credential_source_factory: None,
         }
@@ -88,6 +92,8 @@ impl ModelsPluginOptions {
             extension_provider_configs: BTreeMap::new(),
             models_document: None,
             base_provider_configs: BTreeMap::new(),
+            include_builtin_specialized: false,
+            excluded_builtin_specialized: BTreeSet::new(),
             credential_sources: BTreeMap::new(),
             credential_source_factory: None,
         }
@@ -124,11 +130,8 @@ impl ModelsPluginOptions {
     /// Adds the built-in TypeSafe, OpenAI Decisions, and selected OpenRouter
     /// classifier/image models below user configuration. No credentials are read.
     pub fn with_builtin_specialized_models(mut self) -> Self {
-        for (provider, config) in catalog::builtin_model_configs() {
-            self.base_provider_configs
-                .entry(provider.into())
-                .or_insert(config);
-        }
+        self.include_builtin_specialized = true;
+        self.excluded_builtin_specialized.clear();
         self
     }
 
@@ -138,14 +141,18 @@ impl ModelsPluginOptions {
         provider: impl Into<ProviderId>,
         config: serde_json::Value,
     ) -> Self {
-        self.base_provider_configs.insert(provider.into(), config);
+        let provider = provider.into();
+        self.excluded_builtin_specialized.remove(&provider);
+        self.base_provider_configs.insert(provider, config);
         self
     }
 
     /// Removes any previously seeded default catalog for `provider` without
     /// affecting user `models.json` or JavaScript extension overlays.
     pub fn without_base_provider_config(mut self, provider: impl Into<ProviderId>) -> Self {
-        self.base_provider_configs.remove(&provider.into());
+        let provider = provider.into();
+        self.base_provider_configs.remove(&provider);
+        self.excluded_builtin_specialized.insert(provider);
         self
     }
 
@@ -224,11 +231,45 @@ struct ModelCredentialSource {
     available: bool,
 }
 
+type SharedTypedModels = Arc<[Arc<pi_core::AnyModelSpec>]>;
+
+#[derive(Clone)]
+struct PreparedBaseLayer {
+    provider: Arc<PreparedProvider>,
+    prebuilt_typed: Option<(SharedTypedModels, SharedTypedModels)>,
+}
+
 #[derive(Clone)]
 struct PreparedProviderLayers {
-    base: Option<PreparedProvider>,
+    base: Option<PreparedBaseLayer>,
     file: Option<PreparedProvider>,
     extension: Option<PreparedProvider>,
+}
+
+impl PreparedProviderLayers {
+    fn provider_id(&self) -> &ProviderId {
+        &self
+            .extension
+            .as_ref()
+            .or(self.file.as_ref())
+            .or(self.base.as_ref().map(|base| base.provider.as_ref()))
+            .expect("a prepared provider layer must contain a definition")
+            .id
+    }
+
+    fn has_radius_oauth(&self) -> bool {
+        self.extension
+            .as_ref()
+            .is_some_and(|provider| provider.oauth_radius)
+            || self
+                .file
+                .as_ref()
+                .is_some_and(|provider| provider.oauth_radius)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.provider.oauth_radius)
+    }
 }
 
 impl ModelsPlugin {
@@ -258,6 +299,36 @@ impl ModelsPlugin {
                 },
             );
         }
+        if options.include_builtin_specialized {
+            for (id, entry) in catalog::builtin_compiled_specialized() {
+                if options.excluded_builtin_specialized.contains(id)
+                    || options.base_provider_configs.contains_key(id)
+                {
+                    continue;
+                }
+                let provider = if let Some(runtime_key) = options.runtime_api_keys.get(id) {
+                    let mut cloned = (*entry.provider).clone();
+                    cloned.runtime_api_key = Some(runtime_key.clone());
+                    Arc::new(cloned)
+                } else {
+                    Arc::clone(&entry.provider)
+                };
+                providers
+                    .entry(id.clone())
+                    .or_insert_with(|| PreparedProviderLayers {
+                        base: None,
+                        file: None,
+                        extension: None,
+                    })
+                    .base = Some(PreparedBaseLayer {
+                    provider,
+                    prebuilt_typed: Some((
+                        Arc::clone(&entry.classifier_models),
+                        Arc::clone(&entry.image_models),
+                    )),
+                });
+            }
+        }
         for (id, config) in options.base_provider_configs {
             let mut provider = compile_extension_provider(&id, config, &options.runtime_api_keys)?;
             provider.replace_models = false;
@@ -268,7 +339,10 @@ impl ModelsPlugin {
                     file: None,
                     extension: None,
                 })
-                .base = Some(provider);
+                .base = Some(PreparedBaseLayer {
+                provider: Arc::new(provider),
+                prebuilt_typed: None,
+            });
         }
         for (id, config) in options.extension_provider_configs {
             let provider = compile_extension_provider(&id, config, &options.runtime_api_keys)?;
@@ -309,17 +383,17 @@ impl ModelsPlugin {
     ) -> std::result::Result<ProviderCatalogRequest, String> {
         let mut result = ProviderCatalogRequest::default();
         for layers in &self.providers {
+            if layers.provider_id() != id {
+                continue;
+            }
             let provider = match (&layers.file, &layers.extension) {
                 (Some(file), Some(extension)) => extension.overlay_on(file),
                 (Some(provider), None) | (None, Some(provider)) => provider.clone(),
                 (None, None) => match &layers.base {
-                    Some(base) => base.clone(),
+                    Some(base) => (*base.provider).clone(),
                     None => continue,
                 },
             };
-            if &provider.id != id {
-                continue;
-            }
             result.base_url = provider.base_url;
             result.api_key = match provider.runtime_api_key {
                 Some(key) => Some(key),
@@ -355,14 +429,7 @@ impl ModelsPlugin {
     pub fn provider_ids(&self) -> Vec<ProviderId> {
         self.providers
             .iter()
-            .filter_map(|provider| {
-                provider
-                    .extension
-                    .as_ref()
-                    .or(provider.file.as_ref())
-                    .or(provider.base.as_ref())
-                    .map(|provider| provider.id.clone())
-            })
+            .map(|provider| provider.provider_id().clone())
             .collect()
     }
 
@@ -370,11 +437,12 @@ impl ModelsPlugin {
     pub fn radius_oauth_providers(&self) -> Vec<(ProviderId, String, String)> {
         self.providers
             .iter()
+            .filter(|layers| layers.has_radius_oauth())
             .filter_map(|layers| {
                 let effective = match (&layers.file, &layers.extension) {
                     (Some(file), Some(extension)) => extension.overlay_on(file),
                     (Some(provider), None) | (None, Some(provider)) => provider.clone(),
-                    (None, None) => layers.base.clone()?,
+                    (None, None) => (*layers.base.as_ref()?.provider).clone(),
                 };
                 if !effective.oauth_radius {
                     return None;
@@ -395,15 +463,57 @@ impl ProviderPlugin for ModelsPlugin {
 
     fn register(&self, context: &mut ProviderRegisterContext<'_>) -> Result<()> {
         for configured in &self.providers {
-            let id = configured
-                .extension
-                .as_ref()
-                .or(configured.file.as_ref())
-                .or(configured.base.as_ref())
-                .expect("a prepared provider layer must contain a definition")
-                .id
-                .clone();
+            let id = configured.provider_id().clone();
             let fallback = context.base_provider(&id);
+            if configured.file.is_none()
+                && configured.extension.is_none()
+                && let Some(base) = &configured.base
+                && base.provider.is_pure_specialized_overlay()
+                && context
+                    .base_models_of_type(pi_core::ModelType::Classifier, &id)
+                    .is_empty()
+                && context
+                    .base_models_of_type(pi_core::ModelType::Image, &id)
+                    .is_empty()
+            {
+                context.register_provider_override(Arc::new(
+                    ModelsJsonProvider::with_shared_transport(
+                        Arc::clone(&base.provider),
+                        fallback,
+                        std::collections::HashSet::new(),
+                        Arc::clone(&self.resolver),
+                        Arc::clone(&self.transport),
+                        true,
+                    )
+                    .with_credentials(self.credential_sources.get(&id).cloned()),
+                ))?;
+                if let Some((classifiers, images)) = &base.prebuilt_typed {
+                    context.replace_shared_provider_models_of_type(
+                        id.clone(),
+                        pi_core::ModelType::Classifier,
+                        classifiers,
+                    )?;
+                    context.replace_shared_provider_models_of_type(
+                        id,
+                        pi_core::ModelType::Image,
+                        images,
+                    )?;
+                } else {
+                    for kind in [pi_core::ModelType::Classifier, pi_core::ModelType::Image] {
+                        context.replace_provider_models_of_type(
+                            id.clone(),
+                            kind,
+                            base.provider
+                                .models
+                                .iter()
+                                .filter(|model| model.kind == kind)
+                                .map(config::PreparedModel::catalog)
+                                .collect(),
+                        )?;
+                    }
+                }
+                continue;
+            }
             let base_models = context.base_models(&id);
             let mut base = base_models
                 .into_iter()
@@ -424,16 +534,19 @@ impl ProviderPlugin for ModelsPlugin {
                 .into_iter()
                 .map(config::PreparedModel::from_catalog)
                 .collect::<Vec<_>>();
-            let configured = configured
-                .compose_typed(&prepared_base)
-                .map_err(ProviderError::Failure)?;
+            let configured = Arc::new(
+                configured
+                    .compose_typed(&prepared_base)
+                    .map_err(ProviderError::Failure)?,
+            );
             context.register_provider_override(Arc::new(
-                ModelsJsonProvider::with_transport(
-                    configured.clone(),
+                ModelsJsonProvider::with_shared_transport(
+                    Arc::clone(&configured),
                     fallback,
                     fallback_apis,
                     Arc::clone(&self.resolver),
                     Arc::clone(&self.transport),
+                    false,
                 )
                 .with_credentials(self.credential_sources.get(&id).cloned()),
             ))?;
@@ -468,7 +581,7 @@ impl PreparedProviderLayers {
         let defaults = self
             .base
             .as_ref()
-            .map(|provider| provider.compose_prepared(base, true))
+            .map(|layer| layer.provider.compose_prepared(base, true))
             .transpose()?;
         let base = defaults
             .as_ref()
@@ -1020,10 +1133,9 @@ mod tests {
                     status: 200,
                     content_type: Some("text/event-stream".into()),
                     headers: Vec::new(),
-                    body: Box::pin(futures::stream::iter([Ok(
-                        b"data: {\"type\":\"start\",\"partial\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\n"
-                            .to_vec(),
-                    )])),
+                    body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from_static(
+                        b"data: {\"type\":\"start\",\"partial\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\n",
+                    ))])),
                 })
             }
         }
@@ -1133,7 +1245,7 @@ mod tests {
                     model: ModelId::new("custom-rad"),
                     model_spec: None,
                     system_prompt: String::new(),
-                    messages: vec![pi_core::Message::User(pi_core::UserMessage::text("hi", 1))],
+                    messages: vec![pi_core::Message::user(pi_core::UserMessage::text("hi", 1))],
                     tools: Vec::new(),
                     thinking_level: pi_core::ThinkingLevel::Off,
                     thinking_budgets: None,

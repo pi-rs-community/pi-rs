@@ -68,6 +68,8 @@ impl ProviderPlugin for JsProviderPlugin {
         let original = event.payload;
         let mut payload = original.clone();
         let hooks = self.hook_snapshot("before_provider_request").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -79,14 +81,12 @@ impl ProviderPlugin for JsProviderPlugin {
                     JsInvocationKind::ProviderHook,
                     json!({
                         "hook": "before_provider_request",
-                        "context": {
-                            "pluginId": callback_context.plugin_id().as_str(),
-                            "generation": callback_context.generation(),
-                            "providerId": callback_context.provider_id().as_str(),
-                            "modelId": callback_context.model_id().as_str(),
-                            "cwd": crate::projection::env_cwd_string(callback_context.env()),
-                            "workspace": crate::projection::env_workspace_value(callback_context.env()),
-                        },
+                        "context": provider_hook_context_with(
+                            &callback_context,
+                            projected_workspace
+                                .as_ref()
+                                .expect("non-empty provider request hooks"),
+                        ),
                         "event": {
                             "type": "before_provider_request",
                             "payload": payload,
@@ -122,6 +122,8 @@ impl ProviderPlugin for JsProviderPlugin {
         let original = event.headers;
         let mut headers = original.clone();
         let hooks = self.hook_snapshot("before_provider_headers").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -133,7 +135,12 @@ impl ProviderPlugin for JsProviderPlugin {
                     JsInvocationKind::ProviderHook,
                     json!({
                         "hook": "before_provider_headers",
-                        "context": provider_hook_context(&callback_context),
+                        "context": provider_hook_context_with(
+                            &callback_context,
+                            projected_workspace
+                                .as_ref()
+                                .expect("non-empty provider header hooks"),
+                        ),
                         "event": {
                             "type": "before_provider_headers",
                             "headers": headers,
@@ -171,6 +178,8 @@ impl ProviderPlugin for JsProviderPlugin {
         event: AfterProviderResponseEvent,
     ) -> Result<(), PluginError> {
         let hooks = self.hook_snapshot("after_provider_response").await?;
+        let projected_workspace =
+            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -182,7 +191,12 @@ impl ProviderPlugin for JsProviderPlugin {
                     JsInvocationKind::ProviderHook,
                     json!({
                         "hook": "after_provider_response",
-                        "context": provider_hook_context(&callback_context),
+                        "context": provider_hook_context_with(
+                            &callback_context,
+                            projected_workspace
+                                .as_ref()
+                                .expect("non-empty provider response hooks"),
+                        ),
                         "event": {
                             "type": "after_provider_response",
                             "status": event.status,
@@ -201,14 +215,17 @@ impl ProviderPlugin for JsProviderPlugin {
     }
 }
 
-fn provider_hook_context(context: &ProviderPluginContext) -> Value {
+fn provider_hook_context_with(
+    context: &ProviderPluginContext,
+    projected: &crate::projection::ProjectedEnvWorkspace,
+) -> Value {
     json!({
         "pluginId": context.plugin_id().as_str(),
         "generation": context.generation(),
         "providerId": context.provider_id().as_str(),
         "modelId": context.model_id().as_str(),
-        "cwd": crate::projection::env_cwd_string(context.env()),
-        "workspace": crate::projection::env_workspace_value(context.env()),
+        "cwd": projected.cwd.as_ref(),
+        "workspace": &projected.workspace,
     })
 }
 

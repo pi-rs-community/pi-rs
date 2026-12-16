@@ -1133,7 +1133,7 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
                     tool_name: "metered".to_string(),
                     content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
                     details: None,
-                    usage: Some(tool_usage),
+                    usage: Some(Box::new(tool_usage)),
                     added_tool_names: None,
                     is_error: false,
                     timestamp_ms: 2,
@@ -1160,7 +1160,7 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
             seq: 2,
             parent_id: Some("tool-entry".to_string()),
             timestamp_ms: 3,
-            entry: Arc::new(SessionEntry::Compaction(compaction.clone())),
+            entry: Arc::new(SessionEntry::compaction(compaction.clone())),
             raw: None,
         }),
     });
@@ -1172,7 +1172,7 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
             seq: 2,
             parent_id: Some("tool-entry".to_string()),
             timestamp_ms: 3,
-            entry: Arc::new(SessionEntry::Compaction(compaction)),
+            entry: Arc::new(SessionEntry::compaction(compaction)),
             raw: None,
         })),
         aborted: false,
@@ -1227,7 +1227,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         end_turn: None,
         timestamp_ms: 2,
     });
-    log.append_message(Message::User(pi_core::UserMessage::text("hello", 1)))
+    log.append_message(Message::user(pi_core::UserMessage::text("hello", 1)))
         .await
         .unwrap();
     log.append_message(assistant.clone()).await.unwrap();
@@ -1237,14 +1237,14 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         tool_name: "metered".to_string(),
         content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
         details: None,
-        usage: Some(billed_usage(20, 5, 6, 7)),
+        usage: Some(Box::new(billed_usage(20, 5, 6, 7))),
         added_tool_names: None,
         is_error: false,
         timestamp_ms: 3,
     }))
     .await
     .unwrap();
-    log.append(SessionEntry::Compaction(CompactionEntry {
+    log.append(SessionEntry::compaction(CompactionEntry {
         first_kept_entry_id: None,
         from_hook: None,
         system_message: None,
@@ -1383,7 +1383,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         pi_session::SessionStore::from_opened(current_opened, tokio::runtime::Handle::current())
             .unwrap();
     current
-        .append_message(Message::User(pi_core::UserMessage::text(
+        .append_message(Message::user(pi_core::UserMessage::text(
             "Current conversation",
             0,
         )))
@@ -1406,7 +1406,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         pi_session::SessionStore::from_opened(previous_opened, tokio::runtime::Handle::current())
             .unwrap();
     previous
-        .append_message(Message::User(pi_core::UserMessage::text(
+        .append_message(Message::user(pi_core::UserMessage::text(
             "Fix the resume selector",
             0,
         )))
@@ -1824,13 +1824,13 @@ async fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
             .unwrap();
         let prefix = "a".repeat(pad);
         let cjk_prompt = format!("{prefix}tui 这部分的功能OK吗？diff信息为啥不在tui中展示呢？");
-        log.append_message(Message::System(pi_core::SystemMessage::text(
+        log.append_message(Message::system(pi_core::SystemMessage::text(
             format!("{prefix}系统提示词检查吗？"),
             1,
         )))
         .await
         .unwrap();
-        log.append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
+        log.append_message(Message::user(pi_core::UserMessage::text(&cjk_prompt, 2)))
             .await
             .unwrap();
         drop(log);

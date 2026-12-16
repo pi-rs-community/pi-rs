@@ -1,8 +1,11 @@
 //! Session picker, tree, and fork catalog discovery for `/resume`, `/tree`, and `/fork`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_core::Message;
@@ -169,6 +172,10 @@ pub(in crate::tui) fn discover_session_choices_with_scope(
     discover_session_choices_for_workspace(current_path, current_cwd, None, all_folders)
 }
 
+const PARALLEL_SESSION_DISCOVER_MIN_FILES: usize = 16;
+const PARALLEL_SESSION_DISCOVER_MAX_WORKERS: usize = 12;
+const PARALLEL_SESSION_DISCOVER_TILE_SIZE: usize = 8;
+
 pub(in crate::tui) fn discover_session_choices_for_workspace(
     current_path: &Path,
     current_cwd: &Path,
@@ -176,24 +183,92 @@ pub(in crate::tui) fn discover_session_choices_for_workspace(
     all_folders: bool,
 ) -> Vec<SessionChoice> {
     let root = session_catalog_root(current_path);
-    let mut canonical_cache = HashMap::<PathBuf, PathBuf>::new();
-    let current_path = canonical_path_cached(current_path, &mut canonical_cache);
-    let current_cwd = canonical_path_cached(current_cwd, &mut canonical_cache);
-    let mut line = String::new();
-    let mut choices = session_catalog_paths(&root)
-        .into_iter()
-        .filter_map(|path| {
-            summarize_session_choice(
-                &path,
-                &current_path,
-                &current_cwd,
-                current_workspace_preset,
-                all_folders,
-                &mut canonical_cache,
-                &mut line,
-            )
-        })
-        .collect::<Vec<_>>();
+    let paths = session_catalog_paths(&root);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let current_path = canonical_path(current_path);
+    let current_cwd = canonical_path(current_cwd);
+    let tile_count = paths.len().div_ceil(PARALLEL_SESSION_DISCOVER_TILE_SIZE);
+    let workers = if paths.len() >= PARALLEL_SESSION_DISCOVER_MIN_FILES {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, PARALLEL_SESSION_DISCOVER_MAX_WORKERS)
+            .min(tile_count)
+    } else {
+        1
+    };
+
+    let mut choices = if workers <= 1 {
+        let mut canonical_cache = HashMap::<PathBuf, PathBuf>::new();
+        let mut header_buf = Vec::with_capacity(512);
+        let mut body_buf = Vec::new();
+        paths
+            .iter()
+            .filter_map(|path| {
+                summarize_session_choice(
+                    path,
+                    &current_path,
+                    &current_cwd,
+                    current_workspace_preset,
+                    all_folders,
+                    &mut canonical_cache,
+                    &mut header_buf,
+                    &mut body_buf,
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let next_tile = AtomicUsize::new(0);
+        let collected = Mutex::new(Vec::<SessionChoice>::new());
+        std::thread::scope(|scope| {
+            let run_worker = || {
+                let mut canonical_cache = HashMap::<PathBuf, PathBuf>::new();
+                let mut header_buf = Vec::with_capacity(512);
+                let mut body_buf = Vec::new();
+                let mut local = Vec::new();
+                loop {
+                    let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tile_idx >= tile_count {
+                        break;
+                    }
+                    let start = tile_idx * PARALLEL_SESSION_DISCOVER_TILE_SIZE;
+                    let end = (start + PARALLEL_SESSION_DISCOVER_TILE_SIZE).min(paths.len());
+                    for path in &paths[start..end] {
+                        if let Some(choice) = summarize_session_choice(
+                            path,
+                            &current_path,
+                            &current_cwd,
+                            current_workspace_preset,
+                            all_folders,
+                            &mut canonical_cache,
+                            &mut header_buf,
+                            &mut body_buf,
+                        ) {
+                            local.push(choice);
+                        }
+                    }
+                }
+                if !local.is_empty() {
+                    collected
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(local);
+                }
+            };
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(run_worker));
+            }
+            run_worker();
+            for handle in handles {
+                handle.join().expect("session catalog worker panicked");
+            }
+        });
+        collected
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     choices.sort_by(|left, right| {
         right
             .modified_at_ms
@@ -255,6 +330,39 @@ struct FallbackSummaryLine {
     message: Option<Message>,
 }
 
+fn read_first_line_and_leftover(
+    file: &mut std::fs::File,
+    header_buf: &mut Vec<u8>,
+    leftover_buf: &mut Vec<u8>,
+) -> Option<()> {
+    header_buf.clear();
+    leftover_buf.clear();
+    let mut chunk = [0_u8; 512];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let slice = &chunk[..read];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    header_buf.extend_from_slice(&slice[..pos]);
+                    if pos + 1 < read {
+                        leftover_buf.extend_from_slice(&slice[pos + 1..]);
+                    }
+                    break;
+                }
+                header_buf.extend_from_slice(slice);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if header_buf.ends_with(b"\r") {
+        header_buf.pop();
+    }
+    (!header_buf.is_empty()).then_some(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn summarize_session_choice(
     path: &Path,
     current_path: &Path,
@@ -262,25 +370,14 @@ fn summarize_session_choice(
     current_workspace_preset: Option<&str>,
     all_folders: bool,
     canonical_cache: &mut HashMap<PathBuf, PathBuf>,
-    line: &mut String,
+    header_buf: &mut Vec<u8>,
+    body_buf: &mut Vec<u8>,
 ) -> Option<SessionChoice> {
-    let file = std::fs::File::open(path).ok()?;
-    let modified_at_ms = file
-        .metadata()
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        });
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    line.clear();
-    if reader.read_line(line).ok()? == 0 {
-        return None;
-    }
+    let mut file = std::fs::File::open(path).ok()?;
+    read_first_line_and_leftover(&mut file, header_buf, body_buf)?;
+    let header_line = std::str::from_utf8(header_buf).ok()?;
     use pi_coding::SessionHeaderWorkspaceExt;
-    let header: pi_session::SessionHeader =
-        serde_json::from_str(line.trim_end_matches(['\r', '\n'])).ok()?;
+    let header: pi_session::SessionHeader = serde_json::from_str(header_line).ok()?;
     let header_cwd = header.cwd().ok().flatten()?;
     let (header_preset, _) = pi_coding::parse_workspace_preset_metadata(header.metadata.as_deref());
     if !all_folders {
@@ -296,19 +393,31 @@ fn summarize_session_choice(
         }
     }
 
+    let metadata = file.metadata().ok();
+    let modified_at_ms = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        });
+    if let Some(len) = metadata
+        .as_ref()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        && body_buf.capacity() < len
+    {
+        body_buf.reserve(len - body_buf.len());
+    }
+    let _ = file.read_to_end(body_buf);
+
     let mut message_count = 0u64;
     let mut first_message: Option<String> = None;
     let mut name: Option<String> = None;
 
-    loop {
-        line.clear();
-        let read = match reader.read_line(line) {
-            Ok(read) => read,
-            Err(_) => break,
-        };
-        if read == 0 {
+    for raw_line in body_buf.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
             break;
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -409,31 +518,49 @@ pub(in crate::tui) fn session_catalog_paths(root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if is_jsonl_file(&path) {
-            paths.push(path);
-            continue;
+        match entry.file_type().ok() {
+            Some(ft) if ft.is_file() => {
+                if path.extension() == Some(OsStr::new("jsonl")) {
+                    paths.push(path);
+                }
+            }
+            Some(ft) if ft.is_dir() => {
+                collect_dir_jsonl_paths(&path, &mut paths);
+            }
+            _ => {
+                if is_jsonl_file(&path) {
+                    paths.push(path);
+                } else if path.is_dir() {
+                    collect_dir_jsonl_paths(&path, &mut paths);
+                }
+            }
         }
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(children) = std::fs::read_dir(path) else {
-            continue;
-        };
-        paths.extend(
-            children
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| is_jsonl_file(path)),
-        );
     }
     paths
 }
 
+fn collect_dir_jsonl_paths(dir: &Path, paths: &mut Vec<PathBuf>) {
+    let Ok(children) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for child in children.filter_map(Result::ok) {
+        let path = child.path();
+        if path.extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        let is_file = match child.file_type().ok() {
+            Some(ft) if ft.is_file() => true,
+            Some(ft) if ft.is_dir() => false,
+            _ => path.is_file(),
+        };
+        if is_file {
+            paths.push(path);
+        }
+    }
+}
+
 pub(in crate::tui) fn is_jsonl_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .is_some_and(|extension| extension == "jsonl")
+    path.extension() == Some(OsStr::new("jsonl")) && path.is_file()
 }
 
 pub(in crate::tui) fn canonical_path(path: &Path) -> PathBuf {

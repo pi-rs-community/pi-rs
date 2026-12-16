@@ -176,6 +176,7 @@ impl crate::SessionJournal for VirtualFileJournal {
     async fn append(
         &mut self,
         _mutations: &[crate::SessionMutation],
+        _durability: crate::CommitDurability,
     ) -> Result<(), crate::HistoryError> {
         Ok(())
     }
@@ -702,7 +703,7 @@ async fn current_resume_uses_the_selected_source_directly() {
     .unwrap();
     let source_key = source_log.storage_key().unwrap().to_owned();
     source_log
-        .append_message(Message::User(UserMessage::text("native", 1)))
+        .append_message(Message::user(UserMessage::text("native", 1)))
         .await
         .unwrap();
     drop(source_log);
@@ -878,7 +879,7 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     let first = session.current();
     let user = first
         .store()
-        .append_message(Message::User(UserMessage::text("fork here", 1)))
+        .append_message(Message::user(UserMessage::text("fork here", 1)))
         .await
         .unwrap();
     first.store().materialize().await.unwrap();
@@ -2024,7 +2025,7 @@ async fn explicit_replacement_cancels_submission_waiting_on_activity_gate() {
         let session = session.clone();
         async move {
             session
-                .run_messages(vec![Message::User(UserMessage::text(
+                .run_messages(vec![Message::user(UserMessage::text(
                     "stale-conversation-message",
                     2,
                 ))])
@@ -2132,7 +2133,7 @@ async fn shutdown_cancels_submission_waiting_on_activity_gate() {
         let session = session.clone();
         async move {
             session
-                .run_messages(vec![Message::User(UserMessage::text(
+                .run_messages(vec![Message::user(UserMessage::text(
                     "cancelled-by-shutdown",
                     2,
                 ))])

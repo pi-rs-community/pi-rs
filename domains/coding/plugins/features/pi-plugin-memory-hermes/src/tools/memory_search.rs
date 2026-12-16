@@ -87,13 +87,7 @@ impl Tool for MemorySearchTool {
                 true,
             ));
         };
-        if self.index.indexed_memory_count().map_err(store_error)? == 0 {
-            return Ok(tool_json(
-                "No memories in extended store yet. Use memory(action='add') to store memories.",
-                json!({"success":false,"message":"No memories in extended store yet. Use memory(action='add') to store memories."}),
-                true,
-            ));
-        }
+        let query_owned = query.to_string();
         let project = if input.get("project").is_some_and(Value::is_null) {
             Some(None)
         } else {
@@ -116,10 +110,23 @@ impl Tool for MemorySearchTool {
                 .and_then(MemoryCategory::parse),
             limit: number(&input, "limit", 10, 1, 20),
         };
-        let hits = self
-            .index
-            .search_memories(query, &options)
-            .map_err(store_error)?;
+        let index = Arc::clone(&self.index);
+        let search_outcome = tokio::task::spawn_blocking(move || {
+            if index.indexed_memory_count()? == 0 {
+                return Ok(None);
+            }
+            index.search_memories(&query_owned, &options).map(Some)
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("memory_search task failed: {error}")))?
+        .map_err(store_error)?;
+        let Some(hits) = search_outcome else {
+            return Ok(tool_json(
+                "No memories in extended store yet. Use memory(action='add') to store memories.",
+                json!({"success":false,"message":"No memories in extended store yet. Use memory(action='add') to store memories."}),
+                true,
+            ));
+        };
         if hits.is_empty() {
             return Ok(tool_json(
                 format!(
