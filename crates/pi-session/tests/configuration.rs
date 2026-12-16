@@ -17,8 +17,8 @@ use pi_session::{
     InMemorySessionRepository, LoadedSessionJournal, ModelChangeEntry, OpenedJournal,
     PreparedSessionGeneration, RepositorySessionFactory, Session, SessionDocument, SessionEntry,
     SessionError, SessionGenerationRequest, SessionHeader, SessionJournal, SessionLocation,
-    SessionLog, SessionManager, SessionMutation, SessionOptions, SessionPersistenceConfig,
-    SessionRepository, ThinkingLevelEntry, encode_session_jsonl,
+    SessionManager, SessionMutation, SessionOptions, SessionPersistenceConfig, SessionRepository,
+    SessionStore, ThinkingLevelEntry, encode_session_jsonl,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -81,7 +81,7 @@ fn options() -> SessionOptions {
 async fn saved_log(repo: &InMemorySessionRepository, id: &str) {
     let header = SessionHeader::new(id);
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: ProviderId::new("scripted"),
@@ -384,7 +384,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
     let header = SessionHeader::new("configuration-write");
     let mutations = Arc::new(Mutex::new(Vec::new()));
     let fail_writes = Arc::new(AtomicBool::new(false));
-    let seed_log = SessionLog::deferred(
+    let seed_log = SessionStore::deferred(
         header.clone(),
         Box::new(FaultyInMemoryJournal::new(
             header.clone(),
@@ -475,7 +475,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
         before.document.entries.len() + 2
     );
     let reopen_journal = FaultyInMemoryJournal::new(header, true, mutations, fail_writes);
-    let reopened = SessionLog::from_opened(
+    let reopened = SessionStore::from_opened(
         OpenedJournal {
             loaded: reopen_journal.loaded(),
             journal: Box::new(reopen_journal),

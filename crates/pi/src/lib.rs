@@ -43,9 +43,9 @@ pub use pi_session::{
     OpenSessionOptions, OpenedJournal, PromptOutcome, RepositorySessionFactory, Session,
     SessionCompaction, SessionConfig, SessionGenerationFactory, SessionGenerationOverlay,
     SessionGenerationRequest, SessionHeader, SessionInput, SessionJournal, SessionLocation,
-    SessionLog, SessionManager, SessionManagerError, SessionNavigation, SessionObservation,
-    SessionOptions, SessionPersistenceConfig, SessionPersistenceSnapshot, SessionQueue,
-    SessionReplacement, SessionRepository, SessionResetReason, SessionSource, SessionState,
+    SessionManager, SessionManagerError, SessionNavigation, SessionObservation, SessionOptions,
+    SessionPersistenceConfig, SessionPersistenceSnapshot, SessionQueue, SessionReplacement,
+    SessionRepository, SessionResetReason, SessionSource, SessionState, SessionStore,
     SessionSummary, SessionUpdate, SessionVersion, StagedJournal, StagedPublicationGuard,
     ValidatedBatch, WeakGenerationHandle, WeakSession,
 };

@@ -5,7 +5,7 @@ use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSessionEvent, ForkOptions, InMemorySessionRepository, Session, SessionEntry,
-    SessionHeader, SessionLog, SessionOptions, SessionRecord, SessionRepository, SessionState,
+    SessionHeader, SessionOptions, SessionRecord, SessionRepository, SessionState, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
@@ -39,7 +39,8 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         let repo = InMemorySessionRepository::new();
         let header = SessionHeader::new(name);
         let journal = repo.create(&header).await.unwrap();
-        let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+        let log =
+            SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
         log.materialize().await.unwrap();
         let records: Vec<SessionRecord> =
             serde_json::from_str(&serde_json::to_string(&case["rustEntries"]).unwrap()).unwrap();

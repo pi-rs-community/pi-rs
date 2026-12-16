@@ -3,7 +3,7 @@ use std::sync::Arc;
 use pi_agent::AgentOptions;
 use pi_core::Usage;
 use pi_runtime::PiRuntime;
-use pi_session::SessionLog;
+use pi_session::SessionStore;
 use pi_session::{
     AgentMessage, AgentSessionEvent, BranchQuery, CompactionEntry, CustomEntry, EntryOrder,
     EntryQuery, ForkOptions, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, NewLaneRecord,
@@ -44,7 +44,7 @@ async fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
     let deep = deep_raw_object(10_000);
     let mut header = SessionHeader::new("deep-open-json");
     header.metadata = Some(Arc::clone(&deep));
-    let log = SessionLog::ephemeral(header, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::ephemeral(header, tokio::runtime::Handle::current()).unwrap();
     log.append_custom_entry("deep", Some(Arc::clone(&deep)))
         .await
         .unwrap();
@@ -175,7 +175,7 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
 
 #[tokio::test]
 async fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("lane"),
         tokio::runtime::Handle::current(),
     )
@@ -293,7 +293,7 @@ async fn lane_append_shares_one_record_across_mutation_state_document_and_query(
 #[tokio::test]
 async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     let handle = tokio::runtime::Handle::current();
-    let source = SessionLog::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
+    let source = SessionStore::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
     source
         .append_entry(
             ProvisionedEntry {
@@ -326,7 +326,7 @@ async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     let (fork_header, _, fork_state) = source
         .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
-    let fork = SessionLog::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
+    let fork = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_entries = fork.branch_entries().unwrap();
     assert_eq!(fork_entries.len(), source_entries.len());
     for (index, (source, fork)) in source_entries.iter().zip(&fork_entries).enumerate() {
@@ -339,7 +339,7 @@ async fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
 #[tokio::test]
 async fn fork_detaches_replay_backing_without_mutating_the_source() {
     let handle = tokio::runtime::Handle::current();
-    let log = SessionLog::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
+    let log = SessionStore::ephemeral(SessionHeader::new("source"), handle.clone()).unwrap();
     log.append_message(pi_core::Message::User(pi_core::UserMessage::text(
         "hello", 1,
     )))
@@ -349,7 +349,7 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
     drop(log);
 
     let decoded = decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
-    let source = SessionLog::from_ephemeral_state(
+    let source = SessionStore::from_ephemeral_state(
         decoded.header,
         decoded.state.into_state(),
         handle.clone(),
@@ -369,7 +369,7 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
     let (fork_header, _, fork_state) = source
         .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
-    let fork = SessionLog::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
+    let fork = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
     let fork_record = fork.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(fork_entry) = fork_record.entry.as_ref() else {
         panic!("expected message")
@@ -394,7 +394,7 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
 
 #[tokio::test]
 async fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("compaction"),
         tokio::runtime::Handle::current(),
     )

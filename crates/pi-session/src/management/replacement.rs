@@ -20,9 +20,9 @@ use super::options::SessionPersistenceConfig;
 use crate::runtime::{Generation, PreparedGeneration, SessionRecoveryPlan};
 use crate::{
     ForkOptions, ForkPosition, GenerationHandle, OpenedJournal, SessionBeforeForkEvent,
-    SessionBeforeSwitchEvent, SessionError, SessionHeader, SessionInitialState, SessionLog,
-    SessionOptions, SessionShutdownEvent, SessionShutdownReason, SessionStartEvent,
-    SessionStartReason, SessionSwitchReason,
+    SessionBeforeSwitchEvent, SessionError, SessionHeader, SessionInitialState, SessionOptions,
+    SessionShutdownEvent, SessionShutdownReason, SessionStartEvent, SessionStartReason,
+    SessionStore, SessionSwitchReason,
 };
 
 #[derive(Debug)]
@@ -40,7 +40,7 @@ pub(crate) enum SessionTarget {
         storage_key: String,
     },
     Reuse {
-        log: SessionLog,
+        log: SessionStore,
     },
 }
 
@@ -52,7 +52,7 @@ impl SessionTarget {
         }
     }
 
-    pub(crate) fn reuse_log(log: SessionLog) -> Self {
+    pub(crate) fn reuse_store(log: SessionStore) -> Self {
         Self::Reuse { log }
     }
 
@@ -91,7 +91,7 @@ pub(crate) enum ResolvedSessionTransition {
     Resume {
         locator: String,
         storage_key: String,
-        log: Option<SessionLog>,
+        log: Option<SessionStore>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
@@ -191,7 +191,7 @@ enum ResolvedSessionTarget {
         wire_fields: BTreeMap<String, Arc<RawValue>>,
     },
     Existing {
-        log: SessionLog,
+        log: SessionStore,
         recovery: Box<SessionRecoveryPlan>,
     },
 }
@@ -224,7 +224,7 @@ fn snapshot_for_persistence(persistence: &SessionPersistenceConfig) -> SessionPe
     }
 }
 
-fn snapshot_for_existing_log(log: &SessionLog) -> SessionPersistenceSnapshot {
+fn snapshot_for_existing_store(log: &SessionStore) -> SessionPersistenceSnapshot {
     let location = log.location();
     if location.is_persistent() {
         SessionPersistenceSnapshot::Persistent(location)
@@ -312,7 +312,7 @@ impl ResolvedSessionTarget {
                 ))
             }
             SessionTarget::Open { locator, .. } => {
-                let log = factory.open_session_log(&locator).await?;
+                let log = factory.open_session_store(&locator).await?;
                 Self::resolve_existing(log, reason, generation_overlay, runtime_scope)
             }
             SessionTarget::Reuse { log } => {
@@ -322,7 +322,7 @@ impl ResolvedSessionTarget {
     }
 
     fn resolve_existing(
-        log: SessionLog,
+        log: SessionStore,
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
         runtime_scope: LiveRuntimeScopeId,
@@ -331,7 +331,7 @@ impl ResolvedSessionTarget {
         let recovery = SessionRecoveryPlan::prepare(&log)?;
         let restored_configuration = Some(recovery.configuration(&log)?);
         let header = log.header();
-        let snapshot = snapshot_for_existing_log(&log);
+        let snapshot = snapshot_for_existing_store(&log);
         let request = SessionGenerationRequest {
             runtime_scope,
             storage_key: log.storage_key().map(str::to_owned),
@@ -357,7 +357,7 @@ impl ResolvedSessionTarget {
 }
 
 fn reload_model(
-    log: &SessionLog,
+    log: &SessionStore,
     reason: SessionStartReason,
 ) -> Result<Option<ModelSelection>, SessionError> {
     if reason != SessionStartReason::Reload {
@@ -441,17 +441,17 @@ impl SessionSlot {
         opened: OpenedJournal,
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())?;
-        Self::open_log(runtime, log, options).await
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())?;
+        Self::open_store(runtime, log, options).await
     }
 
-    pub(super) async fn open_log(
+    pub(super) async fn open_store(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
-        let snapshot = snapshot_for_existing_log(&log);
-        let generation = Generation::open_log(runtime, log, options).await?;
+        let snapshot = snapshot_for_existing_store(&log);
+        let generation = Generation::open_store(runtime, log, options).await?;
         Ok(Self::standalone(generation, snapshot))
     }
 
@@ -667,7 +667,7 @@ impl SessionSlot {
             return Ok(SessionReplacement::Cancelled);
         }
 
-        let previous_session_file = current.log().session_file().map(Path::to_path_buf);
+        let previous_session_file = current.store().session_file().map(Path::to_path_buf);
         let (target, start_reason, shutdown_reason, target_session_file, publication) =
             match transition {
                 ResolvedSessionTransition::New { target } => {
@@ -691,9 +691,9 @@ impl SessionSlot {
                         .and_then(|log| log.session_file().map(Path::to_path_buf))
                         .or_else(|| (!locator.is_empty()).then(|| PathBuf::from(&locator)));
                     let target = if let Some(log) = log {
-                        SessionTarget::reuse_log(log)
-                    } else if current.log().storage_key() == Some(storage_key.as_str()) {
-                        SessionTarget::reuse_log(current.log().clone())
+                        SessionTarget::reuse_store(log)
+                    } else if current.store().storage_key() == Some(storage_key.as_str()) {
+                        SessionTarget::reuse_store(current.store().clone())
                     } else {
                         SessionTarget::open(locator, storage_key)
                     };
@@ -757,16 +757,16 @@ impl SessionSlot {
         current.abandon_interrupted().await?;
         self.bump_submission_abort_epoch();
         let _session_transition = current.begin_replacement().await?;
-        let source = current.log().header();
+        let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
         let mut header = SessionHeader::new(id);
         header.metadata = source.metadata;
         header.extra = source.extra;
         if let Some(parent) = current
-            .log()
+            .store()
             .session_file()
             .map(|path| path.to_string_lossy().into_owned())
-            .or_else(|| current.log().storage_key().map(str::to_owned))
+            .or_else(|| current.store().storage_key().map(str::to_owned))
         {
             header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
         } else {
@@ -774,13 +774,13 @@ impl SessionSlot {
         }
         header.parent_session_id = Some(source.id);
 
-        if current.log().is_persistent() && !current.log().is_materialized() {
+        if current.store().is_persistent() && !current.store().is_materialized() {
             return Err(SessionError::Storage(
                 "session has not been saved yet; wait for the first assistant response".to_string(),
             ));
         }
 
-        let (fork_header, mutations, fork_state) = current.log().prepare_fork(
+        let (fork_header, mutations, fork_state) = current.store().prepare_fork(
             header,
             &ForkOptions::Branch {
                 entry_id: Some(entry_id),
@@ -793,19 +793,19 @@ impl SessionSlot {
         // Declare `publication_guard` BEFORE `fork_log` and `candidate` so any
         // error or cancellation drops the journal handle before rollback runs.
         let mut publication_guard = None;
-        let fork = if current.log().is_persistent()
+        let fork = if current.store().is_persistent()
             && let Some(repo) = factory.session_repository()
         {
             let staged = repo.fork(&fork_header, &mutations).await?;
             let (opened, guard) = staged.into_parts();
             publication_guard = Some(guard);
-            SessionLog::from_opened(opened, executor)?
+            SessionStore::from_opened(opened, executor)?
         } else {
-            SessionLog::from_ephemeral_state(fork_header, fork_state, executor)?
+            SessionStore::from_ephemeral_state(fork_header, fork_state, executor)?
         };
 
         let target_session_file = fork.session_file().map(Path::to_path_buf);
-        let previous_session_file = current.log().session_file().map(Path::to_path_buf);
+        let previous_session_file = current.store().session_file().map(Path::to_path_buf);
         let start_event = SessionStartEvent {
             reason: SessionStartReason::Fork,
             previous_session_file,
@@ -813,7 +813,7 @@ impl SessionSlot {
         let runtime_scope = LiveRuntimeScopeId::new();
         let candidate = Self::prepare_session(
             factory,
-            SessionTarget::reuse_log(fork),
+            SessionTarget::reuse_store(fork),
             start_event.reason,
             self.inner.generation_overlay.clone(),
             None,
@@ -857,7 +857,7 @@ impl SessionSlot {
         // Both generations refer to the same conversation. Sharing its journal
         // includes final shutdown-hook writes and preserves one mutation sequence,
         // including when the file has already materialized.
-        let target = SessionTarget::reuse_log(current.log().clone());
+        let target = SessionTarget::reuse_store(current.store().clone());
         self.replace_current(
             current,
             target,

@@ -4,20 +4,20 @@ This context names the product-level session concepts shared by the Rust runtime
 
 ## Language
 
-**MultiSessionManager**:
-The product-level owner of multiple active `PiSession` handles and their collective lifecycle.
-_Avoid_: PiApplication, SessionRegistry
+**SessionManager**:
+The product-level owner of multiple active `Session` handles and their collective lifecycle (distinct from JavaScript extensions' Pi-compatible `ctx.sessionManager` view).
+_Avoid_: MultiSessionManager, PiApplication, SessionRegistry
 
-**PiSession**:
-A stable frontend handle whose current `AgentSession` may be atomically replaced by new, resume, fork, or reload operations.
-_Avoid_: SessionManager, AgentSession
+**Session**:
+A stable frontend handle whose internal `Generation` may be atomically replaced by new, resume, fork, or reload operations, exposing grouped borrow handles (`config()`, `queue()`, `navigation()`, `compaction()`, `children()`).
+_Avoid_: PiSession, AgentSession
 
-**AgentSession**:
-One concrete generation of an active coding-agent conversation.
-_Avoid_: PiSession
+**GenerationHandle**:
+A strictly read-only, observer-only handle to one concrete `Generation` of an active session, used for pre-activation binding and generation identity checks.
+_Avoid_: AgentSession
 
 **SessionStore**:
-The mutable owner of one session's recorded history, shared by generations that continue that history.
+The cancel-safe, write-ahead async owner of one session's live `SessionState` and optional durable `SessionJournal`, shared by generations that continue that history.
 _Avoid_: SessionLog
 
 **SessionHistory**:
@@ -48,7 +48,7 @@ _Avoid_: ExtensionMode, UiMode
 An immutable plugin-facing view of one session's identity, current branch, entries, labels, and unknown wire data.
 _Avoid_: SessionDocument, SessionState
 
-**SessionManager**:
+**ctx.sessionManager**:
 The Pi-compatible view of one session's entries, tree, branch, labels, and persistence identity, exposed to JavaScript extensions as `ctx.sessionManager`.
 _Avoid_: MultiSessionManager, SessionRegistry
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use pi::{
     AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment,
     InMemorySessionRepository, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput,
-    SessionLog, SessionRepository, SessionState, SystemPrompt,
+    SessionRepository, SessionState, SessionStore, SystemPrompt,
 };
 use pi_test_support::{
     ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
@@ -130,9 +130,9 @@ fn create_in_policy_dir(policy_dir: &Path, id: &str) -> CreateSessionOptions {
 async fn create_materialized_log(
     repo: &InMemorySessionRepository,
     header: pi_session::SessionHeader,
-) -> SessionLog {
+) -> SessionStore {
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.materialize().await.unwrap();
     log
 }

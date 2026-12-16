@@ -117,10 +117,10 @@ async fn fixture_session(
         let mut journal = repo.create(&header).await.unwrap();
         journal.materialize(&header, &[]).await.unwrap();
         let log =
-            pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
+            pi_session::SessionStore::deferred(header, journal, tokio::runtime::Handle::current())
                 .unwrap();
         manager
-            .open_session(pi_session::SessionSource::Log(log), Default::default())
+            .open_session(pi_session::SessionSource::Store(log), Default::default())
             .await
             .unwrap()
     } else {

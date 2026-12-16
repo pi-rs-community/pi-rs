@@ -5,7 +5,7 @@ async fn settled_open_restores_the_selected_context() {
     let repo = InMemorySessionRepository::new();
     let runtime = scripted_runtime([]);
     let state = runtime.agent().state();
-    let log = create_repo_log(&repo, SessionHeader::new("settled-session")).await;
+    let log = create_repo_store(&repo, SessionHeader::new("settled-session")).await;
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: state.provider_id,
@@ -23,9 +23,9 @@ async fn settled_open_restores_the_selected_context() {
     .unwrap();
     drop(log);
 
-    let session = Generation::open_log(
+    let session = Generation::open_store(
         runtime,
-        open_repo_log(&repo, "settled-session").await,
+        open_repo_store(&repo, "settled-session").await,
         Default::default(),
     )
     .await
@@ -108,7 +108,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
             if user.content.iter().any(|block| matches!(block,
                 ContentBlock::Text(text) if text.text == "remember this")))
     }));
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     assert_eq!(document.name.as_deref(), Some("Core  session"));
     assert_eq!(
         document.labels.get(&custom_id).map(String::as_str),
@@ -140,9 +140,9 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .provider(resumed_plugin)
         .build()
         .unwrap();
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         resumed_runtime,
-        open_repo_log(&repo, "session").await,
+        open_repo_store(&repo, "session").await,
         Default::default(),
     )
     .await
@@ -209,7 +209,7 @@ async fn new_session_options_preserve_the_parent_session_id() {
     .unwrap();
 
     assert_eq!(
-        session.log().header().parent_session_id.as_deref(),
+        session.store().header().parent_session_id.as_deref(),
         Some("parent-id")
     );
     assert!(!session.history().is_materialized());
@@ -232,12 +232,12 @@ async fn new_session_options_preserve_an_exact_session_id_without_materializing(
     .await
     .unwrap();
 
-    assert_eq!(session.log().header().id, "botmux-session");
+    assert_eq!(session.store().header().id, "botmux-session");
     session
         .set_name(Some("BotMux task".to_string()))
         .await
         .unwrap();
-    assert_eq!(session.log().name().as_deref(), Some("BotMux task"));
+    assert_eq!(session.store().name().as_deref(), Some("BotMux task"));
     assert!(!session.history().is_materialized());
     assert!(repo.open("botmux-session").await.is_err());
 }
@@ -309,7 +309,7 @@ async fn generic_session_requires_an_explicit_shell_executor() {
     )
     .await
     .unwrap();
-    let before = session.log().load().unwrap().entries.len();
+    let before = session.store().load().unwrap().entries.len();
     let error = session
         .execute_shell("ignored", ShellExecutionOptions::default())
         .await
@@ -319,7 +319,7 @@ async fn generic_session_requires_an_explicit_shell_executor() {
             .to_string()
             .contains("shell execution is not configured")
     );
-    assert_eq!(session.log().load().unwrap().entries.len(), before);
+    assert_eq!(session.store().load().unwrap().entries.len(), before);
     assert!(session.snapshot().bash.is_none());
     assert!(!session.history().is_materialized());
     assert!(repo.open("session").await.is_err());
@@ -375,7 +375,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     assert!(
         small
             .session()
-            .log()
+            .store()
             .append_session_record(SessionEntry::Custom(CustomEntry {
                 custom_type: crate::history::ISOLATED_CONTEXT_TYPE.into(),
                 data: Some(crate::test_raw_json(
@@ -388,7 +388,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     assert!(
         small
             .session()
-            .log()
+            .store()
             .load()
             .unwrap()
             .context()
@@ -413,12 +413,12 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     assert!(!child.history().is_materialized());
     assert!(repo.open("child").await.is_err());
     assert_eq!(
-        crate::aggregate_document_usage(&child.log().load().unwrap()).total_tokens,
+        crate::aggregate_document_usage(&child.store().load().unwrap()).total_tokens,
         0
     );
     assert_eq!(child.runtime().agent().state().messages.len(), 2);
     assert_eq!(child.snapshot().agent.messages.len(), 2);
-    let document = child.log().load().unwrap();
+    let document = child.store().load().unwrap();
     let context = document.context().unwrap();
     let inherited_estimate =
         crate::estimate_session_context_tokens(&document.entries, &context.messages).unwrap();
@@ -477,7 +477,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     assert_eq!(document.context().unwrap().messages.len(), 4);
     assert_eq!(crate::aggregate_document_usage(&document).total_tokens, 7);
     assert_eq!(
-        crate::aggregate_document_usage(&parent.log().load().unwrap()).total_tokens,
+        crate::aggregate_document_usage(&parent.store().load().unwrap()).total_tokens,
         100
     );
     child.shutdown().await;
@@ -512,12 +512,12 @@ async fn create_records_only_v4_configuration_and_messages() {
         panic!("expected an agent run");
     };
     assert_eq!(outcome.new_messages.len(), 2);
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     assert_eq!(document.header.version, 4);
     assert_eq!(document.messages().len(), 2);
     assert_eq!(document.context().unwrap().thinking_level, "high");
 
-    let values = open_repo_log(&repo, "session")
+    let values = open_repo_store(&repo, "session")
         .await
         .encode_jsonl()
         .unwrap()
@@ -556,14 +556,14 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
         .await
         .unwrap();
     let leaf = session
-        .log()
+        .store()
         .append_message(Message::User(UserMessage::text("branch", 1)))
         .await
         .unwrap();
 
     let error = session.checkout(None).await.unwrap_err();
     assert!(matches!(error, SessionError::Cancelled(_)));
-    assert_eq!(session.log().leaf_id().as_deref(), Some(leaf.as_str()));
+    assert_eq!(session.store().leaf_id().as_deref(), Some(leaf.as_str()));
 
     session
         .append_compaction(CompactionEntry {
@@ -579,7 +579,7 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
         })
         .await
         .unwrap();
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     assert!(document.entries.iter().any(|record| {
         matches!(
             record.entry.as_ref(),

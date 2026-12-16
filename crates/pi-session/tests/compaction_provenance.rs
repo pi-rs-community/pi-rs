@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use pi_session::{
     CompactionEntry, CustomEntry, InMemorySessionRepository, ProvisionedEntry, SessionEntry,
-    SessionHeader, SessionLog, SessionRepository, decode_jsonl_bytes,
+    SessionHeader, SessionRepository, SessionStore, decode_jsonl_bytes,
 };
 use serde_json::json;
 
@@ -22,7 +22,7 @@ fn metadata() -> SessionEntry {
 }
 
 async fn open_encoded(repo: &InMemorySessionRepository, id: &str) -> String {
-    SessionLog::from_opened(
+    SessionStore::from_opened(
         repo.open(id).await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -36,7 +36,7 @@ async fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_a
     let repo = InMemorySessionRepository::new();
     let header = SessionHeader::new("provenance");
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.materialize().await.unwrap();
     let root = log.append_session_record(metadata()).await.unwrap();
     let foreign = log.append_session_record(metadata()).await.unwrap();
@@ -85,7 +85,7 @@ async fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_loss
     let repo = InMemorySessionRepository::new();
     let header = SessionHeader::new("provenance");
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.materialize().await.unwrap();
     let old: CompactionEntry = serde_json::from_value(json!({
         "summary":"old", "retainedTail":[], "tokensBefore":5,

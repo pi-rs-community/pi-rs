@@ -51,8 +51,8 @@ use crate::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CompactionSettings, CustomEntry,
     InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, ModelChangeEntry, NewLaneRecord,
     QueueKind, SessionBeforeCompactEvent, SessionBeforeTreeEvent, SessionCompactEvent,
-    SessionEntry, SessionError, SessionJournal, SessionLocation, SessionLog, SessionMutation,
-    SessionRepository, SessionShutdownEvent, ThinkingLevelEntry, now_ms,
+    SessionEntry, SessionError, SessionJournal, SessionLocation, SessionMutation,
+    SessionRepository, SessionShutdownEvent, SessionStore, ThinkingLevelEntry, now_ms,
 };
 use crate::{
     AgentSessionEvent, EntryOrder, EntryQuery, GenericCompactionPolicy, OperationError,
@@ -262,20 +262,23 @@ pub(super) async fn fail_toggle_journal(
     Box::new(ToggleableFailJournal { inner, fail_writes })
 }
 
-pub(super) async fn open_repo_log(repo: &InMemorySessionRepository, locator: &str) -> SessionLog {
-    SessionLog::from_opened(
+pub(super) async fn open_repo_store(
+    repo: &InMemorySessionRepository,
+    locator: &str,
+) -> SessionStore {
+    SessionStore::from_opened(
         repo.open(locator).await.unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap()
 }
 
-pub(super) async fn create_repo_log(
+pub(super) async fn create_repo_store(
     repo: &InMemorySessionRepository,
     header: SessionHeader,
-) -> SessionLog {
+) -> SessionStore {
     let journal = repo.create(&header).await.unwrap();
-    SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap()
+    SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap()
 }
 
 pub(super) fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {

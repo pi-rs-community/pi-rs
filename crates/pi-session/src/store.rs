@@ -15,7 +15,7 @@ use crate::history::{
     validate_header,
 };
 
-/// Durable acknowledgement returned after a [`SessionLog`] commit succeeds.
+/// Durable acknowledgement returned after a [`SessionStore`] commit succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitReceipt {
     pub sequence: u64,
@@ -30,15 +30,15 @@ pub struct CommitReceipt {
 /// - **Write-ahead**: journal persistence (`materialize` or `append`) completes
 ///   before `SessionState::apply` runs. A failed write leaves in-memory state
 ///   unchanged and retryable.
-/// - **Cancel-safe**: commits run inside a spawned task on the log's Tokio
+/// - **Cancel-safe**: commits run inside a spawned task on the store's Tokio
 ///   executor so dropping the caller's future mid-`.await` still finishes
 ///   applying any acknowledged write to memory, preventing disk/memory drift.
 #[derive(Clone)]
-pub struct SessionLog {
-    inner: Arc<SessionLogInner>,
+pub struct SessionStore {
+    inner: Arc<SessionStoreInner>,
 }
 
-struct SessionLogInner {
+struct SessionStoreInner {
     header: SessionHeader,
     location: SessionLocation,
     materialized: AtomicBool,
@@ -48,10 +48,10 @@ struct SessionLogInner {
     executor: tokio::runtime::Handle,
 }
 
-impl std::fmt::Debug for SessionLog {
+impl std::fmt::Debug for SessionStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SessionLog")
+            .debug_struct("SessionStore")
             .field("session_id", &self.inner.header.id)
             .field("location", &self.inner.location)
             .field("materialized", &self.is_materialized())
@@ -60,8 +60,8 @@ impl std::fmt::Debug for SessionLog {
     }
 }
 
-impl SessionLog {
-    /// Creates an in-memory ephemeral session log with no external journal.
+impl SessionStore {
+    /// Creates an in-memory ephemeral session store with no external journal.
     pub fn ephemeral(
         header: SessionHeader,
         executor: tokio::runtime::Handle,
@@ -69,7 +69,7 @@ impl SessionLog {
         validate_header(&header)?;
         let initial_modified_at_ms = header.created_at as f64;
         Ok(Self {
-            inner: Arc::new(SessionLogInner {
+            inner: Arc::new(SessionStoreInner {
                 header,
                 location: SessionLocation::Ephemeral,
                 materialized: AtomicBool::new(false),
@@ -81,7 +81,7 @@ impl SessionLog {
         })
     }
 
-    /// Creates an in-memory ephemeral session log initialized from an already-validated
+    /// Creates an in-memory ephemeral session store initialized from an already-validated
     /// [`SessionState`] (for example an ephemeral fork).
     pub fn from_ephemeral_state(
         header: SessionHeader,
@@ -91,7 +91,7 @@ impl SessionLog {
         validate_header(&header)?;
         let initial_modified_at_ms = header.created_at as f64;
         Ok(Self {
-            inner: Arc::new(SessionLogInner {
+            inner: Arc::new(SessionStoreInner {
                 header,
                 location: SessionLocation::Ephemeral,
                 materialized: AtomicBool::new(false),
@@ -103,7 +103,7 @@ impl SessionLog {
         })
     }
 
-    /// Replays a [`LoadedSessionJournal`] into an ephemeral (non-persistent) session log.
+    /// Replays a [`LoadedSessionJournal`] into an ephemeral (non-persistent) session store.
     pub fn from_loaded_ephemeral(
         loaded: LoadedSessionJournal,
         executor: tokio::runtime::Handle,
@@ -113,7 +113,7 @@ impl SessionLog {
             .modified_at_ms
             .unwrap_or(loaded.header.created_at as f64);
         Ok(Self {
-            inner: Arc::new(SessionLogInner {
+            inner: Arc::new(SessionStoreInner {
                 header: loaded.header,
                 location: SessionLocation::Ephemeral,
                 materialized: AtomicBool::new(false),
@@ -125,7 +125,7 @@ impl SessionLog {
         })
     }
 
-    /// Creates a persistent session log backed by a newly allocated (typically deferred)
+    /// Creates a persistent session store backed by a newly allocated (typically deferred)
     /// [`SessionJournal`].
     pub fn deferred(
         header: SessionHeader,
@@ -137,7 +137,7 @@ impl SessionLog {
         let materialized = journal.is_materialized();
         let initial_modified_at_ms = header.created_at as f64;
         Ok(Self {
-            inner: Arc::new(SessionLogInner {
+            inner: Arc::new(SessionStoreInner {
                 header,
                 location,
                 materialized: AtomicBool::new(materialized),
@@ -162,7 +162,7 @@ impl SessionLog {
             .modified_at_ms
             .unwrap_or(opened.loaded.header.created_at as f64);
         Ok(Self {
-            inner: Arc::new(SessionLogInner {
+            inner: Arc::new(SessionStoreInner {
                 header: opened.loaded.header,
                 location,
                 materialized: AtomicBool::new(materialized),
@@ -187,7 +187,7 @@ impl SessionLog {
 
     /// Atomically prepares, persists (write-ahead), and applies a [`ValidatedBatch`].
     ///
-    /// Execution runs inside a spawned task on the log's executor so caller
+    /// Execution runs inside a spawned task on the store's executor so caller
     /// cancellation never leaves external storage ahead of in-memory state.
     pub async fn commit_with<T, F>(&self, prepare: F) -> Result<(T, CommitReceipt), HistoryError>
     where

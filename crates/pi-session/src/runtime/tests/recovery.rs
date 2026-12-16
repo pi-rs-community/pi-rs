@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_effects() {
     let repo = InMemorySessionRepository::new();
-    let log = create_repo_log(&repo, SessionHeader::new("interrupted-session")).await;
+    let log = create_repo_store(&repo, SessionHeader::new("interrupted-session")).await;
     let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
@@ -43,9 +43,9 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     log.materialize().await.unwrap();
     drop(log);
 
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "interrupted-session").await,
+        open_repo_store(&repo, "interrupted-session").await,
         Default::default(),
     )
     .await
@@ -56,7 +56,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert!(reopened.pending_recovery().is_some());
     assert!(reopened.snapshot().pending_recovery.is_some());
-    let document = reopened.log().load().unwrap();
+    let document = reopened.store().load().unwrap();
     assert!(
         document
             .entries
@@ -65,7 +65,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert_eq!(
         reopened
-            .log()
+            .store()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
             .len(),
@@ -75,9 +75,9 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     reopened.shutdown().await;
     drop(reopened);
 
-    let reopened_again = Generation::open_log(
+    let reopened_again = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "interrupted-session").await,
+        open_repo_store(&repo, "interrupted-session").await,
         Default::default(),
     )
     .await
@@ -91,14 +91,14 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     );
     assert!(
         reopened_again
-            .log()
+            .store()
             .find_open_operations(MAIN_LANE, None)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         reopened_again
-            .log()
+            .store()
             .load()
             .unwrap()
             .records
@@ -118,7 +118,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
 #[tokio::test]
 async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_provider_request() {
     let repo = InMemorySessionRepository::new();
-    let log = create_repo_log(&repo, SessionHeader::new("aborted-reopen")).await;
+    let log = create_repo_store(&repo, SessionHeader::new("aborted-reopen")).await;
     log.append_session_record(SessionEntry::message(
         AgentMessage::from_message(Message::User(UserMessage::text("first question", 1))).unwrap(),
     ))
@@ -163,9 +163,9 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         })
         .build()
         .unwrap();
-    let session = Generation::open_log(
+    let session = Generation::open_store(
         runtime,
-        open_repo_log(&repo, "aborted-reopen").await,
+        open_repo_store(&repo, "aborted-reopen").await,
         SessionOptions::default(),
     )
     .await
@@ -180,7 +180,7 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         Message::Assistant(assistant)
             if matches!(assistant.stop_reason, StopReason::Aborted | StopReason::Error)
     )));
-    let document = session.log().load().unwrap();
+    let document = session.store().load().unwrap();
     assert!(document.entries.iter().any(|record| matches!(
         &*record.entry,
         SessionEntry::Message(entry)
@@ -208,7 +208,7 @@ mod safe_replay_recovery_tests {
     use pi_runtime::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
-    use super::{create_repo_log, open_repo_log};
+    use super::{create_repo_store, open_repo_store};
     use crate::runtime::Generation;
     use crate::{
         AgentMessage, CompactionSettings, CustomEntry, ForkPosition, InMemorySessionRepository,
@@ -351,7 +351,7 @@ mod safe_replay_recovery_tests {
         key: &str,
         include_settled_and_unstarted: bool,
     ) -> (String, String) {
-        let log = create_repo_log(repo, SessionHeader::new(key)).await;
+        let log = create_repo_store(repo, SessionHeader::new(key)).await;
         let user_msg =
             AgentMessage::from_message(Message::User(UserMessage::text("inspect repo", 1)))
                 .unwrap();
@@ -663,7 +663,7 @@ mod safe_replay_recovery_tests {
         assert!(
             pi_session
                 .current()
-                .log()
+                .store()
                 .get_entry("accepted-deferred-entry")
                 .is_some(),
             "pending_writes must commit idempotently on open"
@@ -671,7 +671,7 @@ mod safe_replay_recovery_tests {
         assert_eq!(
             pi_session
                 .current()
-                .log()
+                .store()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .len(),
@@ -716,7 +716,7 @@ mod safe_replay_recovery_tests {
         assert_eq!(
             reopened
                 .current()
-                .log()
+                .store()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .len(),
@@ -821,7 +821,7 @@ mod safe_replay_recovery_tests {
                 pi_session.current().pending_recovery().is_none(),
                 "{op} must clear pending_recovery"
             );
-            let source_log = open_repo_log(&repo, &key).await;
+            let source_log = open_repo_store(&repo, &key).await;
             assert!(
                 source_log
                     .find_open_operations(MAIN_LANE, None)
@@ -954,9 +954,9 @@ mod safe_replay_recovery_tests {
                 .build()
                 .unwrap();
 
-            let session = Generation::open_log(
+            let session = Generation::open_store(
                 runtime,
-                open_repo_log(&repo, &key).await,
+                open_repo_store(&repo, &key).await,
                 SessionOptions::default(),
             )
             .await
@@ -1009,7 +1009,7 @@ mod safe_replay_recovery_tests {
                 "entry-tool-3",
             ] {
                 assert!(
-                    session.log().get_entry(id).is_some(),
+                    session.store().get_entry(id).is_some(),
                     "expected committed result entry {id}"
                 );
             }
@@ -1035,10 +1035,10 @@ mod safe_replay_recovery_tests {
             );
 
             // Validate full v4 record log integrity!
-            let doc = session.log().shared_document().unwrap();
+            let doc = session.store().shared_document().unwrap();
             assert!(
                 session
-                    .log()
+                    .store()
                     .find_open_operations(MAIN_LANE, None)
                     .unwrap()
                     .is_empty()
@@ -1064,7 +1064,7 @@ mod safe_replay_recovery_tests {
 
         // Commit pending_writes first (as the first post-crash open_session does), then simulate 3 crashed resume attempts.
         {
-            let log = open_repo_log(&repo, "circuit-breaker").await;
+            let log = open_repo_store(&repo, "circuit-breaker").await;
             log.append_entry(
                 ProvisionedEntry {
                     id: "accepted-deferred-entry".to_string(),
@@ -1079,7 +1079,7 @@ mod safe_replay_recovery_tests {
             .unwrap();
         }
         for attempt_idx in 1..=3 {
-            let log = open_repo_log(&repo, "circuit-breaker").await;
+            let log = open_repo_store(&repo, "circuit-breaker").await;
             let open = log.find_open_operations(MAIN_LANE, None).unwrap();
             let started_seq = open[0].seq;
             let anchor_seq = log
@@ -1129,9 +1129,9 @@ mod safe_replay_recovery_tests {
             .build()
             .unwrap();
 
-        let session = Generation::open_log(
+        let session = Generation::open_store(
             runtime,
-            open_repo_log(&repo, "circuit-breaker").await,
+            open_repo_store(&repo, "circuit-breaker").await,
             SessionOptions::default(),
         )
         .await
@@ -1160,12 +1160,12 @@ mod safe_replay_recovery_tests {
         assert!(session.pending_recovery().is_none());
         assert!(
             session
-                .log()
+                .store()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .is_empty()
         );
-        let doc = session.log().load().unwrap();
+        let doc = session.store().load().unwrap();
         assert!(doc.records.iter().any(|r| matches!(
             r.record.as_ref(),
             LaneRecordEntry::OperationFinished {
@@ -1174,7 +1174,7 @@ mod safe_replay_recovery_tests {
                 error: Some(OperationError { code, .. }),
             } if run_id == "run-interrupted" && code == "restart_limit"
         )));
-        assert!(session.log().get_entry("entry-tool-safe").is_some());
+        assert!(session.store().get_entry("entry-tool-safe").is_some());
         session.shutdown().await;
     }
 }
@@ -1196,8 +1196,8 @@ mod deferred_redemption_tests {
         }
     }
 
-    async fn seed_interrupted_deferred_log(handle_id: &str) -> SessionLog {
-        let log = SessionLog::ephemeral(
+    async fn seed_interrupted_deferred_log(handle_id: &str) -> SessionStore {
+        let log = SessionStore::ephemeral(
             SessionHeader::new("deferred-crash"),
             tokio::runtime::Handle::current(),
         )
@@ -1421,7 +1421,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = Generation::open_log(runtime, log, SessionOptions::default())
+        let session = Generation::open_store(runtime, log, SessionOptions::default())
             .await
             .unwrap();
 
@@ -1447,7 +1447,7 @@ mod deferred_redemption_tests {
         assert!(session.pending_recovery().is_none());
         assert!(
             session
-                .log()
+                .store()
                 .find_open_operations(MAIN_LANE, None)
                 .unwrap()
                 .is_empty()
@@ -1580,7 +1580,7 @@ mod deferred_redemption_tests {
             .build()
             .unwrap();
         let abandon_session =
-            Generation::open_log(abandon_runtime, crash_log, SessionOptions::default())
+            Generation::open_store(abandon_runtime, crash_log, SessionOptions::default())
                 .await
                 .unwrap();
         assert!(abandon_provider.cancelled_deferred_handles().is_empty());
@@ -1656,7 +1656,7 @@ mod deferred_redemption_tests {
             ],
         ));
         let repo = InMemorySessionRepository::default();
-        let log = create_repo_log(&repo, SessionHeader::new("manual-stop-stream")).await;
+        let log = create_repo_store(&repo, SessionHeader::new("manual-stop-stream")).await;
         let runtime = PiRuntime::builder()
             .provider(ScriptedProviderPlugin::from_provider(Arc::clone(
                 &stream_provider,
@@ -1668,7 +1668,7 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let session = Generation::open_log(runtime, log, SessionOptions::default())
+        let session = Generation::open_store(runtime, log, SessionOptions::default())
             .await
             .unwrap();
         assert!(!session.can_continue_stopped());
@@ -1756,9 +1756,9 @@ mod deferred_redemption_tests {
             })
             .build()
             .unwrap();
-        let reopened = Generation::open_log(
+        let reopened = Generation::open_store(
             reopen_runtime,
-            open_repo_log(&repo, "manual-stop-stream").await,
+            open_repo_store(&repo, "manual-stop-stream").await,
             SessionOptions::default(),
         )
         .await

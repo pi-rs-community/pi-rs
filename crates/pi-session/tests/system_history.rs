@@ -1,5 +1,5 @@
 use pi_core::{Message, SystemMessage, session::AgentMessage};
-use pi_session::{SessionHeader, SessionLog, decode_jsonl_bytes};
+use pi_session::{SessionHeader, SessionStore, decode_jsonl_bytes};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
 
 #[tokio::test]
 async fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
-    let log = SessionLog::ephemeral(
+    let log = SessionStore::ephemeral(
         SessionHeader::new("history"),
         tokio::runtime::Handle::current(),
     )

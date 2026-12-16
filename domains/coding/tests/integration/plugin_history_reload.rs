@@ -307,7 +307,7 @@ fn assert_stored_history(session: &Session, original: &BTreeMap<String, Value>) 
     }
 }
 
-async fn add_unknown_history(log: &pi_session::SessionLog) {
+async fn add_unknown_history(log: &pi_session::SessionStore) {
     let mut user =
         serde_json::to_value(Message::User(UserMessage::text("historical annotation", 2))).unwrap();
     user["extensionMetadata"] = json!({"nested": ["preserve", 7]});
@@ -340,7 +340,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     .await
     .unwrap();
     let log =
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     add_unknown_history(&log).await;
     drop(log);
     let session = host

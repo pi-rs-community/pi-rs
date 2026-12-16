@@ -529,12 +529,12 @@ mod tests {
             self.binding.bind(session.clone());
         }
 
-        async fn open_session_log(
+        async fn open_session_store(
             &self,
             locator: &str,
-        ) -> Result<pi_session::SessionLog, SessionError> {
+        ) -> Result<pi_session::SessionStore, SessionError> {
             let opened = pi_session_jsonl::open_jsonl_journal(locator).await?;
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+            pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
                 .map_err(SessionError::from)
         }
 
@@ -656,9 +656,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let initial_log =
-            pi_session::SessionLog::from_opened(initial_opened, tokio::runtime::Handle::current())
-                .unwrap();
+        let initial_log = pi_session::SessionStore::from_opened(
+            initial_opened,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         initial_log
             .append_message(Message::User(UserMessage::text("portable conversation", 1)))
             .await
@@ -778,7 +780,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+                pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
                     .unwrap()
                     .append_message(Message::User(UserMessage::text("keep me", 1)))
                     .await
@@ -845,7 +847,7 @@ mod tests {
         )
         .await
         .unwrap();
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("keep me", 1)))
             .await
@@ -925,7 +927,7 @@ mod tests {
         let reopened = pi_session_jsonl::open_jsonl_journal(&staged_path)
             .await
             .unwrap();
-        pi_session::SessionLog::from_opened(reopened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(reopened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("still writable", 2)))
             .await
@@ -949,7 +951,7 @@ mod tests {
         )
         .await
         .unwrap();
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("keep me", 1)))
             .await
@@ -1039,7 +1041,7 @@ mod tests {
         )
         .await
         .unwrap();
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("keep me", 1)))
             .await
@@ -1098,7 +1100,7 @@ mod tests {
         )
         .await
         .unwrap();
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
             .unwrap()
             .append_message(Message::User(UserMessage::text("keep me", 1)))
             .await

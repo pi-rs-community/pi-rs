@@ -13,8 +13,8 @@ use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEnd
 use pi_runtime::PiRuntime;
 use pi_session::{
     ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
-    ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader, SessionLog,
-    SessionMutation, SessionOptions, SessionRecord, ThinkingLevelEntry,
+    ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,
+    SessionMutation, SessionOptions, SessionRecord, SessionStore, ThinkingLevelEntry,
 };
 use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -88,7 +88,7 @@ fn main() -> BenchResult {
                         fork_header,
                         &mutations,
                     ))?;
-                    Ok(SessionLog::from_opened(
+                    Ok(SessionStore::from_opened(
                         staged.commit(),
                         executor.handle().clone(),
                     )?)
@@ -322,7 +322,7 @@ impl Seed {
         file.sync_all()?;
         drop(file);
         let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal(&path))?;
-        let log = SessionLog::from_opened(opened, executor.handle().clone())?;
+        let log = SessionStore::from_opened(opened, executor.handle().clone())?;
         Ok(StoreFixture {
             log,
             path,
@@ -332,7 +332,7 @@ impl Seed {
 }
 
 struct StoreFixture {
-    log: SessionLog,
+    log: SessionStore,
     path: PathBuf,
     directory: TempDir,
 }

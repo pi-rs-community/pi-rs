@@ -21,8 +21,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,
     InMemorySessionRepository, PluginError, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionLog, SessionManager,
-    SessionOptions, SessionRepository, decode_jsonl_bytes,
+    SessionGenerationFactory, SessionGenerationRequest, SessionHeader, SessionManager,
+    SessionOptions, SessionRepository, SessionStore, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -317,7 +317,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     manager.close_session(&session).await.unwrap();
 
     // Reopen persisted journal and verify both repository state and JSONL replay have zero dangling tool calls.
-    let reopened = SessionLog::from_opened(
+    let reopened = SessionStore::from_opened(
         repo.open("soak").await.unwrap(),
         tokio::runtime::Handle::current(),
     )

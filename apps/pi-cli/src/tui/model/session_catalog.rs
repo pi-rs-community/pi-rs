@@ -210,7 +210,7 @@ pub(in crate::tui) async fn rename_session_file(
     let opened = pi_session_jsonl::open_jsonl_journal(path)
         .await
         .map_err(|error| error.to_string())?;
-    let log = pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+    let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
         .map_err(|error| error.to_string())?;
     log.set_name(new_name)
         .await

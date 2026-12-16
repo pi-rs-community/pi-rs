@@ -101,7 +101,7 @@ accidental complexity:
   projection rules. Unknown agent-message wire extensions must survive replay.
 - A new `Session` exists in memory immediately, and its journal materializes on the first
   user or assistant message (`message_end`). Quit-before-prompt and shell-only use leave no resume
-  entry. Reloading an unsaved session reuses its in-memory `SessionLog`; an unsaved session cannot be forked.
+  entry. Reloading an unsaved session reuses its in-memory `SessionStore`; an unsaved session cannot be forked.
 - Persist every assistant tool call with its matching tool result before the next provider request.
   Recovery and context projection must never emit a dangling tool call.
 - Session plugins receive lifecycle events; executable plugin code and resources are rebuilt, not

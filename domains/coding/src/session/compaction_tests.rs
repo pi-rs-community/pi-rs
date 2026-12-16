@@ -388,8 +388,8 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
         )
         .await
         .unwrap();
-        let log =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap();
         let records: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
         for record in records {
             let mut record =
@@ -482,7 +482,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
     .await
     .unwrap();
     let log =
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let root = log
         .append_message(Message::User(pi_core::UserMessage::text("root", 0)))
         .await

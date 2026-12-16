@@ -9,7 +9,7 @@ use pi_core::{ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AutoRetrySettings, CompactionEntry, ForkOptions, JsonlTailRepair, MAIN_LANE,
-    Session, SessionEntry, SessionHeader, SessionLog, SessionOptions, decode_jsonl_bytes,
+    Session, SessionEntry, SessionHeader, SessionOptions, SessionStore, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use proptest::prelude::*;
@@ -140,7 +140,7 @@ proptest! {
             .unwrap();
         let handle = rt.handle().clone();
         rt.block_on(async move {
-            let mut log = SessionLog::ephemeral(SessionHeader::new("prop-session"), handle.clone()).unwrap();
+            let mut log = SessionStore::ephemeral(SessionHeader::new("prop-session"), handle.clone()).unwrap();
             let mut committed_leaves: Vec<String> = Vec::new();
             let mut turn_seq = 0usize;
 
@@ -243,7 +243,7 @@ proptest! {
                         let _doc = decode_jsonl_bytes(raw).unwrap().into_document();
 
                         // Reopen from decoded state so subsequent appends produce valid JSONL.
-                        log = SessionLog::from_ephemeral_state(
+                        log = SessionStore::from_ephemeral_state(
                             decoded.header,
                             decoded.state.into_state(),
                             handle.clone(),
@@ -275,7 +275,7 @@ proptest! {
             let mut fork_header = SessionHeader::new("forked-session");
             fork_header.parent_session_id = Some(log.id().to_string());
             let (fork_header, _, fork_state) = log.prepare_fork(fork_header, &ForkOptions::default()).unwrap();
-            let forked = SessionLog::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
+            let forked = SessionStore::from_ephemeral_state(fork_header, fork_state, handle).unwrap();
             let forked_ctx = forked.context().unwrap();
             assert_strict_projected_tool_pairing(&forked_ctx.provider_messages());
             assert_strict_projected_tool_pairing(&forked_ctx.runtime_messages());
@@ -352,7 +352,7 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         let mut truncated = complete_bytes[..boundary].to_vec();
         truncated.extend_from_slice(br#"{"seq":999999,"kind":"entry"#);
         let decoded = decode_jsonl_bytes(Arc::from(truncated)).unwrap();
-        let log = SessionLog::from_ephemeral_state(
+        let log = SessionStore::from_ephemeral_state(
             decoded.header,
             decoded.state.into_state(),
             tokio::runtime::Handle::current(),
@@ -370,7 +370,7 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
                 .unwrap()
         };
 
-        let reopened = Session::open_log(build_runtime(), log, SessionOptions::default())
+        let reopened = Session::open_store(build_runtime(), log, SessionOptions::default())
             .await
             .unwrap();
         assert_strict_projected_tool_pairing(&reopened.snapshot().agent.messages);
@@ -383,7 +383,7 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
 
         // Reopening a second time must observe zero open operations (idempotent recovery).
         let decoded_again = decode_jsonl_bytes(Arc::from(recovered_jsonl.into_bytes())).unwrap();
-        let log = SessionLog::from_ephemeral_state(
+        let log = SessionStore::from_ephemeral_state(
             decoded_again.header,
             decoded_again.state.into_state(),
             tokio::runtime::Handle::current(),

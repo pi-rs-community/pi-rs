@@ -113,7 +113,7 @@ async fn seed(path: &Path, total_tokens: u64, model: &str) {
     .await
     .unwrap();
     let log =
-        pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     log.append(SessionEntry::ModelChange(ModelChangeEntry {
         provider: "scripted".into(),
         model_id: model.into(),

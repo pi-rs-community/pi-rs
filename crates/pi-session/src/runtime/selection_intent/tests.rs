@@ -16,8 +16,8 @@ use crate::runtime::Generation;
 use crate::{
     ActiveToolsEntry, CreateSessionOptions, ForkPosition, InMemorySessionRepository,
     ModelChangeEntry, PreparedSessionGeneration, RepositorySessionFactory, SessionEntry,
-    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
-    SessionRepository, ThinkingLevelEntry,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStore, ThinkingLevelEntry,
 };
 
 struct Tools(bool);
@@ -91,8 +91,8 @@ fn runtime(ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     (runtime, capture)
 }
 
-async fn open_log(repo: &InMemorySessionRepository, key: &str) -> SessionLog {
-    SessionLog::from_opened(
+async fn open_store(repo: &InMemorySessionRepository, key: &str) -> SessionStore {
+    SessionStore::from_opened(
         repo.open(key).await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -102,7 +102,7 @@ async fn open_log(repo: &InMemorySessionRepository, key: &str) -> SessionLog {
 async fn saved(repo: &InMemorySessionRepository, tools: &[&str]) -> String {
     let header = SessionHeader::new("intent");
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: "scripted".into(),
@@ -145,13 +145,13 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
  {
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["later", "known"]).await;
-    let before = open_log(&repo, &key).await.encode_jsonl().unwrap();
+    let before = open_store(&repo, &key).await.encode_jsonl().unwrap();
     let (runtime, provider) = runtime(false);
-    let session = Generation::open_log(runtime, open_log(&repo, &key).await, options(true))
+    let session = Generation::open_store(runtime, open_store(&repo, &key).await, options(true))
         .await
         .unwrap();
     assert_eq!(
-        open_log(&repo, &key).await.encode_jsonl().unwrap(),
+        open_store(&repo, &key).await.encode_jsonl().unwrap(),
         before,
         "passive resume must not prune or rewrite v4 intent"
     );
@@ -251,10 +251,13 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
     for selected in [vec![], vec!["known"]] {
         let repo = InMemorySessionRepository::new();
         let key = saved(&repo, &["later", "known"]).await;
-        let session =
-            Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
-                .await
-                .unwrap();
+        let session = Generation::open_store(
+            runtime(false).0,
+            open_store(&repo, &key).await,
+            options(true),
+        )
+        .await
+        .unwrap();
         session.set_active_tools(selected.clone()).await.unwrap();
         session
             .prompt("Persist the explicit replacement.")
@@ -262,10 +265,13 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
             .unwrap();
         assert_eq!(desired(&session), selected);
         session.shutdown().await;
-        let ready =
-            Generation::open_log(runtime(true).0, open_log(&repo, &key).await, options(false))
-                .await
-                .unwrap();
+        let ready = Generation::open_store(
+            runtime(true).0,
+            open_store(&repo, &key).await,
+            options(false),
+        )
+        .await
+        .unwrap();
         assert_eq!(desired(&ready), selected);
         assert_eq!(ready.snapshot().agent.active_tools, selected);
         ready.shutdown().await;
@@ -276,19 +282,22 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
 async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["later", "known", "unknown"]).await;
-    let pending =
-        Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
-            .await
-            .unwrap();
+    let pending = Generation::open_store(
+        runtime(false).0,
+        open_store(&repo, &key).await,
+        options(true),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         desired(&pending),
         ["later", "known"],
         "allowance is exact, not a wildcard"
     );
     pending.shutdown().await;
-    let removed = Generation::open_log(
+    let removed = Generation::open_store(
         runtime(false).0,
-        open_log(&repo, &key).await,
+        open_store(&repo, &key).await,
         SessionOptions::default(),
     )
     .await
@@ -296,9 +305,9 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
     assert_eq!(desired(&removed), ["known"]);
     assert!(removed.set_active_tools(["later"]).await.is_err());
     removed.shutdown().await;
-    let ready = Generation::open_log(
+    let ready = Generation::open_store(
         runtime(true).0,
-        open_log(&repo, &key).await,
+        open_store(&repo, &key).await,
         SessionOptions::default(),
     )
     .await
@@ -420,9 +429,9 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
 
     // Old journals can have no baseline or selected entry at the root.
     let key = saved(&repo, &["known"]).await;
-    let old = Generation::open_log(
+    let old = Generation::open_store(
         runtime(false).0,
-        open_log(&repo, &key).await,
+        open_store(&repo, &key).await,
         options(false),
     )
     .await
@@ -447,7 +456,7 @@ async fn historical_candidates_include_header_all_branches_lanes_and_accepted_re
         .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
         .unwrap();
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let selection = |names: &[&str]| {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: names.iter().map(|name| (*name).into()).collect(),
@@ -549,10 +558,13 @@ async fn historical_candidates_include_header_all_branches_lanes_and_accepted_re
 async fn failed_run_repairs_only_effective_selection_without_overwriting_pending_intent() {
     let repo = InMemorySessionRepository::new();
     let key = saved(&repo, &["later", "known"]).await;
-    let session =
-        Generation::open_log(runtime(false).0, open_log(&repo, &key).await, options(true))
-            .await
-            .unwrap();
+    let session = Generation::open_store(
+        runtime(false).0,
+        open_store(&repo, &key).await,
+        options(true),
+    )
+    .await
+    .unwrap();
     session
         .runtime
         .agent()

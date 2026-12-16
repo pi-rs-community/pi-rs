@@ -394,7 +394,7 @@ impl PiPluginContext {
         if let Some(session) = self.binding.session(
             generation
                 .as_ref()
-                .map(|session| session.log().id().to_owned())
+                .map(|session| session.store().id().to_owned())
                 .as_deref(),
         ) {
             let current = session.current();
@@ -416,7 +416,7 @@ impl PiPluginContext {
         if let Some(latch) = owner_latch {
             return latch.owner().ok_or(PluginContextError::Unbound);
         }
-        let generation_session_id = generation.map(|session| session.log().id().to_owned());
+        let generation_session_id = generation.map(|session| session.store().id().to_owned());
         self.binding
             .session(generation_session_id.as_deref())
             .ok_or(PluginContextError::Unbound)
@@ -462,7 +462,7 @@ impl PiPluginContext {
     ) -> Result<(Arc<Generation>, Arc<SessionDocument>), PluginContextError> {
         let session = self.session()?;
         let document = session
-            .log()
+            .store()
             .shared_document()
             .map_err(|error| PluginContextError::Failed(error.to_string()))?;
         Ok((session, document))

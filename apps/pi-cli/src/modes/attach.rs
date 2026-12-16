@@ -2639,8 +2639,8 @@ mod tests {
         let opened = pi_session_jsonl::create_jsonl_journal(&jsonl_path, initial_header, &[])
             .await
             .unwrap();
-        let log =
-            pi_session::SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+            .unwrap();
         log.append_message(Message::User(UserMessage::text(
             "Fix retry jitter in isolated worktree",
             1_700_000_000_100,
@@ -2716,7 +2716,7 @@ mod tests {
         assert_eq!(config.cwd, worktree_dir);
         let resumed = launch.resumed_journal.expect("resumed JSONL journal");
         assert_eq!(resumed.loaded.header.cwd().unwrap(), Some(worktree_dir));
-        let log = pi_session::SessionLog::from_opened(resumed, tokio::runtime::Handle::current())
+        let log = pi_session::SessionStore::from_opened(resumed, tokio::runtime::Handle::current())
             .unwrap();
         let messages = log.load().unwrap().context().unwrap().runtime_messages();
         assert_eq!(messages.len(), 1);

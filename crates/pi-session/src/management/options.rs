@@ -11,7 +11,7 @@ pub use crate::runtime::SessionPersistenceConfig;
 
 use crate::{
     HistoryError, OpenedJournal, SessionGenerationOverlay, SessionHeader, SessionJournal,
-    SessionLog,
+    SessionStore,
 };
 
 /// Conversion into a session storage locator string (such as a file path,
@@ -196,17 +196,17 @@ impl CreateSessionOptions {
     }
 }
 
-/// A storage locator, already-opened journal, or preconstructed [`SessionLog`].
+/// A storage locator, already-opened journal, or preconstructed [`SessionStore`].
 #[derive(Debug)]
 pub enum SessionSource {
     Locator(String),
-    Log(SessionLog),
+    Store(SessionStore),
     Opened(OpenedJournal),
 }
 
-impl From<SessionLog> for SessionSource {
-    fn from(log: SessionLog) -> Self {
-        Self::Log(log)
+impl From<SessionStore> for SessionSource {
+    fn from(store: SessionStore) -> Self {
+        Self::Store(store)
     }
 }
 

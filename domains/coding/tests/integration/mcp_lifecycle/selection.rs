@@ -29,7 +29,7 @@ async fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
     )
     .await
     .unwrap();
-    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     log.append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
         active_tool_names: vec![SLOW_TOOL.into()],
     }))
@@ -171,7 +171,7 @@ async fn historical_branch_intent_is_available_without_selecting_it_on_current_b
     let opened = pi_coding::session_jsonl::open_jsonl_journal(&path)
         .await
         .unwrap();
-    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let selected_entry = log
         .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec![SLOW_TOOL.into()],

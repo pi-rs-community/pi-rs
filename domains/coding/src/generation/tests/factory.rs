@@ -877,7 +877,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     .await
     .unwrap();
     let resume_log =
-        pi_session::SessionLog::from_opened(resume_opened, tokio::runtime::Handle::current())
+        pi_session::SessionStore::from_opened(resume_opened, tokio::runtime::Handle::current())
             .unwrap();
     let fork_point = resume_log
         .append_message(pi_core::Message::User(pi_core::UserMessage::text(

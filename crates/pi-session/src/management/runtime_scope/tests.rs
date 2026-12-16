@@ -10,8 +10,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, ForkPosition, InMemorySessionRepository, LiveRuntimeScopeId,
     PreparedSessionGeneration, RepositorySessionFactory, SessionError, SessionGenerationFactory,
-    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
-    SessionRepository, SessionStartReason,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStartReason, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -210,7 +210,7 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
             .all(|request| request.scope == scope)
     );
     assert_eq!(factory.requests()[2].reason, SessionStartReason::Reload);
-    let journal = SessionLog::from_opened(
+    let journal = SessionStore::from_opened(
         repo.open(&key).await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -223,7 +223,7 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
     assert_eq!(repo.read_document(&key).await.unwrap().header.version, 4);
     session.reload().await.unwrap();
     assert_eq!(
-        SessionLog::from_opened(
+        SessionStore::from_opened(
             repo.open(&key).await.unwrap(),
             tokio::runtime::Handle::current(),
         )
@@ -237,7 +237,7 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
     let resumed = manager_for_replay(&factory, &repo, &key).await;
     assert_ne!(resumed.1, scope);
     assert_eq!(
-        SessionLog::from_opened(
+        SessionStore::from_opened(
             repo.open(&key).await.unwrap(),
             tokio::runtime::Handle::current(),
         )
@@ -296,11 +296,11 @@ async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
 
     let user = session
         .current()
-        .log()
+        .store()
         .append_message(Message::User(UserMessage::text("branch", 1)))
         .await
         .unwrap();
-    session.current().log().materialize().await.unwrap();
+    session.current().store().materialize().await.unwrap();
     for position in [ForkPosition::At, ForkPosition::Before] {
         session.fork_session(&user, position).await.unwrap();
         let scope = factory.last_scope();
@@ -329,11 +329,11 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
     let scope = factory.last_scope();
     let user = session
         .current()
-        .log()
+        .store()
         .append_message(Message::User(UserMessage::text("branch", 1)))
         .await
         .unwrap();
-    session.current().log().materialize().await.unwrap();
+    session.current().store().materialize().await.unwrap();
     for failure in [1, 2] {
         for transition in 0..4 {
             let current = session.current();

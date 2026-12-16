@@ -4,8 +4,8 @@ use std::sync::Arc;
 use pi_core::Message;
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, InMemorySessionRepository,
-    SessionContextBuildOptions, SessionEntry, SessionHeader, SessionLog, SessionRecord,
-    SessionRepository, SharedSessionRecord, build_session_context,
+    SessionContextBuildOptions, SessionEntry, SessionHeader, SessionRecord, SessionRepository,
+    SessionStore, SharedSessionRecord, build_session_context,
 };
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -120,7 +120,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
     let repo = InMemorySessionRepository::new();
     let header = SessionHeader::new("live");
     let journal = repo.create(&header).await.unwrap();
-    let log = SessionLog::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
+    let log = SessionStore::deferred(header, journal, tokio::runtime::Handle::current()).unwrap();
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
         log.append_message(AgentMessage::custom(raw_json(message.clone())).unwrap())

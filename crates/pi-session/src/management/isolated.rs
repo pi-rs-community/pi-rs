@@ -62,7 +62,7 @@ impl IsolatedSessionObservation {
     /// Reads durable provenance and transcript data without granting child control.
     /// Unsaved children are read from their in-memory log.
     pub fn document(&self) -> Result<crate::SessionDocument, SessionError> {
-        self.session.current().log().load().map_err(Into::into)
+        self.session.current().store().load().map_err(Into::into)
     }
 
     pub fn subscribe(&self) -> AgentSessionSubscription {
@@ -73,9 +73,9 @@ impl IsolatedSessionObservation {
     /// the managed child session.
     pub fn usage_snapshot(&self) -> Option<IsolatedSessionUsageSnapshot> {
         let session = self.session.current();
-        let document = session.log().shared_document().ok()?;
-        let context_tokens = session.log().context().ok().and_then(|context| {
-            let branch = session.log().branch_entries().ok()?;
+        let document = session.store().shared_document().ok()?;
+        let context_tokens = session.store().context().ok().and_then(|context| {
+            let branch = session.store().branch_entries().ok()?;
             current_session_context_tokens(&branch, &context.messages)
                 .ok()
                 .flatten()
@@ -706,7 +706,7 @@ async fn run_prompt(
     }
     let before = session
         .current()
-        .log()
+        .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
@@ -739,7 +739,7 @@ async fn run_prompt(
     let outcome = result.map_err(|error| error.to_string())?;
     let after = session
         .current()
-        .log()
+        .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;

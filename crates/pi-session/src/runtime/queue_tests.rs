@@ -172,9 +172,9 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         }
         session.shutdown().await;
         drop(session);
-        let reopened = Generation::open_log(
+        let reopened = Generation::open_store(
             scripted_runtime([]),
-            open_repo_log(&repo, "in-flight").await,
+            open_repo_store(&repo, "in-flight").await,
             Default::default(),
         )
         .await
@@ -326,9 +326,9 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     );
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "aborted-follow-up").await,
+        open_repo_store(&repo, "aborted-follow-up").await,
         Default::default(),
     )
     .await
@@ -443,12 +443,12 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         drop(session);
         let replay_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("fresh".into())]);
         let replay_provider = replay_plugin.provider();
-        let reopened = Generation::open_log(
+        let reopened = Generation::open_store(
             PiRuntime::builder()
                 .provider(replay_plugin)
                 .build()
                 .unwrap(),
-            open_repo_log(&repo, "aborted-mixed-queue").await,
+            open_repo_store(&repo, "aborted-mixed-queue").await,
             Default::default(),
         )
         .await
@@ -535,9 +535,9 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
     assert_eq!(settled, [false]);
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "idle-queue").await,
+        open_repo_store(&repo, "idle-queue").await,
         Default::default(),
     )
     .await
@@ -579,9 +579,9 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "idle-recovery").await,
+        open_repo_store(&repo, "idle-recovery").await,
         Default::default(),
     )
     .await
@@ -644,9 +644,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     let history_len = session.history().load().unwrap().entries.len();
     drop(session);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([ScriptedTurn::Text("explicit queued response".into())]),
-        open_repo_log(&repo, "queue").await,
+        open_repo_store(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -666,9 +666,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     assert_eq!(reopened.snapshot().queue.items, expected[1..]);
     drop(reopened);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "queue").await,
+        open_repo_store(&repo, "queue").await,
         Default::default(),
     )
     .await
@@ -747,9 +747,9 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         "the live queue retains its mode for the next explicit prompt"
     );
     drop(session);
-    let reopened = Generation::open_log(
+    let reopened = Generation::open_store(
         scripted_runtime([]),
-        open_repo_log(&repo, "live").await,
+        open_repo_store(&repo, "live").await,
         Default::default(),
     )
     .await

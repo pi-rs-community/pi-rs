@@ -690,8 +690,9 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
     let repo = InMemorySessionRepository::new();
     let header = pi_session::SessionHeader::new("resumed-recovery");
     let journal = repo.create(&header).await.unwrap();
-    let log = pi_session::SessionLog::deferred(header, journal, tokio::runtime::Handle::current())
-        .unwrap();
+    let log =
+        pi_session::SessionStore::deferred(header, journal, tokio::runtime::Handle::current())
+            .unwrap();
     log.append_message(Message::User(pi_core::UserMessage::text(
         "unfinished work",
         1,

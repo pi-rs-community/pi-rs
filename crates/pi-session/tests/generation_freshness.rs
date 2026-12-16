@@ -7,8 +7,8 @@ use pi_core::{ModelId, ProviderId};
 use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
-    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
-    SessionRepository,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -60,7 +60,7 @@ async fn external_change_publishes_before_provider_submission_without_materializ
     session.prompt("use fresh generation").await.unwrap();
     assert!(!before.ptr_eq(&session.current_generation()));
     assert_eq!(session.id(), identity);
-    let journal = SessionLog::from_opened(
+    let journal = SessionStore::from_opened(
         repo.open("draft").await.unwrap(),
         tokio::runtime::Handle::current(),
     )
@@ -97,7 +97,7 @@ async fn failed_freshness_preparation_preserves_old_generation_and_retries_witho
     fail.store(false, Ordering::SeqCst);
     session.prompt("retry").await.unwrap();
     assert!(!before.ptr_eq(&session.current_generation()));
-    let journal = SessionLog::from_opened(
+    let journal = SessionStore::from_opened(
         repo.open("draft").await.unwrap(),
         tokio::runtime::Handle::current(),
     )

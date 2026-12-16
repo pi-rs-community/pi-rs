@@ -22,8 +22,8 @@ use crate::SessionJournal;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
-    SessionHeader, SessionIdentity, SessionLog, SessionModel, SessionOptions, SessionStartEvent,
-    SessionStartReason, ThinkingLevelEntry, next_unique_id,
+    SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
+    SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
 };
 
 /// A fully constructed generation whose `session_start` lifecycle event has not
@@ -174,9 +174,9 @@ impl Generation {
         runtime.agent().set_session_id(Some(header.id.clone()));
         let executor = tokio::runtime::Handle::current();
         let log = match persistence {
-            SessionPersistenceConfig::Ephemeral => SessionLog::ephemeral(header, executor)?,
+            SessionPersistenceConfig::Ephemeral => SessionStore::ephemeral(header, executor)?,
             SessionPersistenceConfig::Journal(journal) => {
-                SessionLog::deferred(header, journal, executor)?
+                SessionStore::deferred(header, journal, executor)?
             }
             SessionPersistenceConfig::Repository => {
                 return Err(SessionError::Storage(
@@ -220,11 +220,11 @@ impl Generation {
         })
     }
 
-    /// Restores only data state from an already-opened [`SessionLog`].
+    /// Restores only data state from an already-opened [`SessionStore`].
     /// Plugin code, registries and resources always come from the supplied runtime.
-    pub(crate) async fn open_log(
+    pub(crate) async fn open_store(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
         let recovery = SessionRecoveryPlan::prepare(&log)?;
@@ -242,7 +242,7 @@ impl Generation {
     /// keeping an unmaterialized session lazy across reload.
     pub(crate) async fn prepare_reuse_with_recovery(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionOptions,
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedGeneration, SessionError> {
@@ -251,7 +251,7 @@ impl Generation {
 
     pub(super) async fn prepare_loaded(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         mut options: SessionOptions,
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedGeneration, SessionError> {
@@ -324,7 +324,7 @@ impl Generation {
 
     pub(super) fn assemble(
         runtime: PiRuntime,
-        log: SessionLog,
+        log: SessionStore,
         options: SessionOptions,
         recovered_queue: RecoveredQueue,
         pending_recovery: Option<PendingSessionRecovery>,

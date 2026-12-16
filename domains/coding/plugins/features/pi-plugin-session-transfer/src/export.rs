@@ -4,7 +4,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pi_core::{ContentBlock, CustomMessageContent, Message};
-use pi_session::{AgentMessage, Session, SessionDocument, SessionEntry, SessionError, SessionLog};
+use pi_session::{
+    AgentMessage, Session, SessionDocument, SessionEntry, SessionError, SessionStore,
+};
 use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde_json::Value;
@@ -74,7 +76,7 @@ pub async fn export_jsonl_file(source: &Path, destination: &Path) -> Result<Path
     let opened = pi_session_jsonl::open_jsonl_journal(source)
         .await
         .map_err(|error| error.to_string())?;
-    let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current())
+    let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())
         .map_err(|error| error.to_string())?;
     let destination = destination.to_path_buf();
     tokio::task::spawn_blocking(move || export_branch(&log, &destination))
@@ -84,7 +86,7 @@ pub async fn export_jsonl_file(source: &Path, destination: &Path) -> Result<Path
 }
 
 /// Writes the active branch as a portable v4 file, replacing its destination atomically.
-pub fn export_branch(log: &SessionLog, destination: &Path) -> Result<PathBuf, SessionError> {
+pub fn export_branch(log: &SessionStore, destination: &Path) -> Result<PathBuf, SessionError> {
     export_snapshot(
         log.is_materialized(),
         log.session_file(),
@@ -587,7 +589,7 @@ mod tests {
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("portable.jsonl");
         let journal = pi_session_jsonl::JsonlJournal::deferred(&source).unwrap();
-        let log = SessionLog::deferred(
+        let log = SessionStore::deferred(
             SessionHeader::new("source")
                 .with_cwd(directory.path())
                 .unwrap(),
@@ -614,7 +616,7 @@ mod tests {
         let opened = pi_session_jsonl::create_jsonl_journal(&source_path, source_header, &[])
             .await
             .unwrap();
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         let root = log
             .append_message(Message::User(UserMessage::text("root", 1)))
             .await
@@ -667,7 +669,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         log.append_message(Message::User(UserMessage::text("root", 1)))
             .await
             .unwrap();
@@ -699,7 +701,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
 
         let error = export_branch(&log, &path).unwrap_err();
 
@@ -719,7 +721,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let log = SessionLog::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
         log.append_message(Message::User(UserMessage::text(
             "# Request\n<script>alert(1)</script>\n[bad](javascript:alert(1))",
             1,

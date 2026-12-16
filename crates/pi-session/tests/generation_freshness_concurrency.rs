@@ -8,8 +8,8 @@ use pi_plugin::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
-    SessionGenerationRequest, SessionHeader, SessionLog, SessionManager, SessionOptions,
-    SessionRepository,
+    SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
+    SessionStore,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -141,7 +141,7 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
     assert!(repo.list().await.unwrap().is_empty());
     session.prompt("retry after cancel").await.unwrap();
     assert_eq!(control.builds.load(Ordering::SeqCst), 2);
-    let journal = SessionLog::from_opened(
+    let journal = SessionStore::from_opened(
         repo.open("draft").await.unwrap(),
         tokio::runtime::Handle::current(),
     )
