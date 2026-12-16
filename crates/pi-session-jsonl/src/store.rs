@@ -297,6 +297,7 @@ fn repair_torn_tail(path: &Path, bytes: &[u8], valid_len: usize) -> Result<(), H
             file.write_all(b"\n")?;
         }
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, path)?;
         Ok::<(), HistoryError>(())
     })();

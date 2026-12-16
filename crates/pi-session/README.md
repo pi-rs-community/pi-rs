@@ -15,7 +15,7 @@ extensions. These features require a session; a standalone `Agent` has no durabl
 | Plugin Adapter | `src/plugin/` | `PiPluginContext`, `PluginContextBinding`, generation binding, and async/read model/session/UI capabilities |
 | Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | optional local `.jsonl` async `JsonlJournal`, `JsonlSessionRepo`, and `stage_session_import` |
 
-`pi-session` is strictly zero-disk and re-exports `pi-session-store` via `pi_session::history`.
+`pi-session` is strictly zero-disk and re-exports `pi-session-store` at the `pi_session` crate root.
 Runtime depends on `pi-session-store` and executable `pi-plugin` contracts. Management composes
 Runtime; the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime has
 zero `runtime/` → `management/` coupling (enforced by `tests/module_boundaries.rs`) and never

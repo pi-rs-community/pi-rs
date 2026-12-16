@@ -984,3 +984,45 @@ async fn dropping_queue_mutation_futures_mid_journal_io_keeps_agent_and_activity
     .unwrap();
     assert!(reopened.snapshot().queue.items.is_empty());
 }
+
+#[tokio::test]
+async fn materialize_fast_paths_ephemeral_and_already_materialized_logs_without_waiting_on_writer()
+{
+    let executor = tokio::runtime::Handle::current();
+    let ephemeral =
+        SessionLog::ephemeral(SessionHeader::new("ephemeral-fast-path"), executor.clone()).unwrap();
+    assert!(!ephemeral.is_persistent());
+    assert!(!ephemeral.materialize().await.unwrap());
+    assert!(!ephemeral.is_materialized());
+
+    let (journal, controller) = DelayedJournal::new("already-materialized-fast-path");
+    let log = SessionLog::deferred(
+        SessionHeader::new("already-materialized-fast-path"),
+        Box::new(journal),
+        executor,
+    )
+    .unwrap();
+    assert!(log.materialize().await.unwrap());
+    assert!(log.is_materialized());
+
+    // Hold the writer lock inside an in-flight append and prove `materialize()`
+    // returns `Ok(false)` immediately without blocking on the writer mutex.
+    let (append_entered, append_release) = controller.arm_gate();
+    let append_task = tokio::spawn({
+        let log = log.clone();
+        async move { log.append_custom_entry("blocked-write", None).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), append_entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let already = tokio::time::timeout(Duration::from_millis(200), log.materialize())
+        .await
+        .expect("materialize() on an already-materialized log must not wait on writer lock")
+        .unwrap();
+    assert!(!already);
+
+    append_release.send(Ok(())).unwrap();
+    append_task.await.unwrap().unwrap();
+}

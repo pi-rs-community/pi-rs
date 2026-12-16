@@ -44,7 +44,7 @@ struct SessionLogInner {
     materialized: AtomicBool,
     initial_modified_at_ms: f64,
     state: RwLock<SessionState>,
-    writer: Arc<tokio::sync::Mutex<Option<Box<dyn SessionJournal>>>>,
+    writer: tokio::sync::Mutex<Option<Box<dyn SessionJournal>>>,
     executor: tokio::runtime::Handle,
 }
 
@@ -75,7 +75,7 @@ impl SessionLog {
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(SessionState::new()),
-                writer: Arc::new(tokio::sync::Mutex::new(None)),
+                writer: tokio::sync::Mutex::new(None),
                 executor,
             }),
         })
@@ -97,7 +97,7 @@ impl SessionLog {
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
-                writer: Arc::new(tokio::sync::Mutex::new(None)),
+                writer: tokio::sync::Mutex::new(None),
                 executor,
             }),
         })
@@ -119,7 +119,7 @@ impl SessionLog {
                 materialized: AtomicBool::new(false),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
-                writer: Arc::new(tokio::sync::Mutex::new(None)),
+                writer: tokio::sync::Mutex::new(None),
                 executor,
             }),
         })
@@ -143,7 +143,7 @@ impl SessionLog {
                 materialized: AtomicBool::new(materialized),
                 initial_modified_at_ms,
                 state: RwLock::new(SessionState::new()),
-                writer: Arc::new(tokio::sync::Mutex::new(Some(journal))),
+                writer: tokio::sync::Mutex::new(Some(journal)),
                 executor,
             }),
         })
@@ -168,7 +168,7 @@ impl SessionLog {
                 materialized: AtomicBool::new(materialized),
                 initial_modified_at_ms,
                 state: RwLock::new(state),
-                writer: Arc::new(tokio::sync::Mutex::new(Some(opened.journal))),
+                writer: tokio::sync::Mutex::new(Some(opened.journal)),
                 executor,
             }),
         })
@@ -233,9 +233,6 @@ impl SessionLog {
                 if !journal.is_materialized() {
                     if let Some(backlog) = materialize_backlog {
                         materialized_now = journal.materialize(&inner.header, &backlog).await?;
-                        inner
-                            .materialized
-                            .store(journal.is_materialized(), Ordering::Release);
                     }
                 } else {
                     journal.append(batch.mutations()).await?;
@@ -248,6 +245,11 @@ impl SessionLog {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.apply(batch);
+                if let Some(journal) = writer.as_ref() {
+                    inner
+                        .materialized
+                        .store(journal.is_materialized(), Ordering::Release);
+                }
                 state.sequence()
             };
             Ok((
@@ -266,6 +268,9 @@ impl SessionLog {
     /// Explicitly materializes a deferred persistent journal with its current backlog.
     /// Returns `Ok(true)` if storage was newly materialized by this call.
     pub async fn materialize(&self) -> Result<bool, HistoryError> {
+        if !self.is_persistent() || self.is_materialized() {
+            return Ok(false);
+        }
         let inner = Arc::clone(&self.inner);
         let handle = self.inner.executor.spawn(async move {
             let mut writer = inner.writer.lock().await;

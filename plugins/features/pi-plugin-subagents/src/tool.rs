@@ -327,6 +327,7 @@ impl AgentTool {
         let child_session_id = match self.runtime.child_session_id(&owner, ticket.id()) {
             Ok(child_session_id) => child_session_id,
             Err(error) => {
+                let _ = handle.abort();
                 guard.cancel().await;
                 return Err(ToolError::Execution(error.to_string()));
             }

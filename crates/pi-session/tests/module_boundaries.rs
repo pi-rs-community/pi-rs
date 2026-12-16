@@ -17,7 +17,7 @@ fn collect_non_test_runtime_sources(dir: &Path, out: &mut Vec<PathBuf>) {
             }
             collect_non_test_runtime_sources(&path, out);
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            if name.contains("tests") {
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
                 continue;
             }
             out.push(path);
@@ -39,11 +39,14 @@ fn runtime_module_does_not_reference_management() {
 
     let forbidden = [
         "crate::management",
+        "management::",
         "WeakPiSession",
         "PiSession",
         "WeakSession",
         "SessionManager",
         "MultiSessionManager",
+        "SessionSlot",
+        "ManagedOwnerLatch",
     ];
 
     let mut violations = Vec::new();
