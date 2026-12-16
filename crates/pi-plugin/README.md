@@ -30,7 +30,7 @@ impl Plugin for Example {
 ```
 
 Register once on `PiRuntime::builder()` using `plugin_factory`, `try_plugin`, or typed
-`prepare_plugin::<P>(options)`. `AgentSessionOptions` has no separate plugin list.
+`prepare_plugin::<P>(options)`. `SessionOptions` has no separate plugin list.
 `PluginDriver` owns the immutable registration set and directly dispatches both callback families.
 Session dispatch receives a `SessionDispatchContext` containing identity and generation; capabilities
 come from the driver's generation-bound context. Agent, Session and Provider hooks return `PluginError`.

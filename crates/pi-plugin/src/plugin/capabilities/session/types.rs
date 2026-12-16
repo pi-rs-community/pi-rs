@@ -343,7 +343,7 @@ pub struct IsolatedSessionOutcome {
 /// Generation-bound control handle for one independently running session.
 ///
 /// The launched session is owned by the product session manager. This handle
-/// deliberately exposes no concrete `AgentSession` or `PiSession` value.
+/// deliberately exposes no concrete `Session` or internal `Generation` value.
 #[derive(Clone)]
 pub struct IsolatedSessionHandle {
     id: IsolatedSessionId,
