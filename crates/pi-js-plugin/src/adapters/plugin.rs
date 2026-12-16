@@ -151,13 +151,20 @@ impl ContextHookBatch for JsContextHooks {
                     },
                 })
                 .collect();
-            let visible_messages: Arc<Vec<Message>> = Arc::new(
-                messages
-                    .iter()
-                    .filter(|message| !matches!(message, Message::System(_)))
-                    .cloned()
-                    .collect(),
-            );
+            let visible_messages: Arc<Vec<Message>> = if messages
+                .iter()
+                .any(|message| matches!(message, Message::System(_)))
+            {
+                Arc::new(
+                    messages
+                        .iter()
+                        .filter(|message| !matches!(message, Message::System(_)))
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Arc::clone(&messages)
+            };
             let response = self
                 .lease
                 .invoke_context_hook_batch(
@@ -325,12 +332,13 @@ impl JsPlugin {
         &self,
         name: &'static str,
         context: &AgentPluginContext,
-        event: Value,
+        build_event: impl FnOnce() -> Value,
     ) -> Result<(), PluginError> {
         let hooks = self.hook_snapshot(name).await?;
         if hooks.is_empty() {
             return Ok(());
         }
+        let event = build_event();
         let projected_workspace = crate::projection::env_workspace_projection(context.env());
         let callbacks = hooks
             .iter()
@@ -941,7 +949,7 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         _event: AgentStartEvent,
     ) -> Result<(), PluginError> {
-        self.notify_hooks("agent_start", &context, json!({ "type": "agent_start" }))
+        self.notify_hooks("agent_start", &context, || json!({ "type": "agent_start" }))
             .await
     }
 
@@ -953,7 +961,7 @@ impl Plugin for JsPlugin {
         self.notify_hooks(
             "agent_end",
             &context,
-            json!({ "type": "agent_end", "messages": event.messages }),
+            || json!({ "type": "agent_end", "messages": event.messages }),
         )
         .await
     }
@@ -966,7 +974,7 @@ impl Plugin for JsPlugin {
         self.notify_hooks(
             "agent_settled",
             &context,
-            json!({ "type": "agent_settled", "aborted": event.aborted }),
+            || json!({ "type": "agent_settled", "aborted": event.aborted }),
         )
         .await
     }
@@ -976,15 +984,13 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         event: TurnStartEvent,
     ) -> Result<(), PluginError> {
-        self.notify_hooks(
-            "turn_start",
-            &context,
+        self.notify_hooks("turn_start", &context, || {
             json!({
                 "type": "turn_start",
                 "turnIndex": event.turn_index,
                 "timestamp": event.timestamp_ms,
-            }),
-        )
+            })
+        })
         .await
     }
 
@@ -994,7 +1000,15 @@ impl Plugin for JsPlugin {
         event: TurnEndEvent,
     ) -> Result<pi_plugin::BoundaryResult, PluginError> {
         // Standalone Agents have observer semantics and no session entry transaction.
-        self.notify_hooks("turn_end", &context, json!({ "type": "turn_end", "turnIndex": event.turn_index, "message": event.message, "toolResults": event.tool_results })).await?;
+        self.notify_hooks("turn_end", &context, || {
+            json!({
+                "type": "turn_end",
+                "turnIndex": event.turn_index,
+                "message": event.message,
+                "toolResults": event.tool_results,
+            })
+        })
+        .await?;
         Ok(pi_plugin::BoundaryResult::default())
     }
 
@@ -1132,7 +1146,7 @@ impl Plugin for JsPlugin {
         self.notify_hooks(
             "message_start",
             &context,
-            json!({ "type": "message_start", "message": event.message }),
+            || json!({ "type": "message_start", "message": event.message }),
         )
         .await
     }
@@ -1158,11 +1172,13 @@ impl Plugin for JsPlugin {
         {
             self.lease.release_stream(&active_stream.id);
         }
+        let hooks = self.hook_snapshot("message_end").await?;
+        if hooks.is_empty() {
+            return Ok(MessageEndPatch::default());
+        }
         let original = event.message;
         let mut message = original.clone();
-        let hooks = self.hook_snapshot("message_end").await?;
-        let projected_workspace =
-            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
+        let projected_workspace = crate::projection::env_workspace_projection(context.env());
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -1172,12 +1188,7 @@ impl Plugin for JsPlugin {
                     "message_end",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value_with(
-                        &callback_context,
-                        projected_workspace
-                            .as_ref()
-                            .expect("non-empty message_end hooks"),
-                    ),
+                    agent_plugin_context_value_with(&callback_context, &projected_workspace),
                     json!({ "type": "message_end", "message": message }),
                     callback_context.signal(),
                 )
@@ -1218,16 +1229,14 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         event: ToolExecutionStartEvent,
     ) -> Result<(), PluginError> {
-        self.notify_hooks(
-            "tool_execution_start",
-            &context,
+        self.notify_hooks("tool_execution_start", &context, || {
             json!({
                 "type": "tool_execution_start",
                 "toolCallId": event.tool_call_id.as_str(),
                 "toolName": event.tool_name,
                 "args": event.args,
-            }),
-        )
+            })
+        })
         .await
     }
 
@@ -1236,17 +1245,15 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         event: ToolExecutionUpdateEvent,
     ) -> Result<(), PluginError> {
-        self.notify_hooks(
-            "tool_execution_update",
-            &context,
+        self.notify_hooks("tool_execution_update", &context, || {
             json!({
                 "type": "tool_execution_update",
                 "toolCallId": event.tool_call_id.as_str(),
                 "toolName": event.tool_name,
                 "args": event.args,
                 "partialResult": tool_result_value(&event.partial_result),
-            }),
-        )
+            })
+        })
         .await
     }
 
@@ -1255,18 +1262,20 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         event: ToolExecutionEndEvent,
     ) -> Result<(), PluginError> {
-        let mut payload = json!({
-            "type": "tool_execution_end",
-            "toolCallId": event.tool_call_id.as_str(),
-            "toolName": event.tool_name,
-            "result": tool_result_value(&event.result),
-            "isError": event.is_error,
-        });
-        if let Some(duration) = event.duration_ms {
-            payload["durationMs"] = json!(duration);
-        }
-        self.notify_hooks("tool_execution_end", &context, payload)
-            .await
+        self.notify_hooks("tool_execution_end", &context, || {
+            let mut payload = json!({
+                "type": "tool_execution_end",
+                "toolCallId": event.tool_call_id.as_str(),
+                "toolName": event.tool_name,
+                "result": tool_result_value(&event.result),
+                "isError": event.is_error,
+            });
+            if let Some(duration) = event.duration_ms {
+                payload["durationMs"] = json!(duration);
+            }
+            payload
+        })
+        .await
     }
 
     fn context_hook_batch(&self) -> Option<&dyn ContextHookBatch> {
@@ -1286,11 +1295,13 @@ impl Plugin for JsPlugin {
         context: AgentPluginContext,
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
+        let hooks = self.hook_snapshot("tool_call").await?;
+        if hooks.is_empty() {
+            return Ok(ToolCallPatch::default());
+        }
         let original_arguments = event.validated_args;
         let mut arguments = original_arguments.clone();
-        let hooks = self.hook_snapshot("tool_call").await?;
-        let projected_workspace =
-            (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
+        let projected_workspace = crate::projection::env_workspace_projection(context.env());
         for hook in &hooks {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
@@ -1300,12 +1311,7 @@ impl Plugin for JsPlugin {
                     "tool_call",
                     hook,
                     callback_context.plugin_context_handle(),
-                    agent_plugin_context_value_with(
-                        &callback_context,
-                        projected_workspace
-                            .as_ref()
-                            .expect("non-empty tool_call hooks"),
-                    ),
+                    agent_plugin_context_value_with(&callback_context, &projected_workspace),
                     json!({
                         "type": "tool_call",
                         "toolCallId": event.tool_call.id.as_str(),

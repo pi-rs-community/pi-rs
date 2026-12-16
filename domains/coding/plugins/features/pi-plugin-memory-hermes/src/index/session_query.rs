@@ -706,7 +706,7 @@ fn resolve_session(
     }
 
     let prefix_pattern = format!("{}%", escape_like(normalized));
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id,project,cwd,source,parent_session_id,title,started_at,ended_at,message_count
          FROM sessions
          WHERE id LIKE ?1 ESCAPE '\\'

@@ -247,8 +247,25 @@ struct NativePiHost {
 
 impl NativePiHost {
     fn encode(&self, operation: &JsHostOperation) -> Result<String, JsCallbackError> {
-        serde_json::to_string(operation)
-            .map_err(|error| JsCallbackError::new(format!("cannot encode host operation: {error}")))
+        match operation {
+            JsHostOperation::InvokeContextHookBatch { invocation } => {
+                let estimated = invocation
+                    .messages
+                    .len()
+                    .saturating_mul(768)
+                    .saturating_add(1024);
+                let mut buf = Vec::with_capacity(estimated);
+                serde_json::to_writer(&mut buf, operation).map_err(|error| {
+                    JsCallbackError::new(format!("cannot encode host operation: {error}"))
+                })?;
+                String::from_utf8(buf).map_err(|error| {
+                    JsCallbackError::new(format!("cannot encode host operation: {error}"))
+                })
+            }
+            _ => serde_json::to_string(operation).map_err(|error| {
+                JsCallbackError::new(format!("cannot encode host operation: {error}"))
+            }),
+        }
     }
 
     async fn request_raw_with_channels(

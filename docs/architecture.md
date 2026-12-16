@@ -3581,9 +3581,11 @@ compatibility fallback. Journals above both a mutation-count and byte-size thres
 independent lines in bounded worker chunks, then validate and apply those results strictly in source
 order. Small sessions stay serial, and large-session errors, sequence checks, and torn-tail repair
 therefore keep the same first-line-wins semantics. Canonical mutation prefixes also route
-non-entry records directly to their generic decoder and size replay indexes by observed entry and
-record counts; alternate valid JSON ordering keeps the compatibility decoder and balanced capacity
-fallback.
+common non-entry lane records (`operation_started`, `operation_finished`, `step_attempt`,
+`tool_started`, `abort_requested`, `queue_cancelled`) through a single-pass zero-`RawValue` fast
+path (falling back to the generic decoder for uncommon record kinds or unknown/duplicate fields)
+and size replay indexes by observed entry and record counts; alternate valid JSON ordering keeps
+the compatibility decoder and balanced capacity fallback.
 
 Live journal commits in `SessionStore` use a cancel-safe prepare/validate/persist/apply boundary.
 Under the async writer mutex, `SessionState::validate` reads current state under a brief `RwLock`
@@ -3747,11 +3749,14 @@ The product factory never sees the
 storage target, keeping the adapter thin and deferred persistence intact.
 `allocate_new(cwd)` separately generates a fresh UUID v7 and a `NewSessionTarget { id, cwd, path }`
 without enumerating history or writing files. `Pi::create_project_session` uses that allocation
-Interface, while explicit user IDs retain full header-based lookup, including renamed files and
-duplicate-ID selection by newest modification time. Lookup keeps only matching candidates and reads
-their modification metadata. Directories with at least 128 JSONL candidates use up to four available
-CPU workers for header reads; results merge in directory order to preserve stable timestamp ties.
-Small directories remain serial, and no persistent index or cache-invalidation policy is introduced.
+Interface, while explicit user IDs retain header-verified lookup, including renamed files and
+duplicate-ID selection by newest modification time. Exact-ID lookup checks canonical
+`_<id>.jsonl` / `<id>.jsonl` filenames first (verifying `header.id == id` and applying identical
+newest-mtime tie-breaking) and falls back to full header scanning when no canonical filename
+matches. Fallback scans keep only matching candidates and read their modification metadata;
+directories with at least 64 JSONL candidates use up to 12 available CPU workers for header reads,
+merging results in directory order to preserve stable timestamp ties. Small directories remain
+serial, and no persistent index or cache-invalidation policy is introduced.
 
 `SessionDocument::context()` derives model, thinking level, and active tools from the entire selected
 path. Its default transform starts at the latest compaction; that compaction contributes its summary

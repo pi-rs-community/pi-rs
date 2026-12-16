@@ -1,39 +1,63 @@
 # Session history, runtime and management
 
-`AgentSession` supports the `context_edit`, `turn_end`, and `agent_before_settle` behavior from
+`Session` supports the `context_edit`, `turn_end`, and `agent_before_settle` behavior from
 `legacy/pi/packages/coding-agent`. Native plugins use the same session transaction as JavaScript
 extensions. These features require a session; a standalone `Agent` has no durable journal and its
 `turn_end` callback remains observational.
 
 ## Module ownership
 
-| Module | Location | Responsibility |
+| Module / Crate | Location | Responsibility |
 | --- | --- | --- |
-| Session History | [`src/history/`](src/history/README.md) | durable v4 values, JSONL, tree/lanes, projection and pure recovery reduction |
-| Session Runtime | `src/runtime/` | `AgentSession`, activity, delivery, configuration, context, compaction and events |
-| Session Management | `src/management/` | `MultiSessionManager` / `PiSession`, replacement, child lifetime and observation |
-| Plugin Adapter | `src/plugin/` | `PiPluginContext`, generation binding and model/session/UI capabilities |
+| Session Core | [`crates/pi-session-core`](https://github.com/pi-rs-community/pi-rs/blob/HEAD/crates/pi-session-core/README.md) | zero-disk, zero-tokio v4 values, pure JSONL codec, `SessionState` / `ValidatedBatch` tree & lanes, projection, pure recovery reduction, async `SessionJournal` / `SessionRepository` / `OpenedJournal` / `StagedJournal` / `StagedPublicationGuard`, `CommitDurability`, `SessionLocation`, `InMemorySessionRepository` |
+| Session Runtime | `crates/pi-session/src/store.rs`, `src/runtime/` | cancel-safe write-ahead async `SessionStore`, crate-private `Generation` (`LifecyclePhase`, `SessionLifecycle`, `RunFlags`, `SessionConfigState`), read-only `GenerationHandle` / `WeakGenerationHandle`, activity, delivery, configuration, context, compaction, provider-delegated error classification, and events |
+| Session Management | `crates/pi-session/src/management/` | `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles (`SessionConfig`, `SessionQueue`, `SessionNavigation`, `SessionCompaction`, `IsolatedSessions`), `RepositorySessionFactory`, `SessionReplacement`, child lifetime, and cross-generation observation |
+| Plugin Adapter | `crates/pi-session/src/plugin/` | `PiPluginContext`, `PluginContextBinding`, generation binding, and async/read model/session/UI capabilities |
+| Local JSONL Adapter | [`crates/pi-session-jsonl`](https://github.com/pi-rs-community/pi-rs/blob/HEAD/crates/pi-session-jsonl/README.md) | optional local `.jsonl` async `JsonlJournal` (`SyncPolicy::{Strict, Boundary}`), `JsonlSessionRepo`, and `stage_session_import` |
 
-These modules live inside the same `pi-session` crate. Runtime depends on History and executable
-`pi-plugin` contracts. Management composes Runtime;
-the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime does not
-import either Management or the concrete adapter. The actual dependency diagram and invariants
-are in [the architecture guide](../../docs/architecture.md#session-modules).
+`pi-session` is strictly zero-disk and re-exports `pi-session-core` at the `pi_session` crate root.
+Runtime depends on `pi-session-core` and executable `pi-plugin` contracts. Management composes
+Runtime; the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime has
+zero `runtime/` → `management/` coupling and never imports concrete storage adapters. The
+dependency diagram and invariants are in
+[the architecture guide](https://github.com/pi-rs-community/pi-rs/blob/HEAD/docs/architecture.md#session-modules).
 
-`pi_session::SessionStore` owns a session's recorded history. `SessionHistory` provides its read-only
-view, while `SessionDocument` holds a complete history snapshot. Direct storage operations return
-`HistoryError`; product operations retain `SessionError`. Typed callers can use
-`SessionError::from` to cross that seam. `ForkPosition` now lives in `pi-core` and remains available
-through its plugin/session re-exports. Neither change alters serialized v4 or plugin messages.
+`pi_session::SessionStore` owns a session's recorded history behind a cancel-safe, write-ahead async
+journal writer with non-blocking `RwLock` reads (readers never wait on journal I/O). Commits run on
+the store's Tokio executor so caller cancellation never leaves external storage ahead of memory.
+Deferred persistent journals materialize lazily on the first user or assistant message
+(`SessionState::has_conversation` / `ValidatedBatch::contains_conversation`), passing the header and
+complete backlog to `SessionJournal::materialize(&header, &backlog)`; write failures roll back
+without advancing in-memory state. Subsequent appends carry a `CommitDurability` hint (`Durable` for
+assistant responses, side-effecting tool boundaries, and operation completion; `Buffered` for
+intermediate turn/lifecycle records), and `SessionStore::sync()` flushes any buffered writes on
+graceful close or eviction (allowing storage adapters like `pi-session-jsonl`'s
+`SyncPolicy::Boundary` to coalesce `fsync` at turn boundaries while preserving process-crash
+durability). `SessionHistory` provides its read-only view, `SessionDocument`
+holds a complete history snapshot, and `SessionLocation` (`Ephemeral`, `Memory`, `File`, `Opaque`)
+classifies storage location and deduplication identity. Direct storage operations return
+`HistoryError`; product operations use `SessionError` (`SessionError::from` crosses the seam).
+`ForkPosition` lives in `pi-core` and remains available through its plugin/session re-exports.
+Neither change alters serialized v4 or plugin messages.
 
 ## Session entry points
 
-Product hosts create sessions with `MultiSessionManager::create_session(CreateSessionOptions)`
-and open them with `open_session(source, OpenSessionOptions)`. Creation options combine the
-workspace, journal path, optional ID/header metadata, and transient generation overlay. Opening
-accepts a path or `SessionSource::Store` for an already-replayed journal. An already-active path
-returns its existing handle; opening options apply only when constructing a new one.
-The Manager owns generation preparation, capability binding, activation, and replacement.
+Product hosts create sessions with `SessionManager::create_session(CreateSessionOptions)` and open
+them with `SessionManager::open_session(source, OpenSessionOptions)`. Creation options choose the
+persistence target via `SessionPersistenceConfig::{Ephemeral, Journal, Repository}`
+(`CreateSessionOptions::ephemeral()`, `journal(...)`, `repository()`), optional ID, durable header
+`metadata`, top-level header `wire_fields` (for example Pi v4 `"cwd"` supplied by Coding via
+`pi-workspace`), and transient `SessionGenerationOverlay`. Live session transitions via
+`Session::new_session(NewSessionOptions)` delegate storage and header allocation through
+`SessionGenerationFactory::allocate_new_session` (defaulting to
+`SessionPersistenceConfig::Repository` when `SessionGenerationFactory::session_repository()` is
+configured), while explicit-target replacement uses `Session::replace_session(CreateSessionOptions)`.
+Opening accepts any locator implementing `IntoSessionLocator` (`String`, `&str`, `PathBuf`, etc.,
+resolved by `SessionGenerationFactory::open_session_store` / `RepositorySessionFactory`),
+`SessionSource::Opened(OpenedJournal)`, or `SessionSource::Store(SessionStore)`. An already-active
+storage key returns its existing `Session` handle; opening options apply only when constructing a
+new one. `SessionManager` owns generation preparation, capability binding, activation, and
+replacement.
 
 Use `session.prompt(text)` or `session.prompt(SessionInput::new(text).with_images(images))` for
 user input. Commands and input hooks run once; the result is `PromptOutcome::Agent`, `Handled`,
@@ -42,36 +66,60 @@ or `Queued`. While a durable run accepts messages, unhandled input is queued as 
 waits for the full `AgentLoopOutcome`, including settled callbacks. `steer` and `follow_up`
 retain their explicit delivery timing.
 
-Independent runtime embeddings can use `AgentSession::create(runtime, path, options)` or
-`AgentSession::open(runtime, path, options)`; both return activated sessions. Deferred
-preparation and activation are private. Generation factories use
-`PreparedSessionGeneration::bind_session` when capabilities must be ready before `session_start`.
+Independent runtime embeddings can use `Session::ephemeral(runtime, options)`,
+`Session::create_standalone(runtime, persistence, options)`,
+`Session::open_standalone(runtime, opened, options)`, or `Session::open_store(runtime, store, options)`;
+all return activated `Session` handles. Internal `Generation` preparation and activation are
+crate-private. Generation factories bind plugin contexts via
+`PreparedSessionGeneration::bind_plugin_context(Arc<PiPluginContext>)` and register read-only
+pre-activation observer bindings via `PreparedSessionGeneration::bind_generation(FnOnce(GenerationHandle))`
+when capabilities or observers must be wired before `session_start` hooks run.
+
+## Grouped borrow handles
+
+`Session` groups domain operations into five lightweight borrow handles whose mutating methods are
+all `async fn`:
+
+- `session.config()` → `SessionConfig<'_>`: model/thinking/active-tool selection, queue modes,
+  auto-compaction/auto-retry toggles, session name, and settings updates.
+- `session.queue()` → `SessionQueue<'_>`: clear, move, cancel, and enqueue structured messages.
+- `session.navigation()` → `SessionNavigation<'_>`: tree checkout, branch summaries,
+  `edit_context`, `set_label`, custom entries/records/messages, and usage attribution.
+- `session.compaction()` → `SessionCompaction<'_>`: manual `compact`, `compact_with_result`,
+  explicit compaction append, and compaction abort.
+- `session.children()` → `IsolatedSessions<'_>`: launch, restore, wait, send, follow-up, abort,
+  and observe managed isolated child sessions.
 
 ## Session ownership and read views
 
-Long-lived frontends use `PiSession::observe()` for the initial snapshot and subsequent
-`SessionUpdate` values. `Event` carries a product event and `(epoch, revision)`;
-`Reset` supplies an authoritative snapshot after replacement or lag. Reload increments the epoch
-even when the session ID stays the same. Observation handles subscription switching and revision
-filtering; frontends own their presentation. `snapshot()` on the observation is the baseline from
-subscription or the last reset, not a continuously reduced view. A fresh read remains available
-through `observation.current().snapshot()`. `recv()` is cancellation-safe and returns `None` after
-final closure, once queued final events have been drained. Lag resets state without replaying
-missed transient events.
+Long-lived frontends use `Session::observe()` for the initial `AgentSessionSnapshot` and subsequent
+`SessionUpdate` values. `Event` carries an `AgentSessionEvent` and `(epoch, revision)`; `Reset`
+supplies an authoritative `AgentSessionSnapshot` after replacement or lag. Reload increments the
+epoch even when the session ID stays the same. `SessionObservation` handles subscription switching
+and revision filtering; frontends own their presentation. `observation.snapshot()` is the baseline
+from subscription or the last reset, not a continuously reduced view; `observation.current_generation()`
+returns the read-only `GenerationHandle` for that generation, and `session.snapshot()` reads the
+latest full snapshot. `recv()` is cancellation-safe and returns `None` after final closure, once
+queued final events have been drained. Lag resets state without replaying missed transient events.
 
-Run-scoped consumers use `AgentSession::snapshot()` / `subscribe()` and remain pinned to that
-generation. For this low-level subscription, refresh on lag and ignore events at or below the
-snapshot revision. Historical messages are shared through `Arc<Vec<Message>>`; retaining a snapshot
-preserves completed history while new chunks update the separate stream handle.
+Generation-pinned consumers use `session.snapshot()` / `session.subscribe_run()` (returning
+`AgentSessionSubscription` yielding `RevisionedAgentSessionEvent`) and remain pinned to that
+generation. Refresh on lag and ignore events at or below the snapshot revision. Consumers that
+require zero-lag synchronous publication order (such as RPC) install a `SessionEventObserver` via
+`Session::observe_events` or `GenerationHandle::observe_events`. Historical messages are shared
+through `Arc<Vec<Message>>`; retaining a snapshot preserves completed history while new chunks
+update the separate stream handle.
 
-`session.catalog()` exposes models, tools, diagnostics, prompt/resource metadata, and workspace
-queries. `session.history()` exposes immutable journal records, context, and branch queries.
-Read the current tool selection from `session.snapshot().agent.active_tools` and registered tool
-definitions from `session.catalog().tool_specs()`.
-These concrete views cannot configure, execute, reload, or mutate the journal. Route changes
-through Session methods and reload through `PiSession`; plugin adapters use
-`session.plugin_context(scope)` for generation-bound capabilities. Standalone `Agent`, `PiRuntime`,
-and `SessionStore` remain available when no product session is needed.
+`session.catalog()` (`SessionCatalog`) exposes models, tools, diagnostics, prompt/resource metadata,
+and the generation-local `Environment` (`env()`). `session.history()` (`SessionHistory`) exposes
+immutable journal records, context, and branch queries. Read the current tool selection from
+`session.snapshot().agent.active_tools` and registered tool definitions from
+`session.catalog().tool_specs()`. Read-only `GenerationHandle` / `WeakGenerationHandle` values
+expose `id`, `location`, `history`, `catalog`, `desired_active_tools`, `is_closed`, and
+`observe_events` without exposing mutations, execution, abort, or shutdown. Route changes through
+`Session` and its grouped handles; plugin adapters use `session.plugin_context(scope)` for
+generation-bound capabilities. Standalone `Agent`, `PiRuntime`, and `SessionStore` remain available
+when no product session is needed.
 
 `session.wait_for_idle().await` covers input preparation, Agent execution, retries, compaction,
 `agent_before_settle`, and the final settled callbacks/event. It uses the same state as
@@ -79,17 +127,17 @@ and `SessionStore` remain available when no product session is needed.
 that delivery window closes before settled callbacks begin. The low-level Agent's idle state
 does not imply that the Session is idle.
 
-Configuration setters prepare and validate the entire change, commit the journal batch, then
-apply memory changes and publish the updated snapshot. A failed validation or deterministic
-write does not partially change the live configuration. A model switch and its necessary
-thinking clamp are recorded together, in `ModelChange` then `ThinkingLevelChange` order.
-Batching retains the existing Pi v4 JSONL failure recovery rules and lazy first-response
+Configuration setters on `session.config()` prepare and validate the entire change, commit the
+journal batch asynchronously, then apply memory changes and publish the updated snapshot. A failed
+validation or deterministic write does not partially change the live configuration. A model switch
+and its necessary thinking clamp are recorded together, in `ModelChange` then `ThinkingLevelChange`
+order. Batching retains the existing Pi v4 JSONL failure recovery rules and lazy first-conversation
 persistence; it does not add cross-line power-loss atomicity.
 
 ## Edit model context
 
-Append an edit with `AgentSession::edit_context(target_id, replacement)` while idle, or propose a
-`context_edit` draft in either boundary hook while a run is active:
+Append an edit with `session.navigation().edit_context(target_id, replacement).await` while idle,
+or propose a `context_edit` draft in either boundary hook while a run is active:
 
 ```ts
 pi.on("turn_end", (event) => ({
@@ -113,8 +161,7 @@ previous projection.
 
 Edits persist in the v4 JSONL journal and survive resume. Compaction snapshots carry optional
 `retainedEntryIds`, so later edits can address retained original entries even after repeated
-compaction. Older v4 snapshots use an ordered message-match fallback. Importing Pi v1-v3 sessions
-also preserves context edits and retain-none compactions.
+compaction. Older v4 snapshots use an ordered message-match fallback.
 
 ## Request another response before settlement
 
@@ -169,5 +216,5 @@ Automatic compaction ignores usage checkpoints from before a context edit and pr
 appended or replaced input that has not reached a provider, including when metadata follows it.
 
 Native plugins return `BoundaryResult` from `Plugin::turn_end` or
-`Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The contract is
-native ABI 26; rebuild native plugins with the current SDK and constructor symbols.
+`Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The current
+contract is native ABI 48; rebuild native plugins with the current SDK and constructor symbols.
