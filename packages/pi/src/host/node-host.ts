@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 
-import type { NativeBinding } from "../protocol/native-types.js";
-import { ExtensionHost } from "../runtime/extension-host.js";
+import type { NativeBinding, NativeExtensionContext } from "../protocol/native-types.js";
+import type { ExtensionHost } from "../runtime/extension-host.js";
 import { WORKSPACE_DIR } from "../shared/package-info.js";
 import { loadNativeBinding } from "./native-binding.js";
 
@@ -177,10 +177,18 @@ async function withNodeHostEnvironment<T>(
   }
 }
 
+const VALID_HOST_MODES: ReadonlySet<string> = new Set(["tui", "print", "json", "rpc"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export class PiNodeHost {
   readonly arguments: string[];
   readonly nativeBinding?: NativeBinding;
   private _extensionHost?: ExtensionHost;
+  #emptyGeneration = 0;
+  readonly #emptyGenerations = new Set<string>();
 
   constructor(options: PiNodeHostOptions = {}) {
     this.arguments = options.arguments ?? process.argv.slice(2);
@@ -188,9 +196,109 @@ export class PiNodeHost {
     this.nativeBinding = options.nativeBinding;
   }
 
-  get extensionHost(): ExtensionHost {
-    this._extensionHost ??= new ExtensionHost();
+  async loadExtensionHost(): Promise<ExtensionHost> {
+    if (!this._extensionHost) {
+      const { ExtensionHost: ExtensionHostClass } = await import("../runtime/extension-host.js");
+      this._extensionHost ??= new ExtensionHostClass();
+    }
     return this._extensionHost;
+  }
+
+  #tryFastEmptyDispatch(rawOperation: string): string | undefined {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawOperation);
+    } catch {
+      return undefined;
+    }
+    if (!isPlainObject(parsed)) return undefined;
+    const type = parsed["type"];
+
+    // Handle lifecycle operations for fast-pathed empty generations even if a
+    // later reload booted the real ExtensionHost.
+    if (type === "retireGeneration") {
+      const generationId = parsed["generationId"];
+      if (typeof generationId === "string" && this.#emptyGenerations.delete(generationId)) {
+        return "null";
+      }
+      return undefined;
+    }
+    if (type === "snapshotHooks") {
+      const generationId = parsed["generationId"];
+      if (
+        typeof generationId === "string"
+        && typeof parsed["hook"] === "string"
+        && this.#emptyGenerations.has(generationId)
+      ) {
+        return '{"callbacks":[]}';
+      }
+      return undefined;
+    }
+
+    // If a real ExtensionHost was injected or already booted, route everything else to it.
+    if (this._extensionHost) return undefined;
+
+    if (type === "evaluateProjectTrust") {
+      const request = parsed["request"];
+      if (
+        isPlainObject(request)
+        && Array.isArray(request["extensionPaths"])
+        && request["extensionPaths"].length === 0
+        && (request["mode"] === undefined
+          || (typeof request["mode"] === "string" && VALID_HOST_MODES.has(request["mode"])))
+      ) {
+        return '{"remember":false,"errors":[]}';
+      }
+      return undefined;
+    }
+
+    if (type === "prepareGeneration") {
+      const request = parsed["request"];
+      if (!isPlainObject(request)) return undefined;
+      const extensionPaths = request["extensionPaths"];
+      const flagValues = request["flagValues"];
+      const mcpServerMutations = request["mcpServerMutations"];
+      if (
+        !Array.isArray(extensionPaths)
+        || extensionPaths.length > 0
+        || typeof request["projectTrusted"] !== "boolean"
+        || typeof request["mode"] !== "string"
+        || !VALID_HOST_MODES.has(request["mode"])
+        || (flagValues !== undefined && (!isPlainObject(flagValues) || Object.keys(flagValues).length > 0))
+        || (mcpServerMutations !== undefined && (!Array.isArray(mcpServerMutations) || mcpServerMutations.length > 0))
+      ) {
+        return undefined;
+      }
+      const generationId = `js-empty-${++this.#emptyGeneration}`;
+      this.#emptyGenerations.add(generationId);
+      return JSON.stringify({
+        generationId,
+        dynamicHooks: true,
+        agentPlugins: [],
+        providerPlugins: [],
+        providerRegistrations: [],
+        mcpServerRegistrations: [],
+        sessionPlugins: [],
+        discoveredResources: {
+          skillPaths: [],
+          promptPaths: [],
+          themePaths: [],
+        },
+        diagnostics: [],
+      });
+    }
+
+    return undefined;
+  }
+
+  async #dispatchOperation(
+    operation: string,
+    context?: NativeExtensionContext,
+  ): Promise<string> {
+    const fastResult = this.#tryFastEmptyDispatch(operation);
+    if (fastResult !== undefined) return fastResult;
+    const host = await this.loadExtensionHost();
+    return host.dispatch(operation, context);
   }
 
   async run(): Promise<void> {
@@ -247,7 +355,7 @@ export class PiNodeHost {
       try {
         const binding = this.nativeBinding ?? loadNativeBinding();
         const code = await binding.runPi(this.arguments, (operation, context) =>
-          this.extensionHost.dispatch(operation, context),
+          this.#dispatchOperation(operation, context),
         );
         return code ?? 0;
       } finally {

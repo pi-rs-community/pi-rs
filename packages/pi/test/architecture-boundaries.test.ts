@@ -16,8 +16,10 @@ type Layer = "shared" | "protocol" | "ui" | "compat" | "runtime" | "host" | "roo
 
 interface ModuleImports {
   staticInternal: string[];
+  runtimeStaticInternal: string[];
   dynamicInternal: string[];
   staticExternal: string[];
+  runtimeStaticExternal: string[];
 }
 
 function collectSourceFiles(directory: string): string[] {
@@ -55,17 +57,26 @@ function resolveInternal(fromRel: string, specifier: string): string {
 
 function parseModuleImports(relPath: string, source: string): ModuleImports {
   const staticInternal: string[] = [];
+  const runtimeStaticInternal: string[] = [];
   const dynamicInternal: string[] = [];
   const staticExternal: string[] = [];
+  const runtimeStaticExternal: string[] = [];
 
   // Match static import / export-from statements (including multiline and `import type`).
-  const staticRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  const staticRe = /(?:^|\n)\s*(?:import|export)\s+(type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
   let match: RegExpExecArray | null;
   while ((match = staticRe.exec(source)) !== null) {
-    const spec = match[1];
+    const isTypeOnly = Boolean(match[1]);
+    const spec = match[2];
     if (!spec) continue;
-    if (spec.startsWith(".")) staticInternal.push(resolveInternal(relPath, spec));
-    else staticExternal.push(spec);
+    if (spec.startsWith(".")) {
+      const resolved = resolveInternal(relPath, spec);
+      staticInternal.push(resolved);
+      if (!isTypeOnly) runtimeStaticInternal.push(resolved);
+    } else {
+      staticExternal.push(spec);
+      if (!isTypeOnly) runtimeStaticExternal.push(spec);
+    }
   }
 
   // Match inline type imports (`import("./foo.js")`) and runtime dynamic `import(...)`.
@@ -78,8 +89,10 @@ function parseModuleImports(relPath: string, source: string): ModuleImports {
 
   return {
     staticInternal: [...new Set(staticInternal)],
+    runtimeStaticInternal: [...new Set(runtimeStaticInternal)],
     dynamicInternal: [...new Set(dynamicInternal)],
     staticExternal: [...new Set(staticExternal)],
+    runtimeStaticExternal: [...new Set(runtimeStaticExternal)],
   };
 }
 
@@ -95,6 +108,7 @@ function loadSourceGraph(): Map<string, ModuleImports> {
 function transitiveStaticDeps(
   graph: Map<string, ModuleImports>,
   start: string,
+  runtimeOnly = false,
 ): { internal: Set<string>; external: Set<string> } {
   const internal = new Set<string>();
   const external = new Set<string>();
@@ -103,8 +117,10 @@ function transitiveStaticDeps(
     const current = queue.pop()!;
     const entry = graph.get(current);
     if (!entry) continue;
-    for (const ext of entry.staticExternal) external.add(ext);
-    for (const next of entry.staticInternal) {
+    const extList = runtimeOnly ? entry.runtimeStaticExternal : entry.staticExternal;
+    const intList = runtimeOnly ? entry.runtimeStaticInternal : entry.staticInternal;
+    for (const ext of extList) external.add(ext);
+    for (const next of intList) {
       if (!internal.has(next)) {
         internal.add(next);
         queue.push(next);
@@ -180,17 +196,51 @@ test("packages/pi/src enforces the 6-layer unidirectional dependency DAG", () =>
   assert.deepEqual(violations, [], `layer boundary violations:\n${violations.join("\n")}`);
 });
 
-test("cold-start host entrypoints do not eagerly pull compat, typebox, or jiti", () => {
+test("cold-start host entrypoints do not eagerly pull compat, typebox, jiti, zod, or pi-tui", () => {
   const graph = loadSourceGraph();
 
   const bindingDeps = transitiveStaticDeps(graph, "host/native-binding.ts");
-  for (const forbidden of ["jiti", "typebox", "@earendil-works/pi-tui"]) {
+  for (const forbidden of ["zod", "jiti", "typebox", "@earendil-works/pi-tui"]) {
     assert.equal(bindingDeps.external.has(forbidden), false, `native-binding.ts must not statically depend on ${forbidden}`);
   }
   assert.equal(
     [...bindingDeps.internal].some((dep) => dep.startsWith("compat/") || dep.startsWith("ui/") || dep.startsWith("runtime/")),
     false,
     `native-binding.ts must depend only on shared/ and protocol/native-types.ts; got ${[...bindingDeps.internal].join(", ")}`,
+  );
+
+  // CLI entrypoint (`bin/pi.ts` -> `host/node-host.ts`) must not eagerly import
+  // ExtensionHost, zod, pi-tui, jiti, or typebox at runtime before a JS extension is needed.
+  const nodeHostRuntimeDeps = transitiveStaticDeps(graph, "host/node-host.ts", true);
+  for (const forbidden of ["zod", "jiti", "typebox", "@earendil-works/pi-tui"]) {
+    assert.equal(
+      nodeHostRuntimeDeps.external.has(forbidden),
+      false,
+      `host/node-host.ts must not eagerly import ${forbidden} at runtime`,
+    );
+  }
+  assert.equal(
+    [...nodeHostRuntimeDeps.internal].some(
+      (dep) => dep.startsWith("runtime/") || dep.startsWith("ui/") || dep.startsWith("compat/"),
+    ),
+    false,
+    `host/node-host.ts must lazy-load runtime/, ui/, and compat/ at runtime; got ${[...nodeHostRuntimeDeps.internal].join(", ")}`,
+  );
+
+  // ExtensionHost itself must not eagerly pull @earendil-works/pi-tui, jiti, typebox,
+  // ui/extension-ui.ts, or compat/index.ts until an extension uses them.
+  const extensionHostRuntimeDeps = transitiveStaticDeps(graph, "runtime/extension-host.ts", true);
+  for (const forbidden of ["jiti", "typebox", "@earendil-works/pi-tui"]) {
+    assert.equal(
+      extensionHostRuntimeDeps.external.has(forbidden),
+      false,
+      `runtime/extension-host.ts must not eagerly import ${forbidden} at runtime`,
+    );
+  }
+  assert.equal(
+    extensionHostRuntimeDeps.internal.has("ui/extension-ui.ts"),
+    false,
+    "runtime/extension-host.ts must lazy-load ui/extension-ui.ts",
   );
 
   const rootDeps = transitiveStaticDeps(graph, "index.ts");

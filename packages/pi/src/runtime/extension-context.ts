@@ -11,7 +11,7 @@ import type { HostMode } from "../protocol/extension.js";
 import { NativeBridgeClient, type NativeOperation } from "../protocol/native-client.js";
 import type { NativeExtensionContext } from "../protocol/native-types.js";
 import { isRecord } from "../shared/validation.js";
-import type { ExtensionUI } from "../ui/extension-ui.js";
+import type { LazyExtensionUI } from "./lazy-ui.js";
 import { createInactiveExtensionUI } from "../ui/inactive-ui.js";
 
 const stringSchema = z.string();
@@ -38,7 +38,7 @@ const pendingMessagesSchema = z.strictObject({
 const promptOptionsSchema = z.looseObject({});
 
 export interface ExtensionContextOptions {
-  ui?: ExtensionUI;
+  ui?: Pick<LazyExtensionUI, "bind" | "forContext">;
   payload: Record<string, unknown>;
   nativeContext?: NativeExtensionContext;
   mode: HostMode;

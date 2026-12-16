@@ -262,8 +262,15 @@ export function createExtensionApi({
       const definition = parseToolDefinition(value, path);
       const activeRegistration = state.registrations.acceptsTool(pluginId, definition.name);
       if (state.mode === "tui" && activeRegistration) {
-        state.ui.transcript.registerTool(definition.name, definition as unknown as ToolRenderers);
-        enableUi();
+        const raw = definition as unknown as Record<string, unknown>;
+        if (
+          raw["renderCall"] !== undefined
+          || raw["renderResult"] !== undefined
+          || raw["present"] !== undefined
+        ) {
+          state.ui.transcript.registerTool(definition.name, definition as unknown as ToolRenderers);
+          enableUi();
+        }
       }
       const callbackId = nextCallbackId(state, pluginId, "tool");
       const prepareCallbackId =

@@ -1,4 +1,4 @@
-import { piTheme } from "../ui/component-adapter.js";
+import { piTheme } from "../ui/pi-theme.js";
 
 export interface EditDiffResult {
   diff: string;
