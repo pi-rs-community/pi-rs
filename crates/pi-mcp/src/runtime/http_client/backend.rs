@@ -108,14 +108,26 @@ impl HttpBackendError {
     }
 }
 
-fn shared_http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
+pub(crate) fn shared_tls_config() -> rustls::ClientConfig {
+    static TLS_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+    TLS_CONFIG
         .get_or_init(|| {
             if rustls::crypto::CryptoProvider::get_default().is_none() {
                 crate::install_default_tls_provider();
             }
-            reqwest::Client::new()
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .expect("default rustls crypto provider should be installed")
+                .clone();
+            let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+                .expect("platform TLS verifier should initialize");
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("default TLS protocol versions should be valid")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tls
         })
         .clone()
 }
@@ -125,7 +137,11 @@ pub(crate) struct HttpBackend(reqwest::Client);
 
 impl Default for HttpBackend {
     fn default() -> Self {
-        Self(shared_http_client())
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(shared_tls_config())
+            .build()
+            .expect("MCP HTTP client should initialize");
+        Self(client)
     }
 }
 
