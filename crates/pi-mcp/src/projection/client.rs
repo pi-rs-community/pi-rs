@@ -965,7 +965,13 @@ async fn connect_server(
 
 fn legacy_discovery_rejection(error: &McpPeerError) -> bool {
     matches!(error, McpPeerError::DiscoveryUnsupported)
-        || matches!(error, McpPeerError::Remote(remote) if matches!(remote.code(), -32601 | -32600))
+        || matches!(
+            error,
+            // Legacy servers that validate incoming requests against a closed method union
+            // (such as Python's official `mcp` SDK) return -32602 (Invalid params) instead of
+            // -32601 (Method not found) for unknown `server/discover`.
+            McpPeerError::Remote(remote) if matches!(remote.code(), -32602..=-32600)
+        )
         || matches!(error, McpPeerError::UncorrelatedRemote(_))
         || matches!(
             error,
@@ -1555,6 +1561,74 @@ mod tests {
                         return axum::Json(json!({
                             "jsonrpc":"2.0",
                             "id":"server-error",
+                            "error":{"code":-32602,"message":"Invalid request parameters"}
+                        }))
+                        .into_response();
+                    }
+                    "initialize" => json!({
+                        "protocolVersion":"2025-03-26",
+                        "capabilities":{"tools":{}},
+                        "serverInfo":{"name":"legacy","version":"1"}
+                    }),
+                    "tools/list" => json!({"tools":[{
+                        "name":"echo",
+                        "inputSchema":{"type":"object"}
+                    }]}),
+                    "tools/call" => {
+                        json!({"content":[{"type":"text","text":"legacy response"}]})
+                    }
+                    method => panic!("unexpected method {method}"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = McpServerConfig::http(
+            "legacy",
+            format!("http://{}/mcp", listener.local_addr().unwrap()),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let pool = tokio::time::timeout(Duration::from_secs(5), McpToolSet::connect(vec![config]))
+            .await
+            .expect("bounded legacy fallback")
+            .unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+        let (updates, _) = ToolUpdateSink::channel();
+        let result = pool.inner.tools[0]
+            .execute(
+                ToolContext::standalone(signal),
+                "call".into(),
+                raw(json!({})),
+                updates,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content,
+            vec![ContentBlock::Text(TextContent::new("legacy response"))]
+        );
+        pool.shutdown().await.unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn invalid_params_discover_error_falls_back_to_legacy_initialize() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+                let id = &request["id"];
+                if id.is_null() {
+                    return http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match request["method"].as_str().unwrap() {
+                    "server/discover" => {
+                        return axum::Json(json!({
+                            "jsonrpc":"2.0",
+                            "id":id,
                             "error":{"code":-32602,"message":"Invalid request parameters"}
                         }))
                         .into_response();

@@ -548,13 +548,44 @@ test("C04-06 startup reduces an interrupted v4 operation through the real produc
       await materializeInterruptedHistory({ cwd: sandbox.cwd, path: sessionPath });
       return {
         arguments: ["--session", sessionPath],
-        stdin: [
-          JSON.stringify({ type: "get_state", id: "interrupted-state" }),
-          JSON.stringify({ type: "get_entries", id: "interrupted-entries" }),
-          JSON.stringify({ type: "abandon_interrupted", id: "interrupted-abandon" }),
-          JSON.stringify({ type: "get_state", id: "interrupted-state-after" }),
-          "",
-        ].join("\n"),
+        rpcSteps: [
+          {
+            send: { type: "get_state", id: "interrupted-state" },
+            waitFor: {
+              type: "response",
+              id: "interrupted-state",
+              command: "get_state",
+              success: true,
+            },
+          },
+          {
+            send: { type: "get_entries", id: "interrupted-entries" },
+            waitFor: {
+              type: "response",
+              id: "interrupted-entries",
+              command: "get_entries",
+              success: true,
+            },
+          },
+          {
+            send: { type: "abandon_interrupted", id: "interrupted-abandon" },
+            waitFor: {
+              type: "response",
+              id: "interrupted-abandon",
+              command: "abandon_interrupted",
+              success: true,
+            },
+          },
+          {
+            send: { type: "get_state", id: "interrupted-state-after" },
+            waitFor: {
+              type: "response",
+              id: "interrupted-state-after",
+              command: "get_state",
+              success: true,
+            },
+          },
+        ],
       };
     },
   };

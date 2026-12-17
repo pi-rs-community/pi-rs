@@ -200,9 +200,9 @@ async fn ready_direct_does_not_wait_for_slow_indirect_and_reports_mixed_states()
 #[tokio::test]
 async fn multiple_direct_servers_share_one_startup_bound() {
     let fixtures = [
-        Fixture::new(true, 200, false).await,
-        Fixture::new(true, 200, false).await,
-        Fixture::new(true, 200, false).await,
+        Fixture::new(true, 1_000, false).await,
+        Fixture::new(true, 1_000, false).await,
+        Fixture::new(true, 1_000, false).await,
     ];
     let directory = tempfile::tempdir().unwrap();
     let library = McpLibrary::new(directory.path(), None, false);
@@ -212,11 +212,11 @@ async fn multiple_direct_servers_share_one_startup_bound() {
     );
     let supervisor = McpSupervisor::new();
     let prepared = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_millis(900),
         library.prepare_supervised_with_budget(
             supervisor.clone(),
             BTreeMap::new(),
-            Duration::from_millis(100),
+            Duration::from_millis(400),
         ),
     )
     .await
