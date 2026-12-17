@@ -1012,4 +1012,53 @@ mod agent_loop_continue_with_agent_message {
         );
         assert_eq!(outcome.final_context.messages[0], original);
     }
+
+    #[tokio::test]
+    async fn provider_stream_aborted_error_settles_as_aborted_not_error() {
+        let mut harness = TestLoop::new([], vec![], vec![]);
+        harness.config.stream_fn = Some(StreamFn::new(|_request, _ctx, _signal| async {
+            let stream: pi_plugin::ProviderStream = Box::pin(futures::stream::iter(vec![
+                Ok(StreamEvent::Start {
+                    metadata: Box::new(pi_core::ResponseMetadata {
+                        provider_thinking_level: None,
+                        provider: ProviderId::new("fixture"),
+                        api: "openai-completions".to_string(),
+                        model: ModelId::new("fixture-model"),
+                        timestamp_ms: 0,
+                        response_model: None,
+                        response_id: None,
+                        diagnostics: None,
+                        deferred: None,
+                        raw_stop_reason: None,
+                        end_turn: None,
+                    }),
+                }),
+                Ok(StreamEvent::TextStart { content_index: 0 }),
+                Ok(StreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "partial".to_string(),
+                }),
+                Err(ProviderError::Aborted),
+            ]));
+            Ok(AssistantResponse::Stream(stream))
+        }));
+
+        let outcome = run_agent_loop(
+            RunId::new("provider-stream-aborted"),
+            vec![user("Hello")],
+            harness.context.clone(),
+            harness.config.clone(),
+            harness.services.clone(),
+            pi_core::AbortHandle::new().1,
+        )
+        .await
+        .expect("agent loop should settle aborted response");
+
+        assert_eq!(outcome.stop, AgentLoopStop::Aborted);
+        let Message::Assistant(assistant) = outcome.new_messages.last().unwrap() else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(assistant.stop_reason, StopReason::Aborted);
+        assert_eq!(text(&assistant.content), "partial");
+    }
 }

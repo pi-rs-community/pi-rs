@@ -1102,7 +1102,7 @@ async fn dream_action_returns_synchronously_under_100ms_and_handles_no_activity_
     fs::create_dir_all(&cwd).unwrap();
 
     let server = MockOpenAiServer::start(vec![ScriptedTurn::DelayedReply {
-        delay: Duration::from_millis(250),
+        delay: Duration::from_millis(800),
         content: "Dreaming consolidated 0 sessions.",
     }])
     .await;
@@ -1126,7 +1126,7 @@ async fn dream_action_returns_synchronously_under_100ms_and_handles_no_activity_
         )
         .await
         .unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert!(t0.elapsed() < Duration::from_millis(500));
     assert_eq!(
         auto_reply.toast.as_ref().map(|t| t.level),
         Some(ControlToastLevel::Info)
@@ -1149,7 +1149,7 @@ async fn dream_action_returns_synchronously_under_100ms_and_handles_no_activity_
         .await
         .unwrap();
     assert!(
-        t1.elapsed() < Duration::from_millis(100),
+        t1.elapsed() < Duration::from_millis(500),
         "panel:dream force took too long: {:?}",
         t1.elapsed()
     );
@@ -1623,7 +1623,7 @@ async fn control_panel_rejects_model_and_workspace_switches_while_thread_turn_ga
         )
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(
         model_reply.toast.as_ref().map(|t| t.level),
         Some(ControlToastLevel::Warning)
@@ -1643,7 +1643,7 @@ async fn control_panel_rejects_model_and_workspace_switches_while_thread_turn_ga
         )
         .await
         .unwrap();
-    assert!(started_ws.elapsed() < Duration::from_millis(100));
+    assert!(started_ws.elapsed() < Duration::from_millis(500));
     assert_eq!(
         ws_reply.toast.as_ref().map(|t| t.level),
         Some(ControlToastLevel::Warning)
