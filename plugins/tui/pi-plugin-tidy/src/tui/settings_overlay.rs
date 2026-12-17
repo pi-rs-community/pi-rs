@@ -1,6 +1,6 @@
 //! Live-preview `/tidy settings` interactive overlay implementing [`TuiOverlay`].
 //!
-//! Exposes all 29 curated `tidy.*` settings in exact `pi-tidy` order (`settings-popup.ts:134-164`),
+//! Exposes all 30 curated `tidy.*` settings in exact `pi-tidy` order (`settings-popup.ts:134-165`),
 //! mutating [`TidyUiState`]'s `TidyConfig` live on `←`/`→`/`Space` so the transcript behind the
 //! popup updates immediately, restoring the snapshot on `Esc`/cancel, and returning only modified
 //! keys on `Enter`/`Ctrl+S`.
@@ -36,7 +36,7 @@ pub(crate) struct TidySettingsOutcome {
     pub(crate) needs_reload: bool,
 }
 
-/// All 29 interactive `/tidy settings` rows in exact `pi-tidy` order.
+/// All 30 interactive `/tidy settings` rows in exact `pi-tidy` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TidySettingId {
     CollapseTurns,
@@ -56,6 +56,7 @@ pub(crate) enum TidySettingId {
     UserMessageTime,
     MessageHeaderStyle,
     ReplyMetrics,
+    FoldedReplyGap,
     Icons,
     HighlightBash,
     CodeBlocks,
@@ -89,6 +90,7 @@ impl TidySettingId {
         Self::UserMessageTime,
         Self::MessageHeaderStyle,
         Self::ReplyMetrics,
+        Self::FoldedReplyGap,
         Self::Icons,
         Self::HighlightBash,
         Self::CodeBlocks,
@@ -122,6 +124,7 @@ impl TidySettingId {
             Self::UserMessageTime => "userMessageTime",
             Self::MessageHeaderStyle => "messageHeaderStyle",
             Self::ReplyMetrics => "replyMetrics",
+            Self::FoldedReplyGap => "foldedReplyGap",
             Self::Icons => "icons",
             Self::HighlightBash => "highlightBash",
             Self::CodeBlocks => "codeBlocks",
@@ -178,6 +181,9 @@ impl TidySettingId {
             Self::ReplyMetrics => {
                 "Show mean TTFT and output tok/s next to the time in the final reply's top edge"
             }
+            Self::FoldedReplyGap => {
+                "Put one blank row between a folded run's summary line and its reply"
+            }
             Self::Icons => "Show Nerd Font icons on boxes, rows, message labels, and copy chips",
             Self::HighlightBash => {
                 "Syntax-highlight bash commands and inline shell, Python, or Node payloads"
@@ -208,7 +214,7 @@ impl TidySettingId {
     }
 
     pub(crate) const fn needs_reload(self) -> bool {
-        // Direct Ratatui widget renderers read live from `TidyUiState`, so all 29 settings
+        // Direct Ratatui widget renderers read live from `TidyUiState`, so all 30 settings
         // apply live immediately; reload is unnecessary unless external presenters need sync.
         let _ = self;
         false
@@ -233,6 +239,7 @@ impl TidySettingId {
             Self::UserMessageTime => tidy.user_message_time.to_string(),
             Self::MessageHeaderStyle => tidy.message_header_style.as_str().to_string(),
             Self::ReplyMetrics => tidy.reply_metrics.to_string(),
+            Self::FoldedReplyGap => tidy.folded_reply_gap.to_string(),
             Self::Icons => tidy.icons.to_string(),
             Self::HighlightBash => tidy.highlight_bash.to_string(),
             Self::CodeBlocks => tidy.code_blocks.to_string(),
@@ -267,6 +274,7 @@ impl TidySettingId {
             Self::UserMessageTime => cur.user_message_time != init.user_message_time,
             Self::MessageHeaderStyle => cur.message_header_style != init.message_header_style,
             Self::ReplyMetrics => cur.reply_metrics != init.reply_metrics,
+            Self::FoldedReplyGap => cur.folded_reply_gap != init.folded_reply_gap,
             Self::Icons => cur.icons != init.icons,
             Self::HighlightBash => cur.highlight_bash != init.highlight_bash,
             Self::CodeBlocks => cur.code_blocks != init.code_blocks,
@@ -377,6 +385,7 @@ impl TidySettingId {
                 );
             }
             Self::ReplyMetrics => tidy.reply_metrics = !tidy.reply_metrics,
+            Self::FoldedReplyGap => tidy.folded_reply_gap = !tidy.folded_reply_gap,
             Self::Icons => tidy.icons = !tidy.icons,
             Self::HighlightBash => tidy.highlight_bash = !tidy.highlight_bash,
             Self::CodeBlocks => tidy.code_blocks = !tidy.code_blocks,
@@ -473,6 +482,7 @@ pub(crate) fn build_diff_patch(initial: &TidyConfig, cur: &TidyConfig) -> TidySe
                 patch.message_header_style = Some(cur.message_header_style);
             }
             TidySettingId::ReplyMetrics => patch.reply_metrics = Some(cur.reply_metrics),
+            TidySettingId::FoldedReplyGap => patch.folded_reply_gap = Some(cur.folded_reply_gap),
             TidySettingId::Icons => patch.icons = Some(cur.icons),
             TidySettingId::HighlightBash => patch.highlight_bash = Some(cur.highlight_bash),
             TidySettingId::CodeBlocks => patch.code_blocks = Some(cur.code_blocks),

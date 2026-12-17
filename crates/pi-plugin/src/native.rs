@@ -84,6 +84,10 @@ pub use serde_json::Value as PluginOptionsValue;
 pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 48;
 /// Ratatui companion plugin ABI version.
 ///
+/// ABI 4 adds declarative scrollable viewports (`TuiScrollRegion`, `ScrollClipMeta`,
+/// `ScrollClippedView`), `RenderedView::scroll_regions`, `RenderedBlock::scroll_regions`,
+/// `TuiLayoutEnv::expanded_tool_max_lines`, `TuiHost::{scroll_offset, clip_scrollable_view}`,
+/// `chrome::clip_scrollable_view_with_offset`, and `TuiEffect::ResetScroll`.
 /// ABI 3 adds `TuiOverlayUpdate::{CompleteWithEffect, CancelWithEffect}`, `TuiOverlay::{handle_paste,
 /// hover_cursor}` + `area: Rect` on `handle_key`, `PopoverOutsideClick`, declarative `TuiSpotHover`,
 /// `TuiRegionWidget::{revision, drain_effects}`, `TuiRepaintHandle`, `ratatui::chrome`, panic
@@ -93,7 +97,7 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 48;
 /// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 3;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 4;
 /// Daemon touchpoint channel plugin ABI version.
 ///
 /// ABI 5 adds [`crate::channel::InboundKind::ObservedSignal`] for passive channel-observed signals.

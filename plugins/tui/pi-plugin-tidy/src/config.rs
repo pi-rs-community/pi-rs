@@ -276,6 +276,7 @@ pub struct TidyConfig {
     pub message_time_format: String,
     pub message_header_style: TidyHeaderStyle,
     pub reply_metrics: bool,
+    pub folded_reply_gap: bool,
     pub frame_messages: bool,
     pub message_border_colors: TidyMessageBorderColors,
     pub group_tools: bool,
@@ -318,6 +319,7 @@ impl Default for TidyConfig {
             message_time_format: "auto".to_string(),
             message_header_style: TidyHeaderStyle::Inline,
             reply_metrics: false,
+            folded_reply_gap: false,
             frame_messages: true,
             message_border_colors: TidyMessageBorderColors::default(),
             group_tools: true,
@@ -366,6 +368,7 @@ pub struct TidyConfigPatch {
     pub message_time_format: Option<String>,
     pub message_header_style: Option<TidyHeaderStyle>,
     pub reply_metrics: Option<bool>,
+    pub folded_reply_gap: Option<bool>,
     pub frame_messages: Option<bool>,
     pub message_border_colors: Option<TidyMessageBorderColors>,
     pub group_tools: Option<bool>,
@@ -463,6 +466,9 @@ impl TidyConfigPatch {
         }
         if let Some(v) = self.reply_metrics {
             obj.insert("replyMetrics".to_string(), Value::Bool(v));
+        }
+        if let Some(v) = self.folded_reply_gap {
+            obj.insert("foldedReplyGap".to_string(), Value::Bool(v));
         }
         if let Some(v) = self.frame_messages {
             obj.insert("frameMessages".to_string(), Value::Bool(v));
@@ -613,6 +619,9 @@ impl TidyConfig {
         if let Some(v) = get_bool("replyMetrics") {
             cfg.reply_metrics = v;
         }
+        if let Some(v) = get_bool("foldedReplyGap") {
+            cfg.folded_reply_gap = v;
+        }
         if let Some(v) = get_bool("frameMessages") {
             cfg.frame_messages = v;
         }
@@ -759,6 +768,9 @@ impl TidyConfig {
         }
         if let Some(v) = patch.reply_metrics {
             self.reply_metrics = v;
+        }
+        if let Some(v) = patch.folded_reply_gap {
+            self.folded_reply_gap = v;
         }
         if let Some(v) = patch.frame_messages {
             self.frame_messages = v;

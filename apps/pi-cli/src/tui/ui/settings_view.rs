@@ -27,6 +27,7 @@ pub(crate) enum SettingRowKind {
     QuietStartup,
     EditorPaddingX,
     PasteCollapseLines,
+    ExpandedToolMaxLines,
     OutputPad,
     PresentationDensity,
     PresentationIconSet,
@@ -58,6 +59,7 @@ impl SettingRowKind {
         Self::QuietStartup,
         Self::EditorPaddingX,
         Self::PasteCollapseLines,
+        Self::ExpandedToolMaxLines,
         Self::OutputPad,
         Self::PresentationDensity,
         Self::PresentationIconSet,
@@ -89,6 +91,7 @@ impl SettingRowKind {
             Self::QuietStartup => "Quiet startup",
             Self::EditorPaddingX => "Editor padding",
             Self::PasteCollapseLines => "Paste collapse lines",
+            Self::ExpandedToolMaxLines => "Expanded tool max lines",
             Self::OutputPad => "Output padding",
             Self::PresentationDensity => "Card density",
             Self::PresentationIconSet => "Card icons",
@@ -130,6 +133,9 @@ impl SettingRowKind {
             Self::EditorPaddingX => "Horizontal padding inside the prompt editor (0-3)",
             Self::PasteCollapseLines => {
                 "Collapse multiline pastes into placeholders at N lines (2-11, or off)"
+            }
+            Self::ExpandedToolMaxLines => {
+                "Max visible body lines for expanded tools before inner scrolling (0 = unlimited)"
             }
             Self::OutputPad => "Horizontal padding inside transcript cards (0 or 1)",
             Self::PresentationDensity => {
@@ -176,6 +182,7 @@ pub(crate) struct UiSettingsState {
     pub(crate) quiet_startup: QuietStartupSetting,
     pub(crate) editor_padding_x: u8,
     pub(crate) paste_collapse_lines: u8,
+    pub(crate) expanded_tool_max_lines: u16,
     pub(crate) output_pad: u8,
     pub(crate) presentation_density: PresentationDensitySetting,
     pub(crate) presentation_icon_set: PresentationIconSetSetting,
@@ -214,6 +221,7 @@ impl Default for UiSettingsState {
             quiet_startup: defaults.quiet_startup,
             editor_padding_x: defaults.editor_padding_x,
             paste_collapse_lines: defaults.paste_collapse_lines,
+            expanded_tool_max_lines: defaults.expanded_tool_max_lines,
             output_pad: defaults.output_pad,
             presentation_density: defaults.presentation_density,
             presentation_icon_set: defaults.presentation_icon_set,
@@ -278,6 +286,7 @@ impl UiSettingsState {
             quiet_startup: eff.quiet_startup,
             editor_padding_x: eff.editor_padding_x,
             paste_collapse_lines: eff.paste_collapse_lines,
+            expanded_tool_max_lines: eff.expanded_tool_max_lines,
             output_pad: eff.output_pad,
             presentation_density: eff.presentation_density,
             presentation_icon_set: eff.presentation_icon_set,
@@ -296,6 +305,18 @@ impl UiSettingsState {
             enabled_models: eff.enabled_models.clone(),
             extra_themes: eff.themes.clone(),
             project_trusted,
+        }
+    }
+
+    pub(crate) fn effective_expanded_tool_max_lines(&self, viewport_height: u16) -> Option<usize> {
+        let configured = usize::from(self.expanded_tool_max_lines);
+        if configured == 0 {
+            return None;
+        }
+        if viewport_height > 0 {
+            Some(configured.min((usize::from(viewport_height) / 2).max(6)))
+        } else {
+            Some(configured)
         }
     }
 
@@ -345,6 +366,10 @@ impl UiSettingsState {
             SettingRowKind::PasteCollapseLines => match self.paste_collapse_lines {
                 0 => "off".to_string(),
                 11 => "default (>10)".to_string(),
+                n => format!("{n} lines"),
+            },
+            SettingRowKind::ExpandedToolMaxLines => match self.expanded_tool_max_lines {
+                0 => "off".to_string(),
                 n => format!("{n} lines"),
             },
             SettingRowKind::OutputPad => self.output_pad.to_string(),
@@ -455,6 +480,16 @@ impl UiSettingsState {
                     _ => 11,
                 };
                 UiSettingUpdate::PasteCollapseLines(self.paste_collapse_lines)
+            }
+            SettingRowKind::ExpandedToolMaxLines => {
+                self.expanded_tool_max_lines = match self.expanded_tool_max_lines {
+                    0 => 12,
+                    1..=12 => 24,
+                    13..=24 => 40,
+                    25..=40 => 60,
+                    _ => 0,
+                };
+                UiSettingUpdate::ExpandedToolMaxLines(self.expanded_tool_max_lines)
             }
             SettingRowKind::OutputPad => {
                 self.output_pad = if self.output_pad == 0 { 1 } else { 0 };

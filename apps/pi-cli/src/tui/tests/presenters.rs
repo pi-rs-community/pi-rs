@@ -3148,6 +3148,7 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
                         group_key: None,
                         lines: Arc::new(lines),
                         spots: Arc::new(Vec::new()),
+                        scroll_regions: Arc::new(Vec::new()),
                         background_spans: Arc::new(Vec::new()),
                         is_prompt_boundary: true,
                         working: false,
@@ -3702,4 +3703,317 @@ async fn background_scans_complete_off_ui_thread_and_discard_stale_requests() {
         }
     }
     assert!(!app.host.session_scan_loading);
+}
+
+#[test]
+fn tidy_plugin_end_to_end_wheel_scrolls_standalone_and_level3_tools_with_chaining_and_reset() {
+    use pi_plugin::ratatui::{TuiOverlayLauncher, TuiRegistryBuilder};
+    use pi_plugin_tidy::{TidyCollapseTurns, TidyConfig, TidyPlugin};
+
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    // ── Part 1: Standalone expanded tidy tool card + boundary scroll chaining ──
+    let standalone_cfg = TidyConfig {
+        enabled: true,
+        collapse_turns: TidyCollapseTurns::Off,
+        group_tools: false,
+        ..TidyConfig::default()
+    };
+    let standalone_tidy = TidyPlugin::new(standalone_cfg);
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            PluginId::new("tidy"),
+            &standalone_tidy,
+            TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let mut app = demo_app();
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.host.ui_settings.expanded_tool_max_lines = 8;
+    app.host.tui_registry = Arc::new(builder.freeze());
+
+    let long_output = (1..=30)
+        .map(|i| format!("tidy-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut items: Vec<TranscriptItem> = (0..10)
+        .map(|i| TranscriptItem::User(format!("before-{i:02}")))
+        .collect();
+    let tool_idx = items.len();
+    items.push(TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("tidy-standalone"),
+        name: "bash".to_string(),
+        detail: Some("seq 1 30".to_string()),
+        input: Some(r#"{"command":"seq 1 30"}"#.to_string()),
+        output: Some(long_output.clone()),
+        render_result: None,
+        state: ToolState::Succeeded,
+    });
+    for i in 0..10 {
+        items.push(TranscriptItem::User(format!("after-{i:02}")));
+    }
+    app.transcript.items.replace_all(items);
+    app.toggle_item_expansion(tool_idx);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 26)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+
+    let area = app.viewport.last_transcript_area.get();
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        area.width,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let tool_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(tool_idx))
+        .expect("tidy standalone tool block");
+    assert_eq!(tool_block.scroll_regions.len(), 1);
+    let region = tool_block.scroll_regions[0].clone();
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
+    app.scroll_transcript_to(tool_block.start, max_scroll, false);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let initial_screen = dump(completed.buffer);
+    assert!(
+        initial_screen.contains("1–8 / 31 ↕"),
+        "expected tidy bottom scroll indicator:\n{initial_screen}"
+    );
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let mut clipboard = RecordingClipboard::default();
+
+    let outer_pinned = app.transcript_scroll_top(max_scroll);
+    let hover_col = area.x + u16::try_from(region.col_start + 2).unwrap();
+    let hover_row = area.y + u16::try_from(region.line_start + 1).unwrap();
+
+    // Mouse ScrollDown advances inner tidy tool viewport without moving outer transcript.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hover_col,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    let first_offset = app.tool_scroll_offset(tool_idx as u64);
+    assert!(first_offset > 0, "expected inner tidy scroll to advance");
+    assert_eq!(app.transcript_scroll_top(max_scroll), outer_pinned);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let after_scroll = dump(completed.buffer);
+    let expected_range = format!("{}–{} / 31 ↕", first_offset + 1, first_offset + 8);
+    assert!(
+        after_scroll.contains(&expected_range),
+        "expected {expected_range} after scroll:\n{after_scroll}"
+    );
+
+    // Scroll to bottom boundary, then one more ScrollDown chains to outer transcript.
+    let inner_max = region
+        .total_lines
+        .saturating_sub(region.line_end - region.line_start);
+    for _ in 0..30 {
+        if app.tool_scroll_offset(tool_idx as u64) >= inner_max {
+            break;
+        }
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: hover_col,
+                row: hover_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    assert_eq!(app.tool_scroll_offset(tool_idx as u64), inner_max);
+    assert_eq!(app.transcript_scroll_top(max_scroll), outer_pinned);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hover_col,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(
+        app.transcript_scroll_top(max_scroll) > outer_pinned,
+        "bottom boundary wheel must chain to outer transcript"
+    );
+
+    // ── Part 2: Level-3 expanded tool inside an open tidy tool group + collapse ResetScroll ──
+    let group_cfg = TidyConfig {
+        enabled: true,
+        collapse_turns: TidyCollapseTurns::Off,
+        group_tools: true,
+        group_open: true,
+        ..TidyConfig::default()
+    };
+    let group_tidy = TidyPlugin::new(group_cfg);
+    let mut g_builder = TuiRegistryBuilder::new();
+    g_builder
+        .register_plugin(
+            PluginId::new("tidy"),
+            &group_tidy,
+            TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let mut g_app = demo_app();
+    g_app.transcript.show_startup_header = false;
+    g_app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    g_app.host.ui_settings.expanded_tool_max_lines = 8;
+    g_app.host.tui_registry = Arc::new(g_builder.freeze());
+    g_app.transcript.items.replace_all(vec![
+        TranscriptItem::Tool {
+            id: pi_core::ToolCallId::new("grp-bash"),
+            name: "bash".to_string(),
+            detail: Some("seq 1 30".to_string()),
+            input: Some(r#"{"command":"seq 1 30"}"#.to_string()),
+            output: Some(long_output),
+            render_result: None,
+            state: ToolState::Succeeded,
+        },
+        TranscriptItem::Tool {
+            id: pi_core::ToolCallId::new("grp-read"),
+            name: "read".to_string(),
+            detail: Some("Cargo.toml".to_string()),
+            input: Some(r#"{"path":"Cargo.toml"}"#.to_string()),
+            output: Some("[package]".to_string()),
+            render_result: None,
+            state: ToolState::Succeeded,
+        },
+    ]);
+
+    let completed = terminal.draw(|frame| draw(frame, &g_app, palette)).unwrap();
+    let g_area = g_app.viewport.last_transcript_area.get();
+    let g_layout = super::layout_cache::cached_transcript_layout(
+        &g_app,
+        g_area.width,
+        super::view::horizontal_gutter(g_area.width),
+        g_app.effective_appearance(),
+    );
+    let group_block = g_layout
+        .blocks
+        .iter()
+        .find(|b| b.tool_group_key.is_some())
+        .expect("group block");
+    let tool_spot = group_block
+        .tui_spots
+        .iter()
+        .find(|s| s.action_id == "group_tool_row" && s.payload.ends_with("\n0"))
+        .expect("group tool 0 spot")
+        .clone();
+    let g_surface = ScreenTextSurface::capture(completed.buffer);
+    let spot_col = g_area.x + u16::try_from(tool_spot.col_start + 2).unwrap();
+    let spot_row = g_area.y + u16::try_from(group_block.start + tool_spot.line).unwrap();
+
+    // Click tool 0 row to expand at Level 3.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: spot_col,
+            row: spot_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut g_app,
+        &g_surface,
+        &mut clipboard,
+    );
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: spot_col,
+            row: spot_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut g_app,
+        &g_surface,
+        &mut clipboard,
+    );
+
+    let completed = terminal.draw(|frame| draw(frame, &g_app, palette)).unwrap();
+    let expanded_group_screen = dump(completed.buffer);
+    assert!(
+        expanded_group_screen.contains("↕ 1–8 / 31"),
+        "expected Level-3 scroll footer:\n{expanded_group_screen}"
+    );
+    let e_layout = super::layout_cache::cached_transcript_layout(
+        &g_app,
+        g_area.width,
+        super::view::horizontal_gutter(g_area.width),
+        g_app.effective_appearance(),
+    );
+    let e_group = e_layout
+        .blocks
+        .iter()
+        .find(|b| b.tool_group_key.is_some())
+        .expect("expanded group block");
+    assert_eq!(e_group.scroll_regions.len(), 1);
+    let g_region = e_group.scroll_regions[0].clone();
+    let g_surface = ScreenTextSurface::capture(completed.buffer);
+
+    // Wheel scroll down inside Level-3 viewport.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: g_area.x + u16::try_from(g_region.col_start + 2).unwrap(),
+            row: g_area.y + u16::try_from(e_group.start + g_region.line_start + 1).unwrap(),
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut g_app,
+        &g_surface,
+        &mut clipboard,
+    );
+    let g_off = g_app.tool_scroll_offset(0);
+    assert!(g_off > 0, "expected Level-3 tool scroll offset to advance");
+    let completed = terminal.draw(|frame| draw(frame, &g_app, palette)).unwrap();
+    let scrolled_group_screen = dump(completed.buffer);
+    let expected_g_footer = format!("↕ {}–{} / 31", g_off + 1, g_off + 8);
+    assert!(
+        scrolled_group_screen.contains(&expected_g_footer),
+        "expected {expected_g_footer}:\n{scrolled_group_screen}"
+    );
+
+    // Click tool 0 row again to collapse -> TuiEffect::ResetScroll clears offset back to 0!
+    let g_surface = ScreenTextSurface::capture(completed.buffer);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: spot_col,
+            row: spot_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut g_app,
+        &g_surface,
+        &mut clipboard,
+    );
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: spot_col,
+            row: spot_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut g_app,
+        &g_surface,
+        &mut clipboard,
+    );
+    assert_eq!(
+        g_app.tool_scroll_offset(0),
+        0,
+        "collapsing Level-3 tool must reset scroll offset via TuiEffect::ResetScroll"
+    );
 }

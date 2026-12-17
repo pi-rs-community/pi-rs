@@ -115,6 +115,9 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
             .height
             .saturating_sub(reserved)
             .saturating_sub(desired_view_height);
+        app.viewport
+            .last_transcript_budget_height
+            .set(transcript_budget);
         let transcript_height = if app.viewport.fullscreen {
             transcript_budget
         } else {
@@ -226,6 +229,9 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
     let transcript_budget = available_after_chrome
         .saturating_sub(composer_height)
         .saturating_sub(context_height);
+    app.viewport
+        .last_transcript_budget_height
+        .set(transcript_budget);
     let transcript_height = if app.viewport.fullscreen {
         transcript_budget
     } else {

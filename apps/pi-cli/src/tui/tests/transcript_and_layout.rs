@@ -2858,6 +2858,7 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
 
     let mut app = demo_app();
     app.transcript.show_startup_header = false;
+    app.host.ui_settings.expanded_tool_max_lines = 0;
     app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
     let long_output = (0..100)
         .map(|i| format!("bash-out-{i:03}"))
@@ -2946,4 +2947,500 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
         !after.contains("before-00"),
         "must not jump to early history:\n{after}"
     );
+}
+
+#[test]
+fn expanded_tool_scroll_clamps_stock_tool_cards_and_respects_zero_opt_out() {
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    let mut app = demo_app();
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    let long_output = (1..=80)
+        .map(|i| format!("line-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let short_output = (1..=5)
+        .map(|i| format!("short-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.items.replace_all(vec![
+        TranscriptItem::Tool {
+            id: pi_core::ToolCallId::new("long-bash"),
+            name: "bash".to_string(),
+            detail: Some("seq 1 80".to_string()),
+            input: Some(r#"{"command":"seq 1 80"}"#.to_string()),
+            output: Some(long_output),
+            render_result: None,
+            state: ToolState::Succeeded,
+        },
+        TranscriptItem::Tool {
+            id: pi_core::ToolCallId::new("short-bash"),
+            name: "bash".to_string(),
+            detail: Some("seq 1 5".to_string()),
+            input: Some(r#"{"command":"seq 1 5"}"#.to_string()),
+            output: Some(short_output),
+            render_result: None,
+            state: ToolState::Succeeded,
+        },
+    ]);
+    app.toggle_item_expansion(0);
+    app.toggle_item_expansion(1);
+
+    // Tall terminal (60 rows): effective cap equals default 24.
+    let mut tall = Terminal::new(TestBackend::new(80, 60)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let completed = tall.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let screen = dump(completed.buffer);
+    assert!(
+        screen.contains("seq 1 80"),
+        "header must remain sticky:\n{screen}"
+    );
+    assert!(
+        screen.contains("line-001"),
+        "first body line visible:\n{screen}"
+    );
+    assert!(
+        !screen.contains("line-080"),
+        "tail must be clipped:\n{screen}"
+    );
+    assert!(
+        screen.contains("↕ 1–24 /"),
+        "expected scroll footer:\n{screen}"
+    );
+    assert!(screen.contains('┃'), "expected scrollbar thumb:\n{screen}");
+
+    let area = app.viewport.last_transcript_area.get();
+    let content_w = super::components::scrollbar::transcript_content_width(
+        area.width,
+        app.host.ui_settings.fullscreen_scrollbar,
+    );
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        content_w,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let long_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("long block");
+    assert_eq!(long_block.scroll_regions.len(), 1);
+    assert_eq!(
+        long_block.scroll_regions[0].line_end - long_block.scroll_regions[0].line_start,
+        24
+    );
+
+    // Short 5-line expanded tool: no scrollbar, no scroll_regions.
+    let short_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(1))
+        .expect("short block");
+    assert!(short_block.scroll_regions.is_empty());
+    assert!(
+        short_block
+            .lines
+            .iter()
+            .all(|l| !l.to_string().contains('↕'))
+    );
+
+    // Small 20-row terminal: effective cap clamps to max(6, transcript_area.height / 2).
+    let mut small = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    small.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let small_area = app.viewport.last_transcript_area.get();
+    let expected_cap = (usize::from(small_area.height) / 2).max(6);
+    assert!(expected_cap < 24);
+    let small_layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        small_area.width,
+        super::view::horizontal_gutter(small_area.width),
+        app.effective_appearance(),
+    );
+    let small_long = small_layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("small long block");
+    assert_eq!(
+        small_long.scroll_regions[0].line_end - small_long.scroll_regions[0].line_start,
+        expected_cap
+    );
+
+    // expandedToolMaxLines = 0 disables clamping completely.
+    app.host.ui_settings.expanded_tool_max_lines = 0;
+    let unlimited_layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        content_w,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let unlimited_long = unlimited_layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("unlimited long block");
+    assert!(unlimited_long.scroll_regions.is_empty());
+    assert!(unlimited_long.lines.len() >= 80);
+}
+
+#[test]
+fn expanded_tool_scroll_mouse_wheel_scrolls_inner_and_chains_at_boundaries() {
+    let mut app = demo_app();
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.host.ui_settings.expanded_tool_max_lines = 8;
+
+    let long_output = (1..=30)
+        .map(|i| format!("out-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut items: Vec<TranscriptItem> = (0..12)
+        .map(|i| TranscriptItem::User(format!("before-{i:02}")))
+        .collect();
+    let tool_idx = items.len();
+    items.push(TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("wheel-bash"),
+        name: "bash".to_string(),
+        detail: Some("seq 1 30".to_string()),
+        input: Some(r#"{"command":"seq 1 30"}"#.to_string()),
+        output: Some(long_output),
+        render_result: None,
+        state: ToolState::Succeeded,
+    });
+    for i in 0..12 {
+        items.push(TranscriptItem::User(format!("after-{i:02}")));
+    }
+    app.transcript.items.replace_all(items);
+    app.toggle_item_expansion(tool_idx);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+
+    let area = app.viewport.last_transcript_area.get();
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        area.width,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let tool_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(tool_idx))
+        .expect("tool block");
+    let region = tool_block.scroll_regions[0].clone();
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
+    // Position outer transcript so the tool card starts at the top of the viewport.
+    app.scroll_transcript_to(tool_block.start, max_scroll, false);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let mut clipboard = RecordingClipboard::default();
+
+    let outer_before = app.transcript_scroll_top(max_scroll);
+    let hover_col = area.x + u16::try_from(region.col_start + 4).unwrap();
+    let hover_row = area.y + u16::try_from(region.line_start + 1).unwrap();
+
+    // 1. ScrollUp at offset == 0 chains immediately to outer transcript scroll up!
+    assert_eq!(app.tool_scroll_offset(tool_idx as u64), 0);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: hover_col,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(
+        app.transcript_scroll_top(max_scroll) < outer_before,
+        "ScrollUp at top boundary must chain to outer transcript"
+    );
+
+    // Reset outer position back to tool_block.start.
+    app.scroll_transcript_to(tool_block.start, max_scroll, false);
+    let outer_pinned = app.transcript_scroll_top(max_scroll);
+
+    // 2. ScrollDown over inner region advances tool offset WITHOUT moving outer transcript.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hover_col,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(
+        app.tool_scroll_offset(tool_idx as u64) > 0,
+        "inner tool offset must advance"
+    );
+    assert_eq!(
+        app.transcript_scroll_top(max_scroll),
+        outer_pinned,
+        "outer transcript must not move while inner tool scrolls"
+    );
+
+    // 3. Scroll down until bottom boundary, then one more ScrollDown chains to outer transcript.
+    let visible = region.line_end - region.line_start;
+    let inner_max = region.total_lines.saturating_sub(visible);
+    for _ in 0..30 {
+        if app.tool_scroll_offset(tool_idx as u64) >= inner_max {
+            break;
+        }
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: hover_col,
+                row: hover_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    assert_eq!(app.tool_scroll_offset(tool_idx as u64), inner_max);
+    assert_eq!(app.transcript_scroll_top(max_scroll), outer_pinned);
+
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: hover_col,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(
+        app.transcript_scroll_top(max_scroll) > outer_pinned,
+        "ScrollDown at bottom boundary must chain to outer transcript"
+    );
+}
+
+#[test]
+fn expanded_tool_scroll_resets_offset_on_collapse_ctrl_o_and_reset_effect() {
+    let mut app = demo_app();
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("r-1"),
+        name: "bash".to_string(),
+        detail: Some("seq 1 40".to_string()),
+        input: Some(r#"{"command":"seq 1 40"}"#.to_string()),
+        output: Some(
+            (1..=40)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        render_result: None,
+        state: ToolState::Succeeded,
+    }]);
+    app.toggle_item_expansion(0);
+    let region = pi_plugin::ratatui::TuiScrollRegion {
+        key: 0,
+        line_start: 2,
+        line_end: 10,
+        col_start: 0,
+        col_end: 80,
+        total_lines: 40,
+        offset: 0,
+    };
+
+    // Collapse resets offset.
+    assert!(app.scroll_tool_region(&region, 10));
+    assert_eq!(app.tool_scroll_offset(0), 10);
+    app.toggle_item_expansion(0); // collapse
+    assert_eq!(app.tool_scroll_offset(0), 0);
+
+    // Ctrl+O global toggle resets offset.
+    app.toggle_item_expansion(0); // re-expand
+    assert!(app.scroll_tool_region(&region, 10));
+    assert_eq!(app.tool_scroll_offset(0), 10);
+    super::controller::set_tools_expanded(&mut app, false);
+    assert_eq!(app.tool_scroll_offset(0), 0);
+
+    // TuiEffect::ResetScroll resets offset.
+    app.toggle_item_expansion(0);
+    assert!(app.scroll_tool_region(&region, 10));
+    assert_eq!(app.tool_scroll_offset(0), 10);
+    let _ = super::ratatui_host::execute_tui_effect_without_session(
+        pi_plugin::ratatui::TuiEffect::ResetScroll { key: 0 },
+        &mut app,
+        None,
+    );
+    assert_eq!(app.tool_scroll_offset(0), 0);
+}
+
+#[test]
+fn expanded_tool_scroll_hit_testing_maps_wrapped_row_starts_accurately() {
+    use std::sync::Arc;
+    let block = super::layout_cache::CachedTranscriptBlock {
+        transcript_index: Some(0),
+        extension_index: None,
+        tool_group_key: None,
+        lines: Arc::new(vec![
+            Line::from("wrapped header spanning three rows"),
+            Line::from("body 0"),
+            Line::from("body 1"),
+            Line::from("body 2"),
+            Line::from("footer"),
+        ]),
+        links: Arc::new(Vec::new()),
+        images: Arc::new(Vec::new()),
+        tui_spots: Arc::new(Vec::new()),
+        scroll_regions: Arc::new(vec![pi_plugin::ratatui::TuiScrollRegion {
+            key: 0,
+            line_start: 1,
+            line_end: 4,
+            col_start: 2,
+            col_end: 40,
+            total_lines: 30,
+            offset: 0,
+        }]),
+        is_prompt_boundary: false,
+        working: false,
+        start: 10,
+        height: 7,
+        background_spans: Arc::new(Vec::new()),
+        wrapped_row_starts: Some(Arc::new(vec![0, 3, 4, 5, 6])),
+    };
+    assert_eq!(
+        super::controller::scroll_region_visual_rows(&block, &block.scroll_regions[0]),
+        (3, 6)
+    );
+}
+
+#[test]
+fn expanded_tool_scroll_non_fullscreen_mode_does_not_shrink_across_redraws() {
+    let mut app = demo_app();
+    app.viewport.fullscreen = false;
+    app.transcript.show_startup_header = false;
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.host.ui_settings.expanded_tool_max_lines = 24;
+    let long_output = (1..=80)
+        .map(|i| format!("nf-line-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.items.replace_all(vec![TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("nf-bash"),
+        name: "bash".to_string(),
+        detail: Some("seq 1 80".to_string()),
+        input: Some(r#"{"command":"seq 1 80"}"#.to_string()),
+        output: Some(long_output),
+        render_result: None,
+        state: ToolState::Succeeded,
+    }]);
+    app.toggle_item_expansion(0);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 50)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut observed_visible = Vec::new();
+    for _ in 0..5 {
+        terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+        let area = app.viewport.last_transcript_area.get();
+        let layout = super::layout_cache::cached_transcript_layout(
+            &app,
+            area.width,
+            super::view::horizontal_gutter(area.width),
+            app.effective_appearance(),
+        );
+        let block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(0))
+            .expect("tool block");
+        let region = &block.scroll_regions[0];
+        observed_visible.push(region.line_end - region.line_start);
+    }
+    assert!(
+        observed_visible[0] >= 20,
+        "expected cap ~22 on 50-row terminal, got {observed_visible:?}"
+    );
+    assert!(
+        observed_visible.iter().all(|&h| h == observed_visible[0]),
+        "non-fullscreen redraws must keep expanded tool height stable: {observed_visible:?}"
+    );
+}
+
+#[test]
+fn expanded_tool_scroll_preserves_bordered_presentation_frame_and_bottom_indicator() {
+    use pi_plugin::{
+        FrameStyle, Presentation, PresentationDensity, PresentationIconSet,
+        PresentationPreferences, SemanticColor, StyleColor, ViewBlock, ViewLine, ViewSpan,
+    };
+
+    let mut body = Vec::new();
+    for i in 1..=30 {
+        body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::raw(
+            format!("bordered-row-{i:02}"),
+        )])));
+    }
+    let doc = Presentation {
+        frame: FrameStyle::Bordered {
+            title: Some("demo".to_string()),
+            color: StyleColor::semantic(SemanticColor::Border),
+        },
+        icon: None,
+        header: ViewLine::new(vec![ViewSpan::raw("header-title")]),
+        body,
+        footer: None,
+        collapsible: true,
+    };
+    let theme = super::theme::Theme::system(TerminalAppearance::Dark);
+    let rendered = super::presentation::render_presentation_with_scroll(
+        &doc,
+        &super::presentation::PresentationRenderCtx {
+            pad: 1,
+            width: 60,
+            expand_hint: "ctrl+o",
+            code_indent: "  ",
+            hyperlinks: false,
+            mermaid_mode: pi_settings::MermaidModeSetting::Off,
+            show_images: false,
+            animation_frame: 0,
+            preferences: PresentationPreferences {
+                density: PresentationDensity::Comfortable,
+                icon_set: PresentationIconSet::Unicode,
+            },
+            theme: &theme,
+        },
+        Some(super::presentation::StockScrollViewportSpec {
+            key: 5,
+            offset: 4,
+            max_rows: 10,
+            quantize_256: false,
+        }),
+    );
+    let rows: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+    // Top border + 1 header + 10 body rows + bottom border = 13 rows.
+    assert_eq!(rows.len(), 13, "{}", rows.join("\n"));
+    assert!(rows[0].trim().starts_with("╭─ demo"), "{}", rows[0]);
+    assert!(rows[1].contains("header-title"), "{}", rows[1]);
+    assert!(rows[2].contains("bordered-row-05"), "{}", rows[2]);
+    assert!(
+        rows[2].trim().starts_with('│') && rows[2].trim().ends_with('│'),
+        "side borders must remain intact: {:?}",
+        rows[2]
+    );
+    assert!(rows[2].contains('┃') || rows[2].contains('│'));
+    assert!(
+        rows[12].contains("5–14 / 30 ↕")
+            && rows[12].trim().starts_with('╰')
+            && rows[12].trim().ends_with('╯'),
+        "bottom border must carry indicator inside corners: {:?}",
+        rows[12]
+    );
+    assert_eq!(rendered.scroll_regions.len(), 1);
+    assert_eq!(rendered.scroll_regions[0].line_start, 2);
+    assert_eq!(rendered.scroll_regions[0].line_end, 12);
+    assert_eq!(rendered.scroll_regions[0].offset, 4);
 }

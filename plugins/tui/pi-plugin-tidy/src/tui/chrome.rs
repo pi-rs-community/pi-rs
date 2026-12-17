@@ -111,14 +111,18 @@ pub(crate) struct TidyFrameOptions {
     pub(crate) border_style: Style,
     /// Styled spans placed into the top border label.
     pub(crate) title_spans: Vec<Span<'static>>,
+    /// Optional right-aligned styled spans placed into the bottom border (e.g. scroll range).
+    pub(crate) bottom_label: Option<Vec<Span<'static>>>,
     /// Optional `(chip_id, payload)` appended as a clickable copy chip at the end of the top label.
     pub(crate) copy_chip: Option<(String, String)>,
     /// Whether Nerd Font glyphs are active (otherwise ASCII/word fallback).
     pub(crate) icons: bool,
     /// Pure ASCII chrome fallback (`+`, `-`, `|`).
     pub(crate) ascii: bool,
-    /// Optional blank rows inserted inside top and bottom of the frame (`FRAME_PADDING_Y = 1` for closed replies).
-    pub(crate) padding_y: usize,
+    /// Optional blank rows inserted inside the top of the frame (`FRAME_PADDING_Y = 1` for closed replies).
+    pub(crate) padding_top: usize,
+    /// Optional blank rows inserted inside the bottom of the frame (`FRAME_PADDING_Y = 1` for final replies).
+    pub(crate) padding_bottom: usize,
     /// Whether to apply a `copied` flash label for `copy_chip` right now.
     pub(crate) chip_copied: bool,
 }
@@ -134,10 +138,12 @@ impl TidyFrameOptions {
             lead: 1,
             border_style,
             title_spans: Vec::new(),
+            bottom_label: None,
             copy_chip: None,
             icons: true,
             ascii: false,
-            padding_y: 0,
+            padding_top: 0,
+            padding_bottom: 0,
             chip_copied: false,
         }
     }
@@ -149,7 +155,7 @@ impl TidyFrameOptions {
 
     /// Row index where the first body line starts inside the rendered frame.
     pub(crate) fn body_row_offset(&self) -> usize {
-        1 + self.padding_y
+        1 + self.padding_top
     }
 
     /// Column index where the first cell of each body line starts inside the rendered frame.
@@ -498,7 +504,7 @@ pub(crate) fn render_tidy_frame_lines(
         Line::from(row)
     };
 
-    let mut out = Vec::with_capacity(body_lines.len() + 2 + opts.padding_y * 2);
+    let mut out = Vec::with_capacity(body_lines.len() + 2 + opts.padding_top + opts.padding_bottom);
     out.push(top_line);
 
     let make_empty_body_row = || {
@@ -516,7 +522,7 @@ pub(crate) fn render_tidy_frame_lines(
         Line::from(row)
     };
 
-    for _ in 0..opts.padding_y {
+    for _ in 0..opts.padding_top {
         out.push(make_empty_body_row());
     }
 
@@ -552,18 +558,40 @@ pub(crate) fn render_tidy_frame_lines(
         out.push(Line::from(row));
     }
 
-    for _ in 0..opts.padding_y {
+    for _ in 0..opts.padding_bottom {
         out.push(make_empty_body_row());
     }
 
-    let mut bottom = Vec::with_capacity(2);
+    let mut bottom = Vec::with_capacity(5);
     if !prefix_str.is_empty() {
         bottom.push(Span::raw(prefix_str));
     }
-    bottom.push(Span::styled(
-        format!("{bl}{}{br}", horiz.repeat(inner_w)),
-        opts.border_style,
-    ));
+    if let Some(label_spans) = opts.bottom_label.as_ref().filter(|s| !s.is_empty()) {
+        let label_w = spans_width(label_spans);
+        let tail = 2usize.min(inner_w.saturating_sub(label_w + 3));
+        if tail >= 1 && inner_w >= label_w + tail + 3 {
+            let left_rule = inner_w - label_w - tail - 2;
+            bottom.push(Span::styled(
+                format!("{bl}{} ", horiz.repeat(left_rule)),
+                opts.border_style,
+            ));
+            bottom.extend(label_spans.iter().cloned());
+            bottom.push(Span::styled(
+                format!(" {}{br}", horiz.repeat(tail)),
+                opts.border_style,
+            ));
+        } else {
+            bottom.push(Span::styled(
+                format!("{bl}{}{br}", horiz.repeat(inner_w)),
+                opts.border_style,
+            ));
+        }
+    } else {
+        bottom.push(Span::styled(
+            format!("{bl}{}{br}", horiz.repeat(inner_w)),
+            opts.border_style,
+        ));
+    }
     out.push(Line::from(bottom));
 
     (out, spots)

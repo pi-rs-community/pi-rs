@@ -26,6 +26,7 @@ pub(in crate::tui) struct CachedTranscriptBlock {
     pub(in crate::tui) links: Arc<Vec<crate::markdown::RenderedLink>>,
     pub(in crate::tui) images: Arc<Vec<crate::markdown::RenderedImage>>,
     pub(in crate::tui) tui_spots: Arc<Vec<pi_plugin::ratatui::TuiSpot>>,
+    pub(in crate::tui) scroll_regions: Arc<Vec<pi_plugin::ratatui::TuiScrollRegion>>,
     pub(in crate::tui) is_prompt_boundary: bool,
     pub(in crate::tui) working: bool,
     pub(in crate::tui) start: usize,
@@ -88,6 +89,11 @@ fn hash_display_settings(app: &App) -> u64 {
         .presentation_icon_set
         .as_str()
         .hash(&mut hasher);
+    app.host
+        .ui_settings
+        .expanded_tool_max_lines
+        .hash(&mut hasher);
+    app.effective_expanded_tool_max_lines().hash(&mut hasher);
     std::mem::discriminant(&app.host.ui_settings.quiet_startup).hash(&mut hasher);
     hasher.finish()
 }
@@ -101,6 +107,12 @@ fn item_dynamic_stamp(
 ) -> u64 {
     let mut meta_hasher = DefaultHasher::new();
     let mut has_stamp = false;
+    let scroll_off = app.tool_scroll_offset(index as u64);
+    if scroll_off > 0 {
+        5u8.hash(&mut meta_hasher);
+        scroll_off.hash(&mut meta_hasher);
+        has_stamp = true;
+    }
     if let (Some(entries), Some(env)) = (mw_entries, mw_env)
         && let Some(mw_stamp) = app
             .host
@@ -402,81 +414,92 @@ fn render_transcript_block(
         TranscriptItem::User(_) | TranscriptItem::Assistant { .. }
     );
     let transcript_index = (index < app.transcript.items.len()).then_some(index);
-    let (lines, links, images, tui_spots, content_height, background_spans, wrapped_row_starts) =
-        if let Some(doc) = ext_presentation {
-            let expand_hint = app.expand_key_hint();
-            let rendered_item = crate::tui::presentation::render_presentation(
-                doc,
-                &crate::tui::presentation::PresentationRenderCtx {
-                    pad: usize::from(app.host.ui_settings.output_pad),
-                    width: usize::from(width.max(1)),
-                    expand_hint: &expand_hint,
-                    code_indent: &app.host.ui_settings.code_block_indent,
-                    hyperlinks: crate::tui::terminal::supports_osc8_hyperlinks(),
-                    mermaid_mode: app.host.ui_settings.mermaid_mode,
-                    show_images: app.host.ui_settings.show_images,
-                    animation_frame: app.viewport.animation_frame,
-                    preferences: app.host.ui_settings.presentation_preferences(),
-                    theme: &theme,
-                },
-            );
-            if rendered_item.lines.is_empty() {
-                return None;
-            }
-            let (content_height, mut spans, row_starts) =
-                measure_wrapped_lines_detailed(&rendered_item.lines, width.max(1));
-            if let Some(card_bg) = rendered_item.background {
-                spans = vec![(0, content_height, card_bg)];
-            }
-            (
-                Arc::new(rendered_item.lines),
-                Arc::new(rendered_item.links),
-                Arc::new(rendered_item.images),
-                Arc::new(rendered_item.tui_spots),
-                content_height,
-                Arc::new(spans),
-                row_starts.map(Arc::new),
-            )
-        } else if let Some(lines) = rendered {
-            let (height, spans, row_starts) = measure_wrapped_lines_detailed(&lines, width.max(1));
-            (
-                Arc::new(lines),
-                Arc::new(Vec::new()),
-                Arc::new(Vec::new()),
-                Arc::new(Vec::new()),
-                height,
-                Arc::new(spans),
-                row_starts.map(Arc::new),
-            )
-        } else {
-            let rendered_item = render_rich_transcript_item(
-                app,
-                index,
-                item,
-                width,
-                appearance,
-                markdown_appearance,
-                &theme,
-                working_elapsed_seconds,
-            );
-            if rendered_item.lines.is_empty() {
-                return None;
-            }
-            let (content_height, mut spans, row_starts) =
-                measure_wrapped_lines_detailed(&rendered_item.lines, width.max(1));
-            if let Some(card_bg) = rendered_item.background {
-                spans = vec![(0, content_height, card_bg)];
-            }
-            (
-                Arc::new(rendered_item.lines),
-                Arc::new(rendered_item.links),
-                Arc::new(rendered_item.images),
-                Arc::new(rendered_item.tui_spots),
-                content_height,
-                Arc::new(spans),
-                row_starts.map(Arc::new),
-            )
-        };
+    let (
+        lines,
+        links,
+        images,
+        tui_spots,
+        scroll_regions,
+        content_height,
+        background_spans,
+        wrapped_row_starts,
+    ) = if let Some(doc) = ext_presentation {
+        let expand_hint = app.expand_key_hint();
+        let rendered_item = crate::tui::presentation::render_presentation(
+            doc,
+            &crate::tui::presentation::PresentationRenderCtx {
+                pad: usize::from(app.host.ui_settings.output_pad),
+                width: usize::from(width.max(1)),
+                expand_hint: &expand_hint,
+                code_indent: &app.host.ui_settings.code_block_indent,
+                hyperlinks: crate::tui::terminal::supports_osc8_hyperlinks(),
+                mermaid_mode: app.host.ui_settings.mermaid_mode,
+                show_images: app.host.ui_settings.show_images,
+                animation_frame: app.viewport.animation_frame,
+                preferences: app.host.ui_settings.presentation_preferences(),
+                theme: &theme,
+            },
+        );
+        if rendered_item.lines.is_empty() {
+            return None;
+        }
+        let (content_height, mut spans, row_starts) =
+            measure_wrapped_lines_detailed(&rendered_item.lines, width.max(1));
+        if let Some(card_bg) = rendered_item.background {
+            spans = vec![(0, content_height, card_bg)];
+        }
+        (
+            Arc::new(rendered_item.lines),
+            Arc::new(rendered_item.links),
+            Arc::new(rendered_item.images),
+            Arc::new(rendered_item.tui_spots),
+            Arc::new(rendered_item.scroll_regions),
+            content_height,
+            Arc::new(spans),
+            row_starts.map(Arc::new),
+        )
+    } else if let Some(lines) = rendered {
+        let (height, spans, row_starts) = measure_wrapped_lines_detailed(&lines, width.max(1));
+        (
+            Arc::new(lines),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            height,
+            Arc::new(spans),
+            row_starts.map(Arc::new),
+        )
+    } else {
+        let rendered_item = render_rich_transcript_item(
+            app,
+            index,
+            item,
+            width,
+            appearance,
+            markdown_appearance,
+            &theme,
+            working_elapsed_seconds,
+        );
+        if rendered_item.lines.is_empty() {
+            return None;
+        }
+        let (content_height, mut spans, row_starts) =
+            measure_wrapped_lines_detailed(&rendered_item.lines, width.max(1));
+        if let Some(card_bg) = rendered_item.background {
+            spans = vec![(0, content_height, card_bg)];
+        }
+        (
+            Arc::new(rendered_item.lines),
+            Arc::new(rendered_item.links),
+            Arc::new(rendered_item.images),
+            Arc::new(rendered_item.tui_spots),
+            Arc::new(rendered_item.scroll_regions),
+            content_height,
+            Arc::new(spans),
+            row_starts.map(Arc::new),
+        )
+    };
     let height = content_height;
     Some(CachedTranscriptBlock {
         transcript_index,
@@ -486,6 +509,7 @@ fn render_transcript_block(
         links,
         images,
         tui_spots,
+        scroll_regions,
         is_prompt_boundary,
         working,
         start: 0,
@@ -562,6 +586,7 @@ fn cached_to_rendered_block(block: &CachedTranscriptBlock) -> pi_plugin::ratatui
         group_key: block.tool_group_key.clone(),
         lines: Arc::clone(&block.lines),
         spots: Arc::clone(&block.tui_spots),
+        scroll_regions: Arc::clone(&block.scroll_regions),
         background_spans: Arc::clone(&block.background_spans),
         is_prompt_boundary: block.is_prompt_boundary,
         working: block.working,
@@ -696,6 +721,7 @@ fn assemble_transcript_layout_with_middleware(
             links,
             images,
             tui_spots: rb.spots,
+            scroll_regions: rb.scroll_regions,
             is_prompt_boundary: rb.is_prompt_boundary,
             working: rb.working,
             start,

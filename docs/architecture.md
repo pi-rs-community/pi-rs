@@ -1753,15 +1753,19 @@ filters, ignore files, canonical-path deduplication, managed npm/git installatio
 `npmCommand`, and `PI_OFFLINE` are hidden behind that Interface. The Node Adapter receives only the
 ordered `extensionPaths` load list and loads TS/JS with Jiti `moduleCache: false` (canonicalizing
 symlink targets before `jiti.import` while keeping logical paths for source info and diagnostics);
-it has no settings, source, installation, filtering, or precedence policy. Matching `legacy/pi`, a
-per-extension import or factory failure rolls back only that extension's partial registrations
-(callbacks, hooks, tools, commands, flags, providers, MCP servers, event listeners, shortcuts, and
-transcript renderers) and emits an error diagnostic surfaced under `[Extension issues]` (and stderr
-in non-TUI modes) instead of aborting session startup. Similarly, `ProductSessionFactory` uses
+it has no settings, source, installation, filtering, or precedence policy. Matching `legacy/pi` on
+startup (`reason: "startup"`), a per-extension import or factory failure rolls back only that
+extension's partial registrations (callbacks, hooks, tools, commands, flags, providers, MCP
+servers, event listeners, shortcuts, and transcript renderers) and emits an error diagnostic
+surfaced under `[Extension issues]` (and stderr in non-TUI modes) instead of aborting session
+startup; during `/reload` (`reason: "reload"`), extension load failures still reject generation
+preparation so the previous live generation stays intact. Similarly, `ProductSessionFactory` uses
 `NativePluginLoader::discover_with_diagnostics` and `NativePlugins::apply_runtime_resilient` so
-native plugin reconciliation, ABI/manifest, or initialization errors degrade to
-`[Native plugin issues]` diagnostics while healthy plugins still load (`NativePluginLoader::discover`
-remains strict for authoring/bundle validation). JavaScript functions stay in a Node-owned
+auto-discovered native plugin reconciliation, ABI/manifest, or initialization errors degrade to
+`[Native plugin issues]` diagnostics while healthy plugins still load, whereas explicitly requested
+`--native-plugin` paths (`config.native_plugins`) fail fast so CLI/eval invocations never silently
+run without the requested plugin (`NativePluginLoader::discover` remains strict for authoring/bundle
+validation). JavaScript functions stay in a Node-owned
 callback table. `snapshotHooks` returns the active callback IDs and their extension owners for one
 hook in extension load order, then subscription order within each extension. The host reserves
 every extension's position during generation preparation, including extensions with no initial
@@ -5103,7 +5107,7 @@ from first-class Rust Ratatui TUI plugins:
   `StyleColor::Semantic`, theme-customizable `StyleColor::Slot { key, fallback }` (resolved
   against optional `"slots"` in custom `theme.json`, with automatic semantic fallback and
   256-color quantization), or `StyleColor::Rgb`.
-- **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`, Ratatui ABI 3):** Default-off feature
+- **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`, Ratatui ABI 4):** Default-off feature
   backed directly by `ratatui-core` + `ratatui-widgets` (zero `crossterm` or OS terminal I/O;
   default builds of `pi-plugin`, `pi-runtime`, `pi-plugin-manager`, `pi-plugin-tidy`,
   `pi-plugin-starline`, `pi`,
@@ -5138,16 +5142,23 @@ from first-class Rust Ratatui TUI plugins:
     `handle_key(key, area)`, `handle_paste(text)`, and `hover_cursor`, and returning
     `TuiOverlayUpdate::{Handled, Ignored, Complete, CompleteWithEffect, Cancel, CancelWithEffect}`,
   - Shared chrome helpers in `pi_plugin::ratatui::chrome` (`DISPLAY_MATH_ENVIRONMENTS`,
-    `truncate_width`, `paint_line_with_bg`, `centered_window`, `selector_query_matches`, `BoxChars`).
+    `truncate_width`, `paint_line_with_bg`, `centered_window`, `selector_query_matches`, `BoxChars`,
+    `clip_scrollable_view_with_offset`).
   - Host services (`TuiHost`) expose host theme tokens, width-aware cached entry/tool rendering,
     Markdown (backed by `StreamingMarkdownCache` when streaming), unified/split diffs honoring
     `DiffRenderRequest::context_lines`, syntax highlighting, LaTeX math rendering, `TuiRepaintHandle`
-    wakers, and host-owned UI `extension_statuses()` using `ratatui-core` types exclusively—without
-    duplicating session or domain metrics in `pi-plugin`. `TuiEffect` additionally supports
-    HTTP(S)-only `OpenUrl`, draft-preserving `RunCommand` (allowing plugins to invoke `/model`,
-    `/thinking`, `/tree`, etc. without hardcoding host view enums in `pi-plugin`), and
-    `RequestRepaintAfterMs` timer repaints.
-- **Plugin-Owned State, Shared `pi-tui-support`, & Optional Settings Ports (ABI 45 / Ratatui ABI 3):**
+    wakers, host-owned UI `extension_statuses()`, and scrollable viewport state
+    (`TuiHost::{scroll_offset, clip_scrollable_view}`, `TuiLayoutEnv::expanded_tool_max_lines`,
+    `TuiScrollRegion` / `ScrollClipMeta` / `ScrollClippedView` on `RenderedView` and `RenderedBlock`)
+    using `ratatui-core` types exclusively—without duplicating session or domain metrics in
+    `pi-plugin`. `TuiEffect` additionally supports `ResetScroll { key }`, HTTP(S)-only `OpenUrl`,
+    draft-preserving `RunCommand` (allowing plugins to invoke `/model`, `/thinking`, `/tree`, etc.
+    without hardcoding host view enums in `pi-plugin`), and `RequestRepaintAfterMs` timer repaints.
+    `apps/pi-cli` owns `tool_scroll_offsets: HashMap<u64, usize>` (cleared on collapse, `Ctrl+O`,
+    `TuiEffect::ResetScroll`, clear, and session rebind), routes mouse-wheel events to hovered
+    `TuiScrollRegion`s first (mapping logical rows through `wrapped_row_starts`), and automatically
+    chains through to outer transcript scrolling at top/bottom boundaries.
+- **Plugin-Owned State, Shared `pi-tui-support`, & Optional Settings Ports (ABI 48 / Ratatui ABI 4):**
   `pi-plugin` stays free of host settings persistence (`PrepareContext` and `CommandContext` carry
   only domain-neutral `Environment`) and free of Coding/Git/Workspace concepts.
   `SessionContext::context_budget()` and `SessionContext::pending_messages()` alongside existing
@@ -5161,12 +5172,12 @@ from first-class Rust Ratatui TUI plugins:
   (`ratatui` feature) and standalone `cdylib` builds both attach file-backed stores persisting to
   `<agent_dir>/{tidy,starline}.json` and trusted `<cwd>/.pi/{tidy,starline}.json` without leaking
   settings concepts into `pi-plugin` or `pi-settings`.
-- **Native `cdylib` Ratatui Plugins (ABI 47 / Ratatui ABI 3):** External dynamic-library plugins enable
+- **Native `cdylib` Ratatui Plugins (ABI 48 / Ratatui ABI 4):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v47` (headless fallback)
-  and `pi_plugin_create_tui_v47` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v48` (headless fallback)
+  and `pi_plugin_create_tui_v48` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
-  (`RATATUI_PLUGIN_ABI_VERSION = 3`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
+  (`RATATUI_PLUGIN_ABI_VERSION = 4`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
   from `RATATUI_PLUGIN_ABI_VERSION`, `ratatui-core`/`ratatui-widgets` versions, and target/rustc
   metadata) verified by `pi-plugin-manager` before resolving the Ratatui constructor; plain native
   `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and Ratatui `cdylib` plugins load
@@ -5187,7 +5198,9 @@ from first-class Rust Ratatui TUI plugins:
   `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakSession`) so background
   progress bridges never create shutdown/drop reference cycles.
 - **User display & composer preferences (`pi-settings` & `/settings`):** `presentationDensity`
-  (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), and
+  (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), `expandedToolMaxLines`
+  (`0..=500`, default `24`, `0` = unlimited, additionally viewport-clamped to
+  `max(6, transcript_budget_height / 2)` for stock Pi and Ratatui plugin expanded tools), and
   `pasteCollapseLines` (`0` = off, `2..=10` custom threshold, default `11` matching Pi's `>10`
   lines / `>1000` chars rule) persist in `settings.json` and are editable interactively in
   `/settings`. Native composer paste collapse folds large pastes into Pi-compatible
@@ -5220,7 +5233,7 @@ from first-class Rust Ratatui TUI plugins:
   rails and wire-compatible `"pi-tidy:turn"` `SessionEntry::Custom` persistence, mouse hover
   `TuiSpot`s (OSC 22 pointer), full-buffer `TuiCopyFilter`, `/tidy turn [number|last]`, scoped
   `/tidy [global|project] ...` subcommands with smart project-override default resolution, and the
-  live-preview 29-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
+  live-preview 30-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
 - **Self-contained Starline plugin (`plugins/tui/pi-plugin-starline`):** First-party Ratatui
   plugin wired into `pi-coding` behind `features = ["ratatui"]` alongside `pi-plugin-tidy` (default
   `enabled: false` in `<agent_dir>/starline.json` + trusted `<cwd>/.pi/starline.json`; toggled via

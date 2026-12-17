@@ -1272,3 +1272,67 @@ fn auto_classifier_and_daemon_settings_are_global_only_and_validate_bounds() {
     assert!(schema["properties"]["permissions"]["properties"]["autoClassifier"].is_object());
     assert!(schema["properties"]["daemon"]["properties"]["midRunPromptMode"].is_object());
 }
+
+#[test]
+fn expanded_tool_max_lines_defaults_validation_and_persistence() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+
+    // Default value is 24.
+    assert_eq!(
+        pi_settings::SettingsValues::default().expanded_tool_max_lines,
+        24
+    );
+    let manager = SettingsManager::new(&agent_dir);
+    let initial = manager.load(&SettingsContext::new(&project_dir, false));
+    assert_eq!(initial.effective().expanded_tool_max_lines, 24);
+
+    // 0 disables clamping.
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({ "expandedToolMaxLines": 0 }),
+    );
+    let disabled = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(disabled.diagnostics().is_empty());
+    assert_eq!(disabled.effective().expanded_tool_max_lines, 0);
+
+    // Custom valid value parses cleanly.
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({ "expandedToolMaxLines": 40 }),
+    );
+    let custom = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(custom.diagnostics().is_empty());
+    assert_eq!(custom.effective().expanded_tool_max_lines, 40);
+
+    // Values > 500 emit a diagnostic and fall back to default 24.
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({ "expandedToolMaxLines": 501 }),
+    );
+    let invalid = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(
+        invalid
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("expandedToolMaxLines")),
+        "expected diagnostic for out-of-range expandedToolMaxLines, got {:?}",
+        invalid.diagnostics()
+    );
+    assert_eq!(invalid.effective().expanded_tool_max_lines, 24);
+
+    // UiSettingUpdate persists expandedToolMaxLines and survives reload.
+    manager
+        .set_ui_setting(pi_settings::UiSettingUpdate::ExpandedToolMaxLines(60))
+        .unwrap();
+    let reloaded = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(reloaded.diagnostics().is_empty());
+    assert_eq!(reloaded.effective().expanded_tool_max_lines, 60);
+
+    // Schema advertises expandedToolMaxLines with bounds 0..=500 and default 24.
+    let schema = pi_settings::settings_json_schema();
+    assert_eq!(schema["properties"]["expandedToolMaxLines"]["minimum"], 0);
+    assert_eq!(schema["properties"]["expandedToolMaxLines"]["maximum"], 500);
+    assert_eq!(schema["properties"]["expandedToolMaxLines"]["default"], 24);
+}

@@ -618,6 +618,7 @@ mod tests {
             links: Arc::new(Vec::new()),
             images: Arc::new(Vec::new()),
             tui_spots: Arc::new(Vec::new()),
+            scroll_regions: Arc::new(Vec::new()),
             is_prompt_boundary: false,
             working: false,
             start: 10,

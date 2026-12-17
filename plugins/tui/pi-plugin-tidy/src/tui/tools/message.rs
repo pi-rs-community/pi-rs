@@ -157,6 +157,7 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
                 return Some(RenderedView {
                     lines,
                     spots,
+                    scroll_regions: Vec::new(),
                     background_spans: Vec::new(),
                     host_attachments,
                 });
@@ -215,6 +216,7 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
         Some(RenderedView {
             lines,
             spots,
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments,
         })
@@ -335,6 +337,7 @@ pub(crate) fn render_tidy_user_message(
     Some(RenderedView {
         lines,
         spots,
+        scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments,
     })
@@ -454,6 +457,7 @@ pub(crate) fn render_tidy_error_card(
     RenderedView {
         lines,
         spots,
+        scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments: None,
     }
@@ -587,6 +591,7 @@ pub(crate) fn render_tidy_shell_card(
     RenderedView {
         lines,
         spots,
+        scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments: None,
     }
@@ -691,6 +696,7 @@ pub(crate) fn render_tidy_summary_card(
     RenderedView {
         lines,
         spots,
+        scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments,
     }

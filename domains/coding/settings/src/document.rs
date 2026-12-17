@@ -163,6 +163,7 @@ pub(crate) fn decode_values(
                     value.clamp(2, 11) as u8
                 }
             }),
+        expanded_tool_max_lines: decode_expanded_tool_max_lines(document, origin, diagnostics),
         autocomplete_max_visible: optional_u64(
             document,
             "autocompleteMaxVisible",
@@ -243,6 +244,30 @@ pub(crate) fn decode_values(
         ),
         images: decode_images(document, origin, diagnostics),
     }
+}
+
+const DEFAULT_EXPANDED_TOOL_MAX_LINES: u16 = 24;
+const MAX_EXPANDED_TOOL_MAX_LINES: u64 = 500;
+
+fn decode_expanded_tool_max_lines(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> u16 {
+    optional_u64(document, "expandedToolMaxLines", origin, diagnostics)
+        .and_then(|value| {
+            if value <= MAX_EXPANDED_TOOL_MAX_LINES {
+                Some(value as u16)
+            } else {
+                invalid(
+                    origin,
+                    format!("expandedToolMaxLines must be <= {MAX_EXPANDED_TOOL_MAX_LINES}"),
+                    diagnostics,
+                );
+                None
+            }
+        })
+        .unwrap_or(DEFAULT_EXPANDED_TOOL_MAX_LINES)
 }
 
 fn decode_quiet_startup(

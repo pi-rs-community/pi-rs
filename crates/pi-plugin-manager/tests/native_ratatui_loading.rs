@@ -236,6 +236,7 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         code_block_indent: "  ",
         hyperlinks: false,
         show_images: false,
+        expanded_tool_max_lines: None,
         env: &env_store,
     };
     let mut header_buf = Buffer::empty(Rect::new(0, 0, 40, 1));

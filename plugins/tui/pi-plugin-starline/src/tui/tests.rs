@@ -219,6 +219,7 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         code_block_indent: "  ",
         hyperlinks: false,
         show_images: false,
+        expanded_tool_max_lines: None,
         env: runtime_env,
     }
 }

@@ -88,6 +88,7 @@ impl TidyTranscriptMiddleware {
         env.code_block_indent.hash(&mut h);
         env.hyperlinks.hash(&mut h);
         env.show_images.hash(&mut h);
+        env.expanded_tool_max_lines.hash(&mut h);
         env.cwd().hash(&mut h);
         env.active_provider.hash(&mut h);
         env.active_model.hash(&mut h);
@@ -479,7 +480,11 @@ impl TidyTranscriptMiddleware {
                     entry.meta_version.hash(&mut h);
                     match &entry.kind {
                         TranscriptEntryKind::Tool { id, .. } => {
-                            self.ui_state.group_tool_expanded(idx).hash(&mut h);
+                            let expanded_l2 = self.ui_state.group_tool_expanded(idx);
+                            expanded_l2.hash(&mut h);
+                            if expanded_l2 {
+                                host.scroll_offset(idx as u64).hash(&mut h);
+                            }
                             if let Some(notices) = anchored_by_tool.get(id.as_str()) {
                                 notices.len().hash(&mut h);
                                 if let Ok(rt) = self.ui_state.runtime.read() {
@@ -828,6 +833,7 @@ impl TidyTranscriptMiddleware {
             group_key: None,
             lines: Arc::new(lines),
             spots: Arc::new(spots),
+            scroll_regions: Arc::new(Vec::new()),
             background_spans: Arc::new(Vec::new()),
             is_prompt_boundary: true,
             working: false,
@@ -1213,6 +1219,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 .or_else(|| failed_last_index(entries, turn))
                         };
                         if let Some(vidx) = visible_idx {
+                            let folded_gap = if cfg.folded_reply_gap { GAP_PART } else { 0 };
                             if Some(vidx) == turn.final_reply_index
                                 && let Some(mut reply_block) = self.render_final_reply_cached(
                                     cache_epoch,
@@ -1226,7 +1233,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                     host,
                                 )
                             {
-                                reply_block.gap_before = Some(0);
+                                reply_block.gap_before = Some(folded_gap);
                                 blocks.push(reply_block);
                             } else if let Some(mut block) = self.render_tidy_item_cached(
                                 cache_epoch,
@@ -1237,7 +1244,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 env,
                                 host,
                             ) {
-                                block.gap_before = Some(0);
+                                block.gap_before = Some(folded_gap);
                                 blocks.push(block);
                             }
                         }
@@ -1372,6 +1379,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                             RenderedView {
                                                 lines: n_lines,
                                                 spots: n_spots,
+                                                scroll_regions: Vec::new(),
                                                 background_spans: Vec::new(),
                                                 host_attachments: n_attachments,
                                             },
@@ -1593,6 +1601,12 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                     && let Ok(index) = idx_str.parse::<usize>()
                 {
                     self.ui_state.toggle_group_tool(group_key, index);
+                    if !self.ui_state.group_tool_expanded(index) {
+                        return TuiEffect::batch(vec![
+                            TuiEffect::Handled,
+                            TuiEffect::ResetScroll { key: index as u64 },
+                        ]);
+                    }
                     return TuiEffect::Handled;
                 }
                 TuiEffect::None
@@ -1613,6 +1627,12 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                     && let Ok(idx) = idx_s.parse::<usize>()
                 {
                     self.ui_state.toggle_folded_section(idx, section_id);
+                    if !self.ui_state.section_is_open(idx, section_id) {
+                        return TuiEffect::batch(vec![
+                            TuiEffect::Handled,
+                            TuiEffect::ResetScroll { key: idx as u64 },
+                        ]);
+                    }
                     return TuiEffect::Handled;
                 }
                 TuiEffect::None

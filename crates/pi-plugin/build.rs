@@ -91,7 +91,7 @@ fn main() {
     );
 
     if std::env::var_os("CARGO_FEATURE_RATATUI").is_some() {
-        const RATATUI_ABI_STR: &str = "3";
+        const RATATUI_ABI_STR: &str = "4";
         let mut ratatui_hash = Fnv1a64::new();
         ratatui_hash.field("ratatui-abi", RATATUI_ABI_STR.as_bytes());
         ratatui_hash.field("sdk-version", env!("CARGO_PKG_VERSION").as_bytes());

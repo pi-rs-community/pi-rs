@@ -182,70 +182,10 @@ fn handle_mouse_body(
             return (None, dirty);
         }
         MouseEventKind::ScrollUp => {
-            if app.modal.trust_prompt.is_none()
-                && let Some(effect) =
-                    crate::tui::ratatui_host::dispatch_tui_region_mouse(app, mouse)
-            {
-                app.host.pending_tui_effects.push(effect);
-                app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
-                return (None, true);
-            }
-            let had_selection = app.viewport.screen_selection.take().is_some();
-            let had_auto_scroll = app.viewport.selection_auto_scroll.take().is_some();
-            let hover_cleared = clear_tui_hover(app);
-            let mut dirty = had_selection || had_auto_scroll || hover_cleared;
-            if app.modal.trust_prompt.is_none() {
-                let lines = app.viewport.scroll_input.lines(ScrollDirection::Up);
-                let moved = app.scroll_transcript_up(lines);
-                let scrollbar_was_visible = app
-                    .viewport
-                    .scrollbar_interaction
-                    .transient_visible_until
-                    .is_some_and(|until| now < until);
-                app.viewport.scrollbar_interaction.mark_activity(now);
-                if moved
-                    || (!scrollbar_was_visible
-                        && app
-                            .transcript_scroll_max()
-                            .is_none_or(|max_scroll| max_scroll > 0))
-                {
-                    dirty = true;
-                }
-            }
-            return (None, dirty);
+            return handle_mouse_wheel(mouse, app, now, ScrollDirection::Up);
         }
         MouseEventKind::ScrollDown => {
-            if app.modal.trust_prompt.is_none()
-                && let Some(effect) =
-                    crate::tui::ratatui_host::dispatch_tui_region_mouse(app, mouse)
-            {
-                app.host.pending_tui_effects.push(effect);
-                app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
-                return (None, true);
-            }
-            let had_selection = app.viewport.screen_selection.take().is_some();
-            let had_auto_scroll = app.viewport.selection_auto_scroll.take().is_some();
-            let hover_cleared = clear_tui_hover(app);
-            let mut dirty = had_selection || had_auto_scroll || hover_cleared;
-            if app.modal.trust_prompt.is_none() {
-                let lines = app.viewport.scroll_input.lines(ScrollDirection::Down);
-                let moved = app.scroll_transcript_down(lines);
-                let scrollbar_was_visible = app
-                    .viewport
-                    .scrollbar_interaction
-                    .transient_visible_until
-                    .is_some_and(|until| now < until);
-                app.viewport.scrollbar_interaction.mark_activity(now);
-                if moved
-                    || (!scrollbar_was_visible
-                        && app
-                            .transcript_scroll_max()
-                            .is_none_or(|max_scroll| max_scroll > 0))
-                {
-                    dirty = true;
-                }
-            }
-            return (None, dirty);
+            return handle_mouse_wheel(mouse, app, now, ScrollDirection::Down);
         }
         MouseEventKind::Down(MouseButton::Left) => {
             app.viewport.suppress_next_left_mouse_up = false;
@@ -708,6 +648,138 @@ pub(in crate::tui) fn step_selection_auto_scroll(
         .scrollbar_interaction
         .mark_activity(Instant::now());
     true
+}
+
+pub(in crate::tui) fn scroll_region_visual_rows(
+    block: &crate::tui::layout_cache::CachedTranscriptBlock,
+    region: &pi_plugin::ratatui::TuiScrollRegion,
+) -> (usize, usize) {
+    if region.line_start >= region.line_end {
+        return (0, 0);
+    }
+    let Some(starts) = block.wrapped_row_starts.as_ref() else {
+        return (region.line_start, region.line_end);
+    };
+    let vis_start = starts
+        .get(region.line_start)
+        .copied()
+        .unwrap_or(block.height);
+    let vis_end = if region.line_end >= starts.len() {
+        block.height
+    } else {
+        starts[region.line_end]
+    };
+    (vis_start, vis_end)
+}
+
+fn dispatch_transcript_scroll_region(
+    app: &mut App,
+    column: u16,
+    row: u16,
+    delta_lines: isize,
+) -> bool {
+    if delta_lines == 0 {
+        return false;
+    }
+    let area = app.viewport.last_transcript_area.get();
+    if area.is_empty()
+        || column < area.x
+        || column >= area.right()
+        || row < area.y
+        || row >= area.bottom()
+    {
+        return false;
+    }
+    let content_width =
+        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let gutter = horizontal_gutter(area.width);
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
+    let viewport = usize::from(area.height);
+    let max_scroll = layout.line_count.saturating_sub(viewport);
+    let scroll = app.transcript_scroll_top(max_scroll);
+    let target_line = scroll.saturating_add(usize::from(row.saturating_sub(area.y)));
+    let target_col = usize::from(column.saturating_sub(area.x));
+    if target_col >= usize::from(content_width) {
+        return false;
+    }
+
+    let Some(block) = find_block_at_line(&layout.blocks, target_line) else {
+        return false;
+    };
+    if block.scroll_regions.is_empty() {
+        return false;
+    }
+    let rel_line = target_line.saturating_sub(block.start);
+    let matched = block
+        .scroll_regions
+        .iter()
+        .filter(|region| {
+            let (vis_start, vis_end) = scroll_region_visual_rows(block, region);
+            rel_line >= vis_start
+                && rel_line < vis_end
+                && target_col >= region.col_start
+                && target_col < region.col_end
+        })
+        .min_by_key(|region| {
+            region
+                .line_end
+                .saturating_sub(region.line_start)
+                .saturating_mul(region.col_end.saturating_sub(region.col_start))
+        })
+        .cloned();
+    let Some(region) = matched else {
+        return false;
+    };
+    app.scroll_tool_region(&region, delta_lines)
+}
+
+fn handle_mouse_wheel(
+    mouse: MouseEvent,
+    app: &mut App,
+    now: Instant,
+    dir: ScrollDirection,
+) -> (Option<String>, bool) {
+    if app.modal.trust_prompt.is_none()
+        && let Some(effect) = crate::tui::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+    {
+        app.host.pending_tui_effects.push(effect);
+        app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
+        return (None, true);
+    }
+    let had_selection = app.viewport.screen_selection.take().is_some();
+    let had_auto_scroll = app.viewport.selection_auto_scroll.take().is_some();
+    app.viewport.last_click = None;
+    let hover_cleared = clear_tui_hover(app);
+    let mut dirty = had_selection || had_auto_scroll || hover_cleared;
+    if app.modal.trust_prompt.is_none() {
+        let lines = app.viewport.scroll_input.lines(dir);
+        let delta = match dir {
+            ScrollDirection::Up => -(isize::try_from(lines).unwrap_or(isize::MAX)),
+            ScrollDirection::Down => isize::try_from(lines).unwrap_or(isize::MAX),
+        };
+        if dispatch_transcript_scroll_region(app, mouse.column, mouse.row, delta) {
+            return (None, true);
+        }
+        let moved = match dir {
+            ScrollDirection::Up => app.scroll_transcript_up(lines),
+            ScrollDirection::Down => app.scroll_transcript_down(lines),
+        };
+        let scrollbar_was_visible = app
+            .viewport
+            .scrollbar_interaction
+            .transient_visible_until
+            .is_some_and(|until| now < until);
+        app.viewport.scrollbar_interaction.mark_activity(now);
+        if moved
+            || (!scrollbar_was_visible
+                && app
+                    .transcript_scroll_max()
+                    .is_none_or(|max_scroll| max_scroll > 0))
+        {
+            dirty = true;
+        }
+    }
+    (None, dirty)
 }
 
 fn handle_transcript_click(app: &mut App, column: u16, row: u16) {

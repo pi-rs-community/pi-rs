@@ -202,6 +202,74 @@ impl TuiSpot {
     }
 }
 
+/// Interactive mouse-wheel scrollable viewport region recorded on a [`super::RenderedView`] or
+/// [`super::RenderedBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiScrollRegion {
+    /// Stable host-scroll-state key (e.g. transcript entry index).
+    pub key: u64,
+    /// Block-local 0-based inclusive start row of the scrollable viewport.
+    pub line_start: usize,
+    /// Block-local 0-based exclusive end row of the scrollable viewport.
+    pub line_end: usize,
+    /// Inclusive display column covered by the scrollable viewport.
+    pub col_start: usize,
+    /// Exclusive display column covered by the scrollable viewport.
+    pub col_end: usize,
+    /// Total unclamped body lines before slicing.
+    pub total_lines: usize,
+    /// Current clamped top line offset within `0..=total_lines.saturating_sub(visible)`.
+    pub offset: usize,
+}
+
+impl TuiScrollRegion {
+    /// Shifts this region's row and column bounds by `(row_offset, col_offset)`.
+    pub fn shifted(&self, row_offset: usize, col_offset: usize) -> Self {
+        Self {
+            key: self.key,
+            line_start: self.line_start.saturating_add(row_offset),
+            line_end: self.line_end.saturating_add(row_offset),
+            col_start: self.col_start.saturating_add(col_offset),
+            col_end: self.col_end.saturating_add(col_offset),
+            total_lines: self.total_lines,
+            offset: self.offset,
+        }
+    }
+}
+
+/// Metadata returned when a [`super::RenderedView`] exceeded its maximum visible height and was
+/// sliced into a scrollable viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollClipMeta {
+    pub total_lines: usize,
+    pub visible_lines: usize,
+    pub offset: usize,
+}
+
+impl ScrollClipMeta {
+    /// Compact 1-based inclusive range label (e.g. `"12–35 / 180 ↕"` or ASCII `"12-35 / 180 ^v"`).
+    pub fn range_label(&self, ascii: bool) -> String {
+        let start = self.offset.saturating_add(1).min(self.total_lines);
+        let end = self
+            .offset
+            .saturating_add(self.visible_lines)
+            .min(self.total_lines);
+        if ascii {
+            format!("{start}-{end} / {} ^v", self.total_lines)
+        } else {
+            format!("{start}–{end} / {} ↕", self.total_lines)
+        }
+    }
+}
+
+/// Output of [`super::TuiHost::clip_scrollable_view`] or
+/// [`super::chrome::clip_scrollable_view_with_offset`].
+#[derive(Debug, Clone)]
+pub struct ScrollClippedView {
+    pub view: super::RenderedView,
+    pub meta: Option<ScrollClipMeta>,
+}
+
 /// Pointer interaction delivered to [`super::TranscriptMiddleware::on_spot_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiSpotEvent {
@@ -223,6 +291,8 @@ pub enum TuiEffect {
     },
     /// Toggle expansion state of a single transcript item by index.
     ToggleItem { transcript_index: usize },
+    /// Reset a scrollable viewport's stored offset back to `0`.
+    ResetScroll { key: u64 },
     /// Append a Pi v4 custom session entry (`custom_type`, JSON `data`).
     PersistCustomEntry {
         custom_type: String,

@@ -848,6 +848,7 @@ pub(crate) fn render_tool_group_block(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut spots: Vec<TuiSpot> = Vec::new();
+    let mut scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = Vec::new();
     let mut attachment_parts: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
 
     let (header_line, header_spot) = format_group_header_line(
@@ -1096,13 +1097,26 @@ pub(crate) fn render_tool_group_block(
 
                 if expanded_l2 {
                     let body_col = command_column(name, icons, align);
-                    let body_width = width_usize
-                        .saturating_sub(pad + GUTTER_CELLS + body_col)
-                        .max(8);
-                    if let Some(rendered) = host.render_tool_body(*index, body_width, true, true) {
+                    let col_shift = pad + GUTTER_CELLS + body_col;
+                    let body_width = width_usize.saturating_sub(col_shift).max(1);
+                    if let Some(mut rendered) =
+                        host.render_tool_body(*index, body_width, true, true)
+                    {
+                        let mut clip_meta = None;
+                        if let Some(max_rows) = env.expanded_tool_max_lines
+                            && rendered.lines.len() > max_rows
+                        {
+                            let clipped = host.clip_scrollable_view(
+                                *index as u64,
+                                rendered,
+                                body_width,
+                                max_rows,
+                            );
+                            rendered = clipped.view;
+                            clip_meta = clipped.meta;
+                        }
                         let body_pad = " ".repeat(body_col);
                         let body_base_line = lines.len();
-                        let col_shift = pad + GUTTER_CELLS + body_col;
                         if let Some(att) = host.transform_attachments(
                             rendered.host_attachments,
                             AttachmentTransform {
@@ -1120,6 +1134,13 @@ pub(crate) fn render_tool_group_block(
                             spot.col_end += col_shift;
                             spots.push(spot);
                         }
+                        for region in rendered.scroll_regions {
+                            let mut shifted = region.shifted(body_base_line, col_shift);
+                            shifted.col_end = shifted.col_end.min(width_usize);
+                            if shifted.col_end > shifted.col_start {
+                                scroll_regions.push(shifted);
+                            }
+                        }
                         for body_line in rendered.lines {
                             let mut row = Vec::with_capacity(body_line.spans.len() + 3);
                             if !pad_str.is_empty() {
@@ -1136,6 +1157,34 @@ pub(crate) fn render_tool_group_block(
                                 )));
                             } else {
                                 lines.push(Line::from(row));
+                            }
+                        }
+                        if let Some(meta) = clip_meta {
+                            let start = meta.offset.saturating_add(1).min(meta.total_lines);
+                            let end = meta
+                                .offset
+                                .saturating_add(meta.visible_lines)
+                                .min(meta.total_lines);
+                            let indicator = if ascii {
+                                format!("^v {start}-{end} / {}", meta.total_lines)
+                            } else {
+                                format!("↕ {start}–{end} / {}", meta.total_lines)
+                            };
+                            let mut footer = Vec::with_capacity(4);
+                            if !pad_str.is_empty() {
+                                footer.push(Span::raw(pad_str.clone()));
+                            }
+                            footer.push(Span::styled(gutter_normal, gutter_style));
+                            footer.push(Span::raw(body_pad));
+                            footer.push(Span::styled(indicator, theme.fg(ThemeToken::Dim)));
+                            if line_width(&Line::from(footer.clone())) > width_usize {
+                                lines.push(Line::from(clip_spans_to_width(
+                                    footer,
+                                    width_usize,
+                                    ascii,
+                                )));
+                            } else {
+                                lines.push(Line::from(footer));
                             }
                         }
                     }
@@ -1182,6 +1231,7 @@ pub(crate) fn render_tool_group_block(
             group_key: Some(group.key.clone()),
             lines: Arc::new(lines),
             spots: Arc::new(spots),
+            scroll_regions: Arc::new(scroll_regions),
             background_spans: Arc::new(Vec::new()),
             is_prompt_boundary: false,
             working: false,

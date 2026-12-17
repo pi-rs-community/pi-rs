@@ -387,6 +387,7 @@ pub(super) fn render_turn_summary_block(
         group_key: None,
         lines: Arc::new(vec![line]),
         spots: Arc::new(vec![spot]),
+        scroll_regions: Arc::new(Vec::new()),
         background_spans: Arc::new(Vec::new()),
         is_prompt_boundary: false,
         working: false,
@@ -441,6 +442,11 @@ pub(super) fn apply_open_turn_rail(
             s
         })
         .collect();
+    let new_scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = block
+        .scroll_regions
+        .iter()
+        .map(|r| r.shifted(0, 1))
+        .collect();
     let host_attachments = host.transform_attachments(
         block.host_attachments.clone(),
         AttachmentTransform {
@@ -451,6 +457,7 @@ pub(super) fn apply_open_turn_rail(
     RenderedBlock {
         lines: Arc::new(new_lines),
         spots: Arc::new(new_spots),
+        scroll_regions: Arc::new(new_scroll_regions),
         gap_before: Some(0),
         host_attachments,
         ..block.clone()
@@ -469,6 +476,7 @@ pub(super) fn open_turn_rail_spacer(pad: usize, rail_style: Style, ascii: bool) 
         group_key: None,
         lines: Arc::new(vec![Line::from(spans)]),
         spots: Arc::new(Vec::new()),
+        scroll_regions: Arc::new(Vec::new()),
         background_spans: Arc::new(Vec::new()),
         is_prompt_boundary: false,
         working: false,
@@ -629,12 +637,13 @@ pub(super) fn render_final_reply_block(
     opts.copy_chip = Some((reply_chip_id, reply_markdown));
     opts.icons = icons;
     opts.ascii = ascii;
-    opts.padding_y = if is_closed_frame { FRAME_PADDING_Y } else { 0 };
+    opts.padding_top = if is_closed_frame { FRAME_PADDING_Y } else { 0 };
+    opts.padding_bottom = FRAME_PADDING_Y;
     opts.chip_copied = chip_copied;
 
     let (mut frame_lines, mut spots) = render_tidy_frame_lines(body_lines, &opts, theme);
-    let body_row_offset = 1 + opts.padding_y;
-    let body_row_end = frame_lines.len().saturating_sub(1 + opts.padding_y);
+    let body_row_offset = 1 + opts.padding_top;
+    let body_row_end = frame_lines.len().saturating_sub(1 + opts.padding_bottom);
     let body_col_offset = pad + 2;
 
     // Place blockquote copy chips (inside the quote line for closed frames so the outer frame wall
@@ -716,6 +725,7 @@ pub(super) fn render_final_reply_block(
         group_key: None,
         lines: Arc::new(frame_lines),
         spots: Arc::new(spots),
+        scroll_regions: Arc::new(Vec::new()),
         background_spans: Arc::new(Vec::new()),
         is_prompt_boundary: true,
         working: false,

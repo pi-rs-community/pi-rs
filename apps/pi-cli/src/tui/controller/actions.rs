@@ -73,6 +73,7 @@ pub(in crate::tui) fn ensure_resume_choices_if_needed(app: &mut App) {
 pub(in crate::tui) fn set_tools_expanded(app: &mut App, expanded: bool) {
     app.transcript.tools_expanded = expanded;
     app.transcript.item_expanded_overrides.clear();
+    app.transcript.tool_scroll_offsets.clear();
     app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
     if app.host.tui_registry.has_tui_event_listeners() {
         let effects = app.host.tui_registry.dispatch_tui_event(

@@ -32,6 +32,7 @@ pub(in crate::tui) struct RenderedTranscriptItem {
     pub(in crate::tui) links: Vec<crate::markdown::RenderedLink>,
     pub(in crate::tui) images: Vec<crate::markdown::RenderedImage>,
     pub(in crate::tui) tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
+    pub(in crate::tui) scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion>,
 }
 
 impl RenderedTranscriptItem {
@@ -42,6 +43,7 @@ impl RenderedTranscriptItem {
             links: Vec::new(),
             images: Vec::new(),
             tui_spots: Vec::new(),
+            scroll_regions: Vec::new(),
         }
     }
 }
@@ -130,6 +132,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 links: rendered.links,
                 images: rendered.images,
                 tui_spots: rendered.tui_spots,
+                scroll_regions: Vec::new(),
             }
         }
         TranscriptItem::Notice(text)
@@ -376,7 +379,19 @@ pub(in crate::tui) fn render_stock_tool_item(
                 doc.frame = pi_plugin::FrameStyle::Plain;
                 doc.icon = None;
             }
-            let mut rendered = presentation::render_presentation(
+            let scroll_spec = if expanded && !unframed {
+                app.effective_expanded_tool_max_lines().map(|max_rows| {
+                    presentation::StockScrollViewportSpec {
+                        key: index as u64,
+                        offset: app.tool_scroll_offset(index as u64),
+                        max_rows,
+                        quantize_256: app.viewport.quantize_256,
+                    }
+                })
+            } else {
+                None
+            };
+            let mut rendered = presentation::render_presentation_with_scroll(
                 &doc,
                 &presentation::PresentationRenderCtx {
                     pad,
@@ -390,6 +405,7 @@ pub(in crate::tui) fn render_stock_tool_item(
                     preferences,
                     theme,
                 },
+                scroll_spec,
             );
             if unframed {
                 let leading_blank = rendered
@@ -438,14 +454,37 @@ pub(in crate::tui) fn render_stock_tool_item(
             links: Vec::new(),
             images: card.images,
             tui_spots: Vec::new(),
+            scroll_regions: Vec::new(),
         }
     } else {
-        RenderedTranscriptItem {
+        let rendered = RenderedTranscriptItem {
             lines: card.lines,
             background: card.background,
             links: Vec::new(),
             images: card.images,
             tui_spots: Vec::new(),
+            scroll_regions: Vec::new(),
+        };
+        if expanded && let Some(max_rows) = app.effective_expanded_tool_max_lines() {
+            let ascii = app.host.ui_settings.presentation_icon_set
+                == pi_settings::PresentationIconSetSetting::Ascii;
+            presentation::clip_stock_item_body(
+                rendered,
+                2,
+                1,
+                width,
+                pad,
+                ascii,
+                theme,
+                presentation::StockScrollViewportSpec {
+                    key: index as u64,
+                    offset: app.tool_scroll_offset(index as u64),
+                    max_rows,
+                    quantize_256: app.viewport.quantize_256,
+                },
+            )
+        } else {
+            rendered
         }
     }
 }
@@ -768,6 +807,7 @@ fn render_assistant_with_thinking_impl(
         links,
         images,
         tui_spots,
+        scroll_regions: Vec::new(),
     }
 }
 
@@ -851,6 +891,7 @@ fn render_custom_box_card(
         links,
         images,
         tui_spots: Vec::new(),
+        scroll_regions: Vec::new(),
     }
 }
 
@@ -936,6 +977,7 @@ fn render_skill_box_card(
         links,
         images,
         tui_spots: Vec::new(),
+        scroll_regions: Vec::new(),
     }
 }
 
@@ -1001,6 +1043,7 @@ fn render_always_open_custom_card(
         links,
         images,
         tui_spots: Vec::new(),
+        scroll_regions: Vec::new(),
     }
 }
 

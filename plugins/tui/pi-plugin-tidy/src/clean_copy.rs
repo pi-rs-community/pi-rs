@@ -174,16 +174,82 @@ fn is_frame_open(edge: &str) -> bool {
     matches_rule_segments(rest, false)
 }
 
-/// Matches `/^[╰├]─*╯$/`.
-fn is_frame_close(edge: &str) -> bool {
+/// Matches `<digits>[–-]<digits> / <digits> (↕|^v)` scroll range indicators embedded in
+/// scrolled tidy tool bottom borders.
+fn is_scroll_indicator_label(label: &str) -> bool {
+    let rest = label
+        .strip_suffix(" ↕")
+        .or_else(|| label.strip_suffix(" ^v"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((range, total)) = rest.split_once(" / ") else {
+        return false;
+    };
+    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((start, end)) = range.split_once('–').or_else(|| range.split_once('-')) else {
+        return false;
+    };
+    !start.is_empty()
+        && !end.is_empty()
+        && start.bytes().all(|b| b.is_ascii_digit())
+        && end.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Matches `^─+ <scroll_indicator_label> ─+$`.
+fn is_scrolled_rule_body(rest: &str) -> bool {
+    let after_lead = rest.trim_start_matches('─');
+    if after_lead.len() == rest.len() {
+        return false;
+    }
+    let Some(after_sp) = after_lead.strip_prefix(' ') else {
+        return false;
+    };
+    let before_tail = after_sp.trim_end_matches('─');
+    if before_tail.len() == after_sp.len() {
+        return false;
+    }
+    let Some(label) = before_tail.strip_suffix(' ') else {
+        return false;
+    };
+    is_scroll_indicator_label(label)
+}
+
+/// Strips the trailing 1-cell slim viewport scrollbar (` ┃`, ` │`, ` #`, ` |`) emitted inside
+/// scrolled tidy tool viewports.
+fn strip_trailing_scrollbar(body: &str) -> &str {
+    let trimmed = body.trim_end_matches(' ');
+    if let Some(before_bar) = trimmed
+        .strip_suffix('┃')
+        .or_else(|| trimmed.strip_suffix('│'))
+        .or_else(|| trimmed.strip_suffix('#'))
+        .or_else(|| trimmed.strip_suffix('|'))
+        && let Some(before_gap) = before_bar.strip_suffix(' ')
+    {
+        return before_gap.trim_end_matches(' ');
+    }
+    body
+}
+
+/// Matches `/^[╰├]─*╯$/` or a scrolled frame close `/^[╰├]─+ <range> (↕|^v) ─+╯$/`.
+/// Returns `(is_close, is_scrolled)`.
+fn classify_frame_close(edge: &str) -> (bool, bool) {
     let Some(rest) = edge
         .strip_prefix('╰')
         .or_else(|| edge.strip_prefix('├'))
         .and_then(|s| s.strip_suffix('╯'))
     else {
-        return false;
+        return (false, false);
     };
-    rest.chars().all(|ch| ch == '─')
+    if rest.chars().all(|ch| ch == '─') {
+        return (true, false);
+    }
+    if is_scrolled_rule_body(rest) {
+        return (true, true);
+    }
+    (false, false)
 }
 
 /// Matches `/^[─├]─*(?: [^─]+ ─+)+$/`.
@@ -194,38 +260,48 @@ fn is_labeled_rule(edge: &str) -> bool {
     matches_rule_segments(rest, true)
 }
 
-/// Matches `/^╰?─+$/`.
-fn is_rail_close(edge: &str) -> bool {
-    let rest = edge.strip_prefix('╰').unwrap_or(edge);
-    !rest.is_empty() && rest.chars().all(|ch| ch == '─')
+/// Matches `/^╰?─+$/` or a scrolled rail close `/^[─╰├]─+ <range> (↕|^v) ─+$/`.
+/// Returns `(is_close, is_scrolled)`.
+fn classify_rail_close(edge: &str) -> (bool, bool) {
+    let rest_plain = edge.strip_prefix('╰').unwrap_or(edge);
+    if !rest_plain.is_empty() && rest_plain.chars().all(|ch| ch == '─') {
+        return (true, false);
+    }
+    let rest_scrolled = edge
+        .strip_prefix('╰')
+        .or_else(|| edge.strip_prefix('├'))
+        .unwrap_or(edge);
+    if is_scrolled_rule_body(rest_scrolled) {
+        return (true, true);
+    }
+    (false, false)
 }
 
-/// Strip outer frame corners/rails from a code-block rule candidate (`code-blocks.ts:ruleCells`).
+/// Strip outer frame corners/rails and surrounding padding from a code-block rule candidate
+/// (`code-blocks.ts:ruleCells`).
 fn rule_cells(line: &str) -> &str {
-    let mut s = line;
+    let mut s = line.trim();
     if let Some(rest) = s
         .strip_prefix('╭')
         .or_else(|| s.strip_prefix('├'))
         .or_else(|| s.strip_prefix('╰'))
-        .or_else(|| s.strip_prefix('│'))
     {
-        s = rest
-            .chars()
-            .next()
-            .filter(|ch| ch.is_whitespace())
-            .map_or(rest, |ch| &rest[ch.len_utf8()..]);
+        s = rest.trim_start();
     }
-    if let Some(rest) = s.strip_suffix('┤').or_else(|| s.strip_suffix('│')) {
-        s = rest
-            .chars()
-            .next_back()
-            .filter(|ch| ch.is_whitespace())
-            .map_or(rest, |ch| &rest[..rest.len() - ch.len_utf8()]);
+    while let Some(rest) = s.strip_prefix('│') {
+        s = rest.trim_start();
+    }
+    while let Some(rest) = s
+        .strip_suffix('┤')
+        .or_else(|| s.strip_suffix('│'))
+        .or_else(|| s.strip_suffix('┃'))
+    {
+        s = rest.trim_end();
     }
     s.trim()
 }
 
-/// Matches `/^─+ [^\s─]+ (?:󰆒||copy|copied) ─*$/` on `rule_cells(line)`.
+/// Matches `/^─+ (?:[^\s─]+ )?(?:󰆒||copy|copied) ─*$/` on `rule_cells(line)`.
 fn is_open_rule(line: &str) -> bool {
     let cells = rule_cells(line);
     let after_lead = cells.trim_start_matches('─');
@@ -235,21 +311,27 @@ fn is_open_rule(line: &str) -> bool {
     let Some(after_sp) = after_lead.strip_prefix(' ') else {
         return false;
     };
+    let matches_chip_tail = |s: &str| {
+        for chip in CHIP_LABELS {
+            if let Some(rest) = s.strip_prefix(chip)
+                && let Some(tail) = rest.strip_prefix(' ')
+                && tail.chars().all(|ch| ch == '─')
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if matches_chip_tail(after_sp) {
+        return true;
+    }
     let Some((lang, after_lang)) = after_sp.split_once(' ') else {
         return false;
     };
     if lang.is_empty() || lang.contains('─') || lang.chars().any(char::is_whitespace) {
         return false;
     }
-    for chip in CHIP_LABELS {
-        if let Some(rest) = after_lang.strip_prefix(chip)
-            && let Some(tail) = rest.strip_prefix(' ')
-            && tail.chars().all(|ch| ch == '─')
-        {
-            return true;
-        }
-    }
-    false
+    matches_chip_tail(after_lang)
 }
 
 /// Matches `/^─+$/` on `rule_cells(line)`.
@@ -284,7 +366,11 @@ fn bracket_code_open(trimmed: &str) -> Option<(char, &'static str)> {
 
 /// Returns `(trimmed_content, screen_col)` of the first non-hang token inside a row, unwrapping an
 /// enclosing closed rounded frame when present.
-fn row_bracket_candidate(raw: &str, frame: Option<(usize, usize)>) -> (&str, usize) {
+fn row_bracket_candidate(
+    raw: &str,
+    frame: Option<(usize, usize)>,
+    scrolled: bool,
+) -> (&str, usize) {
     if let Some((left, inset)) = frame {
         let framed = slice_from_col(raw, left).trim_end();
         if let Some(inner) = framed
@@ -296,12 +382,22 @@ fn row_bracket_candidate(raw: &str, frame: Option<(usize, usize)>) -> (&str, usi
             } else {
                 inner
             };
+            let body = if scrolled {
+                strip_trailing_scrollbar(body)
+            } else {
+                body
+            };
             let (hang_bytes, hang_cols) = hang_prefix(body);
             return (body[hang_bytes..].trim_end(), left + 1 + inset + hang_cols);
         }
     }
-    let (hang_bytes, hang_cols) = hang_prefix(raw);
-    (raw[hang_bytes..].trim_end(), hang_cols)
+    let trimmed_raw = if scrolled {
+        strip_trailing_scrollbar(raw)
+    } else {
+        raw
+    };
+    let (hang_bytes, hang_cols) = hang_prefix(trimmed_raw);
+    (trimmed_raw[hang_bytes..].trim_end(), hang_cols)
 }
 
 /// Strips the vertical bar (`│ ` or `│`, or ASCII `| ` / `|`) from a body row of a left-bracket
@@ -472,6 +568,7 @@ pub fn clean_transcript_rows(
     let mut frame_rows = HashMap::<usize, (usize, usize)>::new();
     let mut label_rows = HashMap::<usize, CleanedRow>::new();
     let mut rail_rows = HashMap::<usize, usize>::new();
+    let mut scrolled_rows = HashSet::<usize>::new();
 
     // Pass 1: Rounded frames. Edges pair by display width and hang column; inner frames pair first.
     let mut open: Vec<(usize, usize, usize)> = Vec::new();
@@ -480,34 +577,40 @@ pub fn clean_transcript_rows(
         let edge = raw[hang_bytes..].trim_end();
         if is_frame_open(edge) {
             open.push((row, visible_width(edge), left));
-        } else if is_frame_close(edge) {
-            let width = visible_width(edge);
-            let Some(&(top_row, top_width, top_left)) = open.last() else {
-                continue;
-            };
-            if top_width != width || top_left != left {
-                continue;
-            }
-            open.pop();
-            dropped.insert(row);
-            let top_edge = slice_from_col(&plain[top_row], top_left).trim_end();
-            if let Some((label_text, offset)) = edge_label(top_edge) {
-                label_rows.insert(
-                    top_row,
-                    CleanedRow {
-                        text: label_text,
-                        left_trim: top_left + offset,
-                    },
+        } else {
+            let (is_close, is_scrolled) = classify_frame_close(edge);
+            if is_close {
+                let width = visible_width(edge);
+                let Some(&(top_row, top_width, top_left)) = open.last() else {
+                    continue;
+                };
+                if top_width != width || top_left != left {
+                    continue;
+                }
+                open.pop();
+                dropped.insert(row);
+                let top_edge = slice_from_col(&plain[top_row], top_left).trim_end();
+                if let Some((label_text, offset)) = edge_label(top_edge) {
+                    label_rows.insert(
+                        top_row,
+                        CleanedRow {
+                            text: label_text,
+                            left_trim: top_left + offset,
+                        },
+                    );
+                } else {
+                    dropped.insert(top_row);
+                }
+                let inset = usize::from(
+                    ((top_row + 1)..row)
+                        .all(|inner| slice_from_col(&plain[inner], left).starts_with("│ ")),
                 );
-            } else {
-                dropped.insert(top_row);
-            }
-            let inset = usize::from(
-                ((top_row + 1)..row)
-                    .all(|inner| slice_from_col(&plain[inner], left).starts_with("│ ")),
-            );
-            for inner in (top_row + 1)..row {
-                frame_rows.insert(inner, (left, inset));
+                for inner in (top_row + 1)..row {
+                    frame_rows.insert(inner, (left, inset));
+                    if is_scrolled {
+                        scrolled_rows.insert(inner);
+                    }
+                }
             }
         }
     }
@@ -519,14 +622,16 @@ pub fn clean_transcript_rows(
             continue;
         }
         let frame_ctx = frame_rows.get(&row).copied();
-        let (candidate, bar_col) = row_bracket_candidate(&plain[row], frame_ctx);
+        let row_scrolled = scrolled_rows.contains(&row);
+        let (candidate, bar_col) = row_bracket_candidate(&plain[row], frame_ctx, row_scrolled);
         if let Some((bar_ch, close_cap)) = bracket_code_open(candidate) {
             let mut matched_close = None;
             for (below, below_raw) in plain.iter().enumerate().skip(row + 1) {
                 if frame_rows.get(&below).copied() != frame_ctx {
                     break;
                 }
-                let (below_candidate, below_col) = row_bracket_candidate(below_raw, frame_ctx);
+                let (below_candidate, below_col) =
+                    row_bracket_candidate(below_raw, frame_ctx, scrolled_rows.contains(&below));
                 if below_col == bar_col && below_candidate == close_cap {
                     matched_close = Some(below);
                     break;
@@ -565,44 +670,46 @@ pub fn clean_transcript_rows(
         }
         let (hang_bytes, left) = hang_prefix(raw);
         let edge = raw[hang_bytes..].trim_end();
-        if is_labeled_rule(edge) {
+        let (is_close, is_scrolled) = classify_rail_close(edge);
+        if is_close {
+            let width = visible_width(edge);
+            if let Some(pos) = tops
+                .iter()
+                .rposition(|&(_, top_width, top_left)| top_width == width && top_left == left)
+            {
+                let (top_row, _, top_left) = tops[pos];
+                tops.truncate(pos);
+                dropped.insert(row);
+                let top_edge = slice_from_col(&plain[top_row], top_left).trim_end();
+                if let Some((label_text, offset)) = edge_label(top_edge) {
+                    label_rows.insert(
+                        top_row,
+                        CleanedRow {
+                            text: label_text,
+                            left_trim: top_left + offset,
+                        },
+                    );
+                } else {
+                    dropped.insert(top_row);
+                }
+                let body: Vec<usize> = ((top_row + 1)..row)
+                    .filter(|inner| !dropped.contains(inner))
+                    .collect();
+                let inset = usize::from(body.iter().all(|&inner| {
+                    let after_side = slice_from_col(&plain[inner], left + 1).trim_end();
+                    after_side.is_empty() || after_side.starts_with(' ')
+                }));
+                for inner in body {
+                    rail_rows.insert(inner, left + 1 + inset);
+                    if is_scrolled {
+                        scrolled_rows.insert(inner);
+                    }
+                }
+                continue;
+            }
+        }
+        if !is_close && is_labeled_rule(edge) {
             tops.push((row, visible_width(edge), left));
-            continue;
-        }
-        if !is_rail_close(edge) {
-            continue;
-        }
-        let width = visible_width(edge);
-        let Some(pos) = tops
-            .iter()
-            .rposition(|&(_, top_width, top_left)| top_width == width && top_left == left)
-        else {
-            continue;
-        };
-        let (top_row, _, top_left) = tops[pos];
-        tops.truncate(pos);
-        dropped.insert(row);
-        let top_edge = slice_from_col(&plain[top_row], top_left).trim_end();
-        if let Some((label_text, offset)) = edge_label(top_edge) {
-            label_rows.insert(
-                top_row,
-                CleanedRow {
-                    text: label_text,
-                    left_trim: top_left + offset,
-                },
-            );
-        } else {
-            dropped.insert(top_row);
-        }
-        let body: Vec<usize> = ((top_row + 1)..row)
-            .filter(|inner| !dropped.contains(inner))
-            .collect();
-        let inset = usize::from(body.iter().all(|&inner| {
-            let after_side = slice_from_col(&plain[inner], left + 1).trim_end();
-            after_side.is_empty() || after_side.starts_with(' ')
-        }));
-        for inner in body {
-            rail_rows.insert(inner, left + 1 + inset);
         }
     }
 
@@ -630,6 +737,11 @@ pub fn clean_transcript_rows(
                 } else {
                     inner
                 };
+                let body = if scrolled_rows.contains(&row) {
+                    strip_trailing_scrollbar(body)
+                } else {
+                    body
+                };
                 let entry = CleanedRow {
                     text: body.to_string(),
                     left_trim: left + 1 + inset,
@@ -645,7 +757,12 @@ pub fn clean_transcript_rows(
             }
         }
         if let Some(&cut) = rail_rows.get(&row) {
-            let body = slice_from_col(text, cut).to_string();
+            let raw_body = slice_from_col(text, cut);
+            let body = if scrolled_rows.contains(&row) {
+                strip_trailing_scrollbar(raw_body).to_string()
+            } else {
+                raw_body.to_string()
+            };
             let entry = CleanedRow {
                 text: body,
                 left_trim: cut,
@@ -811,6 +928,51 @@ mod tests {
     }
 
     #[test]
+    fn strips_ruled_code_block_inside_padded_rail_and_closed_frame() {
+        let rail_top = "  ─ \u{f06a9} claude-sonnet-4 14:02 \u{f0192} ────────";
+        let rail_w = visible_width(rail_top.trim_start());
+        let rail_bot = format!("  {}", "─".repeat(rail_w));
+        let rail_buf = [
+            rail_top.to_string(),
+            "    intro".to_string(),
+            format!("    ─ rust {} ────────────────────", COPY_CHIP),
+            "      let x = 1;".to_string(),
+            "    ──────────────────────────────".to_string(),
+            "    ".to_string(),
+            rail_bot,
+        ];
+        let rail_refs: Vec<&str> = rail_buf.iter().map(String::as_str).collect();
+        let rail_clean = clean_selected_rows(&rail_refs, 0, 0, 6, 44).unwrap();
+        assert_eq!(rail_clean, "intro\n  let x = 1;\n");
+
+        let frame_top = "  ╭─ \u{f06a9} claude-sonnet-4 14:02 \u{f0192} ────────╮";
+        let frame_w = visible_width(frame_top.trim_start());
+        let frame_bot = format!("  ╰{}╯", "─".repeat(frame_w - 2));
+        let row = |body: &str| {
+            let fill = frame_w - 4 - visible_width(body);
+            format!("  │ {body}{} │", " ".repeat(fill))
+        };
+        let inner_w = frame_w - 4;
+        let open_rule = format!(
+            "─ rust {} {}",
+            COPY_CHIP,
+            "─".repeat(inner_w - 9 - visible_width(COPY_CHIP))
+        );
+        let close_rule = "─".repeat(inner_w);
+        let frame_buf = [
+            frame_top.to_string(),
+            row("intro"),
+            row(&open_rule),
+            row("  let x = 1;"),
+            row(&close_rule),
+            frame_bot,
+        ];
+        let frame_refs: Vec<&str> = frame_buf.iter().map(String::as_str).collect();
+        let frame_clean = clean_selected_rows(&frame_refs, 0, 0, 5, 44).unwrap();
+        assert_eq!(frame_clean, "intro\n  let x = 1;");
+    }
+
+    #[test]
     fn strips_left_bracket_code_block_and_trailing_quote_chip_in_closed_frame() {
         let top = "╭─ \u{f06a9} claude-sonnet-4 14:02 \u{f0192} ────────╮";
         let top_w = visible_width(top);
@@ -873,5 +1035,78 @@ mod tests {
             "╰──────────────────────╯",
         ];
         assert_eq!(clean_selected_rows(&buf, 2, 0, 2, 24), Some(String::new()));
+    }
+
+    #[test]
+    fn strips_scrolled_tool_bottom_border_and_scrollbar_glyphs_without_touching_tables() {
+        // 1. Rail mode scrolled tool card
+        let rail_top = "─ bash seq 1 60 ───────────────────";
+        let rail_w = visible_width(rail_top);
+        let label = " 1–12 / 60 ↕ ";
+        let rail_bot = format!(
+            "{}{label}───",
+            "─".repeat(rail_w - visible_width(label) - 3)
+        );
+        assert_eq!(visible_width(&rail_bot), rail_w);
+        let inner_w = rail_w - 4;
+        let rail_row = |content: &str, bar: char| {
+            let content_w = inner_w - 2;
+            let fill = content_w - visible_width(content);
+            format!("  {content}{} {bar}  ", " ".repeat(fill))
+        };
+        let rail_buf = [
+            rail_top.to_string(),
+            rail_row("echo a | grep a", '┃'),
+            rail_row("line two", '│'),
+            rail_bot,
+        ];
+        let rail_refs: Vec<&str> = rail_buf.iter().map(String::as_str).collect();
+        let rail_cleaned = clean_selected_rows(&rail_refs, 0, 0, 3, rail_w).unwrap();
+        assert_eq!(rail_cleaned, "echo a | grep a\nline two");
+
+        // 2. Frame mode scrolled tool card
+        let frame_top = "╭─ bash seq 1 60 ─────────────────╮";
+        let frame_w = visible_width(frame_top);
+        let frame_bot = format!(
+            "╰{}{label}──╯",
+            "─".repeat(frame_w - 2 - visible_width(label) - 2)
+        );
+        assert_eq!(visible_width(&frame_bot), frame_w);
+        let f_inner_w = frame_w - 4;
+        let frame_row = |content: &str, bar: char| {
+            let content_w = f_inner_w - 2;
+            let fill = content_w - visible_width(content);
+            format!("│ {content}{} {bar} │", " ".repeat(fill))
+        };
+        let frame_buf = [
+            frame_top.to_string(),
+            frame_row("let x = 1;", '┃'),
+            frame_row("let y = 2;", '│'),
+            frame_bot,
+        ];
+        let frame_refs: Vec<&str> = frame_buf.iter().map(String::as_str).collect();
+        let frame_cleaned = clean_selected_rows(&frame_refs, 0, 0, 3, frame_w).unwrap();
+        assert_eq!(frame_cleaned, "let x = 1;\nlet y = 2;");
+
+        // 3. Ordinary Markdown table with `│` columns remains completely untouched!
+        let table = [
+            "┌───┬───┐",
+            "│ a │ b │",
+            "├───┼───┤",
+            "│ 1 │ 2 │",
+            "└───┴───┘",
+        ];
+        assert_eq!(clean_selected_rows(&table, 0, 0, 4, 9), None);
+
+        // 4. Orphan scrolled bottom rail border (when top border scrolled off-screen) must NOT
+        // falsely open a new rail that pairs with a later horizontal rule.
+        let orphan_bot = format!(
+            "{}{label}───",
+            "─".repeat(rail_w - visible_width(label) - 3)
+        );
+        let later_rule = "─".repeat(rail_w);
+        let orphan_buf = [orphan_bot, "  keep me verbatim".to_string(), later_rule];
+        let orphan_refs: Vec<&str> = orphan_buf.iter().map(String::as_str).collect();
+        assert_eq!(clean_selected_rows(&orphan_refs, 1, 0, 1, 20), None);
     }
 }

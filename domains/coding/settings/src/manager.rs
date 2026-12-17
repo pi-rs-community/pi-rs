@@ -277,6 +277,11 @@ impl SettingsManager {
                 "pasteCollapseLines",
                 Value::from(u64::from(if lines == 0 { 0 } else { lines.clamp(2, 11) })),
             ),
+            UiSettingUpdate::ExpandedToolMaxLines(lines) => store::replace_top_level(
+                &path,
+                "expandedToolMaxLines",
+                Value::from(u64::from(lines.min(500))),
+            ),
             UiSettingUpdate::AutocompleteMaxVisible(max_visible) => store::replace_top_level(
                 &path,
                 "autocompleteMaxVisible",

@@ -764,6 +764,7 @@ pub(in crate::tui) struct TranscriptModel {
     pub(in crate::tui) tools_expanded: bool,
     pub(in crate::tui) hide_thinking_block: bool,
     pub(in crate::tui) item_expanded_overrides: HashMap<usize, bool>,
+    pub(in crate::tui) tool_scroll_offsets: HashMap<u64, usize>,
     pub(in crate::tui) overrides_revision: u64,
     pub(in crate::tui) tool_edit_previews: HashMap<ToolCallId, ToolEditPreviewEntry>,
     pub(in crate::tui) pending_edit_preview_jobs: Vec<EditPreviewJob>,
@@ -785,6 +786,7 @@ pub(in crate::tui) struct ComposerState {
 pub(in crate::tui) struct ViewportState {
     pub(in crate::tui) fullscreen: bool,
     pub(in crate::tui) last_transcript_area: Cell<Rect>,
+    pub(in crate::tui) last_transcript_budget_height: Cell<u16>,
     pub(in crate::tui) jump_to_latest_rect: Cell<Option<Rect>>,
     pub(in crate::tui) transcript_scroll: Cell<TranscriptScroll>,
     pub(in crate::tui) scroll_input: ScrollInputNormalizer,
@@ -1041,6 +1043,7 @@ impl App {
                 tools_expanded: false,
                 hide_thinking_block: false,
                 item_expanded_overrides: HashMap::new(),
+                tool_scroll_offsets: HashMap::new(),
                 overrides_revision: 0,
                 tool_edit_previews: HashMap::new(),
                 pending_edit_preview_jobs: Vec::new(),
@@ -1055,6 +1058,7 @@ impl App {
             viewport: ViewportState {
                 fullscreen: true,
                 last_transcript_area: Cell::new(Rect::default()),
+                last_transcript_budget_height: Cell::new(0),
                 jump_to_latest_rect: Cell::new(None),
                 transcript_scroll: Cell::new(TranscriptScroll::new()),
                 scroll_input: ScrollInputNormalizer::for_terminal(),
@@ -1176,6 +1180,7 @@ impl App {
                 tools_expanded: false,
                 hide_thinking_block: false,
                 item_expanded_overrides: HashMap::new(),
+                tool_scroll_offsets: HashMap::new(),
                 overrides_revision: 0,
                 tool_edit_previews: HashMap::new(),
                 pending_edit_preview_jobs: Vec::new(),
@@ -1187,6 +1192,7 @@ impl App {
             viewport: ViewportState {
                 fullscreen: true,
                 last_transcript_area: Cell::new(Rect::default()),
+                last_transcript_budget_height: Cell::new(0),
                 jump_to_latest_rect: Cell::new(None),
                 transcript_scroll: Cell::new(TranscriptScroll::new()),
                 scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
@@ -1694,8 +1700,65 @@ impl App {
             _ => return false,
         };
         self.transcript.item_expanded_overrides.insert(index, next);
+        if !next {
+            self.transcript.tool_scroll_offsets.remove(&(index as u64));
+        }
         self.transcript.meta.bump_version_at(index);
         true
+    }
+
+    pub(in crate::tui) fn effective_expanded_tool_max_lines(&self) -> Option<usize> {
+        let budget = self.viewport.last_transcript_budget_height.get();
+        let height = if budget > 0 {
+            budget
+        } else {
+            self.viewport.last_transcript_area.get().height
+        };
+        self.host
+            .ui_settings
+            .effective_expanded_tool_max_lines(height)
+    }
+
+    pub(in crate::tui) fn tool_scroll_offset(&self, key: u64) -> usize {
+        self.transcript
+            .tool_scroll_offsets
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(in crate::tui) fn scroll_tool_region(
+        &mut self,
+        region: &pi_plugin::ratatui::TuiScrollRegion,
+        delta_lines: isize,
+    ) -> bool {
+        if delta_lines == 0 {
+            return false;
+        }
+        let visible = region.line_end.saturating_sub(region.line_start);
+        let max_offset = region.total_lines.saturating_sub(visible);
+        let current = region.offset.min(max_offset);
+        let next = if delta_lines < 0 {
+            current.saturating_sub(delta_lines.unsigned_abs())
+        } else {
+            current.saturating_add(delta_lines as usize).min(max_offset)
+        };
+        if next == current {
+            return false;
+        }
+        if next == 0 {
+            self.transcript.tool_scroll_offsets.remove(&region.key);
+        } else {
+            self.transcript.tool_scroll_offsets.insert(region.key, next);
+        }
+        self.host.transcript_ui_revision = self.host.transcript_ui_revision.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::tui) fn reset_tool_scroll(&mut self, key: u64) {
+        if self.transcript.tool_scroll_offsets.remove(&key).is_some() {
+            self.host.transcript_ui_revision = self.host.transcript_ui_revision.wrapping_add(1);
+        }
     }
 
     fn bump_tool_meta_version(&mut self, id: &ToolCallId) {
@@ -2019,6 +2082,7 @@ impl App {
         }
         self.host.transcript_ui_revision = self.host.transcript_ui_revision.wrapping_add(1);
         self.transcript.item_expanded_overrides.clear();
+        self.transcript.tool_scroll_offsets.clear();
         self.transcript.tool_edit_previews.clear();
         self.transcript.pending_edit_preview_jobs.clear();
         self.transcript.overrides_revision = self.transcript.overrides_revision.wrapping_add(1);

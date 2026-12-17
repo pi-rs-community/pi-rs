@@ -97,6 +97,81 @@ pub(in crate::tui) struct HostBlockAttachments {
     pub(in crate::tui) images: Arc<Vec<RenderedImage>>,
 }
 
+pub(in crate::tui) fn transform_host_attachments(
+    attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    transform: AttachmentTransform,
+) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    let any = attachments?;
+    let host = any.downcast_ref::<HostBlockAttachments>()?;
+    if host.links.is_empty() && host.images.is_empty() {
+        return None;
+    }
+    if transform == AttachmentTransform::default() {
+        return Some(any);
+    }
+
+    let mut links = Vec::with_capacity(host.links.len());
+    for link in host.links.iter() {
+        if link.line < transform.skip_rows {
+            continue;
+        }
+        let rel_line = link.line - transform.skip_rows;
+        if transform.max_rows.is_some_and(|max| rel_line >= max) {
+            continue;
+        }
+        let col_start = link.col_start;
+        let mut col_end = link.col_end;
+        if let Some(max_cols) = transform.max_cols {
+            if col_start >= max_cols {
+                continue;
+            }
+            col_end = col_end.min(max_cols);
+        }
+        if col_end <= col_start {
+            continue;
+        }
+        links.push(RenderedLink {
+            line: rel_line.saturating_add(transform.row_offset),
+            col_start: col_start.saturating_add(transform.col_offset),
+            col_end: col_end.saturating_add(transform.col_offset),
+            url: link.url.clone(),
+        });
+    }
+
+    let mut images = Vec::with_capacity(host.images.len());
+    for img in host.images.iter() {
+        if img.line < transform.skip_rows {
+            continue;
+        }
+        let rel_line = img.line - transform.skip_rows;
+        if transform.max_rows.is_some_and(|max| rel_line >= max) {
+            continue;
+        }
+        let mut height = img.height;
+        if let Some(max) = transform.max_rows {
+            let avail = u16::try_from(max.saturating_sub(rel_line)).unwrap_or(u16::MAX);
+            height = height.min(avail);
+            if height == 0 {
+                continue;
+            }
+        }
+        images.push(RenderedImage {
+            line: rel_line.saturating_add(transform.row_offset),
+            height,
+            url: img.url.clone(),
+            alt: img.alt.clone(),
+        });
+    }
+
+    if links.is_empty() && images.is_empty() {
+        return None;
+    }
+    Some(Arc::new(HostBlockAttachments {
+        links: Arc::new(links),
+        images: Arc::new(images),
+    }))
+}
+
 pub(in crate::tui) fn extract_attachments(
     attachments: &Option<Arc<dyn std::any::Any + Send + Sync>>,
 ) -> (Arc<Vec<RenderedLink>>, Arc<Vec<RenderedImage>>) {
@@ -255,6 +330,7 @@ impl TuiHost for CliTuiHost<'_> {
             group_key: None,
             lines: Arc::new(rendered.lines),
             spots: Arc::new(rendered.tui_spots),
+            scroll_regions: Arc::new(rendered.scroll_regions),
             background_spans: Arc::new(spans),
             is_prompt_boundary: matches!(
                 item,
@@ -297,6 +373,7 @@ impl TuiHost for CliTuiHost<'_> {
         Some(RenderedView {
             lines: rendered.lines,
             spots: rendered.tui_spots,
+            scroll_regions: rendered.scroll_regions,
             background_spans,
             host_attachments: Some(Arc::new(attachments)),
         })
@@ -340,6 +417,7 @@ impl TuiHost for CliTuiHost<'_> {
         RenderedView {
             lines: rendered.lines,
             spots: rendered.tui_spots,
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments: Some(Arc::new(attachments)),
         }
@@ -441,75 +519,11 @@ impl TuiHost for CliTuiHost<'_> {
         attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
         transform: AttachmentTransform,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        let any = attachments?;
-        let host = any.downcast_ref::<HostBlockAttachments>()?;
-        if host.links.is_empty() && host.images.is_empty() {
-            return None;
-        }
-        if transform == AttachmentTransform::default() {
-            return Some(any);
-        }
+        transform_host_attachments(attachments, transform)
+    }
 
-        let mut links = Vec::with_capacity(host.links.len());
-        for link in host.links.iter() {
-            if link.line < transform.skip_rows {
-                continue;
-            }
-            let rel_line = link.line - transform.skip_rows;
-            if transform.max_rows.is_some_and(|max| rel_line >= max) {
-                continue;
-            }
-            let col_start = link.col_start;
-            let mut col_end = link.col_end;
-            if let Some(max_cols) = transform.max_cols {
-                if col_start >= max_cols {
-                    continue;
-                }
-                col_end = col_end.min(max_cols);
-            }
-            if col_end <= col_start {
-                continue;
-            }
-            links.push(RenderedLink {
-                line: rel_line.saturating_add(transform.row_offset),
-                col_start: col_start.saturating_add(transform.col_offset),
-                col_end: col_end.saturating_add(transform.col_offset),
-                url: link.url.clone(),
-            });
-        }
-
-        let mut images = Vec::with_capacity(host.images.len());
-        for img in host.images.iter() {
-            if img.line < transform.skip_rows {
-                continue;
-            }
-            let rel_line = img.line - transform.skip_rows;
-            if transform.max_rows.is_some_and(|max| rel_line >= max) {
-                continue;
-            }
-            let mut height = img.height;
-            if let Some(max) = transform.max_rows {
-                let avail = u16::try_from(max.saturating_sub(rel_line)).unwrap_or(u16::MAX);
-                height = height.min(avail);
-                if height == 0 {
-                    continue;
-                }
-            }
-            images.push(RenderedImage {
-                line: rel_line.saturating_add(transform.row_offset),
-                height,
-                url: img.url.clone(),
-                alt: img.alt.clone(),
-            });
-        }
-
-        if links.is_empty() && images.is_empty() {
-            return None;
-        }
-        Some(Arc::new(HostBlockAttachments {
-            links: Arc::new(links),
-            images: Arc::new(images),
-        }))
+    fn scroll_offset(&self, key: u64) -> usize {
+        self.app.tool_scroll_offset(key)
     }
 
     fn merge_attachments(
@@ -818,6 +832,7 @@ pub(in crate::tui) fn render_tool_via_registry(
         Some(RenderedView {
             lines: rendered.lines,
             spots: rendered.tui_spots,
+            scroll_regions: rendered.scroll_regions,
             background_spans,
             host_attachments: Some(Arc::new(attachments)),
         })
@@ -871,6 +886,7 @@ pub(in crate::tui) fn render_message_via_registry(
         Some(RenderedView {
             lines: rendered.lines,
             spots: rendered.tui_spots,
+            scroll_regions: rendered.scroll_regions,
             background_spans,
             host_attachments: Some(Arc::new(attachments)),
         })
@@ -900,6 +916,7 @@ fn rendered_view_to_transcript_item(
         links: (*links_arc).clone(),
         images: (*images_arc).clone(),
         tui_spots: view.spots,
+        scroll_regions: view.scroll_regions,
     }
 }
 
@@ -929,6 +946,7 @@ pub(in crate::tui) fn build_layout_env<'a>(
         hyperlinks: crate::tui::terminal::supports_osc8_hyperlinks(),
         show_images: app.host.ui_settings.show_images
             && crate::tui::extensions::ExtensionSurface::image_protocol_supported(),
+        expanded_tool_max_lines: app.effective_expanded_tool_max_lines(),
         env: &app.session.runtime_env,
     }
 }
@@ -1038,6 +1056,9 @@ fn apply_sync_tui_effect(
         }
         TuiEffect::ToggleItem { transcript_index } => {
             app.toggle_item_expansion(transcript_index);
+        }
+        TuiEffect::ResetScroll { key } => {
+            app.reset_tool_scroll(key);
         }
         TuiEffect::RequestReload => {
             *needs_reload = true;

@@ -322,17 +322,211 @@ struct RenderedAccumulator {
     hidden_lines: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::tui) struct StockScrollViewportSpec {
+    pub(in crate::tui) key: u64,
+    pub(in crate::tui) offset: usize,
+    pub(in crate::tui) max_rows: usize,
+    pub(in crate::tui) quantize_256: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tui) fn clip_stock_item_body(
+    rendered: RenderedTranscriptItem,
+    body_start: usize,
+    tail_rows: usize,
+    width: usize,
+    pad: usize,
+    ascii: bool,
+    theme: &Theme,
+    spec: StockScrollViewportSpec,
+) -> RenderedTranscriptItem {
+    let body_end = rendered.lines.len().saturating_sub(tail_rows);
+    if body_end <= body_start || body_end - body_start <= spec.max_rows {
+        return rendered;
+    }
+
+    let background = rendered.background;
+    let mut all_lines = rendered.lines;
+    let tail_lines: Vec<Line<'static>> = all_lines.drain(body_end..).collect();
+    let body_lines: Vec<Line<'static>> = all_lines.drain(body_start..).collect();
+    let header_lines = all_lines;
+
+    let mut header_links = Vec::new();
+    let mut body_links = Vec::new();
+    let mut tail_links = Vec::new();
+    for mut link in rendered.links {
+        if link.line < body_start {
+            header_links.push(link);
+        } else if link.line < body_end {
+            link.line -= body_start;
+            body_links.push(link);
+        } else {
+            link.line -= body_end;
+            tail_links.push(link);
+        }
+    }
+
+    let mut header_images = Vec::new();
+    let mut body_images = Vec::new();
+    let mut tail_images = Vec::new();
+    for mut img in rendered.images {
+        if img.line < body_start {
+            header_images.push(img);
+        } else if img.line < body_end {
+            img.line -= body_start;
+            body_images.push(img);
+        } else {
+            img.line -= body_end;
+            tail_images.push(img);
+        }
+    }
+
+    let mut header_spots = Vec::new();
+    let mut body_spots = Vec::new();
+    let mut tail_spots = Vec::new();
+    for mut spot in rendered.tui_spots {
+        if spot.line < body_start {
+            header_spots.push(spot);
+        } else if spot.line < body_end {
+            spot.line -= body_start;
+            body_spots.push(spot);
+        } else {
+            spot.line -= body_end;
+            tail_spots.push(spot);
+        }
+    }
+
+    let host_attachments: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+        (!body_links.is_empty() || !body_images.is_empty()).then(|| {
+            std::sync::Arc::new(crate::tui::ratatui_host::HostBlockAttachments {
+                links: std::sync::Arc::new(body_links),
+                images: std::sync::Arc::new(body_images),
+            }) as _
+        });
+
+    let theme_adapter = crate::tui::ratatui_host::ThemeAdapter {
+        theme,
+        ascii_only: ascii,
+        quantize_256: spec.quantize_256,
+    };
+    let clip_width = width.saturating_sub(pad);
+    let body_view = pi_plugin::ratatui::RenderedView {
+        lines: body_lines,
+        spots: body_spots,
+        scroll_regions: Vec::new(),
+        background_spans: Vec::new(),
+        host_attachments,
+    };
+    let clipped = pi_plugin::ratatui::chrome::clip_scrollable_view_with_offset(
+        spec.key,
+        body_view,
+        clip_width,
+        spec.max_rows,
+        spec.offset,
+        &theme_adapter,
+        crate::tui::ratatui_host::transform_host_attachments,
+    );
+    let Some(meta) = clipped.meta else {
+        unreachable!("body_end - body_start > max_rows guarantees clipped metadata");
+    };
+
+    let (clipped_links_arc, clipped_images_arc) =
+        crate::tui::ratatui_host::extract_attachments(&clipped.view.host_attachments);
+    let visible_len = clipped.view.lines.len();
+    let tail_base = body_start + visible_len + 1;
+
+    let mut links = header_links;
+    for mut link in clipped_links_arc.iter().cloned() {
+        link.line += body_start;
+        links.push(link);
+    }
+    for mut link in tail_links {
+        link.line += tail_base;
+        links.push(link);
+    }
+
+    let mut images = header_images;
+    for mut img in clipped_images_arc.iter().cloned() {
+        img.line += body_start;
+        images.push(img);
+    }
+    for mut img in tail_images {
+        img.line += tail_base;
+        images.push(img);
+    }
+
+    let mut tui_spots = header_spots;
+    for mut spot in clipped.view.spots {
+        spot.line += body_start;
+        tui_spots.push(spot);
+    }
+    for mut spot in tail_spots {
+        spot.line += tail_base;
+        tui_spots.push(spot);
+    }
+
+    let scroll_regions = clipped
+        .view
+        .scroll_regions
+        .into_iter()
+        .map(|region| {
+            let mut shifted = region.shifted(body_start, 0);
+            shifted.col_start = 0;
+            shifted.col_end = width.max(shifted.col_end);
+            shifted
+        })
+        .collect();
+
+    let start = meta.offset.saturating_add(1).min(meta.total_lines);
+    let end = meta
+        .offset
+        .saturating_add(meta.visible_lines)
+        .min(meta.total_lines);
+    let indicator = if ascii {
+        format!("^v {start}-{end} / {}", meta.total_lines)
+    } else {
+        format!("↕ {start}–{end} / {}", meta.total_lines)
+    };
+
+    let mut lines = Vec::with_capacity(header_lines.len() + visible_len + 1 + tail_lines.len());
+    lines.extend(header_lines);
+    lines.extend(clipped.view.lines);
+    lines.push(Line::from(vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(indicator, theme.fg(FgToken::Dim)),
+    ]));
+    lines.extend(tail_lines);
+
+    RenderedTranscriptItem {
+        lines,
+        background,
+        links,
+        images,
+        tui_spots,
+        scroll_regions,
+    }
+}
+
 pub(in crate::tui) fn render_presentation(
     doc: &Presentation,
     ctx: &PresentationRenderCtx<'_>,
 ) -> RenderedTranscriptItem {
+    render_presentation_with_scroll(doc, ctx, None)
+}
+
+pub(in crate::tui) fn render_presentation_with_scroll(
+    doc: &Presentation,
+    ctx: &PresentationRenderCtx<'_>,
+    scroll: Option<StockScrollViewportSpec>,
+) -> RenderedTranscriptItem {
     match &doc.frame {
-        FrameStyle::Rail { color } => render_rail_presentation(doc, color, ctx),
-        FrameStyle::Boxed { bg } => render_boxed_presentation(doc, bg.as_ref(), ctx),
+        FrameStyle::Rail { color } => render_rail_presentation(doc, color, ctx, scroll),
+        FrameStyle::Boxed { bg } => render_boxed_presentation(doc, bg.as_ref(), ctx, scroll),
         FrameStyle::Bordered { title, color } => {
-            render_bordered_presentation(doc, title.as_deref(), color, ctx)
+            render_bordered_presentation(doc, title.as_deref(), color, ctx, scroll)
         }
-        FrameStyle::Plain => render_plain_presentation(doc, ctx),
+        FrameStyle::Plain => render_plain_presentation(doc, ctx, scroll),
     }
 }
 
@@ -340,6 +534,7 @@ fn render_rail_presentation(
     doc: &Presentation,
     rail_color: &pi_plugin::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
+    scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
     let chrome = RenderChrome::from_icon_set(ctx.preferences.icon_set);
     let pad_str = " ".repeat(ctx.pad);
@@ -358,6 +553,7 @@ fn render_rail_presentation(
         &header_cont,
         ctx.width,
     ));
+    let header_len = acc.lines.len();
 
     let body_prefix = vec![
         Span::raw(pad_str.clone()),
@@ -418,12 +614,21 @@ fn render_rail_presentation(
         ));
     }
 
-    RenderedTranscriptItem {
+    let item = RenderedTranscriptItem {
         lines: acc.lines,
         background: None,
         links: acc.links,
         images: acc.images,
         tui_spots: Vec::new(),
+        scroll_regions: Vec::new(),
+    };
+    if let Some(spec) = scroll {
+        let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+        clip_stock_item_body(
+            item, header_len, 0, ctx.width, ctx.pad, ascii, ctx.theme, spec,
+        )
+    } else {
+        item
     }
 }
 
@@ -431,9 +636,10 @@ fn render_boxed_presentation(
     doc: &Presentation,
     bg: Option<&pi_plugin::StyleColor>,
     ctx: &PresentationRenderCtx<'_>,
+    scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
     let background: Option<Color> = bg.and_then(|color| ctx.theme.resolve_style_color(color, true));
-    let mut rendered = render_plain_presentation(doc, ctx);
+    let mut rendered = render_plain_presentation(doc, ctx, scroll);
     if ctx.preferences.density == PresentationDensity::Compact {
         return RenderedTranscriptItem {
             lines: rendered.lines,
@@ -441,6 +647,7 @@ fn render_boxed_presentation(
             links: rendered.links,
             images: rendered.images,
             tui_spots: rendered.tui_spots,
+            scroll_regions: rendered.scroll_regions,
         };
     }
     let mut boxed_lines = Vec::with_capacity(rendered.lines.len() + 2);
@@ -453,18 +660,28 @@ fn render_boxed_presentation(
     for image in &mut rendered.images {
         image.line = image.line.saturating_add(1);
     }
+    for spot in &mut rendered.tui_spots {
+        spot.line = spot.line.saturating_add(1);
+    }
+    let scroll_regions = rendered
+        .scroll_regions
+        .into_iter()
+        .map(|region| region.shifted(1, 0))
+        .collect();
     RenderedTranscriptItem {
         lines: boxed_lines,
         background,
         links: rendered.links,
         images: rendered.images,
         tui_spots: rendered.tui_spots,
+        scroll_regions,
     }
 }
 
 fn render_plain_presentation(
     doc: &Presentation,
     ctx: &PresentationRenderCtx<'_>,
+    scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
     let chrome = RenderChrome::from_icon_set(ctx.preferences.icon_set);
     let pad_str = " ".repeat(ctx.pad);
@@ -481,6 +698,7 @@ fn render_plain_presentation(
             ctx.width,
         ));
     }
+    let header_len = acc.lines.len();
 
     for block in &doc.body {
         render_block_with_prefix(block, &prefix, rail_style, ctx, &mut acc);
@@ -509,12 +727,21 @@ fn render_plain_presentation(
         ));
     }
 
-    RenderedTranscriptItem {
+    let item = RenderedTranscriptItem {
         lines: acc.lines,
         background: None,
         links: acc.links,
         images: acc.images,
         tui_spots: Vec::new(),
+        scroll_regions: Vec::new(),
+    };
+    if let Some(spec) = scroll {
+        let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+        clip_stock_item_body(
+            item, header_len, 0, ctx.width, ctx.pad, ascii, ctx.theme, spec,
+        )
+    } else {
+        item
     }
 }
 
@@ -523,6 +750,7 @@ fn render_bordered_presentation(
     title: Option<&str>,
     border_color: &pi_plugin::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
+    scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
     let chrome = RenderChrome::from_icon_set(ctx.preferences.icon_set);
     let pad_str = " ".repeat(ctx.pad);
@@ -552,6 +780,7 @@ fn render_bordered_presentation(
         &empty_prefix,
         inner_width,
     ));
+    let header_len = acc.lines.len();
     for block in &doc.body {
         render_block_with_prefix(block, &empty_prefix, border_style, &inner_ctx, &mut acc);
     }
@@ -573,6 +802,85 @@ fn render_bordered_presentation(
             &empty_prefix,
             inner_width,
         ));
+    }
+
+    let mut scroll_regions = Vec::new();
+    let mut bottom_label: Option<String> = None;
+    let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+    if let Some(spec) = scroll
+        && acc.lines.len() > header_len + spec.max_rows
+    {
+        let body_lines: Vec<Line<'static>> = acc.lines.drain(header_len..).collect();
+        let mut header_links = Vec::new();
+        let mut body_links = Vec::new();
+        for mut link in std::mem::take(&mut acc.links) {
+            if link.line < header_len {
+                header_links.push(link);
+            } else {
+                link.line -= header_len;
+                body_links.push(link);
+            }
+        }
+        let mut header_images = Vec::new();
+        let mut body_images = Vec::new();
+        for mut img in std::mem::take(&mut acc.images) {
+            if img.line < header_len {
+                header_images.push(img);
+            } else {
+                img.line -= header_len;
+                body_images.push(img);
+            }
+        }
+        let host_attachments: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+            (!body_links.is_empty() || !body_images.is_empty()).then(|| {
+                std::sync::Arc::new(crate::tui::ratatui_host::HostBlockAttachments {
+                    links: std::sync::Arc::new(body_links),
+                    images: std::sync::Arc::new(body_images),
+                }) as _
+            });
+        let theme_adapter = crate::tui::ratatui_host::ThemeAdapter {
+            theme: ctx.theme,
+            ascii_only: ascii,
+            quantize_256: spec.quantize_256,
+        };
+        let body_view = pi_plugin::ratatui::RenderedView {
+            lines: body_lines,
+            spots: Vec::new(),
+            scroll_regions: Vec::new(),
+            background_spans: Vec::new(),
+            host_attachments,
+        };
+        let clipped = pi_plugin::ratatui::chrome::clip_scrollable_view_with_offset(
+            spec.key,
+            body_view,
+            inner_width,
+            spec.max_rows,
+            spec.offset,
+            &theme_adapter,
+            crate::tui::ratatui_host::transform_host_attachments,
+        );
+        let (clipped_links_arc, clipped_images_arc) =
+            crate::tui::ratatui_host::extract_attachments(&clipped.view.host_attachments);
+        acc.lines.extend(clipped.view.lines);
+        acc.links = header_links;
+        for mut link in clipped_links_arc.iter().cloned() {
+            link.line += header_len;
+            acc.links.push(link);
+        }
+        acc.images = header_images;
+        for mut img in clipped_images_arc.iter().cloned() {
+            img.line += header_len;
+            acc.images.push(img);
+        }
+        scroll_regions = clipped
+            .view
+            .scroll_regions
+            .into_iter()
+            .map(|r| r.shifted(1 + header_len, ctx.pad + 2))
+            .collect();
+        if let Some(meta) = clipped.meta {
+            bottom_label = Some(meta.range_label(ascii));
+        }
     }
 
     let mut out_lines = Vec::with_capacity(acc.lines.len() + 2);
@@ -630,18 +938,53 @@ fn render_bordered_presentation(
         out_lines.push(Line::from(row));
     }
 
-    out_lines.push(Line::from(vec![
-        Span::raw(pad_str),
-        Span::styled(
-            format!(
-                "{}{}{}",
-                chrome.bot_left,
-                chrome.horiz.repeat(available.saturating_sub(2)),
-                chrome.bot_right
+    let inner_dash = available.saturating_sub(2);
+    let bottom_bar = if let Some(label_text) = bottom_label {
+        let label_w = UnicodeWidthStr::width(label_text.as_str());
+        let tail = 2usize.min(inner_dash.saturating_sub(label_w + 3));
+        if tail >= 1 && inner_dash >= label_w + tail + 3 {
+            let left_dash = inner_dash - label_w - tail - 2;
+            Line::from(vec![
+                Span::raw(pad_str),
+                Span::styled(
+                    format!("{}{} ", chrome.bot_left, chrome.horiz.repeat(left_dash)),
+                    border_style,
+                ),
+                Span::styled(label_text, ctx.theme.fg(FgToken::Dim)),
+                Span::styled(
+                    format!(" {}{}", chrome.horiz.repeat(tail), chrome.bot_right),
+                    border_style,
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::raw(pad_str),
+                Span::styled(
+                    format!(
+                        "{}{}{}",
+                        chrome.bot_left,
+                        chrome.horiz.repeat(inner_dash),
+                        chrome.bot_right
+                    ),
+                    border_style,
+                ),
+            ])
+        }
+    } else {
+        Line::from(vec![
+            Span::raw(pad_str),
+            Span::styled(
+                format!(
+                    "{}{}{}",
+                    chrome.bot_left,
+                    chrome.horiz.repeat(inner_dash),
+                    chrome.bot_right
+                ),
+                border_style,
             ),
-            border_style,
-        ),
-    ]));
+        ])
+    };
+    out_lines.push(bottom_bar);
 
     RenderedTranscriptItem {
         lines: out_lines,
@@ -649,6 +992,7 @@ fn render_bordered_presentation(
         links: acc.links,
         images: acc.images,
         tui_spots: Vec::new(),
+        scroll_regions,
     }
 }
 

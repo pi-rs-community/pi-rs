@@ -94,9 +94,9 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
         let pad = if unframed { 0 } else { env.pad };
         let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
         let content_w = if unframed {
-            width.max(4)
+            width.max(1)
         } else {
-            available.saturating_sub(4).max(4)
+            available.saturating_sub(4).max(1)
         };
 
         let parsed_args = input
@@ -139,6 +139,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                 is_error,
                 duration_ms,
                 &cfg,
+                expanded,
                 unframed,
                 pad,
                 available,
@@ -238,7 +239,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             body_view.lines.push(Line::default());
         }
 
-        if unframed {
+        if leading_blank > 0 || body_len < body_view.lines.len() {
             body_view.host_attachments = host.transform_attachments(
                 body_view.host_attachments,
                 AttachmentTransform {
@@ -247,7 +248,21 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                     ..AttachmentTransform::default()
                 },
             );
+        }
+
+        if unframed {
             return Some(body_view);
+        }
+
+        let mut scroll_meta = None;
+        if expanded
+            && let Some(max_rows) = env.expanded_tool_max_lines
+            && body_view.lines.len() > max_rows
+        {
+            let clipped =
+                host.clip_scrollable_view(entry.index as u64, body_view, content_w, max_rows);
+            body_view = clipped.view;
+            scroll_meta = clipped.meta;
         }
 
         let border_color = tool_border_color(&cfg, name, is_partial, is_error);
@@ -277,26 +292,40 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
 
         let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
         opts.title_spans = title_spans;
+        if let Some(meta) = scroll_meta {
+            opts.bottom_label = Some(vec![Span::styled(
+                meta.range_label(ascii),
+                theme.fg(ThemeToken::Dim),
+            )]);
+        }
         opts.copy_chip = copy_text.map(|payload| (chip_id, payload));
         opts.icons = icons;
         opts.ascii = ascii;
         opts.chip_copied = chip_copied;
 
+        let kept_body_len = body_view.lines.len();
         let (lines, mut spots) = render_tidy_frame_lines(body_view.lines, &opts, theme);
-        let col_shift = pad + 2;
+        let row_shift = opts.body_row_offset();
+        let col_shift = opts.body_col_offset();
         for mut spot in body_view.spots {
-            spot.line += 1;
+            spot.line += row_shift;
             spot.col_start += col_shift;
             spot.col_end += col_shift;
             spots.push(spot);
         }
+        let scroll_regions = body_view
+            .scroll_regions
+            .into_iter()
+            .map(|region| region.shifted(row_shift, col_shift))
+            .collect();
         let host_attachments = host.transform_attachments(
             body_view.host_attachments,
-            opts.attachment_transform(leading_blank, Some(body_len)),
+            opts.attachment_transform(0, Some(kept_body_len)),
         );
         Some(RenderedView {
             lines,
             spots,
+            scroll_regions,
             background_spans: Vec::new(),
             host_attachments,
         })
@@ -316,13 +345,14 @@ impl TidyToolWidgetRenderer {
         is_error: bool,
         duration_ms: Option<f64>,
         cfg: &TidyConfig,
+        expanded: bool,
         unframed: bool,
         pad: usize,
         available: usize,
         content_w: usize,
         icons: bool,
         ascii: bool,
-        _env: &TuiLayoutEnv<'_>,
+        env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
     ) -> RenderedView {
         let theme = host.theme();
@@ -549,6 +579,7 @@ impl TidyToolWidgetRenderer {
             return RenderedView {
                 lines: body_lines,
                 spots: body_spots,
+                scroll_regions: Vec::new(),
                 background_spans: Vec::new(),
                 host_attachments: None,
             };
@@ -577,21 +608,55 @@ impl TidyToolWidgetRenderer {
             ));
         }
 
+        let mut body_view = RenderedView {
+            lines: body_lines,
+            spots: body_spots,
+            scroll_regions: Vec::new(),
+            background_spans: Vec::new(),
+            host_attachments: None,
+        };
+        let mut scroll_meta = None;
+        let has_expanded_content = expanded
+            || self.ui_state.section_is_open(transcript_index, "script")
+            || self.ui_state.section_is_open(transcript_index, "output");
+        if has_expanded_content
+            && let Some(max_rows) = env.expanded_tool_max_lines
+            && body_view.lines.len() > max_rows
+        {
+            let clipped =
+                host.clip_scrollable_view(transcript_index as u64, body_view, content_w, max_rows);
+            body_view = clipped.view;
+            scroll_meta = clipped.meta;
+        }
+
         let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
         opts.title_spans = title_spans;
+        if let Some(meta) = scroll_meta {
+            opts.bottom_label = Some(vec![Span::styled(
+                meta.range_label(ascii),
+                theme.fg(ThemeToken::Dim),
+            )]);
+        }
         opts.icons = icons;
         opts.ascii = ascii;
-        let (lines, mut spots) = render_tidy_frame_lines(body_lines, &opts, theme);
-        let col_shift = pad + 2;
-        for mut spot in body_spots {
-            spot.line += 1;
+        let (lines, mut spots) = render_tidy_frame_lines(body_view.lines, &opts, theme);
+        let row_shift = opts.body_row_offset();
+        let col_shift = opts.body_col_offset();
+        for mut spot in body_view.spots {
+            spot.line += row_shift;
             spot.col_start += col_shift;
             spot.col_end += col_shift;
             spots.push(spot);
         }
+        let scroll_regions = body_view
+            .scroll_regions
+            .into_iter()
+            .map(|region| region.shifted(row_shift, col_shift))
+            .collect();
         RenderedView {
             lines,
             spots,
+            scroll_regions,
             background_spans: Vec::new(),
             host_attachments: None,
         }
@@ -1040,6 +1105,7 @@ fn render_tidy_write_body(
     Some(RenderedView {
         lines,
         spots: Vec::new(),
+        scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments,
     })
@@ -1101,6 +1167,7 @@ fn render_tidy_read_body(
         RenderedView {
             lines: trimmed,
             spots: md.spots,
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments,
         }

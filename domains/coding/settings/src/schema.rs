@@ -319,6 +319,13 @@ fn insert_ui_and_network_properties(properties: &mut Map<String, Value>) {
         },
         "editorPaddingX": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
         "pasteCollapseLines": { "type": "integer", "minimum": 0, "maximum": 11, "default": 11 },
+        "expandedToolMaxLines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500,
+            "default": 24,
+            "description": "Maximum visible body lines for expanded tool blocks before inner scrolling (0 disables clamping)."
+        },
         "autocompleteMaxVisible": { "type": "integer", "minimum": 3, "maximum": 20, "default": 5 },
         "quietStartup": {
             "oneOf": [

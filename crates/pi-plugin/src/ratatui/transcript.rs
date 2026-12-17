@@ -11,7 +11,10 @@ use crate::{
     SessionEntryView, ToolCallId,
 };
 
-use super::{DiffRenderRequest, MarkdownOpts, TuiEffect, TuiSpot, TuiSpotEvent, TuiTheme};
+use super::{
+    DiffRenderRequest, MarkdownOpts, ScrollClippedView, TuiEffect, TuiScrollRegion, TuiSpot,
+    TuiSpotEvent, TuiTheme,
+};
 
 /// Assistant text/thinking segment matching the host's transcript model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +135,7 @@ pub struct TranscriptEntry {
 pub struct RenderedView {
     pub lines: Vec<Line<'static>>,
     pub spots: Vec<TuiSpot>,
+    pub scroll_regions: Vec<TuiScrollRegion>,
     pub background_spans: Vec<(usize, usize, Color)>,
     /// Opaque host-owned media attachments (OSC 8 hyperlinks, Kitty images) preserved across wrappers.
     #[doc(hidden)]
@@ -144,6 +148,7 @@ impl std::fmt::Debug for RenderedView {
             .debug_struct("RenderedView")
             .field("lines_len", &self.lines.len())
             .field("spots_len", &self.spots.len())
+            .field("scroll_regions_len", &self.scroll_regions.len())
             .field("background_spans_len", &self.background_spans.len())
             .finish()
     }
@@ -154,6 +159,7 @@ impl RenderedView {
         Self {
             lines,
             spots: Vec::new(),
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments: None,
         }
@@ -168,6 +174,7 @@ pub struct RenderedBlock {
     pub group_key: Option<String>,
     pub lines: Arc<Vec<Line<'static>>>,
     pub spots: Arc<Vec<TuiSpot>>,
+    pub scroll_regions: Arc<Vec<TuiScrollRegion>>,
     pub background_spans: Arc<Vec<(usize, usize, Color)>>,
     pub is_prompt_boundary: bool,
     pub working: bool,
@@ -186,6 +193,7 @@ impl std::fmt::Debug for RenderedBlock {
             .field("group_key", &self.group_key)
             .field("lines_len", &self.lines.len())
             .field("spots_len", &self.spots.len())
+            .field("scroll_regions_len", &self.scroll_regions.len())
             .field("gap_before", &self.gap_before)
             .finish()
     }
@@ -199,6 +207,7 @@ impl RenderedBlock {
             group_key: None,
             lines: Arc::new(view.lines),
             spots: Arc::new(view.spots),
+            scroll_regions: Arc::new(view.scroll_regions),
             background_spans: Arc::new(view.background_spans),
             is_prompt_boundary: false,
             working: false,
@@ -235,6 +244,8 @@ pub struct TuiLayoutEnv<'a> {
     pub code_block_indent: &'a str,
     pub hyperlinks: bool,
     pub show_images: bool,
+    /// Effective maximum visible body lines for expanded tools (`None` = unlimited).
+    pub expanded_tool_max_lines: Option<usize>,
     pub env: &'a Environment,
 }
 
@@ -330,6 +341,33 @@ pub trait TuiHost {
         attachments: Vec<Arc<dyn Any + Send + Sync>>,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
         attachments.into_iter().next()
+    }
+
+    /// Returns the host-tracked scroll offset for a scrollable viewport key (`0` by default).
+    fn scroll_offset(&self, key: u64) -> usize {
+        let _ = key;
+        0
+    }
+
+    /// Clips `view` to at most `max_lines` visible rows using the host's stored `scroll_offset(key)`,
+    /// appending a slim right-edge scrollbar and recording a [`TuiScrollRegion`] when overflowing.
+    fn clip_scrollable_view(
+        &self,
+        key: u64,
+        view: RenderedView,
+        width: usize,
+        max_lines: usize,
+    ) -> ScrollClippedView {
+        let offset = self.scroll_offset(key);
+        super::chrome::clip_scrollable_view_with_offset(
+            key,
+            view,
+            width,
+            max_lines,
+            offset,
+            self.theme(),
+            |att, transform| self.transform_attachments(att, transform),
+        )
     }
 }
 

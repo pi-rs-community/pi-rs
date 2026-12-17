@@ -437,7 +437,7 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 48** (with Ratatui companion **ABI 2** and Channel **ABI 5**).
+The current contract is native **ABI 48** (with Ratatui companion **ABI 4** and Channel **ABI 5**).
 ABI 48 makes all journal-mutating `SessionContextAccess` / `SessionContext` /
 `CommandSessionContext` / `IsolatedSessionHandle` and `ModelsContextAccess::set_thinking_level`
 capabilities asynchronous (`async fn`), and uses `PluginCreateV48` (`pi_plugin_create_v48`),

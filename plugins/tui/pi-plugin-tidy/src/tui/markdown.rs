@@ -202,6 +202,7 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
         Some(RenderedView {
             lines,
             spots,
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments: None,
         })

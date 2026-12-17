@@ -1,6 +1,7 @@
 //! Self-contained Ratatui parity test suite for `pi-plugin-tidy` against a mock [`TuiHost`]
 //! and [`Buffer`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pi_core::{PluginId, ToolCallId};
@@ -38,6 +39,8 @@ struct MockHost {
     is_running: bool,
     width: usize,
     pad: usize,
+    expanded_tool_max_lines: Option<usize>,
+    scroll_offsets: HashMap<u64, usize>,
 }
 
 impl MockHost {
@@ -54,6 +57,8 @@ impl MockHost {
             is_running: false,
             width: 80,
             pad: 1,
+            expanded_tool_max_lines: None,
+            scroll_offsets: HashMap::new(),
         }
     }
 
@@ -75,6 +80,7 @@ impl MockHost {
             code_block_indent: "  ",
             hyperlinks: false,
             show_images: false,
+            expanded_tool_max_lines: self.expanded_tool_max_lines,
             env: &self.env_ref,
         }
     }
@@ -97,6 +103,10 @@ impl MockHost {
 }
 
 impl TuiHost for MockHost {
+    fn scroll_offset(&self, key: u64) -> usize {
+        self.scroll_offsets.get(&key).copied().unwrap_or(0)
+    }
+
     fn theme(&self) -> &dyn TuiTheme {
         &self.theme
     }
@@ -303,6 +313,7 @@ impl TuiHost for MockHost {
         RenderedView {
             lines,
             spots,
+            scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments,
         }
@@ -927,6 +938,213 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             spot.col_end
         );
     }
+}
+
+#[test]
+fn rail_final_reply_keeps_left_bracket_code_blocks_and_bottom_breathing_row() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Rail,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        item_version: 0,
+        meta_version: 0,
+        kind: TranscriptEntryKind::Assistant {
+            text: "First paragraph.\n\n```bash\necho hi\n```\n\nClosing line.".into(),
+            thinking: String::new(),
+            segments: vec![TranscriptAssistantSegment::Text(
+                "First paragraph.\n\n```bash\necho hi\n```\n\nClosing line.".into(),
+            )],
+            streaming: false,
+            error: None,
+        },
+        meta: TranscriptEntryMeta {
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4".into()),
+            timestamp_ms: Some(1_700_000_000_000),
+            ..Default::default()
+        },
+    }];
+
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let layout = host.run_layout();
+    let reply_block = layout.blocks.last().expect("rail final reply block");
+    let plain_lines: Vec<String> = reply_block
+        .lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    let joined = plain_lines.join("\n");
+
+    // Code blocks keep the muted left-bracket style (`╭─ lang 󰆒` / `│ ...` / `╰─`).
+    assert!(
+        joined.contains(&format!("╭─ bash {}", crate::icons::COPY_CHIP)),
+        "{joined}"
+    );
+    assert!(joined.contains("│ echo hi"), "{joined}");
+    assert!(joined.contains("╰─"), "{joined}");
+
+    // Rail reply keeps 0 blank rows at the top (prose starts immediately below top rule)
+    // and 1 trailing blank row between the closing prose line and bottom horizontal rule.
+    assert!(
+        plain_lines[1].contains("First paragraph."),
+        "rail reply should start prose on row 1:\n{joined}"
+    );
+    let last = plain_lines.len() - 1;
+    assert!(
+        plain_lines[last].trim().chars().all(|c| c == '─'),
+        "last row must be bottom rail:\n{joined}"
+    );
+    assert!(
+        plain_lines[last - 1].trim().is_empty(),
+        "rail reply must leave one blank breathing row before bottom rule:\n{joined}"
+    );
+    assert!(
+        plain_lines[last - 2].contains("Closing line."),
+        "closing prose line must sit directly above the bottom breathing row:\n{joined}"
+    );
+
+    // Copy chip spots (reply header + bash code block) land precisely on `COPY_CHIP`.
+    let copy_spots: Vec<_> = reply_block
+        .spots
+        .iter()
+        .filter(|s| s.action_id == ACTION_COPY_CHIP)
+        .collect();
+    assert_eq!(copy_spots.len(), 2, "{copy_spots:?}\n{joined}");
+    for spot in copy_spots {
+        let plain = &plain_lines[spot.line];
+        let mut col = 0usize;
+        let mut found = String::new();
+        for ch in plain.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col >= spot.col_start && col < spot.col_end {
+                found.push(ch);
+            }
+            col += w;
+        }
+        assert_eq!(
+            found,
+            crate::icons::COPY_CHIP,
+            "copy spot col range {:?}..{:?} must land on chip glyph in {plain:?}",
+            spot.col_start,
+            spot.col_end
+        );
+    }
+}
+
+#[test]
+fn folded_reply_gap_inserts_blank_row_between_summary_and_reply_and_exposes_overlay_setting() {
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "check it".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: String::new(),
+                thinking: "checking".into(),
+                segments: vec![TranscriptAssistantSegment::Thinking("checking".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_500),
+                has_tool_calls: true,
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t1"),
+                name: "read".into(),
+                detail: None,
+                input: Some(json!({"path": "src/lib.rs"}).to_string()),
+                output: Some("ok".into()),
+                render_result: Some(json!({"durationMs": 100.0})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 3,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "All done.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("All done.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                provider: Some("anthropic".into()),
+                model: Some("claude-sonnet-4".into()),
+                timestamp_ms: Some(3_000),
+                ..Default::default()
+            },
+        },
+    ];
+
+    // Default (`foldedReplyGap: false`): reply sits directly under folded summary (`gap_before == 0`).
+    let (_default_plugin, default_reg) = build_tidy_registry(TidyConfig::default());
+    let default_host = MockHost::new(Arc::clone(&default_reg), entries.clone());
+    let default_layout = default_host.run_layout();
+    let default_reply = default_layout.blocks.last().expect("default reply block");
+    assert_eq!(default_reply.gap_before, Some(0));
+
+    // With `"foldedReplyGap": true`: one blank row separates summary and reply (`gap_before == 1`).
+    let gap_cfg = TidyConfig::from_settings(Some(&json!({
+        "enabled": true,
+        "foldedReplyGap": true
+    })));
+    let (gap_plugin, gap_reg) = build_tidy_registry(gap_cfg);
+    let gap_host = MockHost::new(Arc::clone(&gap_reg), entries);
+    let gap_layout = gap_host.run_layout();
+    let gap_reply = gap_layout.blocks.last().expect("gap reply block");
+    assert_eq!(gap_reply.gap_before, Some(1));
+
+    // Settings overlay exposes `foldedReplyGap` and emits minimal JSON patch when toggled.
+    let mut overlay = TidySettingsOverlay::new(Arc::clone(&gap_plugin.ui_state), None);
+    let area = Rect::new(0, 0, 84, 18);
+    for ch in "foldedReplyGap".chars() {
+        assert_eq!(
+            overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char(ch)), area),
+            TuiOverlayUpdate::Handled
+        );
+    }
+    assert_eq!(
+        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Right), area),
+        TuiOverlayUpdate::Handled
+    );
+    let outcome = match overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), area) {
+        TuiOverlayUpdate::Complete(out) => out,
+        other => panic!("expected Complete, got {other:?}"),
+    };
+    assert_eq!(outcome.changed_keys, vec!["foldedReplyGap"]);
+    assert_eq!(
+        outcome.patch.to_json_patch(),
+        json!({ "foldedReplyGap": false })
+    );
 }
 
 #[test]
@@ -1900,4 +2118,422 @@ fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() 
         interactive.ui_state.is_tui_active(),
         "available interactive overlay launcher must mark TUI active"
     );
+}
+
+#[test]
+fn tidy_standalone_expanded_tool_scroll_clips_in_rail_and_frame_with_aligned_nested_spots() {
+    let long_output = (1..=60)
+        .map(|i| format!("output-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for style in [TidyStyle::Rail, TidyStyle::Frame] {
+        let cfg = TidyConfig {
+            style,
+            collapse_turns: TidyCollapseTurns::Off,
+            group_tools: false,
+            ..TidyConfig::default()
+        };
+        let (_plugin, registry) = build_tidy_registry(cfg);
+        let entry = TranscriptEntry {
+            index: 0,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t-scroll"),
+                name: "bash".to_string(),
+                detail: Some("seq 1 60".to_string()),
+                input: Some(r#"{"command":"seq 1 60"}"#.to_string()),
+                output: Some(long_output.clone()),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: true,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                expanded: true,
+                ..Default::default()
+            },
+        };
+        let mut host = MockHost::new(registry, vec![entry]);
+        host.width = 80;
+        host.pad = 1;
+        host.expanded_tool_max_lines = Some(12);
+
+        let layout = host.run_layout();
+        let block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(0))
+            .expect("tool block");
+        let rendered = block
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        // Top border + 12 body rows + bottom border = 14 lines (bash body = 1 command + 60 output = 61 lines).
+        assert_eq!(
+            rendered.len(),
+            14,
+            "style={style:?}\n{}",
+            rendered.join("\n")
+        );
+        assert!(
+            rendered[0].contains("bash"),
+            "top header sticky: {}",
+            rendered[0]
+        );
+        assert!(rendered[1].contains("$ seq 1 60"), "row 1: {}", rendered[1]);
+        assert!(
+            rendered[2].contains("output-line-01"),
+            "row 2: {}",
+            rendered[2]
+        );
+        assert!(
+            rendered[1].contains('┃'),
+            "scrollbar thumb: {}",
+            rendered[1]
+        );
+        assert!(
+            rendered[13].contains("1–12 / 61 ↕"),
+            "bottom border scroll indicator missing in {:?}",
+            rendered[13]
+        );
+        let content_w = (host.width - host.pad * 2) - 4;
+        assert_eq!(
+            block.scroll_regions.as_ref(),
+            &vec![pi_plugin::ratatui::TuiScrollRegion {
+                key: 0,
+                line_start: 1,
+                line_end: 13,
+                col_start: host.pad + 2,
+                col_end: host.pad + 2 + content_w,
+                total_lines: 61,
+                offset: 0,
+            }]
+        );
+
+        // Advance scroll offset to 10 -> shows lines 11..=22 (output-line-10..output-line-21) and updates bottom label.
+        host.scroll_offsets.insert(0, 10);
+        let scrolled = host.run_layout();
+        let sblock = scrolled
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(0))
+            .expect("scrolled block");
+        let srendered = sblock
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(srendered[1].contains("output-line-10"), "{}", srendered[1]);
+        assert!(
+            srendered[12].contains("output-line-21"),
+            "{}",
+            srendered[12]
+        );
+        assert!(
+            srendered[13].contains("11–22 / 61 ↕"),
+            "expected 11–22 / 61 ↕ in {:?}",
+            srendered[13]
+        );
+        assert_eq!(sblock.scroll_regions[0].offset, 10);
+    }
+
+    // Nested codemode card with expanded script/output keeps `▸ output` spot aligned after scroll.
+    let cfg = TidyConfig {
+        collapse_turns: TidyCollapseTurns::Off,
+        group_tools: false,
+        ..TidyConfig::default()
+    };
+    let (plugin, registry) = build_tidy_registry(cfg);
+    let script = (1..=20)
+        .map(|i| format!("const x{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let nested_entry = TranscriptEntry {
+        index: 0,
+        item_version: 1,
+        meta_version: 1,
+        kind: TranscriptEntryKind::Tool {
+            id: ToolCallId::new("cm-scroll"),
+            name: "codemode".to_string(),
+            detail: None,
+            input: Some(json!({ "code": script }).to_string()),
+            output: Some("nested final result".to_string()),
+            render_result: Some(json!({
+                "content": [{ "type": "text", "text": "nested final result" }],
+                "details": {
+                    "calls": [
+                        { "id": "n1", "name": "read", "status": "ok", "durationMs": 5.0, "args": { "path": "src/lib.rs" } }
+                    ]
+                }
+            })),
+            state: TranscriptToolState::Succeeded,
+            started_elapsed_ms: None,
+            expanded: true,
+            preview_diff: None,
+            has_extension_override: false,
+        },
+        meta: TranscriptEntryMeta {
+            expanded: true,
+            ..Default::default()
+        },
+    };
+    plugin.ui_state.toggle_folded_section(0, "script");
+    let mut host = MockHost::new(registry, vec![nested_entry]);
+    host.expanded_tool_max_lines = Some(8);
+    // Scroll down to reveal the `▸ output` fold row inside the clipped viewport.
+    host.scroll_offsets.insert(0, 18);
+    let layout = host.run_layout();
+    let block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("codemode block");
+    let output_spot = block
+        .spots
+        .iter()
+        .find(|s| s.action_id == ACTION_NESTED_FOLD_ROW && s.payload.ends_with("\noutput"))
+        .expect("output fold spot must remain visible and shifted after scroll");
+    assert!(
+        block.lines[output_spot.line].to_string().contains("output"),
+        "spot row {} did not match rendered text {:?}",
+        output_spot.line,
+        block.lines[output_spot.line].to_string()
+    );
+}
+
+#[test]
+fn tidy_level3_grouped_tool_scroll_clips_invalidates_cache_and_resets_on_collapse() {
+    let cfg = TidyConfig {
+        collapse_turns: TidyCollapseTurns::Off,
+        group_tools: true,
+        group_open: true,
+        ..TidyConfig::default()
+    };
+    let (plugin, registry) = build_tidy_registry(cfg);
+    let long_output = (1..=60)
+        .map(|i| format!("grp-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("g-1"),
+                name: "bash".to_string(),
+                detail: Some("seq 1 60".to_string()),
+                input: Some(r#"{"command":"seq 1 60"}"#.to_string()),
+                output: Some(long_output),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("g-2"),
+                name: "read".to_string(),
+                detail: Some("Cargo.toml".to_string()),
+                input: Some(r#"{"path":"Cargo.toml"}"#.to_string()),
+                output: Some("[package]".to_string()),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+    ];
+    let mut host = MockHost::new(registry, entries);
+    host.expanded_tool_max_lines = Some(12);
+
+    // Expand tool 0 at Level 3 via clicking its group tool row spot.
+    let initial = host.run_layout();
+    let group_block = initial
+        .blocks
+        .iter()
+        .find(|b| b.group_key.is_some())
+        .expect("group block");
+    let tool_row_spot = group_block
+        .spots
+        .iter()
+        .find(|s| {
+            s.action_id == crate::tui::chrome::ACTION_GROUP_TOOL_ROW && s.payload.ends_with("\n0")
+        })
+        .expect("tool 0 row spot")
+        .clone();
+    let env = host.layout_env();
+    let expand_eff =
+        host.registry
+            .dispatch_spot_event(&tool_row_spot, TuiSpotEvent::Click, &host.entries, &env);
+    assert_eq!(expand_eff, TuiEffect::Handled);
+
+    // Now tool 0 is expanded inside the group and clipped to 12 lines with ↕ footer & scroll region.
+    let expanded = host.run_layout();
+    let eblock = expanded
+        .blocks
+        .iter()
+        .find(|b| b.group_key.is_some())
+        .expect("expanded group block");
+    let text = eblock
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("grp-line-01"), "{text}");
+    assert!(!text.contains("grp-line-60"), "{text}");
+    assert!(
+        text.contains("↕ 1–12 / 61"),
+        "expected Level-3 scroll footer:\n{text}"
+    );
+    assert_eq!(eblock.scroll_regions.len(), 1);
+    assert_eq!(eblock.scroll_regions[0].key, 0);
+    assert_eq!(
+        eblock.scroll_regions[0].line_end - eblock.scroll_regions[0].line_start,
+        12
+    );
+
+    // Advancing scroll_offset must invalidate the group cache and render lines 11..=22!
+    host.scroll_offsets.insert(0, 10);
+    let scrolled = host.run_layout();
+    let sblock = scrolled
+        .blocks
+        .iter()
+        .find(|b| b.group_key.is_some())
+        .expect("scrolled group block");
+    let stext = sblock
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        stext.contains("grp-line-10"),
+        "group cache must invalidate on scroll:\n{stext}"
+    );
+    assert!(stext.contains("↕ 11–22 / 61"), "{stext}");
+    assert_eq!(sblock.scroll_regions[0].offset, 10);
+
+    // Clicking the tool row again collapses it and emits TuiEffect::ResetScroll { key: 0 }!
+    let env = host.layout_env();
+    let collapse_eff =
+        host.registry
+            .dispatch_spot_event(&tool_row_spot, TuiSpotEvent::Click, &host.entries, &env);
+    let has_reset = match &collapse_eff {
+        TuiEffect::ResetScroll { key: 0 } => true,
+        TuiEffect::Batch(list) => list.contains(&TuiEffect::ResetScroll { key: 0 }),
+        _ => false,
+    };
+    assert!(
+        has_reset,
+        "collapsing Level-3 tool must emit TuiEffect::ResetScroll {{ key: 0 }}, got {collapse_eff:?}"
+    );
+    let _ = plugin;
+}
+
+#[test]
+fn tidy_open_turn_rail_shifts_scroll_regions_right_by_one_column() {
+    let cfg = TidyConfig {
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        group_tools: false,
+        ..TidyConfig::default()
+    };
+    let (plugin, registry) = build_tidy_registry(cfg);
+    let long_output = (1..=40)
+        .map(|i| format!("turn-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::User {
+                text: "run it".to_string(),
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("rt-1"),
+                name: "bash".to_string(),
+                detail: Some("seq 1 40".to_string()),
+                input: Some(r#"{"command":"seq 1 40"}"#.to_string()),
+                output: Some(long_output),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: true,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                expanded: true,
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 1,
+            meta_version: 1,
+            kind: TranscriptEntryKind::Assistant {
+                text: "all done".to_string(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("all done".to_string())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+    ];
+    let mut host = MockHost::new(registry, entries);
+    host.expanded_tool_max_lines = Some(10);
+
+    // Unfold the settled turn so the tool renders inside an open-turn rail!
+    let folded = host.run_layout();
+    let turn_spot = folded
+        .blocks
+        .iter()
+        .flat_map(|b| b.spots.iter())
+        .find(|s| s.action_id == crate::tui::chrome::ACTION_TURN_HEADER)
+        .expect("turn header spot")
+        .clone();
+    let env = host.layout_env();
+    let _ = host
+        .registry
+        .dispatch_spot_event(&turn_spot, TuiSpotEvent::Click, &host.entries, &env);
+
+    let open = host.run_layout();
+    let railed_tool = open
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(1))
+        .expect("railed tool block");
+    assert_eq!(railed_tool.scroll_regions.len(), 1);
+    // Normal tool card content starts at `pad + 2 = 3`; open-turn rail shifts right by 1 -> col 4!
+    assert_eq!(
+        railed_tool.scroll_regions[0].col_start,
+        host.pad + 3,
+        "open-turn rail must shift scroll region right by 1 col"
+    );
+    let _ = plugin;
 }

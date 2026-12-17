@@ -17,11 +17,11 @@ mod theme;
 mod transcript;
 
 pub use interaction::{
-    ErasedOverlayUpdate, ErasedTuiOverlay, PopoverOutsideClick, TuiCopyFilter, TuiCopyRange,
-    TuiCursor, TuiEditorHint, TuiEffect, TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers,
-    TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayPlacement,
-    TuiOverlayUpdate, TuiRegionPlacement, TuiRegionWidget, TuiSpot, TuiSpotEvent, TuiSpotHover,
-    TuiSpotKey, erase_tui_overlay,
+    ErasedOverlayUpdate, ErasedTuiOverlay, PopoverOutsideClick, ScrollClipMeta, ScrollClippedView,
+    TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint, TuiEffect, TuiHoverBand, TuiKeyCode,
+    TuiKeyEvent, TuiKeyModifiers, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
+    TuiOverlayPlacement, TuiOverlayUpdate, TuiRegionPlacement, TuiRegionWidget, TuiScrollRegion,
+    TuiSpot, TuiSpotEvent, TuiSpotHover, TuiSpotKey, erase_tui_overlay,
 };
 pub use markdown::{DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts};
 pub use plugin::{
@@ -45,15 +45,16 @@ pub mod prelude {
     pub use super::{
         AttachmentTransform, DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts,
         MessageWidgetRenderer, NextMessageWidget, NextToolWidget, NextTranscriptLayout,
-        PopoverOutsideClick, RenderedBlock, RenderedView, StatefulWidget, ThemeBgToken, ThemeToken,
-        ToolWidgetRenderer, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
-        TranscriptEntryMeta, TranscriptLayout, TranscriptMiddleware, TranscriptShellState,
-        TranscriptToolState, TuiAppearance, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint,
-        TuiEffect, TuiHost, TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv,
-        TuiLifecycleEvent, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
-        TuiOverlayLauncher, TuiOverlayPlacement, TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement,
-        TuiRegionWidget, TuiRegisterContext, TuiRepaintHandle, TuiResetReason, TuiSpot,
-        TuiSpotEvent, TuiSpotHover, TuiSpotKey, TuiTheme, Widget,
+        PopoverOutsideClick, RenderedBlock, RenderedView, ScrollClipMeta, ScrollClippedView,
+        StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer, TranscriptAssistantSegment,
+        TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta, TranscriptLayout,
+        TranscriptMiddleware, TranscriptShellState, TranscriptToolState, TuiAppearance,
+        TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiHoverBand,
+        TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton,
+        TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher, TuiOverlayPlacement,
+        TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
+        TuiRepaintHandle, TuiResetReason, TuiScrollRegion, TuiSpot, TuiSpotEvent, TuiSpotHover,
+        TuiSpotKey, TuiTheme, Widget,
     };
     pub use ratatui_core::buffer::Buffer;
     pub use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Rect};
