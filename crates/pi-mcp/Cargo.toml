@@ -21,6 +21,7 @@ reqwest = { workspace = true, features = ["stream"] }
 sse-stream = "0.3.0"
 # Match the existing provider transports; do not enable two competing rustls defaults.
 rustls.workspace = true
+rustls-platform-verifier = "0.7.1"
 http = "1"
 indexmap.workspace = true
 oauth2 = { version = "5", default-features = false }

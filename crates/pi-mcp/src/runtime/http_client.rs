@@ -8,7 +8,7 @@ mod sse;
 
 pub(crate) use backend::{
     ByteDeleteRequest, BytePostRequest, ByteStreamRequest, HttpBackendError, HttpMetadata,
-    HttpStream as RawHttpStream,
+    HttpStream as RawHttpStream, shared_tls_config,
 };
 pub(crate) use raw::{RawHttpClient, RawHttpError, RawPostResponse};
 pub(crate) use sse::SseError;
