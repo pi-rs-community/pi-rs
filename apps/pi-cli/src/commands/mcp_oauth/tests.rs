@@ -9,6 +9,7 @@ use std::sync::{
 
 struct Prompt {
     url: Mutex<Option<String>>,
+    prompted: tokio::sync::Notify,
     notices: Mutex<Vec<String>>,
     answer: &'static str,
 }
@@ -16,6 +17,7 @@ struct Prompt {
 impl McpOAuthPrompt for Prompt {
     fn show_authorization_url(&self, url: &str) -> Result<(), String> {
         *self.url.lock().unwrap() = Some(url.into());
+        self.prompted.notify_waiters();
         Ok(())
     }
     fn notify(&self, message: &str) -> Result<(), String> {
@@ -154,6 +156,7 @@ impl Fixture {
             library,
             prompt: Arc::new(Prompt {
                 url: Mutex::new(None),
+                prompted: tokio::sync::Notify::new(),
                 notices: Mutex::new(Vec::new()),
                 answer,
             }),
@@ -267,8 +270,15 @@ async fn cancellation_and_timeout_close_listener_without_fabricating_credentials
         if cancelled {
             assert!(matches!(operation.await, Err(McpOAuthError::Cancelled)));
         } else {
+            tokio::pin!(operation);
+            let prompted = fixture.prompt.prompted.notified();
+            tokio::pin!(prompted);
+            tokio::select! {
+                result = &mut operation => panic!("login unexpectedly completed before timeout: {result:?}"),
+                () = &mut prompted => {}
+            }
             assert!(
-                tokio::time::timeout(Duration::from_millis(150), operation)
+                tokio::time::timeout(Duration::from_millis(50), &mut operation)
                     .await
                     .is_err()
             );

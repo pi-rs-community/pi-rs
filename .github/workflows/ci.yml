@@ -208,5 +208,13 @@ jobs:
           cache: npm
           cache-dependency-path: packages/pi/package-lock.json
 
+      - name: Install release tooling
+        working-directory: packages/pi
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Synchronize inherited workspace versions in Cargo.lock
+        working-directory: packages/pi
+        run: npm run --silent release:sync-lock
+
       - name: MCP client conformance
         run: node conformance/mcp-conformance/run.mjs
