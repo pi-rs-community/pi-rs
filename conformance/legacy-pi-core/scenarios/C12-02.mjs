@@ -62,7 +62,7 @@ async function runNpmReleaseScript(repositoryRoot, scriptName) {
 
 function checkCargoLockAligned(cargoLockRaw, version) {
   const sections = cargoLockRaw.split(/(?=^\[\[package\]\]\r?$)/m);
-  for (const name of ["pi-cli", "pi-napi", "pi-coding", "pi-sdk"]) {
+  for (const name of ["pi-cli", "pi-napi", "pi-coding", "pi"]) {
     const match = sections.find((section) => new RegExp(`^name = "${name}"\\r?$`, "m").test(section));
     if (!match) return false;
     if (!new RegExp(`^version = "${version.replaceAll(".", "\\.")}"\\r?$`, "m").test(match)) {

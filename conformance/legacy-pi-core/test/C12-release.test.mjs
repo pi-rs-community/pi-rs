@@ -65,13 +65,13 @@ test("C12-02 release-version-consistency verifies unified canonical version acro
     repositoryRoot,
   });
   assert.equal(result.allVersionsMatch, true, JSON.stringify(result, null, 2));
-  assert.equal(result.canonicalVersion, "2.0.0");
-  assert.equal(result.cargoWorkspaceVersion, "2.0.0");
-  assert.equal(result.npmPackageVersion, "2.0.0");
-  assert.equal(result.npmLockVersion, "2.0.0");
-  assert.equal(result.npmLockRootPackageVersion, "2.0.0");
-  assert.equal(result.runtimeVersion, "2.0.0");
-  assert.equal(result.expectedTag, "v2.0.0");
+  assert.match(result.canonicalVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+  assert.equal(result.cargoWorkspaceVersion, result.canonicalVersion);
+  assert.equal(result.npmPackageVersion, result.canonicalVersion);
+  assert.equal(result.npmLockVersion, result.canonicalVersion);
+  assert.equal(result.npmLockRootPackageVersion, result.canonicalVersion);
+  assert.equal(result.runtimeVersion, result.canonicalVersion);
+  assert.equal(result.expectedTag, `v${result.canonicalVersion}`);
   assert.equal(result.cargoLockAligned, true);
 });
 
