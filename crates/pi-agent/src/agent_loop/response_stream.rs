@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use pi_core::{AbortSignal, AgentEvent, ModelCost, ResponseMetadataPatch, StreamEvent};
-use pi_plugin::ProviderStream;
+use pi_plugin::{ProviderError, ProviderStream};
 
 use crate::{AgentEventSink, StreamAssembler, StreamUpdate};
 
@@ -14,9 +14,14 @@ use super::AgentLoopError;
 // response itself remains in the single assembler; the queue holds only deltas.
 const MAX_PENDING_UPDATES: usize = 32;
 
+pub(super) enum StreamFailure {
+    Aborted,
+    Error(String),
+}
+
 pub(super) struct ResponseStream {
     source: ProviderStream,
-    pending: VecDeque<Result<StreamEvent, String>>,
+    pending: VecDeque<Result<StreamEvent, StreamFailure>>,
     ended: bool,
     model_cost: Option<ModelCost>,
     request_started: Instant,
@@ -43,7 +48,7 @@ impl ResponseStream {
         }
     }
 
-    pub async fn next(&mut self) -> Option<Result<StreamUpdate, String>> {
+    pub async fn next(&mut self) -> Option<Result<StreamUpdate, StreamFailure>> {
         let event = match self.pending.pop_front() {
             Some(event) => event,
             None => self.read().await?,
@@ -51,12 +56,15 @@ impl ResponseStream {
         Some(self.assemble(event))
     }
 
-    pub fn pop_pending(&mut self) -> Option<Result<StreamUpdate, String>> {
+    pub fn pop_pending(&mut self) -> Option<Result<StreamUpdate, StreamFailure>> {
         let event = self.pending.pop_front()?;
         Some(self.assemble(event))
     }
 
-    fn assemble(&mut self, event: Result<StreamEvent, String>) -> Result<StreamUpdate, String> {
+    fn assemble(
+        &mut self,
+        event: Result<StreamEvent, StreamFailure>,
+    ) -> Result<StreamUpdate, StreamFailure> {
         let event = event?;
         // Response metadata already reflects the latest source observation.
         // Replaying an older queued patch must not roll that observation back.
@@ -68,10 +76,10 @@ impl ResponseStream {
         }
         self.assembler
             .push(event)
-            .map_err(|error| error.to_string())
+            .map_err(|error| StreamFailure::Error(error.to_string()))
     }
 
-    async fn read(&mut self) -> Option<Result<StreamEvent, String>> {
+    async fn read(&mut self) -> Option<Result<StreamEvent, StreamFailure>> {
         if self.ended {
             return None;
         }
@@ -84,7 +92,10 @@ impl ResponseStream {
             u64::try_from(self.request_started.elapsed().as_millis()).unwrap_or(u64::MAX)
         });
         let result = item
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                ProviderError::Aborted => StreamFailure::Aborted,
+                other => StreamFailure::Error(other.to_string()),
+            })
             .and_then(|mut event| {
                 if let Some(cost) = &self.model_cost {
                     let usage = match &mut event {
@@ -112,7 +123,7 @@ impl ResponseStream {
                 if let Some(patch) = observed {
                     self.assembler
                         .push(StreamEvent::Metadata { patch })
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| StreamFailure::Error(error.to_string()))?;
                 }
                 Ok(event)
             });

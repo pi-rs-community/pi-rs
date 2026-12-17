@@ -9,8 +9,8 @@ use pi_core::{
     ToolResult, ToolResultMessage, Usage,
 };
 use pi_plugin::{
-    FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderCallContext, ProviderPluginDriver,
-    ProviderRequest,
+    FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderCallContext, ProviderError,
+    ProviderPluginDriver, ProviderRequest,
 };
 use pi_telemetry::{
     ActiveSpan, AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, SpanStatus,
@@ -1086,8 +1086,13 @@ async fn stream_assistant_response(
             return Err(AgentLoopError::ProviderNotFound(provider_id.to_string()));
         }
         Err(StreamFnError::Provider(error)) => {
-            let mut message =
-                provider_failure_message(config, error.to_string(), StopReason::Error);
+            let (stop_reason, reason_text) =
+                if matches!(error, ProviderError::Aborted) || signal.is_aborted() {
+                    (StopReason::Aborted, "Request aborted".to_string())
+                } else {
+                    (StopReason::Error, error.to_string())
+                };
+            let mut message = provider_failure_message(config, reason_text, stop_reason);
             message.api = api.clone();
             let message = emit_message_pair(&events, &signal, &message, Some(&stamp)).await?;
             context.messages.push(Message::assistant(message.clone()));
@@ -1145,8 +1150,53 @@ async fn stream_assistant_response(
         };
         let update = match item {
             Ok(update) => update,
-            Err(error) => {
-                let message = response.assembler.failure_message(StopReason::Error, error);
+            Err(failure) => {
+                let message = match failure {
+                    response_stream::StreamFailure::Aborted => {
+                        for update in response
+                            .assembler
+                            .close_interrupted_content()
+                            .map_err(|error| AgentLoopError::Assembly(error.to_string()))?
+                        {
+                            emit(
+                                &events,
+                                AgentEvent::MessageUpdate {
+                                    stream: response.assembler.stream(),
+                                    update,
+                                },
+                                &signal,
+                            )
+                            .await?;
+                        }
+                        response
+                            .assembler
+                            .failure_message(StopReason::Aborted, "Request was aborted")
+                    }
+                    response_stream::StreamFailure::Error(error) => {
+                        if signal.is_aborted() {
+                            for update in response
+                                .assembler
+                                .close_interrupted_content()
+                                .map_err(|error| AgentLoopError::Assembly(error.to_string()))?
+                            {
+                                emit(
+                                    &events,
+                                    AgentEvent::MessageUpdate {
+                                        stream: response.assembler.stream(),
+                                        update,
+                                    },
+                                    &signal,
+                                )
+                                .await?;
+                            }
+                            response
+                                .assembler
+                                .failure_message(StopReason::Aborted, "Request was aborted")
+                        } else {
+                            response.assembler.failure_message(StopReason::Error, error)
+                        }
+                    }
+                };
                 let message =
                     commit_failed_assistant(context, &events, &signal, message, started, &stamp)
                         .await?;
