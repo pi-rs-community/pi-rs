@@ -38,6 +38,7 @@ pub struct MarkdownTheme {
     pub(crate) link_url: Style,
     pub(crate) code: Style,
     pub(crate) code_block: Style,
+    pub(crate) code_block_bg: Option<Color>,
     pub(crate) code_block_border: Style,
     pub(crate) quote: Style,
     pub(crate) quote_border: Style,
@@ -94,8 +95,12 @@ impl MarkdownTheme {
             heading: theme.fg(FgToken::MdHeading),
             link: theme.fg(FgToken::MdLink),
             link_url: theme.fg(FgToken::MdLinkUrl),
-            code: theme.fg(FgToken::MdCode),
+            code: match theme.inline_code_bg() {
+                Some(bg) => theme.fg(FgToken::MdCode).bg(bg),
+                None => theme.fg(FgToken::MdCode),
+            },
             code_block: theme.fg(FgToken::MdCodeBlock),
+            code_block_bg: theme.code_block_bg(),
             code_block_border: theme.fg(FgToken::MdCodeBlockBorder),
             quote: theme.fg(FgToken::MdQuote),
             quote_border: theme.fg(FgToken::MdQuoteBorder),
@@ -126,13 +131,16 @@ impl MarkdownTheme {
         self.appearance
     }
 
-    /// Pi renders fenced code blocks without a background fill (`legacy/pi` `markdown.ts:642-667`).
+    /// Returns the themed code-block surface background for named themes, or `Color::Reset` when transparent.
     pub const fn code_background(self) -> Color {
-        Color::Reset
+        match self.code_block_bg {
+            Some(color) => color,
+            None => Color::Reset,
+        }
     }
 
     pub const fn code_background_opt(self) -> Option<Color> {
-        None
+        self.code_block_bg
     }
 
     fn token_style(self, class: TokenClass) -> Style {
@@ -1087,6 +1095,7 @@ impl<'a> Renderer<'a> {
             }
         }
 
+        let block_start = self.lines.len();
         self.lines.push(Line::from(Span::styled(
             format!("```{lang_tag}"),
             self.theme.code_block_border,
@@ -1096,6 +1105,9 @@ impl<'a> Renderer<'a> {
             "```",
             self.theme.code_block_border,
         )));
+        if let Some(bg) = self.theme.code_block_bg {
+            apply_code_block_surface(&mut self.lines[block_start..], bg, width);
+        }
     }
 
     fn push_highlighted_code_body(&mut self, language: Option<&str>, code: &str) {
@@ -1516,6 +1528,28 @@ fn inline_style(style: &InlineStyle, base: Style, theme: MarkdownTheme) -> Style
     result
 }
 
+fn apply_code_block_surface(lines: &mut [Line<'static>], bg: Color, width: Option<usize>) {
+    let pad_style = Style::default().bg(bg);
+    for line in lines {
+        for span in &mut line.spans {
+            if span.style.bg.is_none() {
+                span.style = span.style.bg(bg);
+            }
+        }
+        if let Some(target_w) = width {
+            let used: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            if used < target_w {
+                line.spans
+                    .push(Span::styled(" ".repeat(target_w - used), pad_style));
+            }
+        }
+    }
+}
+
 fn table_border_line(
     left: char,
     junction: char,
@@ -1749,6 +1783,23 @@ mod tests {
 
     #[test]
     fn code_blocks_render_fences_transparent_bg_and_theme_syntax_tokens() {
+        // System theme stays transparent (`None`), while named themes apply subtle code surfaces.
+        let system = Theme::system(TerminalAppearance::Dark);
+        let sys_md = MarkdownTheme::from_theme(&system);
+        let sys_rendered = render("Use `pi`:\n\n```rust\nfn main() {}\n```", false, sys_md);
+        assert!(
+            sys_rendered.lines[0]
+                .spans
+                .iter()
+                .all(|s| s.style.bg.is_none())
+        );
+        assert!(
+            sys_rendered.lines[3]
+                .spans
+                .iter()
+                .all(|s| s.style.bg.is_none())
+        );
+
         let theme = Theme::builtin_dark();
         let md_theme = MarkdownTheme::from_theme(&theme);
         let rendered = render("```rust\nfn main() {}\n```", false, md_theme);
@@ -1757,8 +1808,14 @@ mod tests {
             rendered.lines[0].spans[0].style.fg,
             theme.fg_color(FgToken::MdCodeBlockBorder)
         );
+        assert_eq!(rendered.lines[0].spans[0].style.bg, theme.code_block_bg());
         assert_eq!(rendered.lines[1].to_string(), "  fn main() {}");
-        assert_eq!(rendered.lines[1].style.bg, None);
+        assert!(
+            rendered.lines[1]
+                .spans
+                .iter()
+                .all(|s| s.style.bg == theme.code_block_bg())
+        );
         assert!(
             rendered.lines[1]
                 .spans
@@ -1766,6 +1823,13 @@ mod tests {
                 .any(|s| s.content == "fn" && s.style.fg == theme.fg_color(FgToken::SyntaxKeyword))
         );
         assert_eq!(rendered.lines[2].to_string(), "```");
+
+        let inline = render("Run `cargo test`", false, md_theme);
+        assert!(inline.lines[0].spans.iter().any(|s| {
+            s.content == "cargo test"
+                && s.style.fg == theme.fg_color(FgToken::MdCode)
+                && s.style.bg == theme.inline_code_bg()
+        }));
     }
 
     #[test]

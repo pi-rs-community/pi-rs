@@ -369,7 +369,7 @@ Common commands:
 | `/scoped-models`              | Select models included in `Ctrl+P` / `Ctrl+Shift+P` cycling           |
 | `/thinking <level>`           | Change reasoning depth for the active model                           |
 | `/settings`                   | Open the interactive UI and runtime settings picker                   |
-| `/theme [name]`               | Preview and switch themes (`system`, `dark`, `light`, or custom JSON) |
+| `/theme [name\|light/dark]`   | Preview and switch built-in presets, `light/dark` pairs, or custom JSON |
 | `/hotkeys`                    | Show the active keyboard shortcut reference                           |
 | `/new [path]`                 | Start a new session                                                   |
 | `/resume [query\|path]`       | Find and continue a previous session                                  |
@@ -456,10 +456,17 @@ and standard extension dialogs (`select`/`confirm`/`input`/`editor`) mount inlin
 framed by `DynamicBorder` while keeping the transcript above and footer below visible.
 
 Themes default to `system`, which adapts to terminal appearance via DEC 2031 live dark/light reports
-and OSC 10/11/4 color probing (falling back cleanly to ANSI 16 when unprobed) and supports custom JSON
-themes with live 250ms file hot-reload in `<agent-dir>/themes/*.json`, trusted
+and OSC 10/11/4 color probing (falling back cleanly to ANSI 16 when unprobed) while leaving the
+terminal canvas transparent. Built-in named presets include `vesper`, `geist`, `tokyo-night`,
+`catppuccin`, `emerald`, `dark`, `paper-light`, and `light` (ordered in `/theme` with presets
+matching the current terminal appearance first), and `/theme <light>/<dark>` (for example
+`/theme paper-light/vesper`) automatically switches with terminal appearance. Named themes paint
+their canvas, fenced code block, and inline-code surfaces by default (toggle `Theme background` in
+`/settings` or set `"themeBackground": false` to keep transparent terminal backgrounds). Custom
+JSON themes with live 250ms file hot-reload in `<agent-dir>/themes/*.json`, trusted
 `<cwd>/.pi/themes/*.json`, and `settings.json` `themes` (`vars`, token fallbacks, `okhsl(...)`,
-`oklch(...)`, `#hex`, and 256-color values). Custom shortcut overrides can be placed in
+`oklch(...)`, `#hex`, and 256-color values) can also override any non-`system` built-in preset by
+name. Custom shortcut overrides can be placed in
 `<agent-dir>/keybindings.json`; legacy camelCase ids (`followUp`, `expandTools`, `dequeue`, ...) are
 accepted when the canonical `app.*` id is absent. Startup hints, `/hotkeys`, search and selector
 footers, and status lines all render the effective bindings, using macOS `Option` labels and

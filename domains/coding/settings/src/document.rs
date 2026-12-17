@@ -131,6 +131,8 @@ pub(crate) fn decode_values(
         prompts: string_list(document, "prompts", origin, diagnostics),
         themes: string_list(document, "themes", origin, diagnostics),
         theme: optional_string(document, "theme", origin, diagnostics),
+        theme_background: optional_bool(document, "themeBackground", origin, diagnostics)
+            .unwrap_or(true),
         hide_thinking_block: optional_bool(document, "hideThinkingBlock", origin, diagnostics)
             .unwrap_or(false),
         external_editor: optional_string(document, "externalEditor", origin, diagnostics),

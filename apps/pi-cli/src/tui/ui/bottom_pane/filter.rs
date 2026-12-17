@@ -384,11 +384,28 @@ pub(super) fn filtered_setting_rows(app: &App) -> Vec<settings_view::SettingRowK
 
 pub(super) fn filtered_themes(app: &App) -> Vec<&String> {
     let query = &app.modal.selector().query;
-    app.host
+    let current_appearance = app.viewport.appearance.get();
+    let mut matches: Vec<&String> = app
+        .host
         .available_themes
         .iter()
-        .filter(|name| selector_query_matches(name, query))
-        .collect()
+        .filter(|name| {
+            let desc = crate::tui::theme::builtin_theme_description(name).unwrap_or("Custom theme");
+            selector_query_matches(&format!("{name} {desc}"), query)
+        })
+        .collect();
+    matches.sort_by_key(|name| {
+        if name.eq_ignore_ascii_case(crate::tui::theme::SYSTEM_THEME_NAME) {
+            0u8
+        } else {
+            match crate::tui::theme::builtin_theme_appearance(name) {
+                Some(appearance) if appearance == current_appearance => 1,
+                None => 2,
+                Some(_) => 3,
+            }
+        }
+    });
+    matches
 }
 
 pub(super) fn filtered_hotkeys(app: &App) -> Vec<(String, String)> {

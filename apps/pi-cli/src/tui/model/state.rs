@@ -382,7 +382,7 @@ struct SystemThemeCacheKey {
 #[derive(Default)]
 pub(in crate::tui) struct ThemeCache {
     system: Option<(SystemThemeCacheKey, Arc<theme::Theme>)>,
-    quantized_override: Option<(Arc<theme::Theme>, Arc<theme::Theme>)>,
+    derived_override: Option<(Arc<theme::Theme>, bool, bool, Arc<theme::Theme>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1098,11 +1098,7 @@ impl App {
                 theme_override: None,
                 theme_file_stamp: None,
                 theme_revision: 0,
-                available_themes: vec![
-                    theme::SYSTEM_THEME_NAME.to_string(),
-                    "dark".to_string(),
-                    "light".to_string(),
-                ],
+                available_themes: theme::builtin_theme_names(),
                 keybindings: keybindings::KeybindingsManager::default(),
                 ui_settings: settings_view::UiSettingsState::default(),
                 background_scan_tx: None,
@@ -1232,11 +1228,7 @@ impl App {
                 theme_override: None,
                 theme_file_stamp: None,
                 theme_revision: 0,
-                available_themes: vec![
-                    theme::SYSTEM_THEME_NAME.to_string(),
-                    "dark".to_string(),
-                    "light".to_string(),
-                ],
+                available_themes: theme::builtin_theme_names(),
                 keybindings: keybindings::KeybindingsManager::default(),
                 ui_settings: settings_view::UiSettingsState::default(),
                 background_scan_tx: None,
@@ -1436,19 +1428,34 @@ impl App {
 
     pub(crate) fn active_theme(&self, appearance: TerminalAppearance) -> Arc<theme::Theme> {
         if let Some(theme) = &self.host.theme_override {
-            if !self.viewport.quantize_256 {
+            let strip_surfaces = !self.host.ui_settings.theme_background;
+            if !self.viewport.quantize_256 && !strip_surfaces {
                 return Arc::clone(theme);
             }
-            if let Some((source, quantized)) =
-                self.caches.theme.borrow().quantized_override.as_ref()
+            if let Some((source, quantized, stripped, derived)) =
+                self.caches.theme.borrow().derived_override.as_ref()
                 && Arc::ptr_eq(source, theme)
+                && *quantized == self.viewport.quantize_256
+                && *stripped == strip_surfaces
             {
-                return Arc::clone(quantized);
+                return Arc::clone(derived);
             }
-            let quantized = Arc::new(theme.quantized_256());
-            self.caches.theme.borrow_mut().quantized_override =
-                Some((Arc::clone(theme), Arc::clone(&quantized)));
-            return quantized;
+            let mut next = if self.viewport.quantize_256 {
+                theme.quantized_256()
+            } else {
+                (**theme).clone()
+            };
+            if strip_surfaces {
+                next.clear_surface_backgrounds();
+            }
+            let derived = Arc::new(next);
+            self.caches.theme.borrow_mut().derived_override = Some((
+                Arc::clone(theme),
+                self.viewport.quantize_256,
+                strip_surfaces,
+                Arc::clone(&derived),
+            ));
+            return derived;
         }
         let key = SystemThemeCacheKey {
             appearance,

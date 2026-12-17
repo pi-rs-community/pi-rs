@@ -251,6 +251,9 @@ impl SettingsManager {
             UiSettingUpdate::Theme(theme) => {
                 store::set_or_remove_top_level(&path, "theme", theme.map(Value::String))
             }
+            UiSettingUpdate::ThemeBackground(enabled) => {
+                store::replace_top_level(&path, "themeBackground", Value::Bool(enabled))
+            }
             UiSettingUpdate::HideThinkingBlock(hidden) => {
                 store::replace_top_level(&path, "hideThinkingBlock", Value::Bool(hidden))
             }

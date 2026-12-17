@@ -199,6 +199,26 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
 
         lines.push(Line::from(Span::styled(bot_cap.to_string(), border_style)));
 
+        if let Some(bg) = theme.resolve_color("mdCodeBlockBg") {
+            let pad_style = Style::default().bg(bg);
+            for line in &mut lines {
+                for span in &mut line.spans {
+                    if span.style.bg.is_none() {
+                        span.style = span.style.bg(bg);
+                    }
+                }
+                let used: usize = line
+                    .spans
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                    .sum();
+                if used < rule_w {
+                    line.spans
+                        .push(Span::styled(" ".repeat(rule_w - used), pad_style));
+                }
+            }
+        }
+
         Some(RenderedView {
             lines,
             spots,

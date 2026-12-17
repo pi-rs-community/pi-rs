@@ -304,6 +304,7 @@ fn insert_runtime_and_resource_properties(properties: &mut Map<String, Value>) {
 fn insert_ui_and_network_properties(properties: &mut Map<String, Value>) {
     let entries = json!({
         "theme": { "type": "string" },
+        "themeBackground": { "type": "boolean", "default": true },
         "hideThinkingBlock": { "type": "boolean", "default": false },
         "externalEditor": { "type": "string" },
         "outputPad": { "type": "integer", "minimum": 0, "maximum": 1, "default": 1 },

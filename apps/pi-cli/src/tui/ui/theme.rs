@@ -15,151 +15,66 @@ use crate::tui::terminal::TerminalAppearance;
 
 pub(crate) const SYSTEM_THEME_NAME: &str = "system";
 
-const BUILTIN_DARK_JSON: &str = r#"{
-	"name": "dark",
-	"appearance": "dark",
-	"vars": {
-		"text": "okhsl(234 3% 89%)",
-		"muted": "okhsl(229 6% 67%)",
-		"violet": "okhsl(295 50% 67%)",
-		"blue": "okhsl(232 54% 67%)",
-		"green": "okhsl(159 59% 67%)",
-		"red": "okhsl(20 72% 67%)",
-		"yellow": "okhsl(83 88% 67%)",
-		"blueBg": "okhsl(233 41% 24%)"
-	},
-	"colors": {
-		"accent": "violet",
-		"border": "okhsl(231 57% 65%)",
-		"borderAccent": "okhsl(295 53% 64%)",
-		"borderMuted": "okhsl(229 8% 53%)",
-		"success": "green",
-		"error": "red",
-		"warning": "yellow",
-		"muted": "muted",
-		"dim": "okhsl(229 8% 56%)",
-		"text": "text",
-		"thinkingText": "okhsl(226 7% 65%)",
-		"selectedBg": "blueBg",
-		"scrollbarTrack": "okhsl(237 7% 33%)",
-		"scrollbarThumb": "okhsl(232 7% 65%)",
-		"searchMatchBg": "okhsl(53 51% 24%)",
-		"searchMatchText": "muted",
-		"userMessageBg": "blueBg",
-		"userMessageText": "text",
-		"customMessageBg": "okhsl(295 42% 24%)",
-		"customMessageText": "muted",
-		"customMessageLabel": "violet",
-		"toolPendingBg": "okhsl(229 5% 24%)",
-		"toolSuccessBg": "okhsl(158 46% 25%)",
-		"toolErrorBg": "okhsl(19 54% 25%)",
-		"toolTitle": "text",
-		"toolOutput": "muted",
-		"mdHeading": "yellow",
-		"mdLink": "blue",
-		"mdLinkUrl": "muted",
-		"mdCode": "violet",
-		"mdCodeBlock": "green",
-		"mdCodeBlockBorder": "muted",
-		"mdQuote": "muted",
-		"mdQuoteBorder": "muted",
-		"mdHr": "muted",
-		"mdListBullet": "violet",
-		"toolDiffAdded": "green",
-		"toolDiffRemoved": "red",
-		"toolDiffContext": "muted",
-		"syntaxComment": "muted",
-		"syntaxKeyword": "blue",
-		"syntaxFunction": "yellow",
-		"syntaxVariable": "okhsl(202 58% 67%)",
-		"syntaxString": "okhsl(52 67% 67%)",
-		"syntaxNumber": "green",
-		"syntaxType": "violet",
-		"syntaxOperator": "muted",
-		"syntaxPunctuation": "muted",
-		"thinkingOff": "okhsl(229 8% 49%)",
-		"thinkingMinimal": "okhsl(232 20% 52%)",
-		"thinkingLow": "okhsl(232 45% 54%)",
-		"thinkingMedium": "okhsl(263 59% 56%)",
-		"thinkingHigh": "okhsl(295 73% 59%)",
-		"thinkingXhigh": "okhsl(337 81% 61%)",
-		"thinkingMax": "okhsl(20 99% 63%)",
-		"bashMode": "okhsl(159 64% 65%)"
-	}
-}"#;
+struct BuiltinThemeSpec {
+    name: &'static str,
+    appearance: TerminalAppearance,
+    description: &'static str,
+    json: &'static str,
+}
 
-const BUILTIN_LIGHT_JSON: &str = r#"{
-	"name": "light",
-	"appearance": "light",
-	"vars": {
-		"text": "okhsl(225 5% 27%)",
-		"muted": "okhsl(229 8% 47%)",
-		"violet": "okhsl(295 60% 46%)",
-		"blue": "okhsl(231 68% 47%)",
-		"green": "okhsl(159 75% 46%)",
-		"red": "okhsl(20 91% 47%)",
-		"yellow": "okhsl(83 99% 47%)",
-		"blueBg": "okhsl(235 19% 91%)"
-	},
-	"colors": {
-		"accent": "violet",
-		"border": "okhsl(231 67% 55%)",
-		"borderAccent": "okhsl(295 59% 55%)",
-		"borderMuted": "okhsl(235 7% 66%)",
-		"success": "green",
-		"error": "red",
-		"warning": "yellow",
-		"muted": "muted",
-		"dim": "okhsl(229 7% 59%)",
-		"text": "text",
-		"thinkingText": "okhsl(234 8% 55%)",
-		"selectedBg": "blueBg",
-		"scrollbarTrack": "okhsl(248 3% 90%)",
-		"scrollbarThumb": "okhsl(226 7% 65%)",
-		"searchMatchBg": "okhsl(56 22% 91%)",
-		"searchMatchText": "muted",
-		"userMessageBg": "blueBg",
-		"userMessageText": "text",
-		"customMessageBg": "okhsl(295 25% 91%)",
-		"customMessageText": "muted",
-		"customMessageLabel": "violet",
-		"toolPendingBg": "okhsl(248 3% 91%)",
-		"toolSuccessBg": "okhsl(156 21% 91%)",
-		"toolErrorBg": "okhsl(24 23% 91%)",
-		"toolTitle": "text",
-		"toolOutput": "muted",
-		"mdHeading": "yellow",
-		"mdLink": "blue",
-		"mdLinkUrl": "muted",
-		"mdCode": "violet",
-		"mdCodeBlock": "green",
-		"mdCodeBlockBorder": "muted",
-		"mdQuote": "muted",
-		"mdQuoteBorder": "muted",
-		"mdHr": "muted",
-		"mdListBullet": "violet",
-		"toolDiffAdded": "green",
-		"toolDiffRemoved": "red",
-		"toolDiffContext": "muted",
-		"syntaxComment": "muted",
-		"syntaxKeyword": "blue",
-		"syntaxFunction": "yellow",
-		"syntaxVariable": "okhsl(203 73% 46%)",
-		"syntaxString": "okhsl(52 84% 46%)",
-		"syntaxNumber": "green",
-		"syntaxType": "violet",
-		"syntaxOperator": "muted",
-		"syntaxPunctuation": "muted",
-		"thinkingOff": "okhsl(223 5% 80%)",
-		"thinkingMinimal": "okhsl(229 14% 78%)",
-		"thinkingLow": "okhsl(232 33% 76%)",
-		"thinkingMedium": "okhsl(264 48% 74%)",
-		"thinkingHigh": "okhsl(295 62% 72%)",
-		"thinkingXhigh": "okhsl(337 74% 70%)",
-		"thinkingMax": "okhsl(20 98% 68%)",
-		"bashMode": "okhsl(159 74% 55%)"
-	}
-}"#;
+const BUILTIN_THEMES: &[BuiltinThemeSpec] = &[
+    BuiltinThemeSpec {
+        name: "vesper",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · obsidian & warm amber",
+        json: include_str!("themes/vesper.json"),
+    },
+    BuiltinThemeSpec {
+        name: "geist",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · monochrome & ice blue",
+        json: include_str!("themes/geist.json"),
+    },
+    BuiltinThemeSpec {
+        name: "tokyo-night",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · crisp cobalt & cyan",
+        json: include_str!("themes/tokyo-night.json"),
+    },
+    BuiltinThemeSpec {
+        name: "catppuccin",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · soft pastel rose & sky",
+        json: include_str!("themes/catppuccin.json"),
+    },
+    BuiltinThemeSpec {
+        name: "emerald",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · forest jade & slate",
+        json: include_str!("themes/emerald.json"),
+    },
+    BuiltinThemeSpec {
+        name: "dark",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · default Pi palette",
+        json: BUILTIN_DARK_JSON,
+    },
+    BuiltinThemeSpec {
+        name: "paper-light",
+        appearance: TerminalAppearance::Light,
+        description: "Light · warm paper & ink",
+        json: include_str!("themes/paper-light.json"),
+    },
+    BuiltinThemeSpec {
+        name: "light",
+        appearance: TerminalAppearance::Light,
+        description: "Light · default Pi palette",
+        json: BUILTIN_LIGHT_JSON,
+    },
+];
+
+const BUILTIN_DARK_JSON: &str = include_str!("themes/dark.json");
+const BUILTIN_LIGHT_JSON: &str = include_str!("themes/light.json");
 
 pub(crate) type FgToken = pi_plugin::ratatui::ThemeToken;
 pub(crate) type BgToken = pi_plugin::ratatui::ThemeBgToken;
@@ -169,6 +84,16 @@ pub(crate) struct ExportColors {
     pub(crate) page_bg: Option<Color>,
     pub(crate) card_bg: Option<Color>,
     pub(crate) info_bg: Option<Color>,
+}
+
+/// Optional TUI surface colors derived from `colors.{canvasBg,mdCodeBlockBg,mdCodeBg}`
+/// (falling back to `export.{pageBg,cardBg}`) for named themes. Cleared for `system`
+/// and when `themeBackground` is disabled so transparent terminals stay untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SurfaceColors {
+    pub(crate) canvas_bg: Option<Color>,
+    pub(crate) code_block_bg: Option<Color>,
+    pub(crate) inline_code_bg: Option<Color>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +106,7 @@ pub(crate) struct Theme {
     slots: BTreeMap<String, Color>,
     quantized: bool,
     pub(crate) export: ExportColors,
+    surfaces: SurfaceColors,
     pub(crate) source_path: Option<PathBuf>,
 }
 
@@ -201,6 +127,7 @@ impl Theme {
             slots: BTreeMap::new(),
             quantized: false,
             export: ExportColors::default(),
+            surfaces: SurfaceColors::default(),
             source_path: None,
         }
     }
@@ -209,24 +136,47 @@ impl Theme {
         self.fg_colors.fill(None);
     }
 
+    pub(crate) fn clear_surface_backgrounds(&mut self) {
+        self.surfaces = SurfaceColors::default();
+    }
+
+    pub(crate) fn canvas_bg(&self) -> Option<Color> {
+        self.surfaces.canvas_bg
+    }
+
+    pub(crate) fn code_block_bg(&self) -> Option<Color> {
+        self.surfaces.code_block_bg
+    }
+
+    pub(crate) fn inline_code_bg(&self) -> Option<Color> {
+        self.surfaces.inline_code_bg
+    }
+
     pub(crate) fn quantized_256(&self) -> Self {
         let mut copy = self.clone();
         copy.quantized = true;
-        for slot in &mut copy.fg_colors {
+        let quantize_opt = |slot: &mut Option<Color>| {
             if let Some(Color::Rgb(r, g, b)) = *slot {
                 *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
             }
+        };
+        for slot in &mut copy.fg_colors {
+            quantize_opt(slot);
         }
         for slot in &mut copy.bg_colors {
-            if let Some(Color::Rgb(r, g, b)) = *slot {
-                *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
-            }
+            quantize_opt(slot);
         }
         for color in copy.slots.values_mut() {
             if let Color::Rgb(r, g, b) = *color {
                 *color = Color::Indexed(quantize_rgb_to_256(r, g, b));
             }
         }
+        quantize_opt(&mut copy.export.page_bg);
+        quantize_opt(&mut copy.export.card_bg);
+        quantize_opt(&mut copy.export.info_bg);
+        quantize_opt(&mut copy.surfaces.canvas_bg);
+        quantize_opt(&mut copy.surfaces.code_block_bg);
+        quantize_opt(&mut copy.surfaces.inline_code_bg);
         copy
     }
     pub(crate) fn builtin_dark() -> Self {
@@ -245,6 +195,7 @@ impl Theme {
             TerminalAppearance::Light => Self::builtin_light(),
         };
         base.name = SYSTEM_THEME_NAME.to_string();
+        base.clear_surface_backgrounds();
         base
     }
 
@@ -328,6 +279,7 @@ impl Theme {
             slots: BTreeMap::new(),
             quantized: false,
             export: ExportColors::default(),
+            surfaces: SurfaceColors::default(),
             source_path: None,
         }
     }
@@ -355,12 +307,6 @@ impl Theme {
         if name.eq_ignore_ascii_case(SYSTEM_THEME_NAME) {
             return Self::system(appearance);
         }
-        if name.eq_ignore_ascii_case("dark") {
-            return Self::builtin_dark();
-        }
-        if name.eq_ignore_ascii_case("light") {
-            return Self::builtin_light();
-        }
 
         for candidate in discover_theme_files(agent_dir, cwd, project_trusted, extra_themes) {
             if candidate.name.eq_ignore_ascii_case(name)
@@ -370,6 +316,11 @@ impl Theme {
                 theme.source_path = Some(candidate.path);
                 return theme;
             }
+        }
+
+        if let Some(spec) = find_builtin_theme(name) {
+            return Self::from_json_str(spec.name, spec.json, spec.appearance)
+                .unwrap_or_else(|err| panic!("embedded theme '{}' is valid: {err}", spec.name));
         }
 
         Self::system(appearance)
@@ -483,6 +434,22 @@ impl Theme {
             ExportColors::default()
         };
 
+        let parse_optional_color = |key: &str| -> Result<Option<Color>, String> {
+            let Some(raw) = colors.get(key) else {
+                return Ok(None);
+            };
+            let resolved = resolve_var_ref(raw, vars, &mut BTreeSet::new())?;
+            parse_theme_color(&resolved)
+        };
+        let canvas_bg = parse_optional_color("canvasBg")?.or(export.page_bg);
+        let code_block_bg = parse_optional_color("mdCodeBlockBg")?.or(export.card_bg);
+        let inline_code_bg = parse_optional_color("mdCodeBg")?.or(export.card_bg);
+        let surfaces = SurfaceColors {
+            canvas_bg,
+            code_block_bg,
+            inline_code_bg,
+        };
+
         let mut slots = BTreeMap::new();
         if let Some(slots_obj) = object.get("slots").and_then(Value::as_object) {
             for (slot_key, raw_value) in slots_obj {
@@ -502,6 +469,7 @@ impl Theme {
             slots,
             quantized: false,
             export,
+            surfaces,
             source_path: None,
         })
     }
@@ -837,17 +805,37 @@ pub(crate) struct DiscoveredTheme {
     pub(crate) path: PathBuf,
 }
 
+fn find_builtin_theme(name: &str) -> Option<&'static BuiltinThemeSpec> {
+    BUILTIN_THEMES
+        .iter()
+        .find(|spec| spec.name.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn builtin_theme_description(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case(SYSTEM_THEME_NAME) {
+        return Some("Follow terminal appearance");
+    }
+    find_builtin_theme(name).map(|spec| spec.description)
+}
+
+pub(crate) fn builtin_theme_appearance(name: &str) -> Option<TerminalAppearance> {
+    find_builtin_theme(name).map(|spec| spec.appearance)
+}
+
+pub(crate) fn builtin_theme_names() -> Vec<String> {
+    let mut names = Vec::with_capacity(BUILTIN_THEMES.len() + 1);
+    names.push(SYSTEM_THEME_NAME.to_string());
+    names.extend(BUILTIN_THEMES.iter().map(|spec| spec.name.to_string()));
+    names
+}
+
 pub(crate) fn available_theme_names(
     agent_dir: Option<&Path>,
     cwd: Option<&Path>,
     project_trusted: bool,
     extra_themes: &[String],
 ) -> Vec<String> {
-    let mut names = vec![
-        SYSTEM_THEME_NAME.to_string(),
-        "dark".to_string(),
-        "light".to_string(),
-    ];
+    let mut names = builtin_theme_names();
     let mut seen: BTreeSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     for discovered in discover_theme_files(agent_dir, cwd, project_trusted, extra_themes) {
         let key = discovered.name.to_ascii_lowercase();
@@ -1645,6 +1633,236 @@ mod tests {
                 crate::tui::terminal::OscColorTarget::Palette(5),
                 Some(crate::tui::terminal::RgbColor::new(244, 184, 228))
             ))
+        );
+    }
+
+    #[test]
+    fn builtin_popular_themes_load_with_complete_tokens_contrast_and_distinct_borders() {
+        use crate::tui::system_theme::wcag_contrast;
+        use crate::tui::terminal::RgbColor;
+
+        let expected: &[(&str, TerminalAppearance)] = &[
+            ("vesper", TerminalAppearance::Dark),
+            ("geist", TerminalAppearance::Dark),
+            ("tokyo-night", TerminalAppearance::Dark),
+            ("catppuccin", TerminalAppearance::Dark),
+            ("emerald", TerminalAppearance::Dark),
+            ("dark", TerminalAppearance::Dark),
+            ("paper-light", TerminalAppearance::Light),
+            ("light", TerminalAppearance::Light),
+        ];
+
+        let names = available_theme_names(None, None, false, &[]);
+        assert_eq!(names[0], "system");
+        assert_eq!(names.len(), 1 + expected.len());
+        assert!(builtin_theme_description("system").is_some());
+        assert!(builtin_theme_description("dark").is_some());
+        assert!(builtin_theme_description("light").is_some());
+        assert!(builtin_theme_description("nonexistent-custom").is_none());
+        assert_eq!(builtin_theme_appearance("system"), None);
+        assert_eq!(
+            builtin_theme_appearance("vesper"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(
+            builtin_theme_appearance("paper-light"),
+            Some(TerminalAppearance::Light)
+        );
+
+        let to_rgb = |color: Color| -> RgbColor {
+            let (r, g, b) = color_to_rgb(color).expect("builtin theme token must be RGB");
+            RgbColor::new(r, g, b)
+        };
+
+        for &(name, expected_appearance) in expected {
+            assert!(
+                names.iter().any(|candidate| candidate == name),
+                "missing builtin theme {name} from available_theme_names"
+            );
+            assert!(
+                builtin_theme_description(name).is_some(),
+                "missing description for builtin theme {name}"
+            );
+
+            let fallback_appearance = match expected_appearance {
+                TerminalAppearance::Dark => TerminalAppearance::Light,
+                TerminalAppearance::Light => TerminalAppearance::Dark,
+            };
+            let theme = Theme::resolve(Some(name), fallback_appearance, None, None, false, &[]);
+            assert_eq!(theme.name, name);
+            assert_eq!(theme.appearance, expected_appearance);
+            assert!(theme.source_path.is_none());
+
+            for &fg in FgToken::ALL {
+                assert!(
+                    theme.fg_color(fg).is_some(),
+                    "builtin theme {name} missing foreground token '{}'",
+                    fg.key()
+                );
+            }
+            for &bg in BgToken::ALL {
+                assert!(
+                    theme.bg_color(bg).is_some(),
+                    "builtin theme {name} missing background token '{}'",
+                    bg.key()
+                );
+            }
+            assert_ne!(
+                theme.fg_color(FgToken::Border),
+                theme.fg_color(FgToken::BorderAccent),
+                "builtin theme {name} must distinguish border and borderAccent"
+            );
+
+            let page_bg = to_rgb(
+                theme
+                    .export
+                    .page_bg
+                    .unwrap_or_else(|| panic!("builtin theme {name} missing export.pageBg")),
+            );
+            assert!(
+                theme.export.card_bg.is_some() && theme.export.info_bg.is_some(),
+                "builtin theme {name} missing export.cardBg or export.infoBg"
+            );
+            let text_rgb = to_rgb(theme.fg_color(FgToken::Text).unwrap());
+            let page_contrast = wcag_contrast(text_rgb, page_bg);
+            assert!(
+                page_contrast >= 4.5,
+                "builtin theme {name} text on pageBg contrast {page_contrast:.2} < 4.5"
+            );
+
+            let user_text = to_rgb(theme.fg_color(FgToken::UserMessageText).unwrap());
+            let user_bg = to_rgb(theme.bg_color(BgToken::UserMessageBg).unwrap());
+            let user_contrast = wcag_contrast(user_text, user_bg);
+            assert!(
+                user_contrast >= 4.5,
+                "builtin theme {name} userMessageText on userMessageBg contrast {user_contrast:.2} < 4.5"
+            );
+
+            let canvas_bg = to_rgb(
+                theme
+                    .canvas_bg()
+                    .unwrap_or_else(|| panic!("builtin theme {name} missing canvas_bg")),
+            );
+            assert_eq!(canvas_bg, page_bg);
+            let code_block_bg = to_rgb(
+                theme
+                    .code_block_bg()
+                    .unwrap_or_else(|| panic!("builtin theme {name} missing code_block_bg")),
+            );
+            let code_block_fg = to_rgb(theme.fg_color(FgToken::MdCodeBlock).unwrap());
+            let code_block_contrast = wcag_contrast(code_block_fg, code_block_bg);
+            assert!(
+                code_block_contrast >= 4.5,
+                "builtin theme {name} mdCodeBlock on mdCodeBlockBg contrast {code_block_contrast:.2} < 4.5"
+            );
+            let inline_code_bg = to_rgb(
+                theme
+                    .inline_code_bg()
+                    .unwrap_or_else(|| panic!("builtin theme {name} missing inline_code_bg")),
+            );
+            let inline_code_fg = to_rgb(theme.fg_color(FgToken::MdCode).unwrap());
+            let inline_code_contrast = wcag_contrast(inline_code_fg, inline_code_bg);
+            assert!(
+                inline_code_contrast >= 4.5,
+                "builtin theme {name} mdCode on mdCodeBg contrast {inline_code_contrast:.2} < 4.5"
+            );
+        }
+
+        let sys_dark = Theme::system(TerminalAppearance::Dark);
+        assert_eq!(sys_dark.canvas_bg(), None);
+        assert_eq!(sys_dark.code_block_bg(), None);
+        assert_eq!(sys_dark.inline_code_bg(), None);
+
+        let quantized_vesper = Theme::resolve(
+            Some("vesper"),
+            TerminalAppearance::Dark,
+            None,
+            None,
+            false,
+            &[],
+        )
+        .quantized_256();
+        assert!(matches!(
+            quantized_vesper.canvas_bg(),
+            Some(Color::Indexed(_))
+        ));
+        assert!(matches!(
+            quantized_vesper.code_block_bg(),
+            Some(Color::Indexed(_))
+        ));
+        assert!(matches!(
+            quantized_vesper.inline_code_bg(),
+            Some(Color::Indexed(_))
+        ));
+
+        let auto_light = Theme::resolve(
+            Some("paper-light/vesper"),
+            TerminalAppearance::Light,
+            None,
+            None,
+            false,
+            &[],
+        );
+        let auto_dark = Theme::resolve(
+            Some("paper-light/vesper"),
+            TerminalAppearance::Dark,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(auto_light.name, "paper-light");
+        assert_eq!(auto_dark.name, "vesper");
+    }
+
+    #[test]
+    fn custom_theme_file_overrides_builtin_preset_without_duplicating_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes_dir = dir.path().join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+
+        let mut custom: Value = serde_json::from_str(BUILTIN_DARK_JSON).unwrap();
+        custom["name"] = Value::String("tokyo-night".into());
+        custom["colors"]["accent"] = Value::String("#123456".into());
+        let custom_path = themes_dir.join("tokyo-night.json");
+        std::fs::write(&custom_path, custom.to_string()).unwrap();
+
+        let mut system_override: Value = serde_json::from_str(BUILTIN_DARK_JSON).unwrap();
+        system_override["name"] = Value::String("system".into());
+        system_override["colors"]["accent"] = Value::String("#abcdef".into());
+        std::fs::write(themes_dir.join("system.json"), system_override.to_string()).unwrap();
+
+        let resolved = Theme::resolve(
+            Some("tokyo-night"),
+            TerminalAppearance::Dark,
+            Some(dir.path()),
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(resolved.source_path.as_deref(), Some(custom_path.as_path()));
+        assert_eq!(
+            resolved.fg_color(FgToken::Accent),
+            Some(Color::Rgb(0x12, 0x34, 0x56))
+        );
+
+        let system = Theme::resolve(
+            Some("system"),
+            TerminalAppearance::Dark,
+            Some(dir.path()),
+            None,
+            false,
+            &[],
+        );
+        assert!(system.source_path.is_none());
+
+        let names = available_theme_names(Some(dir.path()), None, false, &[]);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case("tokyo-night"))
+                .count(),
+            1
         );
     }
 }

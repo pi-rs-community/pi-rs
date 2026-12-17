@@ -259,6 +259,14 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode_into_surface(
         }
     }
 
+    if let Some(canvas_bg) = active_theme.canvas_bg() {
+        paint_canvas_background(
+            frame.buffer_mut(),
+            canvas_bg,
+            active_theme.fg_color(theme::FgToken::Text),
+        );
+    }
+
     if show_hardware_cursor
         && !app.has_active_plugin_popover()
         && let Some(pos) = rendered_areas.ime_cursor
@@ -294,10 +302,27 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode_into_surface(
     }
 
     if let Some(message) = app.active_flash(Instant::now()) {
-        draw_flash_toast(frame, root, message);
+        draw_flash_toast(frame, root, message, &active_theme);
     }
     guard_styled_wide_glyph_trailing_cells(frame.buffer_mut());
     rendered_areas
+}
+
+fn paint_canvas_background(
+    buf: &mut ratatui::buffer::Buffer,
+    canvas_bg: Color,
+    default_fg: Option<Color>,
+) {
+    for cell in &mut buf.content {
+        if cell.bg == Color::Reset {
+            cell.set_bg(canvas_bg);
+        }
+        if cell.fg == Color::Reset
+            && let Some(fg) = default_fg
+        {
+            cell.set_fg(fg);
+        }
+    }
 }
 
 /// Returns true if any cell in `area` holds a wide (multi-column, e.g. CJK/emoji) glyph.
@@ -402,7 +427,12 @@ pub(in crate::tui) fn guard_styled_wide_glyph_trailing_cells(buf: &mut ratatui::
     }
 }
 
-fn draw_flash_toast(frame: &mut ratatui::Frame<'_>, root: Rect, message: &str) {
+fn draw_flash_toast(
+    frame: &mut ratatui::Frame<'_>,
+    root: Rect,
+    message: &str,
+    active_theme: &theme::Theme,
+) {
     if root.width < 3 || root.height == 0 {
         return;
     }
@@ -410,11 +440,15 @@ fn draw_flash_toast(frame: &mut ratatui::Frame<'_>, root: Rect, message: &str) {
     let width = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(root.width);
     let x = root.right().saturating_sub(width);
     let toast_area = Rect::new(x, root.y, width, 1);
+    let mut style = Style::default().add_modifier(Modifier::REVERSED);
+    if let Some(fg) = active_theme.fg_color(theme::FgToken::Text) {
+        style = style.fg(fg);
+    }
+    if let Some(bg) = active_theme.canvas_bg() {
+        style = style.bg(bg);
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            label,
-            Style::default().add_modifier(Modifier::REVERSED),
-        ))),
+        Paragraph::new(Line::from(Span::styled(label, style))),
         toast_area,
     );
 }

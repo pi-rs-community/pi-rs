@@ -115,6 +115,8 @@ impl TidyTranscriptMiddleware {
         }
         theme.bg(ThemeBgToken::SelectedBg).hash(&mut h);
         theme.bg(ThemeBgToken::UserMessageBg).hash(&mut h);
+        theme.resolve_color("mdCodeBlockBg").hash(&mut h);
+        theme.resolve_color("mdCodeBg").hash(&mut h);
         h.finish()
     }
 

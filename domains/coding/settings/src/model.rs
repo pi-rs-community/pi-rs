@@ -747,6 +747,7 @@ pub struct SettingsValues {
     pub prompts: Vec<String>,
     pub themes: Vec<String>,
     pub theme: Option<String>,
+    pub theme_background: bool,
     pub hide_thinking_block: bool,
     pub external_editor: Option<String>,
     pub output_pad: u8,
@@ -805,6 +806,7 @@ impl Default for SettingsValues {
             prompts: Vec::new(),
             themes: Vec::new(),
             theme: None,
+            theme_background: true,
             hide_thinking_block: false,
             external_editor: None,
             output_pad: 1,
@@ -860,6 +862,7 @@ pub enum SessionPreference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiSettingUpdate {
     Theme(Option<String>),
+    ThemeBackground(bool),
     HideThinkingBlock(bool),
     OutputPad(u8),
     PresentationDensity(PresentationDensitySetting),

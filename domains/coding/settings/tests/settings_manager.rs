@@ -637,6 +637,7 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
         FullscreenExitOutputSetting::Transcript
     );
     assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Auto);
+    assert!(eff.theme_background);
     assert!(eff.fullscreen_copy_on_select);
     assert_eq!(eff.editor_padding_x, 0);
     assert_eq!(eff.autocomplete_max_visible, 5);
@@ -659,6 +660,7 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
         UiSettingUpdate::TuiMode(TuiModeSetting::Regular),
         UiSettingUpdate::FullscreenExitOutput(FullscreenExitOutputSetting::ResumeHint),
         UiSettingUpdate::FullscreenScrollbar(FullscreenScrollbarSetting::Always),
+        UiSettingUpdate::ThemeBackground(false),
         UiSettingUpdate::FullscreenCopyOnSelect(false),
         UiSettingUpdate::EditorPaddingX(2),
         UiSettingUpdate::PresentationDensity(PresentationDensitySetting::Compact),
@@ -685,6 +687,7 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
         FullscreenExitOutputSetting::ResumeHint
     );
     assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Always);
+    assert!(!eff.theme_background);
     assert!(!eff.fullscreen_copy_on_select);
     assert_eq!(eff.editor_padding_x, 2);
     assert_eq!(eff.autocomplete_max_visible, 12);
@@ -859,6 +862,7 @@ fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_
         "prompts",
         "themes",
         "theme",
+        "themeBackground",
         "hideThinkingBlock",
         "externalEditor",
         "outputPad",

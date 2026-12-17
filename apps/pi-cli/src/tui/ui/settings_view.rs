@@ -24,6 +24,7 @@ pub(crate) enum SettingRowKind {
     FullscreenExitOutput,
     FullscreenScrollbar,
     FullscreenCopyOnSelect,
+    ThemeBackground,
     QuietStartup,
     EditorPaddingX,
     PasteCollapseLines,
@@ -56,6 +57,7 @@ impl SettingRowKind {
         Self::FullscreenExitOutput,
         Self::FullscreenScrollbar,
         Self::FullscreenCopyOnSelect,
+        Self::ThemeBackground,
         Self::QuietStartup,
         Self::EditorPaddingX,
         Self::PasteCollapseLines,
@@ -88,6 +90,7 @@ impl SettingRowKind {
             Self::FullscreenExitOutput => "Fullscreen exit output",
             Self::FullscreenScrollbar => "Fullscreen scrollbar",
             Self::FullscreenCopyOnSelect => "Copy on select",
+            Self::ThemeBackground => "Theme background",
             Self::QuietStartup => "Quiet startup",
             Self::EditorPaddingX => "Editor padding",
             Self::PasteCollapseLines => "Paste collapse lines",
@@ -129,6 +132,9 @@ impl SettingRowKind {
             Self::FullscreenCopyOnSelect => {
                 "Automatically copy dragged text selections in fullscreen mode"
             }
+            Self::ThemeBackground => {
+                "Fill canvas and code surfaces for named themes (system stays transparent)"
+            }
             Self::QuietStartup => "Suppress startup banner and/or loaded resource listing",
             Self::EditorPaddingX => "Horizontal padding inside the prompt editor (0-3)",
             Self::PasteCollapseLines => {
@@ -169,6 +175,7 @@ impl SettingRowKind {
 #[derive(Clone, Debug)]
 pub(crate) struct UiSettingsState {
     pub(crate) theme_name: String,
+    pub(crate) theme_background: bool,
     pub(crate) hide_thinking_block: bool,
     pub(crate) hidden_thinking_label: String,
     pub(crate) auto_compact: bool,
@@ -208,6 +215,7 @@ impl Default for UiSettingsState {
         let defaults = SettingsValues::default();
         Self {
             theme_name: crate::tui::theme::SYSTEM_THEME_NAME.to_string(),
+            theme_background: defaults.theme_background,
             hide_thinking_block: defaults.hide_thinking_block,
             hidden_thinking_label: "Thinking...".to_string(),
             auto_compact: defaults.compaction.enabled,
@@ -273,6 +281,7 @@ impl UiSettingsState {
                 .theme
                 .clone()
                 .unwrap_or_else(|| crate::tui::theme::SYSTEM_THEME_NAME.to_string()),
+            theme_background: eff.theme_background,
             hide_thinking_block: eff.hide_thinking_block,
             hidden_thinking_label: "Thinking...".to_string(),
             auto_compact: eff.compaction.enabled,
@@ -361,6 +370,7 @@ impl UiSettingsState {
             }
             SettingRowKind::FullscreenScrollbar => self.fullscreen_scrollbar.as_str().to_string(),
             SettingRowKind::FullscreenCopyOnSelect => on_off(self.fullscreen_copy_on_select),
+            SettingRowKind::ThemeBackground => on_off(self.theme_background),
             SettingRowKind::QuietStartup => self.quiet_startup.label().to_string(),
             SettingRowKind::EditorPaddingX => self.editor_padding_x.to_string(),
             SettingRowKind::PasteCollapseLines => match self.paste_collapse_lines {
@@ -458,6 +468,10 @@ impl UiSettingsState {
             SettingRowKind::FullscreenCopyOnSelect => {
                 self.fullscreen_copy_on_select = !self.fullscreen_copy_on_select;
                 UiSettingUpdate::FullscreenCopyOnSelect(self.fullscreen_copy_on_select)
+            }
+            SettingRowKind::ThemeBackground => {
+                self.theme_background = !self.theme_background;
+                UiSettingUpdate::ThemeBackground(self.theme_background)
             }
             SettingRowKind::QuietStartup => {
                 self.quiet_startup = match self.quiet_startup {

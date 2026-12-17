@@ -70,12 +70,16 @@ fn dispatch_command(
         && !theme_arg.is_empty()
     {
         app.refresh_available_themes();
-        if app
-            .host
-            .available_themes
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(theme_arg))
-        {
+        let has_theme = |candidate: &str| {
+            app.host
+                .available_themes
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(candidate))
+        };
+        let is_valid = has_theme(theme_arg)
+            || theme::parse_auto_theme_setting(theme_arg)
+                .is_some_and(|(light, dark)| has_theme(light) && has_theme(dark));
+        if is_valid {
             app.set_theme_by_name(theme_arg, app.viewport.appearance.get());
             let persisted = (!theme_arg.eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME))
                 .then(|| app.host.ui_settings.theme_name.clone());

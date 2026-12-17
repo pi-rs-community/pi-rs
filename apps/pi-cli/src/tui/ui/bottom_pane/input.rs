@@ -863,6 +863,9 @@ fn apply_setting_row(app: &mut App, row: settings_view::SettingRowKind) {
                         pi_settings::TuiModeSetting::Fullscreen
                     );
                 }
+                if row == settings_view::SettingRowKind::ThemeBackground {
+                    app.host.theme_revision = app.host.theme_revision.wrapping_add(1);
+                }
                 app.transcript.overrides_revision =
                     app.transcript.overrides_revision.wrapping_add(1);
                 app.persist_ui_setting(update);
@@ -892,15 +895,13 @@ pub(in crate::tui) fn open_theme_picker(app: &mut App) {
     app.refresh_available_themes();
     app.modal.theme_preview_backup = Some(app.host.ui_settings.theme_name.clone());
     app.push_bottom_view(BottomPaneView::Theme);
-    app.modal
-        .selection_mut()
-        .reconcile_len(app.host.available_themes.len());
-    let selected = app
-        .host
-        .available_themes
+    let themes = filtered_themes(app);
+    let len = themes.len();
+    let selected = themes
         .iter()
         .position(|t| t.eq_ignore_ascii_case(&app.host.ui_settings.theme_name))
         .unwrap_or_default();
+    app.modal.selection_mut().reconcile_len(len);
     app.modal.selection_mut().select(selected);
     app.status = "Select theme".to_string();
 }

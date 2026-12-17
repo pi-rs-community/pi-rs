@@ -797,11 +797,7 @@ fn render_standard_selector(
             let themes = filtered_themes(app);
             for (idx, name) in themes.iter().enumerate().take(end).skip(start) {
                 let is_current = name.eq_ignore_ascii_case(&app.host.ui_settings.theme_name);
-                let desc = if name.as_str() == theme::SYSTEM_THEME_NAME {
-                    "Follow terminal appearance"
-                } else {
-                    "Theme preset"
-                };
+                let desc = theme::builtin_theme_description(name).unwrap_or("Custom theme");
                 rendered_rows.push(arrow_select_row(
                     idx == selected,
                     is_current.then_some("✓ "),

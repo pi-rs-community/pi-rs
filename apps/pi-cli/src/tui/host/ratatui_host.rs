@@ -233,7 +233,12 @@ impl TuiTheme for ThemeAdapter<'_> {
         if let Some(bg) = ThemeBgToken::from_key(trimmed) {
             return self.bg(bg);
         }
-        None
+        match trimmed {
+            "canvasBg" => self.theme.canvas_bg(),
+            "mdCodeBlockBg" => self.theme.code_block_bg(),
+            "mdCodeBg" => self.theme.inline_code_bg(),
+            _ => None,
+        }
     }
 
     fn rgb(&self, r: u8, g: u8, b: u8) -> Color {

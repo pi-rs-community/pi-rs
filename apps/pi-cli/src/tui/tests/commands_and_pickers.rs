@@ -1906,8 +1906,9 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         "system theme without reported terminal background must not paint an opaque black code card"
     );
 
-    // 2. Selecting `/theme light` must render dark readable prose and transparent code
-    //    using builtin light theme tokens even when `unknown_palette.terminal_appearance` is Dark.
+    // 2. Selecting `/theme light` paints its light canvas and code-block surface even when
+    //    `unknown_palette.terminal_appearance` is Dark; disabling `themeBackground` restores
+    //    transparent `Color::Reset` surfaces.
     app.set_theme_by_name("light", app.viewport.appearance.get());
     let builtin_light = theme::Theme::builtin_light();
     terminal
@@ -1924,9 +1925,14 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         "light theme prose must use builtin_light Text color"
     );
     assert_eq!(
-        light_buf[(code_x, code_y)].bg,
-        Color::Reset,
-        "light theme code block matches legacy/pi transparent background"
+        Some(light_buf[(prose_x, prose_y)].bg),
+        builtin_light.canvas_bg(),
+        "named light theme fills canvas with its pageBg surface when themeBackground is enabled"
+    );
+    assert_eq!(
+        Some(light_buf[(code_x, code_y)].bg),
+        builtin_light.code_block_bg(),
+        "named light theme fills code block with its code surface when themeBackground is enabled"
     );
     assert_eq!(
         Some(light_buf[(code_x, code_y)].fg),
@@ -1934,8 +1940,21 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         "light theme syntax string must follow Theme::builtin_light"
     );
 
+    // Disabling `theme_background` restores transparent `Color::Reset` canvas & code surfaces.
+    app.host.ui_settings.theme_background = false;
+    app.host.theme_revision = app.host.theme_revision.wrapping_add(1);
+    terminal
+        .draw(|frame| draw(frame, &app, unknown_palette))
+        .unwrap();
+    let transparent_light_buf = terminal.backend().buffer();
+    assert_eq!(transparent_light_buf[(prose_x, prose_y)].bg, Color::Reset);
+    assert_eq!(transparent_light_buf[(code_x, code_y)].bg, Color::Reset);
+    app.host.ui_settings.theme_background = true;
+    app.host.theme_revision = app.host.theme_revision.wrapping_add(1);
+
     // 3. `host::theme("system")` must not overwrite an OSC-11 detected palette, and
-    //    switching `/theme dark` -> `/theme system` must restore the detected Light appearance.
+    //    switching `/theme dark` -> `/theme system` must restore the detected Light appearance
+    //    with transparent `Color::Reset` canvas and code surfaces.
     assert_eq!(extensions::host::theme("system"), None);
     let light_detected = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
     let builtin_dark = theme::Theme::builtin_dark();
@@ -1948,7 +1967,10 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         Some(dark_buf[(code_x, code_y)].fg),
         builtin_dark.fg_color(theme::FgToken::SyntaxString)
     );
-    assert_eq!(dark_buf[(code_x, code_y)].bg, Color::Reset);
+    assert_eq!(
+        Some(dark_buf[(code_x, code_y)].bg),
+        builtin_dark.code_block_bg()
+    );
 
     app.set_theme_by_name("system", light_detected.terminal_appearance);
     terminal
@@ -1960,6 +1982,7 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         Some(restored_buf[(prose_x, prose_y)].fg),
         adaptive_light.fg_color(theme::FgToken::Text)
     );
+    assert_eq!(restored_buf[(prose_x, prose_y)].bg, Color::Reset);
     assert_eq!(restored_buf[(code_x, code_y)].bg, Color::Reset);
 }
 
@@ -3150,4 +3173,256 @@ async fn picker_selection_dispatches_without_clobbering_composer_draft_or_histor
         .recv()
         .await
         .expect("model switch effect dispatched");
+}
+
+#[tokio::test]
+async fn theme_command_and_picker_support_builtin_presets_pairs_and_description_filter() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        std::iter::empty(),
+    ));
+    let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default(),
+            ))
+        }
+    });
+    let session = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")).unwrap(),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    let mut app = demo_app();
+    app.host.agent_dir = Some(agent_dir);
+    app.viewport.appearance.set(TerminalAppearance::Dark);
+    app.refresh_available_themes();
+
+    // 1. Direct `/theme <builtin>` switches and persists canonical preset name.
+    app.composer.input.set_text("/theme vesper");
+    submit_editor(
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert_eq!(app.host.ui_settings.theme_name, "vesper");
+    assert_eq!(app.status, "Theme: vesper");
+    assert_eq!(app.active_theme(TerminalAppearance::Dark).name, "vesper");
+
+    // 2. `/theme <light>/<dark>` auto-pair resolves according to terminal appearance.
+    app.composer.input.set_text("/theme paper-light/vesper");
+    submit_editor(
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert_eq!(app.host.ui_settings.theme_name, "paper-light/vesper");
+    assert_eq!(app.active_theme(TerminalAppearance::Dark).name, "vesper");
+    app.on_terminal_colors_changed(
+        crate::tui::system_theme::TerminalColors::default(),
+        TerminalAppearance::Light,
+    );
+    assert_eq!(
+        app.active_theme(TerminalAppearance::Light).name,
+        "paper-light"
+    );
+
+    // 3. Invalid pair is rejected without overwriting the active theme.
+    app.composer
+        .input
+        .set_text("/theme paper-light/nonexistent-theme");
+    submit_editor(
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert_eq!(app.status, "Unknown theme: paper-light/nonexistent-theme");
+    assert_eq!(app.host.ui_settings.theme_name, "paper-light/vesper");
+
+    // 4. `/theme` picker orders matching-appearance presets directly after `system`.
+    app.set_theme_by_name("system", TerminalAppearance::Dark);
+    app.viewport.appearance.set(TerminalAppearance::Dark);
+    assert!(activate_bottom_view_for_command(&mut app, "/theme"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Theme));
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(
+        app.host.ui_settings.theme_name, "vesper",
+        "dark terminal should list curated dark presets before light presets"
+    );
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+
+    app.viewport.appearance.set(TerminalAppearance::Light);
+    assert!(activate_bottom_view_for_command(&mut app, "/theme"));
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(
+        app.host.ui_settings.theme_name, "paper-light",
+        "light terminal should list light presets directly after system"
+    );
+
+    // 5. `/theme` picker filters by preset description (e.g. "amber") and shows preset summary.
+    for ch in "amber".chars() {
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await;
+    }
+    let backend = TestBackend::new(90, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| draw(frame, &app, UiPalette::from_background(None)))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(
+        find_buffer_position(buf, 90, 20, "vesper").is_some(),
+        "expected amber filter to match vesper preset"
+    );
+    assert!(
+        find_buffer_position(buf, 90, 20, "tokyo-night").is_none(),
+        "expected amber filter to exclude tokyo-night"
+    );
+}
+
+#[test]
+fn named_theme_paints_canvas_and_tidy_code_surfaces_and_respects_theme_background_toggle() {
+    use pi_plugin_tidy::{TidyCollapseTurns, TidyConfig, TidyPlugin};
+
+    let mut app = demo_app();
+    let tidy = TidyPlugin::new(TidyConfig {
+        enabled: true,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let mut builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            pi_core::PluginId::new("tidy"),
+            &tidy,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .expect("register tidy plugin");
+    app.transcript.show_startup_header = false;
+    app.host.tui_registry = Arc::new(builder.freeze());
+    app.transcript.items.replace_all(vec![
+        TranscriptItem::User("show code".into()),
+        TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "Use `cargo test`:\n\n```rust\nfn main() {}\n```".into(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        },
+    ]);
+
+    let dark_palette = UiPalette::from_background(Some(RgbColor::new(12, 12, 12)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+
+    // Named dark theme (`vesper`) paints canvas, tidy code-block surface, and inline-code capsule.
+    app.set_theme_by_name("vesper", TerminalAppearance::Dark);
+    let vesper = app.active_theme(TerminalAppearance::Dark);
+    terminal
+        .draw(|frame| draw(frame, &app, dark_palette))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let (inline_x, inline_y) =
+        find_buffer_position(buf, 80, 18, "cargo test").expect("inline code rendered");
+    let (code_x, code_y) =
+        find_buffer_position(buf, 80, 18, "fn main").expect("tidy code block rendered");
+    assert_eq!(Some(buf[(0, 0)].bg), vesper.canvas_bg());
+    assert_eq!(Some(buf[(inline_x, inline_y)].bg), vesper.inline_code_bg());
+    assert_eq!(Some(buf[(code_x, code_y)].bg), vesper.code_block_bg());
+
+    // Named light theme (`paper-light`) stays fully legible even on a dark terminal.
+    app.set_theme_by_name("paper-light", TerminalAppearance::Dark);
+    let paper = app.active_theme(TerminalAppearance::Dark);
+    terminal
+        .draw(|frame| draw(frame, &app, dark_palette))
+        .unwrap();
+    let light_buf = terminal.backend().buffer();
+    assert_eq!(Some(light_buf[(0, 0)].bg), paper.canvas_bg());
+    assert_eq!(
+        Some(light_buf[(0, 0)].fg),
+        paper.fg_color(theme::FgToken::Text)
+    );
+    assert_eq!(
+        Some(light_buf[(inline_x, inline_y)].bg),
+        paper.inline_code_bg()
+    );
+    assert_eq!(Some(light_buf[(code_x, code_y)].bg), paper.code_block_bg());
+
+    // Disabling `themeBackground` returns canvas, tidy code blocks, and inline code to Reset.
+    app.host.ui_settings.theme_background = false;
+    app.host.theme_revision = app.host.theme_revision.wrapping_add(1);
+    terminal
+        .draw(|frame| draw(frame, &app, dark_palette))
+        .unwrap();
+    let reset_buf = terminal.backend().buffer();
+    assert_eq!(reset_buf[(0, 0)].bg, Color::Reset);
+    assert_eq!(reset_buf[(inline_x, inline_y)].bg, Color::Reset);
+    assert_eq!(reset_buf[(code_x, code_y)].bg, Color::Reset);
 }

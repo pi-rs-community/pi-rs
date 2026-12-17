@@ -262,6 +262,7 @@ impl GenerationSettings {
             "outputPad": self.values.output_pad,
             "editorPaddingX": self.values.editor_padding_x,
             "autocompleteMaxVisible": self.values.autocomplete_max_visible,
+            "themeBackground": self.values.theme_background,
             "fullscreenCopyOnSelect": self.values.fullscreen_copy_on_select,
         });
         if let serde_json::Value::Object(target) = &mut base {
