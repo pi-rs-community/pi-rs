@@ -4,23 +4,54 @@ fn host_target() {
     println!("cargo:rustc-env=PI_PLUGIN_HOST_TARGET={target}");
 }
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn emit_rerun_if_exists(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+fn git_path(root: &Path, flag: &str) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", flag])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
 
 fn authoring() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join(".git/HEAD").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join(".git/refs").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join(".git/packed-refs").display()
-    );
+    let git_dir = git_path(&root, "--git-dir").unwrap_or_else(|| root.join(".git"));
+    let common_dir = git_path(&root, "--git-common-dir").unwrap_or_else(|| git_dir.clone());
+    let head = git_dir.join("HEAD");
+    emit_rerun_if_exists(&head);
+    if let Ok(contents) = fs::read_to_string(&head)
+        && let Some(reference) = contents.trim().strip_prefix("ref:")
+    {
+        let rel = reference.trim();
+        let in_git_dir = git_dir.join(rel);
+        if in_git_dir.exists() {
+            emit_rerun_if_exists(&in_git_dir);
+        } else {
+            emit_rerun_if_exists(&common_dir.join(rel));
+        }
+    }
+    emit_rerun_if_exists(&common_dir.join("refs"));
+    emit_rerun_if_exists(&common_dir.join("packed-refs"));
     let revision = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&root)

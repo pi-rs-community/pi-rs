@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import {
   ScriptedTurnServer,
   completionFrames,
 } from "../fixtures/provider-script.mjs";
-import { sha256File } from "../drivers/artifacts.mjs";
 import { runProductScenario } from "../drivers/product.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
-import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
+import { resolveRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 import {
   C02_02,
@@ -37,7 +34,6 @@ const platform = process.platform === "darwin"
   : process.platform === "win32"
     ? "windows"
     : "linux";
-const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 let rustDriverPromise;
 
@@ -89,16 +85,7 @@ function assistant(text, stopReason = "stop", errorMessage) {
 }
 
 async function rustDriver() {
-  rustDriverPromise ??= (async () => {
-    await execFileAsync("cargo", ["build", "--locked", "-p", "pi-cli"], {
-      cwd: repositoryRoot,
-    });
-    const path = await realpath(join(repositoryRoot, "target", "debug", "pi"));
-    return createRustStandaloneDriver({
-      repositoryRoot,
-      rustCli: { path, sha256: await sha256File(path) },
-    });
-  })();
+  rustDriverPromise ??= resolveRustStandaloneDriver({ repositoryRoot });
   return rustDriverPromise;
 }
 

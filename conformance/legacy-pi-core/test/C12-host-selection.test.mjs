@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { access, mkdir, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import { resolveArtifacts, sha256File } from "../drivers/artifacts.mjs";
 import { createLegacyDriver } from "../drivers/legacy.mjs";
 import { createRustNodeDriver } from "../drivers/rust-node.mjs";
-import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
+import {
+  createRustStandaloneDriver,
+  resolveRustCliPath,
+} from "../drivers/rust-standalone.mjs";
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 import {
   C12_01,
@@ -22,7 +23,6 @@ import {
   runStaleBindingChecks,
 } from "../scenarios/C12-01.mjs";
 
-const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
 function currentPlatformNapiSuffix() {
@@ -36,13 +36,7 @@ function currentPlatformNapiSuffix() {
 }
 
 async function resolveLocalPaths() {
-  const rustCliName = process.platform === "win32" ? "pi.exe" : "pi";
-  const rustCliPath = join(repositoryRoot, "target", "debug", rustCliName);
-  try {
-    await access(rustCliPath);
-  } catch {
-    await execFileAsync("cargo", ["build", "--locked", "-p", "pi-cli"], { cwd: repositoryRoot });
-  }
+  const rustCliPath = await resolveRustCliPath({ repositoryRoot });
   const nodeCliPath = join(repositoryRoot, "packages", "pi", "dist", "bin", "pi.js");
   const nativeBindingPath = join(
     repositoryRoot,
@@ -53,7 +47,7 @@ async function resolveLocalPaths() {
   await access(nodeCliPath);
   await access(nativeBindingPath);
   return {
-    rustCli: await realpath(rustCliPath),
+    rustCli: rustCliPath,
     nodeCli: await realpath(nodeCliPath),
     nativeBinding: await realpath(nativeBindingPath),
   };

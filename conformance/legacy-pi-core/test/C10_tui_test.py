@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "drivers"))
 from pty_driver import TerminalHarness, detect_protocol_leak  # type: ignore
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RUST_CLI = REPO_ROOT / "target" / "debug" / "pi"
+CONFIGURED_RUST_CLI = os.environ.get("PI_CONFORMANCE_RUST_BIN", "").strip()
+RUST_CLI = Path(CONFIGURED_RUST_CLI).resolve() if CONFIGURED_RUST_CLI else REPO_ROOT / "target" / "debug" / "pi"
 NODE_CLI = REPO_ROOT / "packages" / "pi" / "dist" / "bin" / "pi.js"
 EXT_UI_FIXTURE = REPO_ROOT / "conformance" / "legacy-pi-core" / "fixtures" / "extensions" / "ui.ts"
 
@@ -116,7 +117,12 @@ def prepare_sandbox(root: Path, provider_url: str) -> tuple[Path, Path, dict[str
 class C10TuiConformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        if not RUST_CLI.exists():
+        if CONFIGURED_RUST_CLI:
+            if not RUST_CLI.exists():
+                raise FileNotFoundError(
+                    f"PI_CONFORMANCE_RUST_BIN does not exist: {RUST_CLI}"
+                )
+        elif not RUST_CLI.exists():
             subprocess.run(
                 ["cargo", "build", "--locked", "-p", "pi-cli"],
                 cwd=REPO_ROOT,

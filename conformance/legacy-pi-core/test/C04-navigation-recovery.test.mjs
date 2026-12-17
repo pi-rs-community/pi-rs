@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
-import { sha256File } from "../drivers/artifacts.mjs";
 import { materializeInterruptedHistory } from "../fixtures/session-history.mjs";
 import { runProductScenario } from "../drivers/product.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
-import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
+import { resolveRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 import * as NavigationScenario from "../scenarios/C04-05.mjs";
 import * as RecoveryScenario from "../scenarios/C04-06.mjs";
@@ -19,7 +16,6 @@ import * as RecoveryScenario from "../scenarios/C04-06.mjs";
 const { C04_05, projectNavigation } = NavigationScenario;
 const { C04_06, projectRecovery } = RecoveryScenario;
 
-const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const platform = process.platform === "darwin"
   ? "macos"
@@ -70,16 +66,7 @@ function withPrepare(scenario, module) {
 }
 
 async function rustDriver() {
-  rustDriverPromise ??= (async () => {
-    await execFileAsync("cargo", ["build", "--locked", "-p", "pi-cli"], {
-      cwd: repositoryRoot,
-    });
-    const path = await realpath(join(repositoryRoot, "target", "debug", "pi"));
-    return createRustStandaloneDriver({
-      repositoryRoot,
-      rustCli: { path, sha256: await sha256File(path) },
-    });
-  })();
+  rustDriverPromise ??= resolveRustStandaloneDriver({ repositoryRoot });
   return rustDriverPromise;
 }
 

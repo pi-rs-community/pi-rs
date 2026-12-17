@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
+import { resolveRustCliPath } from "../drivers/rust-standalone.mjs";
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 import {
   ACP_VARIANTS,
@@ -14,17 +12,11 @@ import {
   runAcpScenarioVariant,
 } from "../scenarios/C09-03-acp.mjs";
 
-const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 let rustCliPathPromise;
 
 async function rustCliPath() {
-  rustCliPathPromise ??= (async () => {
-    await execFileAsync("cargo", ["build", "--locked", "-p", "pi-cli"], {
-      cwd: repositoryRoot,
-    });
-    return realpath(join(repositoryRoot, "target", "debug", "pi"));
-  })();
+  rustCliPathPromise ??= resolveRustCliPath({ repositoryRoot });
   return rustCliPathPromise;
 }
 
