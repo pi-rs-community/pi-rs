@@ -2231,7 +2231,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::value::RawValue;
+    #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    #[cfg(unix)]
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
 
@@ -2320,6 +2322,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn attach_view_renders_worktree_header_live_stream_and_approval_modal_actions() {
         let tmp = tempfile::Builder::new()
@@ -2618,6 +2621,7 @@ mod tests {
         server_task.abort();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn attach_takeover_releases_daemon_lease_and_returns_worktree_resume_target() {
         let tmp = tempfile::Builder::new().prefix("pi-tk-").tempdir().unwrap();

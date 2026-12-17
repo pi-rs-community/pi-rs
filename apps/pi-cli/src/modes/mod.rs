@@ -1,6 +1,7 @@
 //! Execution frontends (`tui`, `print`, `json`, `rpc`, `acp`) over `SessionManager` / `Session`.
 
 pub(crate) mod acp;
+#[cfg(feature = "daemon")]
 pub(crate) mod attach;
 pub(crate) mod input;
 pub(crate) mod json;

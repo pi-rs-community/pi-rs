@@ -282,6 +282,7 @@ pub(crate) enum CliCommand {
         force: bool,
     },
     /// Manage the single-owner Always-On background daemon (`daemon.sock`).
+    #[cfg(feature = "daemon")]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -292,6 +293,7 @@ pub(crate) enum CliCommand {
         command: MemoryCommand,
     },
     /// Approve a deferred unattended daemon tool call and resume its sleeping session.
+    #[cfg(feature = "daemon")]
     Approve {
         /// Identifier of the pending approval (`PendingApproval.approval_id`).
         approval_id: String,
@@ -303,6 +305,7 @@ pub(crate) enum CliCommand {
         json: bool,
     },
     /// Reject a deferred unattended daemon tool call and resume its sleeping session.
+    #[cfg(feature = "daemon")]
     Reject {
         /// Identifier of the pending approval (`PendingApproval.approval_id`).
         approval_id: String,
@@ -317,6 +320,7 @@ pub(crate) enum CliCommand {
         json: bool,
     },
     /// Attach a lightweight console to a background daemon session or take over its worktree locally.
+    #[cfg(feature = "daemon")]
     Attach {
         /// Session ID, ID prefix, `latest`, or `<channel>:<conversation>[:<thread>]`. Omit to pick interactively.
         #[arg(value_name = "SESSION_OR_THREAD")]
@@ -327,6 +331,7 @@ pub(crate) enum CliCommand {
     },
 }
 
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum DaemonCommand {
     /// Spawn a detached background `pi daemon run` supervisor and wait for `daemon.sock` readiness.
@@ -468,6 +473,7 @@ pub(crate) enum DaemonCommand {
     },
 }
 
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum DaemonDreamSubcommand {
     /// Inspect current Wiki revision, pending inbox-notes, pending review proposal, and cursor queue.
@@ -563,6 +569,7 @@ pub(crate) enum MemoryCommand {
     },
 }
 
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum DaemonSignalsCommand {
     /// List loaded signal rules and their runtime trigger/pause status over `daemon.sock`.
@@ -612,6 +619,7 @@ pub(crate) enum DaemonSignalsCommand {
     },
 }
 
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum DaemonWorktreeCommand {
     /// List active daemon-managed Git worktrees.
@@ -634,6 +642,7 @@ pub(crate) enum DaemonWorktreeCommand {
     },
 }
 
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum DaemonServiceCommand {
     /// Install and start the user-level OS daemon service (`launchd` on macOS, `systemd --user` on Linux).
@@ -971,14 +980,18 @@ pub(crate) fn split_extension_flags(
         if argument.starts_with('-') {
             return None;
         }
-        // MCP, doctor, and daemon control commands carry their own `--json` flag that belongs to
-        // the subcommand parser, not top-level prompt output mode.
-        let json_bearing_subcommand = matches!(
-            argument.as_str(),
-            "mcp" | "doctor" | "daemon" | "memory" | "approve" | "reject"
-        ) && !arguments[..index]
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
+        // MCP, doctor, memory, and daemon control commands carry their own `--json` flag that
+        // belongs to the subcommand parser, not top-level prompt output mode.
+        #[cfg(feature = "daemon")]
+        let is_daemon_json_subcommand =
+            matches!(argument.as_str(), "daemon" | "approve" | "reject");
+        #[cfg(not(feature = "daemon"))]
+        let is_daemon_json_subcommand = false;
+        let json_bearing_subcommand = (matches!(argument.as_str(), "mcp" | "doctor" | "memory")
+            || is_daemon_json_subcommand)
+            && !arguments[..index]
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
         Some(json_bearing_subcommand || (!forces_prompt && schema.subcommands.contains(argument)))
     });
     if subcommand == Some(true) {
@@ -1736,7 +1749,9 @@ mod tests {
 
     #[test]
     fn test_cli_parses_daemon_dream_and_memory_subcommands() {
-        use super::{DaemonCommand, DaemonDreamSubcommand, MemoryCommand};
+        use super::MemoryCommand;
+        #[cfg(feature = "daemon")]
+        use super::{DaemonCommand, DaemonDreamSubcommand};
 
         let parse = |args: &[&str]| {
             let (kept, ext) = split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
@@ -1747,67 +1762,70 @@ mod tests {
             Cli::try_parse_pi_from(kept).expect("parse cli")
         };
 
-        assert!(matches!(
-            parse(&["daemon", "dream", "--force", "--focus", "rust build", "--dry-run", "--json"])
-                .command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: None,
-                    force: true,
-                    focus: Some(ref f),
-                    dry_run: true,
-                    json: true,
-                }
-            }) if f == "rust build"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "status", "--json"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Status { json: true }),
-                    ..
-                }
-            })
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "apply", "run-1"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Apply { ref run_id, json: false }),
-                    ..
-                }
-            }) if run_id == "run-1"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "discard", "run-1"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Discard { ref run_id, json: false }),
-                    ..
-                }
-            }) if run_id == "run-1"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "history"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::History { json: false }),
-                    ..
-                }
-            })
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "rollback", "3"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Rollback {
-                        target_revision: Some(3),
-                        json: false
-                    }),
-                    ..
-                }
-            })
-        ));
+        #[cfg(feature = "daemon")]
+        {
+            assert!(matches!(
+                parse(&["daemon", "dream", "--force", "--focus", "rust build", "--dry-run", "--json"])
+                    .command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: None,
+                        force: true,
+                        focus: Some(ref f),
+                        dry_run: true,
+                        json: true,
+                    }
+                }) if f == "rust build"
+            ));
+            assert!(matches!(
+                parse(&["daemon", "dream", "status", "--json"]).command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: Some(DaemonDreamSubcommand::Status { json: true }),
+                        ..
+                    }
+                })
+            ));
+            assert!(matches!(
+                parse(&["daemon", "dream", "apply", "run-1"]).command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: Some(DaemonDreamSubcommand::Apply { ref run_id, json: false }),
+                        ..
+                    }
+                }) if run_id == "run-1"
+            ));
+            assert!(matches!(
+                parse(&["daemon", "dream", "discard", "run-1"]).command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: Some(DaemonDreamSubcommand::Discard { ref run_id, json: false }),
+                        ..
+                    }
+                }) if run_id == "run-1"
+            ));
+            assert!(matches!(
+                parse(&["daemon", "dream", "history"]).command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: Some(DaemonDreamSubcommand::History { json: false }),
+                        ..
+                    }
+                })
+            ));
+            assert!(matches!(
+                parse(&["daemon", "dream", "rollback", "3"]).command,
+                Some(CliCommand::Daemon {
+                    command: DaemonCommand::Dream {
+                        subcommand: Some(DaemonDreamSubcommand::Rollback {
+                            target_revision: Some(3),
+                            json: false
+                        }),
+                        ..
+                    }
+                })
+            ));
+        }
 
         assert!(matches!(
             parse(&["memory", "status", "--json"]).command,

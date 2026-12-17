@@ -1079,6 +1079,8 @@ registry formats.
 
 ## Always-On daemon and Feishu channel
 
+> **Optional feature:** `pi daemon`, `pi attach`, `pi approve`, and `pi reject` are gated behind the optional Cargo feature `daemon` (`default = []` keeps coding-only builds and releases free of `pi-daemon` and `pi-plugin-feishu`). Build with `cargo build --release -p pi-cli --features daemon` to enable them.
+
 `pi daemon` runs a single-owner background coding agent with SQLite-backed durable Inbox/Outbox,
 0-token deferred tool approvals, isolated Git worktrees, and live terminal takeover (`pi attach`).
 

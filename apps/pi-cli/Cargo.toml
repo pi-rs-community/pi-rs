@@ -16,8 +16,22 @@ test = false
 name = "tui_perf"
 harness = false
 
+[[test]]
+name = "daemon_lifecycle"
+required-features = ["daemon"]
+
+[features]
+default = []
+daemon = [
+    "dep:pi-daemon",
+    "dep:pi-plugin-feishu",
+    "dep:fs2",
+    "pi-plugin/channel",
+    "pi-plugin-manager/channel",
+]
+
 [dependencies]
-pi-plugin = { workspace = true, features = ["native", "ratatui", "channel"] }
+pi-plugin = { workspace = true, features = ["native", "ratatui"] }
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
 base64 = "0.23.1"
@@ -27,12 +41,12 @@ clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 dotenvy.workspace = true
 futures.workspace = true
-fs2 = "0.4.3"
+fs2 = { version = "0.4.3", optional = true }
 rpassword = "7.4"
 pi-agent.workspace = true
 pi-acp.workspace = true
-pi-daemon.workspace = true
-pi-plugin-feishu.workspace = true
+pi-daemon = { workspace = true, optional = true }
+pi-plugin-feishu = { workspace = true, optional = true }
 pi-rpc.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
@@ -40,7 +54,7 @@ pi-tool-support.workspace = true
 pi-plugin-edit.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-hashline-edit.workspace = true
-pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
+pi-plugin-manager = { workspace = true, features = ["authoring"] }
 pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
 pi-plugin-memory.workspace = true

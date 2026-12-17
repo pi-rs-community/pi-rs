@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use pi_plugin::channel::ThreadKey;
+#[cfg(unix)]
 use tokio::io::BufReader;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use super::protocol::{
@@ -9,8 +11,9 @@ use super::protocol::{
     DaemonLiveEvent, DaemonPairReport, DaemonReloadReport, DaemonSessionSnapshot,
     DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport, DaemonWikiRevisionSummary,
     DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, map_ipc_error,
-    read_ndjson_frame, write_ndjson_frame,
 };
+#[cfg(unix)]
+use super::protocol::{read_ndjson_frame, write_ndjson_frame};
 use crate::{ApprovalResolution, DaemonError, SignalRuleStatusSnapshot};
 
 /// Live NDJSON subscription stream returned by [`DaemonIpcClient::subscribe_session`].
@@ -18,7 +21,10 @@ use crate::{ApprovalResolution, DaemonError, SignalRuleStatusSnapshot};
 /// Dropping this handle closes the underlying Unix socket cleanly without interrupting
 /// the daemon session.
 pub struct DaemonSessionEventStream {
+    #[cfg(unix)]
     pub(crate) reader: BufReader<UnixStream>,
+    #[cfg(not(unix))]
+    _unsupported: std::marker::PhantomData<()>,
 }
 
 impl std::fmt::Debug for DaemonSessionEventStream {
@@ -31,13 +37,20 @@ impl std::fmt::Debug for DaemonSessionEventStream {
 
 impl DaemonSessionEventStream {
     pub async fn next_event(&mut self) -> Result<Option<DaemonLiveEvent>, DaemonError> {
-        match read_ndjson_frame::<_, IpcResponse>(&mut self.reader).await? {
-            None => Ok(None),
-            Some(IpcResponse::LiveEvent { event }) => Ok(Some(*event)),
-            Some(IpcResponse::Error { code, message }) => Err(map_ipc_error(&code, message)),
-            Some(other) => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC frame on SubscribeSession stream: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            match read_ndjson_frame::<_, IpcResponse>(&mut self.reader).await? {
+                None => Ok(None),
+                Some(IpcResponse::LiveEvent { event }) => Ok(Some(*event)),
+                Some(IpcResponse::Error { code, message }) => Err(map_ipc_error(&code, message)),
+                Some(other) => Err(DaemonError::InvalidInput(format!(
+                    "unexpected IPC frame on SubscribeSession stream: {other:?}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 }
@@ -64,17 +77,25 @@ impl DaemonIpcClient {
     }
 
     pub async fn raw_request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
-        write_ndjson_frame(&mut stream, req).await?;
-        let mut reader = BufReader::new(stream);
-        read_ndjson_frame::<_, IpcResponse>(&mut reader)
-            .await?
-            .ok_or_else(|| {
-                DaemonError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "daemon closed IPC socket before responding",
-                ))
-            })
+        #[cfg(unix)]
+        {
+            let mut stream = UnixStream::connect(&self.socket_path).await?;
+            write_ndjson_frame(&mut stream, req).await?;
+            let mut reader = BufReader::new(stream);
+            read_ndjson_frame::<_, IpcResponse>(&mut reader)
+                .await?
+                .ok_or_else(|| {
+                    DaemonError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "daemon closed IPC socket before responding",
+                    ))
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = req;
+            Err(super::unsupported_unix_ipc_error())
+        }
     }
 
     pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
@@ -292,31 +313,39 @@ impl DaemonIpcClient {
         &self,
         target: impl Into<String>,
     ) -> Result<(DaemonSessionSnapshot, DaemonSessionEventStream), DaemonError> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
-        write_ndjson_frame(
-            &mut stream,
-            &IpcRequest::SubscribeSession {
-                target: target.into(),
-            },
-        )
-        .await?;
-        let mut reader = BufReader::new(stream);
-        let first = read_ndjson_frame::<_, IpcResponse>(&mut reader)
-            .await?
-            .ok_or_else(|| {
-                DaemonError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "daemon closed SubscribeSession socket before initial Snapshot",
-                ))
-            })?;
-        match first {
-            IpcResponse::Snapshot { snapshot } => {
-                Ok((*snapshot, DaemonSessionEventStream { reader }))
+        #[cfg(unix)]
+        {
+            let mut stream = UnixStream::connect(&self.socket_path).await?;
+            write_ndjson_frame(
+                &mut stream,
+                &IpcRequest::SubscribeSession {
+                    target: target.into(),
+                },
+            )
+            .await?;
+            let mut reader = BufReader::new(stream);
+            let first = read_ndjson_frame::<_, IpcResponse>(&mut reader)
+                .await?
+                .ok_or_else(|| {
+                    DaemonError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "daemon closed SubscribeSession socket before initial Snapshot",
+                    ))
+                })?;
+            match first {
+                IpcResponse::Snapshot { snapshot } => {
+                    Ok((*snapshot, DaemonSessionEventStream { reader }))
+                }
+                IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
+                other => Err(DaemonError::InvalidInput(format!(
+                    "unexpected initial frame for SubscribeSession: {other:?}"
+                ))),
             }
-            IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected initial frame for SubscribeSession: {other:?}"
-            ))),
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 

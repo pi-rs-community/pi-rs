@@ -789,6 +789,7 @@ impl<'de> Deserialize<'de> for IpcResponse {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn write_ndjson_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), DaemonError>
 where
     W: AsyncWrite + Unpin,
@@ -802,6 +803,7 @@ where
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn read_ndjson_frame<R, T>(reader: &mut R) -> Result<Option<T>, DaemonError>
 where
     R: AsyncBufRead + Unpin,

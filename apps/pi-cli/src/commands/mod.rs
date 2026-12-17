@@ -2,9 +2,13 @@
 
 pub(crate) mod auth;
 pub(crate) mod curator;
+#[cfg(feature = "daemon")]
 pub(crate) mod daemon;
+#[cfg(feature = "daemon")]
 pub(crate) mod daemon_ops;
+#[cfg(feature = "daemon")]
 pub(crate) mod daemon_service;
+#[cfg(feature = "daemon")]
 pub(crate) mod daemon_signals;
 pub(crate) mod doctor;
 pub(crate) mod mcp;

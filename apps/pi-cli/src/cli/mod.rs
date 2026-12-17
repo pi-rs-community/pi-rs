@@ -5,9 +5,13 @@ mod bootstrap;
 mod trust;
 
 pub(crate) use args::{
-    AuthCommand, Cli, CliCommand, DaemonCommand, DaemonDreamSubcommand, DaemonServiceCommand,
-    DaemonSignalsCommand, DaemonWorktreeCommand, MemoryCommand, OutputMode, PluginCommand,
-    PluginPublishCommand, split_extension_flags,
+    AuthCommand, Cli, CliCommand, MemoryCommand, OutputMode, PluginCommand, PluginPublishCommand,
+    split_extension_flags,
+};
+#[cfg(feature = "daemon")]
+pub(crate) use args::{
+    DaemonCommand, DaemonDreamSubcommand, DaemonServiceCommand, DaemonSignalsCommand,
+    DaemonWorktreeCommand,
 };
 pub(crate) use bootstrap::{
     AppConfig, ensure_javascript_host_available, javascript_host_required, prepare_session_launch,

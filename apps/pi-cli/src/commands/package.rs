@@ -107,8 +107,9 @@ fn operation(command: &CliCommand) -> Result<ManageOperation, String> {
         | CliCommand::Plugin { .. }
         | CliCommand::Curator { .. }
         | CliCommand::Mcp { .. }
-        | CliCommand::Daemon { .. }
-        | CliCommand::Memory { .. }
+        | CliCommand::Memory { .. } => Err("not a JavaScript package command".to_string()),
+        #[cfg(feature = "daemon")]
+        CliCommand::Daemon { .. }
         | CliCommand::Approve { .. }
         | CliCommand::Reject { .. }
         | CliCommand::Attach { .. } => Err("not a JavaScript package command".to_string()),

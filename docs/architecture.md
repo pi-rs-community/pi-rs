@@ -642,7 +642,7 @@ plugins/providers/pi-plugin-models
                      -> pi-core + pi-plugin + pi-plugin-openai (credential-blind catalog and routing)
 other plugins/*      -> pi-core + pi-plugin
 pi-runtime           -> pi-core + pi-plugin + pi-agent
-apps/pi-cli          -> pi-coding + pi-daemon + pi-rpc + pi-acp + terminal and Markdown adapters
+apps/pi-cli          -> pi-coding + pi-rpc + pi-acp + terminal and Markdown adapters (optional `daemon` feature adds pi-daemon + pi-plugin-feishu)
                         + pi-media (attachments) + pi-tool-support (Pi read-path semantics)
 apps/pi-desktop      -> pi-coding + pi-coding::projects + pi-session + Tauri
 pi-plugin-manager    -> pi-plugin (native) + pi-runtime + dynamic loading, HTTP/filesystem installation

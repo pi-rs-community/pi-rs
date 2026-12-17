@@ -77,7 +77,7 @@ fn completed_with_exit_code(code: i32) -> Result<(), String> {
 }
 
 async fn run_with_exit_code(
-    mut cli: Cli,
+    #[cfg_attr(not(feature = "daemon"), allow(unused_mut))] mut cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
@@ -87,12 +87,14 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
     }
+    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Daemon { command }) = &cli.command {
         return commands::daemon::run_daemon(&cli, command).await;
     }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
     }
+    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Approve {
         approval_id,
         session,
@@ -101,6 +103,7 @@ async fn run_with_exit_code(
     {
         return commands::daemon::run_approve(&cli, approval_id, *session, *json).await;
     }
+    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Reject {
         approval_id,
         reason,
@@ -111,6 +114,7 @@ async fn run_with_exit_code(
         return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
             .await;
     }
+    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
         match modes::attach::run_attach(&cli, target.as_deref(), takeover).await? {
             modes::attach::AttachExit::Detached => return Ok(0),

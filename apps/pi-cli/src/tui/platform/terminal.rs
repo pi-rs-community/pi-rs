@@ -339,6 +339,7 @@ impl UiPalette {
         })
     }
 
+    #[cfg(feature = "daemon")]
     pub(crate) fn resolve_theme(self, quantize_256: bool) -> crate::tui::theme::Theme {
         let base = if !self.has_background {
             crate::tui::theme::Theme::system_ansi(self.terminal_appearance)

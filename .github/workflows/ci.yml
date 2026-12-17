@@ -106,6 +106,9 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Lint pi-cli with optional daemon feature
+        run: cargo clippy -p pi-cli --features daemon --all-targets --locked -- -D warnings
+
   rust-test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -137,6 +140,9 @@ jobs:
 
       - name: Test workspace (nextest)
         run: cargo nextest run --workspace --locked --profile ci
+
+      - name: Test pi-cli optional daemon feature (nextest)
+        run: cargo nextest run -p pi-cli --features daemon --locked --profile ci -E 'test(daemon) | test(attach)'
 
       - name: Test workspace doc-tests
         run: cargo test --doc --workspace --locked

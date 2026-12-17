@@ -23,11 +23,13 @@ use pi_plugin::channel::{
 };
 use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+#[cfg(unix)]
 use self::ipc::server::handle_ipc_connection;
 use self::ipc::{
     DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
@@ -1169,6 +1171,7 @@ impl InboxSink for NotifyingInboxSink {
 /// Unlinks `daemon.sock` while [`PrivateDaemonDir`] still holds `daemon.lock` (guaranteed by
 /// struct field declaration order).
 #[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct SocketFileCleanupGuard {
     socket_path: PathBuf,
 }
@@ -1179,6 +1182,7 @@ impl Drop for SocketFileCleanupGuard {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct EngineSharedState {
     pub(super) started_at_ms: i64,
     pub(super) last_ordinary_activity_ms: AtomicI64,
@@ -1326,6 +1330,7 @@ impl SpawnedDaemonEngine {
 
 /// Exclusive lock-holding, `daemon.sock`-bound [`DaemonEngine`] ready to serve.
 pub struct BoundDaemonEngine {
+    #[cfg(unix)]
     listener: UnixListener,
     recovered_claims: usize,
     state: Arc<EngineSharedState>,
@@ -1369,6 +1374,7 @@ impl BoundDaemonEngine {
 
     pub async fn run(self) -> Result<(), DaemonError> {
         let Self {
+            #[cfg(unix)]
             listener,
             recovered_claims,
             state,
@@ -1418,36 +1424,41 @@ impl BoundDaemonEngine {
         }
 
         // Spawn concurrent NDJSON IPC accept loop over `daemon.sock`.
-        let ipc_state = Arc::clone(&state);
-        let ipc_accept_task = tokio::spawn(async move {
-            let mut client_tasks = JoinSet::new();
-            loop {
-                tokio::select! {
-                    () = ipc_state.stop_signal.wait() => {
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _addr)) => {
-                                let conn_state = Arc::clone(&ipc_state);
-                                client_tasks.spawn(async move {
-                                    let _ = handle_ipc_connection(stream, conn_state).await;
-                                });
-                            }
-                            Err(_) if ipc_state.stop_signal.is_aborted() => break,
-                            Err(_) => {
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+        #[cfg(unix)]
+        let ipc_accept_task = {
+            let ipc_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut client_tasks = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        () = ipc_state.stop_signal.wait() => {
+                            break;
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, _addr)) => {
+                                    let conn_state = Arc::clone(&ipc_state);
+                                    client_tasks.spawn(async move {
+                                        let _ = handle_ipc_connection(stream, conn_state).await;
+                                    });
+                                }
+                                Err(_) if ipc_state.stop_signal.is_aborted() => break,
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
                             }
                         }
+                        Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
                     }
-                    Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
                 }
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while client_tasks.join_next().await.is_some() {}
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while client_tasks.join_next().await.is_some() {}
+                })
+                .await;
             })
-            .await;
-        });
+        };
+        #[cfg(not(unix))]
+        let ipc_accept_task = tokio::spawn(async {});
 
         // Main Sleep-Run scheduler loop: bounded concurrency (`max_concurrent_runs`),
         // `GlobalTimerTicker`, reactive + periodic `OutboxDispatcher`, `idle_ttl` eviction,
@@ -1871,55 +1882,70 @@ impl DaemonEngine {
         timer_ticker: Option<GlobalTimerTicker>,
         options: DaemonEngineOptions,
     ) -> Result<BoundDaemonEngine, DaemonError> {
-        let sock_path = daemon_dir.reclaim_stale_socket()?;
-        let listener = UnixListener::bind(&sock_path)?;
-        let socket_cleanup = SocketFileCleanupGuard {
-            socket_path: sock_path.clone(),
-        };
-        daemon_dir.enforce_socket_permissions()?;
-
-        let now_ms = pi_utils::time::unix_timestamp_ms();
-        let pairing = PairingService::new(store.clone());
-        let inbox = DurableInbox::new(store.clone(), pairing.clone());
-        let outbox = DurableOutbox::new(store.clone(), pairing.clone());
-        let outbox_dispatcher = OutboxDispatcher::new(outbox.clone())
-            .with_optional_log_writer(options.log_writer.clone());
-        let mut approvals = ApprovalService::new(store, outbox.clone());
-        if let Some(ref persister) = options.rule_persister {
-            approvals = approvals.with_rule_persister(Arc::clone(persister));
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                daemon_dir,
+                store,
+                channel_driver,
+                host,
+                timer_ticker,
+                options,
+            );
+            Err(ipc::unsupported_unix_ipc_error())
         }
+        #[cfg(unix)]
+        {
+            let sock_path = daemon_dir.reclaim_stale_socket()?;
+            let listener = UnixListener::bind(&sock_path)?;
+            let socket_cleanup = SocketFileCleanupGuard {
+                socket_path: sock_path.clone(),
+            };
+            daemon_dir.enforce_socket_permissions()?;
 
-        let recovered_claims = inbox.recover_orphaned_claims(now_ms)?;
+            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let pairing = PairingService::new(store.clone());
+            let inbox = DurableInbox::new(store.clone(), pairing.clone());
+            let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+            let outbox_dispatcher = OutboxDispatcher::new(outbox.clone())
+                .with_optional_log_writer(options.log_writer.clone());
+            let mut approvals = ApprovalService::new(store, outbox.clone());
+            if let Some(ref persister) = options.rule_persister {
+                approvals = approvals.with_rule_persister(Arc::clone(persister));
+            }
 
-        let (stop_handle, stop_signal) = AbortHandle::new();
-        let (live_events_tx, _) = broadcast::channel(512);
-        let state = Arc::new(EngineSharedState {
-            started_at_ms: now_ms,
-            last_ordinary_activity_ms: AtomicI64::new(now_ms),
-            socket_path: sock_path,
-            pairing,
-            inbox,
-            outbox,
-            outbox_dispatcher,
-            approvals,
-            channel_driver,
-            host,
-            timer_ticker,
-            options,
-            reload_lock: tokio::sync::Mutex::new(()),
-            wake_notify: Arc::new(Notify::new()),
-            live_events_tx,
-            stop_handle,
-            stop_signal,
-        });
+            let recovered_claims = inbox.recover_orphaned_claims(now_ms)?;
 
-        Ok(BoundDaemonEngine {
-            listener,
-            recovered_claims,
-            state,
-            socket_cleanup,
-            daemon_dir,
-        })
+            let (stop_handle, stop_signal) = AbortHandle::new();
+            let (live_events_tx, _) = broadcast::channel(512);
+            let state = Arc::new(EngineSharedState {
+                started_at_ms: now_ms,
+                last_ordinary_activity_ms: AtomicI64::new(now_ms),
+                socket_path: sock_path,
+                pairing,
+                inbox,
+                outbox,
+                outbox_dispatcher,
+                approvals,
+                channel_driver,
+                host,
+                timer_ticker,
+                options,
+                reload_lock: tokio::sync::Mutex::new(()),
+                wake_notify: Arc::new(Notify::new()),
+                live_events_tx,
+                stop_handle,
+                stop_signal,
+            });
+
+            Ok(BoundDaemonEngine {
+                listener,
+                recovered_claims,
+                state,
+                socket_cleanup,
+                daemon_dir,
+            })
+        }
     }
 }
 

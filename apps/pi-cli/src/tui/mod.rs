@@ -28,19 +28,28 @@ mod tests;
 pub(crate) use bench_harness::bench_support;
 pub(crate) use event_loop::{TuiHostHooks, run};
 pub(crate) use host::{extensions, ratatui_host};
+#[cfg(feature = "daemon")]
 pub(crate) use model::state::InputHistory;
 pub(crate) use model::transcript::{ShellState, ToolPreviewProvider, ToolState};
+#[cfg(feature = "daemon")]
 pub(crate) use platform::clipboard::{ClipboardWriter, SystemClipboard};
+#[cfg(feature = "daemon")]
 pub(crate) use platform::input::InputStream;
+#[cfg(feature = "daemon")]
 pub(crate) use platform::keybindings::{AppAction, KeybindingsManager};
-#[cfg(test)]
+#[cfg(all(test, feature = "daemon"))]
 pub(crate) use platform::terminal::RgbColor;
+#[cfg(feature = "daemon")]
 pub(crate) use platform::terminal::{
-    ScrollDirection, ScrollInputNormalizer, TerminalAppearance, TerminalSession, UiPalette,
-    hardware_cursor_enabled, install_terminal_panic_hook_once, mark_raw_terminal_active,
-    select_project_trust, sync_ime_cursor, take_active_terminal_fullscreen,
+    ScrollDirection, ScrollInputNormalizer, UiPalette, hardware_cursor_enabled, sync_ime_cursor,
 };
+pub(crate) use platform::terminal::{
+    TerminalAppearance, TerminalSession, install_terminal_panic_hook_once,
+    mark_raw_terminal_active, select_project_trust, take_active_terminal_fullscreen,
+};
+#[cfg(feature = "daemon")]
 pub(crate) use ui::components::ComposerInput;
+#[cfg(feature = "daemon")]
 pub(crate) use ui::text_selection::{ScreenSelection, ScreenTextSurface};
 pub(crate) use ui::{presentation, settings_view, theme, tool_renderers};
 
@@ -77,6 +86,7 @@ pub(crate) fn most_recent_session_path(
     .map(|choice| choice.path)
 }
 
+#[cfg(feature = "daemon")]
 pub(crate) fn render_standalone_tool_presentation(
     doc: &pi_plugin::Presentation,
     width: usize,
