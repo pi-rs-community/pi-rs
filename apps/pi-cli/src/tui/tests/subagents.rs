@@ -290,7 +290,20 @@ fn wait_agent_resolves_target_roles_and_renders_collapsible_markdown_report() {
     );
 
     assert!(app.toggle_item_expansion(0));
-    let expanded_screen = render_app(&app, 96, 34);
+    // On a shorter viewport (`34` rows), default `expandedToolMaxLines` caps the expanded report
+    // to a scrollable viewport (`↕ 1–14 / 20`) instead of flooding the screen.
+    let compact_expanded_screen = render_app(&app, 96, 34);
+    assert!(
+        !compact_expanded_screen.contains("more lines (ctrl+o to expand)"),
+        "expanded report should drop collapsed truncation hint:\n{compact_expanded_screen}"
+    );
+    assert!(
+        compact_expanded_screen.contains("↕ 1–14 / 20"),
+        "compact viewport should scroll-cap the 20-line expanded report:\n{compact_expanded_screen}"
+    );
+    // On a taller viewport (`48` rows, `transcript_height / 2 >= 20`), all 20 lines fit directly
+    // within the default 24-line cap.
+    let expanded_screen = render_app(&app, 96, 48);
     assert!(
         expanded_screen.contains("Finding 16"),
         "expanded report should show full Markdown lines:\n{expanded_screen}"

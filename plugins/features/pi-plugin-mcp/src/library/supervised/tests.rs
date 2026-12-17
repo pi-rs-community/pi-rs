@@ -229,6 +229,16 @@ async fn multiple_direct_servers_share_one_startup_bound() {
         ));
     }
     for fixture in &fixtures {
+        // Under heavy CI load, `prepare_supervised_with_budget` can hit its 500ms shared bound
+        // before the spawned client finishes TCP connect + `server/discover` and reaches the
+        // `initialize` handler; wait briefly for that single in-flight attempt to arrive.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.starts.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("direct server startup attempt must reach initialize");
         assert_eq!(fixture.starts.load(Ordering::Acquire), 1);
     }
     supervisor.close().await.unwrap();

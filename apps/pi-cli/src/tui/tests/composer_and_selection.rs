@@ -817,13 +817,16 @@ fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
         },
     ]);
 
-    let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
+    // Use a 34-row terminal so the default `expandedToolMaxLines` viewport cap (`height / 2`)
+    // comfortably fits all 12 expanded `write` lines without scrolling `line-12` out of view.
+    let (width, height) = (90, 34);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let buffer = terminal.backend().buffer();
     let (write_x, write_y) =
-        find_buffer_position(buffer, 90, 26, "write notes.txt").expect("write card");
-    assert!(find_buffer_position(buffer, 90, 26, "line-12").is_none());
+        find_buffer_position(buffer, width, height, "write notes.txt").expect("write card");
+    assert!(find_buffer_position(buffer, width, height, "line-12").is_none());
 
     // Single left-click toggles only the write card (index 0), leaving compaction collapsed.
     let surface = ScreenTextSurface::capture(buffer);
@@ -847,12 +850,14 @@ fn mouse_left_click_toggles_individual_cards_without_breaking_drag_selection() {
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let buffer = terminal.backend().buffer();
-    assert!(find_buffer_position(buffer, 90, 26, "line-12").is_some());
-    assert!(find_buffer_position(buffer, 90, 26, "Detailed compacted history body").is_none());
+    assert!(find_buffer_position(buffer, width, height, "line-12").is_some());
+    assert!(
+        find_buffer_position(buffer, width, height, "Detailed compacted history body").is_none()
+    );
 
     // Dragging across compaction card selects text instead of toggling expansion.
     let (comp_x, comp_y) =
-        find_buffer_position(buffer, 90, 26, "[compaction]").expect("compaction card");
+        find_buffer_position(buffer, width, height, "[compaction]").expect("compaction card");
     let surface = ScreenTextSurface::capture(buffer);
     drag_screen_selection(&mut app, &surface, (comp_x, comp_y), (comp_x + 11, comp_y));
     assert!(!app.item_expanded(1));
