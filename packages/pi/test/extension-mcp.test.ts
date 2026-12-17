@@ -38,7 +38,7 @@ test('captures validated load-time MCP registrations with extension ownership', 
   }])
 })
 
-test('rejects MCP ownership and normalized namespace collisions across extensions', async () => {
+test('rejects MCP ownership and normalized namespace collisions while preserving the first extension', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-mcp-collision-'))
   const first = join(root, 'first.ts')
   const sameName = join(root, 'same-name.ts')
@@ -47,8 +47,23 @@ test('rejects MCP ownership and normalized namespace collisions across extension
   await writeFile(sameName, `export default (pi: any) => pi.registerMcpServer('dev-radius', { command: 'two' })`)
   await writeFile(sameNamespace, `export default (pi: any) => pi.registerMcpServer('dev_radius', { command: 'two' })`)
 
-  await assert.rejects(prepare([first, sameName]), /already registered by/)
-  await assert.rejects(prepare([first, sameNamespace]), /namespace "dev_radius".*conflicts/)
+  const duplicateName = await prepare([first, sameName])
+  assert.deepEqual(duplicateName.mcpServerRegistrations.map(s => ({ name: s.name, path: s.path })), [
+    { name: 'dev-radius', path: first },
+  ])
+  assert.equal(duplicateName.diagnostics.length, 1)
+  assert.equal(duplicateName.diagnostics[0]?.status, 'error')
+  assert.equal(duplicateName.diagnostics[0]?.path, sameName)
+  assert.match(duplicateName.diagnostics[0]?.message ?? '', /already registered by/)
+
+  const duplicateNamespace = await prepare([first, sameNamespace])
+  assert.deepEqual(duplicateNamespace.mcpServerRegistrations.map(s => ({ name: s.name, path: s.path })), [
+    { name: 'dev-radius', path: first },
+  ])
+  assert.equal(duplicateNamespace.diagnostics.length, 1)
+  assert.equal(duplicateNamespace.diagnostics[0]?.status, 'error')
+  assert.equal(duplicateNamespace.diagnostics[0]?.path, sameNamespace)
+  assert.match(duplicateNamespace.diagnostics[0]?.message ?? '', /namespace "dev_radius".*conflicts/)
 })
 
 test('ignores unregister attempts from an extension that does not own the MCP server', async () => {
@@ -81,12 +96,14 @@ test('rejects invalid extension MCP registrations before emitting a manifest', a
   for (const [name, config, error] of fixtures) {
     const extension = join(root, `${name.replaceAll(' ', '-')}.ts`)
     await writeFile(extension, `export default (pi: any) => pi.registerMcpServer(${JSON.stringify(name)}, ${config})`)
-    await assert.rejects(prepare([extension]), caught => {
-      assert.ok(caught instanceof Error)
-      assert.match(caught.message, error)
-      if (config.includes('secret-marker')) assert.doesNotMatch(caught.message, /secret-marker/)
-      return true
-    })
+    const manifest = await prepare([extension])
+    assert.deepEqual(manifest.mcpServerRegistrations, [])
+    assert.deepEqual(manifest.agentPlugins, [])
+    assert.equal(manifest.diagnostics.length, 1)
+    assert.equal(manifest.diagnostics[0]?.status, 'error')
+    assert.equal(manifest.diagnostics[0]?.path, extension)
+    assert.match(manifest.diagnostics[0]?.message ?? '', error)
+    if (config.includes('secret-marker')) assert.doesNotMatch(manifest.diagnostics[0]?.message ?? '', /secret-marker/)
   }
 })
 

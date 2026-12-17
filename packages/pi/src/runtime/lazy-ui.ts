@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import type { PiExtensionUI } from "../protocol/api.js";
 import type { NativeExtensionContext } from "../protocol/native-types.js";
 import { getAgentDir, withAgentDir } from "../shared/agent-dir.js";
-import type { ExtensionUI, ExtensionUIOptions } from "../ui/extension-ui.js";
+import type { ExtensionUI, ExtensionUIOptions, ExtensionUIRegistrationSnapshot } from "../ui/extension-ui.js";
 
 const IS_COMPILED_JS = import.meta.url.endsWith(".js");
 const require = createRequire(import.meta.url);
@@ -100,6 +100,19 @@ export class LazyExtensionUI {
 
   registerShortcut(key: string, handler: () => Promise<void>): void {
     this.#materialize().registerShortcut(key, handler);
+  }
+
+  snapshotRegistrations(): ExtensionUIRegistrationSnapshot | undefined {
+    return this.#instance?.snapshotRegistrations();
+  }
+
+  restoreRegistrations(snapshot: ExtensionUIRegistrationSnapshot | undefined): void {
+    if (!this.#instance) return;
+    if (snapshot) {
+      this.#instance.restoreRegistrations(snapshot);
+    } else {
+      this.#instance.clearRegistrations();
+    }
   }
 
   get transcript(): ExtensionUI["transcript"] {

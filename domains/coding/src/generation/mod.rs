@@ -508,7 +508,18 @@ impl SessionGenerationFactory for ProductSessionFactory {
         };
         let (mcp_result, pkg_result) = tokio::join!(mcp_fut, pkg_fut);
         let mcp_phase = mcp_result?;
-        let package_reconciliations = pkg_result?;
+        let package_reconciliations = match pkg_result {
+            Ok(reconciliations) => reconciliations,
+            Err(error) => {
+                settings.diagnostics.push(ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message: format!("Native plugin package reconciliation failed: {error}"),
+                    path: Some(config.agent_dir.join("plugins.json")),
+                    source: Some("native_plugin".to_string()),
+                });
+                Vec::new()
+            }
+        };
 
         let auto_dream_enabled = !is_subagent
             && matches!(
@@ -528,9 +539,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
             let mut native_options = NativePluginLoaderOptions::new(&config.cwd, &config.agent_dir);
             native_options.project_trusted = project_trusted && config.discover_native_plugins;
             native_options.explicit_paths = config.native_plugins.clone();
-            NativePluginLoader::new(native_options)
-                .discover()
-                .map_err(|error| SessionError::Runtime(error.to_string()))?
+            let discovery = NativePluginLoader::new(native_options).discover_with_diagnostics();
+            for diag in discovery.diagnostics {
+                settings.diagnostics.push(ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message: diag.message,
+                    path: Some(diag.path),
+                    source: Some("native_plugin".to_string()),
+                });
+            }
+            discovery.plugins
         } else {
             pi_plugin_manager::NativePlugins::default()
         };
@@ -894,7 +912,6 @@ impl ProductSessionFactory {
             });
         };
 
-        let extension_labels = javascript_inventory_labels(&js_resolution.extension_identities);
         let workspace_json = config
             .workspace
             .as_ref()
@@ -905,7 +922,7 @@ impl ProductSessionFactory {
             .prepare_generation(JsGenerationRequest {
                 project_trusted,
                 agent_dir: config.agent_dir.display().to_string(),
-                extension_paths,
+                extension_paths: extension_paths.clone(),
                 output_pad: settings.values.output_pad,
                 show_images: settings.values.terminal.show_images,
                 mode: match execution_origin {
@@ -932,6 +949,23 @@ impl ProductSessionFactory {
             })
             .await
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
+
+        let failed_load_paths: std::collections::HashSet<&str> = manifest
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.feature == "load"
+                    && diagnostic.status == pi_js_plugin::JsExtensionSupportStatus::Error
+            })
+            .map(|diagnostic| diagnostic.path.as_str())
+            .collect();
+        let loaded_identities: Vec<_> = extension_paths
+            .iter()
+            .zip(&js_resolution.extension_identities)
+            .filter(|(path, _)| !failed_load_paths.contains(path.as_str()))
+            .map(|(_, identity)| identity.clone())
+            .collect();
+        let extension_labels = javascript_inventory_labels(&loaded_identities);
 
         settings.skill_paths.extend(
             manifest
@@ -969,11 +1003,13 @@ impl ProductSessionFactory {
                 .map(PathBuf::from),
         );
         for diagnostic in &manifest.diagnostics {
-            settings.diagnostics.push(ResourceDiagnostic::for_path(
-                DiagnosticKind::Warning,
-                PathBuf::from(&diagnostic.path),
-                diagnostic.message.clone(),
-            ));
+            let path = (!diagnostic.path.is_empty()).then(|| PathBuf::from(&diagnostic.path));
+            settings.diagnostics.push(ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
+                message: diagnostic.message.clone(),
+                path,
+                source: Some("extension".to_string()),
+            });
         }
 
         let extension_mcp_servers = manifest

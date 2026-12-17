@@ -1122,9 +1122,11 @@ impl ChannelDiscoveryConfig {
             .explicit_paths
             .clone_from(&self.explicit_native_plugins);
 
-        let loaded = NativePluginLoader::new(loader_opts)
-            .discover()
-            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let discovery = NativePluginLoader::new(loader_opts).discover_with_diagnostics();
+        for diag in discovery.diagnostics {
+            write_stderr_line(&format!("pi: [Native plugin issues] {}", diag.message));
+        }
+        let loaded = discovery.plugins;
 
         let mut factories: Vec<ChannelPluginFactory> = loaded
             .channel_factories()

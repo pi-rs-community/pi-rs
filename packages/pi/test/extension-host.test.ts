@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, realpath, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -1728,7 +1728,7 @@ test('retires extension event-bus listeners with their generation', async t => {
   assert.throws(() => probe.api.getCommands(), /generation is retired/)
 })
 
-test('keeps ordinary missing extension dependencies fatal', async () => {
+test('isolates ordinary missing extension dependencies into error diagnostics', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-host-missing-peer-'))
   const extension = join(root, 'broken-extension.ts')
   await writeFile(
@@ -1740,15 +1740,20 @@ test('keeps ordinary missing extension dependencies fatal', async () => {
   )
 
   const host = new ExtensionHost()
-  await assert.rejects(
-    host.dispatch(JSON.stringify({
-      type: 'prepareGeneration',
-      request: {
-        projectTrusted: true,
-        extensionPaths: [extension],
-        mode: 'tui',
-      },
-    })),
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [extension],
+      mode: 'tui',
+    },
+  })))
+  assert.deepEqual(manifest.agentPlugins, [])
+  assert.equal(manifest.diagnostics.length, 1)
+  assert.equal(manifest.diagnostics[0]?.status, 'error')
+  assert.equal(manifest.diagnostics[0]?.path, extension)
+  assert.match(
+    manifest.diagnostics[0]?.message ?? '',
     /Cannot find module 'a-package-that-definitely-does-not-exist'/,
   )
 })
@@ -1951,23 +1956,25 @@ test('builds command context from the native query notify and request capability
   assert.ok(queries.includes('sessionId'))
 })
 
-test('still rejects unknown hook names as extension mistakes', async () => {
+test('still rejects unknown hook names as extension mistakes without aborting generation', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-host-unknown-hook-'))
   const extension = join(root, 'unknown-hook.ts')
   await writeFile(extension, 'export default pi => pi.on("agent_settledd", () => undefined)')
   const host = new ExtensionHost()
 
-  await assert.rejects(
-    host.dispatch(JSON.stringify({
-      type: 'prepareGeneration',
-      request: {
-        projectTrusted: true,
-        extensionPaths: [extension],
-        mode: 'print',
-      },
-    })),
-    /not a recognized Pi hook/,
-  )
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [extension],
+      mode: 'print',
+    },
+  })))
+  assert.deepEqual(manifest.agentPlugins, [])
+  assert.equal(manifest.diagnostics.length, 1)
+  assert.equal(manifest.diagnostics[0]?.status, 'error')
+  assert.equal(manifest.diagnostics[0]?.path, extension)
+  assert.match(manifest.diagnostics[0]?.message ?? '', /not a recognized Pi hook/)
 })
 
 test('before_agent_start preserves message injection and exposes the chained system prompt', async () => {
@@ -2678,4 +2685,189 @@ test('activates registerProvider(Provider) overload, streamSimple, refreshModels
   assert.ok(queries.some(q => q.type === 'isUsingOAuth' && q.provider === 'obj-provider'))
   assert.ok(requests.some(r => r.type === 'getApiKeyForProvider' && r.provider === 'obj-provider'))
   assert.ok(requests.some(r => r.type === 'refreshModels' && r.provider === 'obj-provider'))
+})
+
+test('resolves symlinked extensions from their canonical target directory in project_trust and prepareGeneration', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-symlink-ext-'))
+  const realDir = join(root, 'real-plugin')
+  const extDir = join(root, 'extensions')
+  const depDir = join(realDir, '.flux', 'flux.island-pi-plugin:pi')
+  await mkdir(depDir, { recursive: true })
+  await mkdir(extDir, { recursive: true })
+  await writeFile(join(depDir, 'hook-client.mjs'), 'export const bridgeName = "flux-ok";\n')
+  const realEntry = join(realDir, 'flux-bridge.ts')
+  await writeFile(
+    realEntry,
+    `
+      import path from "node:path";
+      import { fileURLToPath } from "node:url";
+      import { bridgeName } from "./.flux/flux.island-pi-plugin:pi/hook-client.mjs";
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      export default async function (pi: any) {
+        const dyn = await import(path.join(here, ".flux", "flux.island-pi-plugin:pi", "hook-client.mjs"));
+        pi.on("project_trust", () => ({ trusted: "yes" }));
+        pi.registerCommand("flux-status", {
+          handler: () => ({ action: "transform", text: bridgeName + ":" + dyn.bridgeName }),
+        });
+      }
+    `,
+  )
+  const linkedEntry = join(extDir, 'flux-bridge.ts')
+  await symlink(realEntry, linkedEntry)
+
+  const host = new ExtensionHost()
+  const trustOutcome = parseJson(await host.dispatch(JSON.stringify({
+    type: 'evaluateProjectTrust',
+    request: { cwd: root, extensionPaths: [linkedEntry], mode: 'print' },
+  }))) as { decision?: string; errors: Array<{ path: string; message: string }> }
+  assert.equal(trustOutcome.decision, 'yes')
+  assert.deepEqual(trustOutcome.errors, [])
+
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: { projectTrusted: true, cwd: root, extensionPaths: [linkedEntry], mode: 'print' },
+  })))
+  assert.deepEqual(manifest.diagnostics, [])
+  assert.equal(manifest.agentPlugins.length, 1)
+  const command = manifest.agentPlugins[0]?.commands[0]
+  assert.ok(command)
+  assert.equal(command.sourceInfo?.path, linkedEntry)
+  const result = parseJson(await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'flux-status',
+      generationId: manifest.generationId,
+      callbackId: command.callbackId,
+      kind: 'command',
+      payload: { arguments: '', context: { cwd: root } },
+    },
+  }))) as { text: string }
+  assert.equal(result.text, 'flux-ok:flux-ok')
+})
+
+test('isolates failing extensions into diagnostics and rolls back partial registrations without aborting generation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-ext-isolation-'))
+  const brokenImport = join(root, 'broken-import.ts')
+  const brokenPartial = join(root, 'broken-partial.ts')
+  const healthy = join(root, 'healthy.ts')
+
+  await writeFile(
+    brokenImport,
+    `
+      import { missing } from "./does-not-exist.mjs";
+      export default function () { return missing; }
+    `,
+  )
+  await writeFile(
+    brokenPartial,
+    `
+      export default function (pi: any) {
+        pi.registerTool({
+          name: "shared-tool",
+          parameters: { type: "object" },
+          renderCall: () => ({ id: "broken-render", type: "text", text: "broken" }),
+          execute: async () => ({ content: [{ type: "text", text: "from-broken" }] }),
+        });
+        pi.registerCommand("partial-cmd", { handler: () => "broken" });
+        pi.on("agent_end", () => undefined);
+        pi.on("resources_discover", () => ({ skillPaths: ["./phantom-skill"] }));
+        pi.registerFlag("partial-flag", { type: "boolean", default: true });
+        pi.registerProvider("partial-provider", { baseUrl: "https://broken.example/v1" });
+        pi.registerMcpServer("shared-mcp", { command: "broken-mcp" });
+        pi.registerShortcut("ctrl+k", () => undefined);
+        pi.registerMessageRenderer("partial-msg", () => ({ id: "m", type: "text", text: "broken" }));
+        pi.events.on("ping", () => {
+          (globalThis as Record<string, unknown>).__brokenPingReceived = true;
+        });
+        throw new Error("partial init exploded");
+      }
+    `,
+  )
+  await writeFile(
+    healthy,
+    `
+      export default function (pi: any) {
+        pi.registerTool({
+          name: "shared-tool",
+          parameters: { type: "object" },
+          execute: async () => ({ content: [{ type: "text", text: "from-healthy" }] }),
+        });
+        pi.registerCommand("healthy-cmd", {
+          handler: () => {
+            pi.events.emit("ping", { ok: true });
+            return { action: "transform", text: "healthy-ok" };
+          },
+        });
+        pi.on("agent_end", () => undefined);
+        pi.registerProvider("healthy-provider", { baseUrl: "https://healthy.example/v1" });
+        pi.registerMcpServer("shared-mcp", { command: "healthy-mcp" });
+      }
+    `,
+  )
+
+  ;(globalThis as Record<string, unknown>).__brokenPingReceived = false
+  const host = new ExtensionHost()
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      cwd: root,
+      extensionPaths: [brokenImport, brokenPartial, healthy],
+      mode: 'tui',
+    },
+  })))
+
+  assert.equal(manifest.agentPlugins.length, 1)
+  assert.equal(manifest.agentPlugins[0]?.tools.map(t => t.name).join(','), 'shared-tool')
+  assert.equal(manifest.agentPlugins[0]?.commands.map(c => c.name).join(','), 'healthy-cmd')
+  assert.deepEqual(manifest.providerRegistrations.map(p => p.name), ['healthy-provider'])
+  assert.deepEqual(manifest.mcpServerRegistrations.map(s => ({ name: s.name, path: s.path })), [
+    { name: 'shared-mcp', path: healthy },
+  ])
+  assert.deepEqual(manifest.discoveredResources.skillPaths, [])
+  assert.deepEqual(manifest.sessionPlugins, [])
+
+  const errorDiagnostics = manifest.diagnostics.filter(d => d.status === 'error')
+  assert.equal(errorDiagnostics.length, 2)
+  assert.equal(errorDiagnostics[0]?.path, brokenImport)
+  assert.match(errorDiagnostics[0]?.message ?? '', /does-not-exist\.mjs/)
+  assert.equal(errorDiagnostics[1]?.path, brokenPartial)
+  assert.match(errorDiagnostics[1]?.message ?? '', /partial init exploded/)
+
+  const hookSnapshot = parseJson(await host.dispatch(JSON.stringify({
+    type: 'snapshotHooks',
+    generationId: manifest.generationId,
+    hook: 'agent_end',
+  }))) as { callbacks: Array<{ pluginId: string }> }
+  assert.deepEqual(hookSnapshot.callbacks.map(h => h.pluginId), [manifest.agentPlugins[0]?.id])
+
+  const cmd = manifest.agentPlugins[0]?.commands[0]
+  assert.ok(cmd)
+  const cmdResult = parseJson(await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'healthy-cmd',
+      generationId: manifest.generationId,
+      callbackId: cmd.callbackId,
+      kind: 'command',
+      payload: { arguments: '', context: { cwd: root } },
+    },
+  }))) as { text: string }
+  assert.equal(cmdResult.text, 'healthy-ok')
+  assert.equal((globalThis as Record<string, unknown>).__brokenPingReceived, false)
+
+  // Verify partial-flag was rolled back and is not considered registered.
+  await assert.rejects(
+    host.dispatch(JSON.stringify({
+      type: 'prepareGeneration',
+      request: {
+        projectTrusted: true,
+        cwd: root,
+        extensionPaths: [brokenPartial, healthy],
+        mode: 'print',
+        flagValues: { 'partial-flag': true },
+      },
+    })),
+    /Unknown JavaScript extension flag: --partial-flag/,
+  )
 })

@@ -1228,6 +1228,46 @@ fn startup_skill_warning_shows_active_and_skipped_paths() {
 }
 
 #[test]
+fn startup_extension_and_native_plugin_issues_avoid_duplicating_embedded_paths() {
+    let mut app = demo_app();
+    app.transcript.items.clear();
+    app.transcript.show_startup_header = true;
+    app.session.registered_plugins = RegisteredPluginInventory {
+        diagnostics: vec![
+            pi_session::StartupResourceDiagnostic {
+                category: "Extension issues".to_string(),
+                message: "Failed to load extension \"/tmp/ext/flux-bridge.ts\": Cannot find module 'missing'".to_string(),
+                winner: None,
+                loser: Some("/tmp/ext/flux-bridge.ts".to_string()),
+            },
+            pi_session::StartupResourceDiagnostic {
+                category: "Native plugin issues".to_string(),
+                message: "failed to load native plugin /tmp/plugins/broken.dylib: invalid header".to_string(),
+                winner: None,
+                loser: Some("/tmp/plugins/broken.dylib".to_string()),
+            },
+        ],
+        ..RegisteredPluginInventory::default()
+    };
+    app.composer.input.clear();
+    app.session.queue = QueueSnapshot::default();
+
+    let screen = render_app(&app, 140, 40);
+    assert!(screen.contains("[Extension issues]"), "{screen}");
+    assert!(screen.contains("[Native plugin issues]"), "{screen}");
+    assert_eq!(
+        screen.matches("/tmp/ext/flux-bridge.ts").count(),
+        1,
+        "extension path must not be duplicated in startup header:\n{screen}"
+    );
+    assert_eq!(
+        screen.matches("/tmp/plugins/broken.dylib").count(),
+        1,
+        "native plugin path must not be duplicated in startup header:\n{screen}"
+    );
+}
+
+#[test]
 fn registered_plugin_inventory_uses_resolved_js_identities_and_configured_native_plugins() {
     let runtime_inventory = SessionRuntimeInventory::new(
         [

@@ -17,6 +17,12 @@ export class RegistrationPlanner {
     return true;
   }
 
+  releasePlugin(pluginId: string): void {
+    for (const [toolName, owner] of this.#toolOwners) {
+      if (owner === pluginId) this.#toolOwners.delete(toolName);
+    }
+  }
+
   plan(plugins: readonly UnplannedAgentPluginManifest[]): AgentPluginManifest[] {
     const toolNames = new Set<string>();
     const commandCounts = new Map<string, number>();

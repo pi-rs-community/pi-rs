@@ -436,24 +436,25 @@ test("pi.getSettings returns cloned effective settings and modelRegistry.getApiK
   }
 });
 
-test("prepareGeneration load errors include the failing extension path", async () => {
+test("prepareGeneration load errors report diagnostics with the failing extension path", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-rs-ext-load-error-"));
   try {
     const broken = join(root, "broken.ts");
     await writeFile(broken, `throw new Error("boom during import");`);
     const host = new ExtensionHost();
-    await assert.rejects(
-      host.dispatch(JSON.stringify({
-        type: "prepareGeneration",
-        request: { projectTrusted: true, cwd: root, extensionPaths: [broken], mode: "print" },
-      })),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, new RegExp(`Failed to load extension "${broken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
-        assert.match(error.message, /boom during import/);
-        return true;
-      },
+    const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+      type: "prepareGeneration",
+      request: { projectTrusted: true, cwd: root, extensionPaths: [broken], mode: "print" },
+    })));
+    assert.deepEqual(manifest.agentPlugins, []);
+    assert.equal(manifest.diagnostics.length, 1);
+    assert.equal(manifest.diagnostics[0]?.status, "error");
+    assert.equal(manifest.diagnostics[0]?.path, broken);
+    assert.match(
+      manifest.diagnostics[0]?.message ?? "",
+      new RegExp(`Failed to load extension "${broken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`),
     );
+    assert.match(manifest.diagnostics[0]?.message ?? "", /boom during import/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

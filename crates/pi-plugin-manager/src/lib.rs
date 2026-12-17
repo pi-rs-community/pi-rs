@@ -13,7 +13,7 @@ pub mod install;
 pub mod loader;
 #[cfg(feature = "loader")]
 pub use loader::{
-    LoadedNativePlugins, NativeChannelPluginFactory, NativePluginDescriptor, NativePluginError,
-    NativePluginFactory, NativePluginLoader, NativePluginLoaderOptions, NativePlugins,
-    NativeProviderPluginFactory,
+    LoadedNativePlugins, NativeChannelPluginFactory, NativePluginDescriptor,
+    NativePluginDiagnostic, NativePluginDiscovery, NativePluginError, NativePluginFactory,
+    NativePluginLoader, NativePluginLoaderOptions, NativePlugins, NativeProviderPluginFactory,
 };

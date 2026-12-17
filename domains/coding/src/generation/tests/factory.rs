@@ -2423,3 +2423,205 @@ async fn new_session_allocates_deferred_sibling_file_and_preserves_ephemeral() {
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn broken_native_plugin_and_plugins_json_degrade_to_diagnostics_without_crashing_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    // 1. Corrupt native plugin installed under agent_dir/plugins
+    let broken_dir = agent_dir.join("plugins/broken-native/0.1.0");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(broken_dir.join("broken.dylib"), b"not a dylib").unwrap();
+    std::fs::write(
+        broken_dir.join("pi-plugin.toml"),
+        r#"schema = 1
+[plugin]
+id = "broken-native"
+version = "0.1.0"
+kind = "plugin"
+artifact = "broken.dylib"
+"#,
+    )
+    .unwrap();
+
+    // 2. Broken plugins.json entry referencing a nonexistent local package
+    std::fs::write(
+        agent_dir.join("plugins.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "plugins": [{
+                "id": "missing-pkg",
+                "source": directory.path().join("does-not-exist").display().to_string(),
+                "version": "*",
+                "options": {}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut config = native_only_config(&project, &agent_dir);
+    config.discover_native_plugins = true;
+    config.offline = false;
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("broken native plugins must not crash session startup");
+
+    let inventory = session.runtime_inventory();
+    let plugin_issues: Vec<_> = inventory
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.category == "Native plugin issues")
+        .collect();
+    assert!(
+        plugin_issues
+            .iter()
+            .any(|diag| diag.message.contains("reconciliation failed")),
+        "expected reconciliation diagnostic, got: {:?}",
+        inventory.diagnostics()
+    );
+    assert!(
+        plugin_issues.iter().any(|diag| diag
+            .loser
+            .as_deref()
+            .is_some_and(|p| p.contains("broken-native"))),
+        "expected broken native plugin diagnostic, got: {:?}",
+        inventory.diagnostics()
+    );
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_js_extension_diagnostic_is_categorized_as_extension_issue_and_omitted_from_loaded_inventory()
+ {
+    struct PartialFailureJsHost;
+
+    #[async_trait]
+    impl pi_js_plugin::JsCallbackDispatcher for PartialFailureJsHost {
+        async fn invoke(
+            &self,
+            _invocation: pi_js_plugin::JsInvocation,
+            _context: pi_js_plugin::PluginContextHandle,
+        ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    #[async_trait]
+    impl JsPluginHost for PartialFailureJsHost {
+        async fn prepare_generation(
+            &self,
+            request: JsGenerationRequest,
+        ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+            let failed_path = request
+                .extension_paths
+                .iter()
+                .find(|path| path.ends_with("broken.ts"))
+                .cloned()
+                .expect("broken.ts requested");
+            Ok(pi_js_plugin::JsGenerationManifest {
+                generation_id: "js-partial-1".to_string(),
+                dynamic_hooks: false,
+                agent_plugins: vec![pi_js_plugin::JsAgentPluginManifest {
+                    id: "js:1:healthy.ts".to_string(),
+                    tools: Vec::new(),
+                    commands: Vec::new(),
+                    hooks: Vec::new(),
+                }],
+                provider_plugins: Vec::new(),
+                provider_registrations: Vec::new(),
+                mcp_server_registrations: Vec::new(),
+                session_plugins: Vec::new(),
+                discovered_resources: Default::default(),
+                diagnostics: vec![pi_js_plugin::JsExtensionDiagnostic {
+                    plugin_id: "js:0:broken.ts".to_string(),
+                    path: failed_path.clone(),
+                    feature: "load".to_string(),
+                    status: pi_js_plugin::JsExtensionSupportStatus::Error,
+                    message: format!(
+                        "Failed to load extension \"{failed_path}\": Cannot find module 'missing'"
+                    ),
+                }],
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    let ext_dir = agent_dir.join("extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(ext_dir.join("broken.ts"), "throw new Error('broken');").unwrap();
+    std::fs::write(ext_dir.join("healthy.ts"), "export default () => {};").unwrap();
+
+    let mut config = native_only_config(&project, &agent_dir);
+    config.discover_extensions = true;
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+        .with_js_plugin_host(Arc::new(PartialFailureJsHost));
+    let manager = SessionManager::new(factory);
+
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("partial JS extension failure must not crash session startup");
+
+    let inventory = session.runtime_inventory();
+    assert_eq!(inventory.js_extensions(), &["healthy.ts".to_string()]);
+    let ext_issues: Vec<_> = inventory
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.category == "Extension issues")
+        .collect();
+    assert_eq!(ext_issues.len(), 1);
+    assert!(
+        ext_issues[0]
+            .message
+            .contains("Cannot find module 'missing'")
+    );
+    assert!(
+        ext_issues[0]
+            .loser
+            .as_deref()
+            .is_some_and(|p| p.ends_with("broken.ts"))
+    );
+
+    manager.shutdown().await.unwrap();
+}

@@ -115,6 +115,27 @@ pub(in crate::tui) async fn run_effect(
     }
     if input == "/reload" {
         session.reload().await.map_err(|error| error.to_string())?;
+        let plugin_issues = session
+            .runtime_inventory()
+            .diagnostics()
+            .iter()
+            .filter(|diag| {
+                matches!(
+                    diag.category.as_str(),
+                    "Extension issues" | "Native plugin issues"
+                )
+            })
+            .count();
+        if plugin_issues > 0 {
+            let noun = if plugin_issues == 1 {
+                "issue"
+            } else {
+                "issues"
+            };
+            return Ok(format!(
+                "Reloaded session generation ({plugin_issues} plugin/extension {noun})"
+            ));
+        }
         return Ok("Reloaded complete session generation".to_string());
     }
     if input == "/continue" {

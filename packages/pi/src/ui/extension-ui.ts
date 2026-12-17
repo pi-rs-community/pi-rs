@@ -44,7 +44,7 @@ import { ExtensionFooter } from "./footer.js";
 import { nodeIdentities, type MountedRegion } from "./region-state.js";
 import { requestRpcDialog, rpcInactiveUI, sendRpcNotification } from "./rpc-ui.js";
 import { discoverThemes, resolveThemeByName, type ThemeDiscoveryOptions } from "./themes.js";
-import { ExtensionTranscript } from "./transcript.js";
+import { ExtensionTranscript, type TranscriptRegistrationSnapshot } from "./transcript.js";
 import { WorkingIndicatorController } from "./working-indicator.js";
 
 export type {
@@ -68,6 +68,11 @@ interface SurfaceFrame {
   renderTranscript: boolean;
   transcript: ReturnType<ExtensionTranscript["render"]>;
   shortcuts: { key: string }[];
+}
+
+export interface ExtensionUIRegistrationSnapshot {
+  shortcuts: Map<string, () => Promise<void>>;
+  transcript: TranscriptRegistrationSnapshot;
 }
 
 export interface ExtensionUIOptions {
@@ -971,6 +976,28 @@ export class ExtensionUI implements PiExtensionUI {
   registerShortcut(key: string, handler: () => Promise<void>): void {
     this.#assertActive();
     this.#shortcuts.set(key, handler);
+    this.#changed();
+  }
+
+  snapshotRegistrations(): ExtensionUIRegistrationSnapshot {
+    return {
+      shortcuts: new Map(this.#shortcuts),
+      transcript: this.transcript.snapshotRegistrations(),
+    };
+  }
+
+  restoreRegistrations(snapshot: ExtensionUIRegistrationSnapshot): void {
+    this.#shortcuts.clear();
+    for (const [key, handler] of snapshot.shortcuts) {
+      this.#shortcuts.set(key, handler);
+    }
+    this.transcript.restoreRegistrations(snapshot.transcript);
+    this.#changed();
+  }
+
+  clearRegistrations(): void {
+    this.#shortcuts.clear();
+    this.transcript.clearRegistrations();
     this.#changed();
   }
 

@@ -531,3 +531,32 @@ test("getAllThemes, getTheme, setTheme, and addAutocompleteProvider work in inte
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ExtensionUI restores and clears shortcut and transcript registrations on failed extension rollback", () => {
+  const ui = new ExtensionUI();
+  assert.equal(ui.transcript.active, false);
+
+  ui.registerShortcut("ctrl+a", async () => undefined);
+  ui.transcript.registerMessage("healthy-msg", () => ({ id: "ok", type: "text", text: "ok" }));
+  const snapshot = ui.snapshotRegistrations();
+
+  ui.registerShortcut("ctrl+b", async () => undefined);
+  ui.transcript.registerMessage("broken-msg", () => ({ id: "bad", type: "text", text: "bad" }));
+  ui.transcript.registerTool("broken-tool", {
+    renderCall: () => ({ id: "bad-tool", type: "text", text: "bad" }),
+  });
+  assert.equal(ui.snapshotRegistrations().shortcuts.size, 2);
+  assert.equal(ui.snapshotRegistrations().transcript.messages.size, 2);
+  assert.equal(ui.snapshotRegistrations().transcript.tools.size, 1);
+
+  ui.restoreRegistrations(snapshot);
+  assert.deepEqual([...ui.snapshotRegistrations().shortcuts.keys()], ["ctrl+a"]);
+  assert.deepEqual([...ui.snapshotRegistrations().transcript.messages.keys()], ["healthy-msg"]);
+  assert.equal(ui.snapshotRegistrations().transcript.tools.size, 0);
+  assert.equal(ui.transcript.active, true);
+
+  ui.clearRegistrations();
+  assert.equal(ui.snapshotRegistrations().shortcuts.size, 0);
+  assert.equal(ui.transcript.active, false);
+  ui.retire();
+});

@@ -482,6 +482,10 @@ pub(super) fn startup_header_lines(
                     let suffix = diag
                         .loser
                         .as_deref()
+                        .filter(|path| {
+                            !diag.message.contains(path)
+                                && !diag.message.contains(&compact_path(path))
+                        })
                         .map(|path| format!(" ({})", compact_path(path)))
                         .unwrap_or_default();
                     block.push(Line::from(Span::styled(

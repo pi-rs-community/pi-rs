@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -17,7 +18,7 @@ import { McpServerRegistry } from "../protocol/mcp-servers.js";
 import { withAgentDir } from "../shared/agent-dir.js";
 import { isRecord, parseJson, parseWithSchema } from "../shared/validation.js";
 import { CompatibilityResolver } from "./compatibility-resolver.js";
-import { createExtensionEventBus } from "./event-bus.js";
+import { createExtensionEventBus, type ExtensionEventBus } from "./event-bus.js";
 import { createExtensionApi, createTrustProbeApi } from "./extension-api-factory.js";
 import { createExtensionContext } from "./extension-context.js";
 import { ExtensionRuntime } from "./extension-runtime.js";
@@ -38,6 +39,14 @@ import { RegistrationPlanner, type UnplannedAgentPluginManifest } from "./regist
 
 const IS_COMPILED_JS = import.meta.url.endsWith(".js");
 const require = createRequire(import.meta.url);
+
+function canonicalizeExtensionPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
 
 const projectTrustResultSchema = z.looseObject({
   trusted: z.enum(["yes", "no", "undecided"]),
@@ -126,7 +135,8 @@ export async function evaluateProjectTrust(request: ProjectTrustRequest): Promis
         moduleCache: false,
         interopDefault: true,
       });
-      const imported = await runInAgentDir(() => jiti.import<unknown>(path, { default: true }));
+      const importTarget = canonicalizeExtensionPath(path);
+      const imported = await runInAgentDir(() => jiti.import<unknown>(importTarget, { default: true }));
       const factory = parseWithSchema(callableSchema, imported, `Extension default export (${path})`);
       await runInAgentDir(() => callDynamic(factory, undefined, [api]));
     } catch (error) {
@@ -214,6 +224,7 @@ export async function prepareGeneration(
     const providerPlugins: ProviderPluginManifest[] = [];
     const sessionPlugins: SessionPluginManifest[] = [];
     const diagnostics: ExtensionDiagnostic[] = [];
+    const loadedExtensionIds = new Set<string>();
 
     if (extensions.length > 0) {
       const [{ createJiti, compatibilityResolver }] = await Promise.all([
@@ -228,6 +239,26 @@ export async function prepareGeneration(
           providerHooks: [],
           sessionHooks: [],
         };
+        const callbackKeysSnapshot = new Set(state.callbacks.keys());
+        const registeredFlagsSnapshot = new Map(state.registeredFlags);
+        const flagValuesSnapshot = new Map(state.flagValues);
+        const providerRegistrationsSnapshot = [...state.providerRegistrations];
+        const providerCallbacksSnapshot = new Map(state.providerCallbacks);
+        const resourcesDiscoverHooksSnapshot = [...state.resourcesDiscoverHooks];
+        const mcpServersSnapshot = state.mcpServers.snapshot();
+        const uiSnapshot = state.ui.snapshotRegistrations();
+        const diagnosticsLength = diagnostics.length;
+        let loading = true;
+        const loadingEventUnsubscribers: (() => void)[] = [];
+        const trackedEvents: ExtensionEventBus = {
+          emit: (channel, data) => state.events.emit(channel, data),
+          on: (channel, handler) => {
+            const unsubscribe = state.events.on(channel, handler);
+            if (loading) loadingEventUnsubscribers.push(unsubscribe);
+            return unsubscribe;
+          },
+          clear: () => state.events.clear(),
+        };
         const api = createExtensionApi({
           host,
           generationId,
@@ -237,6 +268,7 @@ export async function prepareGeneration(
           diagnostics,
           sourceInfo: commandSourceInfo(path, request),
           mcpServersChanged: request.mcpServersChanged,
+          events: trackedEvents,
         });
         const jiti = createJiti(import.meta.url, {
           alias: compatibilityResolver.aliases,
@@ -245,14 +277,66 @@ export async function prepareGeneration(
           interopDefault: true,
         });
         try {
-          const imported = await state.ui.run(() => jiti.import<unknown>(path, { default: true }));
+          const importTarget = canonicalizeExtensionPath(path);
+          const imported = await state.ui.run(() => jiti.import<unknown>(importTarget, { default: true }));
           const factory = parseWithSchema(callableSchema, imported, `Extension default export (${path})`);
           await state.ui.run(() => callDynamic(factory, undefined, [api]));
+          loading = false;
+          loadingEventUnsubscribers.length = 0;
         } catch (error) {
+          loading = false;
+          for (const unsubscribe of loadingEventUnsubscribers) {
+            try {
+              unsubscribe();
+            } catch {
+              // Ignore faulty cleanup while rolling back a failed extension load.
+            }
+          }
+          loadingEventUnsubscribers.length = 0;
+          for (const callbackId of [...state.callbacks.keys()]) {
+            if (!callbackKeysSnapshot.has(callbackId)) {
+              state.callbacks.delete(callbackId);
+            }
+          }
+          state.hooks.removePlugin(id);
+          state.registrations.releasePlugin(id);
+          state.registeredFlags.clear();
+          for (const [name, type] of registeredFlagsSnapshot) {
+            state.registeredFlags.set(name, type);
+          }
+          state.flagValues.clear();
+          for (const [name, value] of flagValuesSnapshot) {
+            state.flagValues.set(name, value);
+          }
+          state.providerRegistrations.splice(
+            0,
+            state.providerRegistrations.length,
+            ...providerRegistrationsSnapshot,
+          );
+          state.providerCallbacks.clear();
+          for (const [name, bundle] of providerCallbacksSnapshot) {
+            state.providerCallbacks.set(name, bundle);
+          }
+          state.resourcesDiscoverHooks.splice(
+            0,
+            state.resourcesDiscoverHooks.length,
+            ...resourcesDiscoverHooksSnapshot,
+          );
+          state.mcpServers.restore(mcpServersSnapshot);
+          state.ui.restoreRegistrations(uiSnapshot);
+          state.sources.delete(id);
+          diagnostics.length = diagnosticsLength;
           const message = callbackErrorMessage(error);
-          if (message.includes(path)) throw error;
-          throw new Error(`Failed to load extension "${path}": ${message}`, { cause: error });
+          diagnostics.push({
+            pluginId: id,
+            path,
+            feature: "load",
+            status: "error",
+            message: message.includes(path) ? message : `Failed to load extension "${path}": ${message}`,
+          });
+          continue;
         }
+        loadedExtensionIds.add(id);
         agentPlugins.push({
           id,
           tools: contribution.tools,
@@ -279,6 +363,9 @@ export async function prepareGeneration(
       const owner = extensions.find((extension) => extension.path === mutation.extensionPath);
       if (!owner) {
         throw new Error(`stale MCP server mutation for extension ${mutation.extensionPath}`);
+      }
+      if (!loadedExtensionIds.has(owner.id)) {
+        continue;
       }
       if (mutation.type === "register") {
         state.mcpServers.register(owner.id, owner.path, mutation.name, mutation.config);

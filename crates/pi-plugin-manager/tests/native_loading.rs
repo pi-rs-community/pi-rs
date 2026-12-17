@@ -278,6 +278,91 @@ expected_project_trusted = "{}"
             .as_str(),
         "native-fixture-session"
     );
+
+    // Resilient discovery + runtime init: broken plugin, duplicate ID, and failing create()
+    // degrade into diagnostics while healthy plugins still load and initialize.
+    let resilient_agent_dir = target.path().join("resilient-agent-dir");
+    let broken_pkg = resilient_agent_dir.join("plugins/00-broken/0.1.0");
+    std::fs::create_dir_all(&broken_pkg).unwrap();
+    std::fs::write(broken_pkg.join("broken.dylib"), b"not a dylib").unwrap();
+    std::fs::write(
+        broken_pkg.join("pi-plugin.toml"),
+        r#"schema = 1
+[plugin]
+id = "broken"
+version = "0.1.0"
+kind = "plugin"
+artifact = "broken.dylib"
+"#,
+    )
+    .unwrap();
+
+    let failing_init_pkg = resilient_agent_dir.join("plugins/01-failing-init/0.1.0");
+    std::fs::create_dir_all(&failing_init_pkg).unwrap();
+    std::fs::copy(
+        dynamic_library(target.path(), "native_fixture_session"),
+        failing_init_pkg.join(dynamic_library_name("native_fixture_session")),
+    )
+    .unwrap();
+    std::fs::write(
+        failing_init_pkg.join("pi-plugin.toml"),
+        format!(
+            r#"schema = 1
+[plugin]
+id = "native-fixture-session"
+version = "0.1.0"
+kind = "plugin"
+artifact = "{}"
+
+[options]
+expected_cwd = "/definitely/not/matching"
+"#,
+            dynamic_library_name("native_fixture_session"),
+        ),
+    )
+    .unwrap();
+
+    let mut resilient_opts = NativePluginLoaderOptions::new(&fixture, &resilient_agent_dir);
+    resilient_opts.explicit_paths = vec![
+        dynamic_library(target.path(), "native_fixture_agent"),
+        dynamic_library(target.path(), "native_fixture_agent"),
+    ];
+    let discovery = NativePluginLoader::new(resilient_opts).discover_with_diagnostics();
+    assert_eq!(discovery.diagnostics.len(), 2);
+    assert!(
+        discovery
+            .diagnostics
+            .iter()
+            .any(|diag| diag.path == broken_pkg.join("pi-plugin.toml"))
+    );
+    assert!(
+        discovery
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("duplicate native plugin"))
+    );
+    assert_eq!(discovery.plugins.descriptors().len(), 2);
+
+    let init_diagnostics = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runtime = discovery
+        .plugins
+        .apply_runtime_resilient(
+            pi_runtime::PiRuntime::builder(),
+            std::sync::Arc::clone(&init_diagnostics),
+        )
+        .build()
+        .expect("resilient runtime build skips failing plugin init");
+    let plugin_order = runtime.plugin_driver().plugin_order();
+    let plugin_ids: Vec<&str> = plugin_order.iter().map(pi_core::PluginId::as_str).collect();
+    assert!(plugin_ids.contains(&"native-fixture-agent"));
+    assert!(!plugin_ids.contains(&"native-fixture-session"));
+    let init_diagnostics = init_diagnostics.lock().unwrap();
+    assert_eq!(init_diagnostics.len(), 1);
+    assert!(
+        init_diagnostics[0]
+            .message
+            .contains("native-fixture-session")
+    );
 }
 
 fn dynamic_library(target: &Path, crate_name: &str) -> PathBuf {

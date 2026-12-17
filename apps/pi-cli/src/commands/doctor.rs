@@ -233,12 +233,13 @@ async fn check_native_plugins(
     let mut loader_options = NativePluginLoaderOptions::new(cwd, agent_dir);
     loader_options.project_trusted = project_trusted;
     loader_options.explicit_paths = explicit_plugins.to_vec();
-    match NativePluginLoader::new(loader_options).discover() {
-        Ok(_) => {}
-        Err(error) => {
-            status = merge_level(status, CheckLevel::Error);
-            details.push(format!("native plugin discovery/ABI check failed: {error}"));
-        }
+    let discovery = NativePluginLoader::new(loader_options).discover_with_diagnostics();
+    for diag in discovery.diagnostics {
+        status = merge_level(status, CheckLevel::Error);
+        details.push(format!(
+            "native plugin discovery/ABI check failed: {}",
+            diag.message
+        ));
     }
 
     let summary = match status {
@@ -459,5 +460,45 @@ mod tests {
         let serialized = serde_json::to_string(&report).unwrap();
         assert!(!serialized.contains("sk-should-never-appear"));
         assert!(serialized.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_all_broken_native_plugins_instead_of_stopping_at_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        for (name, content) in [("broken-a", "not = [toml"), ("broken-b", "also = [broken")] {
+            let pkg_dir = agent_dir.join("plugins").join(name);
+            fs::create_dir_all(&pkg_dir).unwrap();
+            fs::write(pkg_dir.join("pi-plugin.toml"), content).unwrap();
+        }
+
+        let (trust_service, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(false),
+            false,
+            pi_settings::DefaultProjectTrust::Ask,
+        )
+        .unwrap();
+        let check = check_native_plugins(&agent_dir, &work_dir, &[], &trust_service, false).await;
+        assert_eq!(check.status, CheckLevel::Error);
+        assert!(
+            check
+                .details
+                .iter()
+                .any(|detail| detail.contains("broken-a")),
+            "expected broken-a in details: {:?}",
+            check.details
+        );
+        assert!(
+            check
+                .details
+                .iter()
+                .any(|detail| detail.contains("broken-b")),
+            "expected broken-b in details: {:?}",
+            check.details
+        );
     }
 }

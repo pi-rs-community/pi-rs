@@ -95,6 +95,17 @@ function disposeRow(row: Row) {
   row.components.clear();
 }
 
+export interface TranscriptRegistrationSnapshot {
+  messages: Map<string, MessageRenderer>;
+  entries: Map<string, EntryRenderer>;
+  tools: Map<string, ToolRenderers>;
+  resolvers: ToolRendererResolver[];
+  toolPresenters: CompiledToolPresenter[];
+  messagePresenters: CompiledMessagePresenter[];
+  markdown: MarkdownTransformer[];
+  thinkingLabel: string | undefined;
+}
+
 /** Rows retain callback state and Pi components; Rust owns transcript composition and rendering. */
 export class ExtensionTranscript {
   readonly #messages = new Map<string, MessageRenderer>();
@@ -149,6 +160,43 @@ export class ExtensionTranscript {
     this.invalidate();
   }
   setHiddenThinkingLabel(label = "Thinking...") { this.#thinkingLabel = label; this.invalidate(); }
+  snapshotRegistrations(): TranscriptRegistrationSnapshot {
+    return {
+      messages: new Map(this.#messages),
+      entries: new Map(this.#entries),
+      tools: new Map(this.#tools),
+      resolvers: [...this.#resolvers],
+      toolPresenters: [...this.#toolPresenters],
+      messagePresenters: [...this.#messagePresenters],
+      markdown: [...this.#markdown],
+      thinkingLabel: this.#thinkingLabel,
+    };
+  }
+  restoreRegistrations(snapshot: TranscriptRegistrationSnapshot): void {
+    this.#messages.clear();
+    for (const [key, value] of snapshot.messages) this.#messages.set(key, value);
+    this.#entries.clear();
+    for (const [key, value] of snapshot.entries) this.#entries.set(key, value);
+    this.#tools.clear();
+    for (const [key, value] of snapshot.tools) this.#tools.set(key, value);
+    this.#resolvers.splice(0, this.#resolvers.length, ...snapshot.resolvers);
+    this.#toolPresenters.splice(0, this.#toolPresenters.length, ...snapshot.toolPresenters);
+    this.#messagePresenters.splice(0, this.#messagePresenters.length, ...snapshot.messagePresenters);
+    this.#markdown.splice(0, this.#markdown.length, ...snapshot.markdown);
+    this.#thinkingLabel = snapshot.thinkingLabel;
+    this.invalidate();
+  }
+  clearRegistrations(): void {
+    this.#messages.clear();
+    this.#entries.clear();
+    this.#tools.clear();
+    this.#resolvers.length = 0;
+    this.#toolPresenters.length = 0;
+    this.#messagePresenters.length = 0;
+    this.#markdown.length = 0;
+    this.#thinkingLabel = undefined;
+    this.invalidate();
+  }
   #resolve(name: string, index = 0): ToolRenderers | undefined {
     const resolver = this.#resolvers[index];
     return resolver ? resolver(name, () => this.#resolve(name, index + 1)) : this.#tools.get(name);

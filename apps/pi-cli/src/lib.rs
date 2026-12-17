@@ -401,6 +401,11 @@ async fn run(
         let _ = ui.flush().await;
     }
     let session = session?;
+    if !matches!(cli_mode.presentation_mode(), PresentationMode::Tui) {
+        for line in format_non_tui_plugin_diagnostics(session.runtime_inventory().diagnostics()) {
+            eprintln!("{line}");
+        }
+    }
 
     let result = async {
         if curator_command.is_some()
@@ -459,4 +464,65 @@ async fn run(
 #[doc(hidden)]
 pub mod bench_support {
     pub use crate::tui::bench_support::*;
+}
+
+fn format_non_tui_plugin_diagnostics(
+    diagnostics: &[pi_session::StartupResourceDiagnostic],
+) -> Vec<String> {
+    diagnostics
+        .iter()
+        .filter(|diag| {
+            matches!(
+                diag.category.as_str(),
+                "Extension issues" | "Native plugin issues"
+            )
+        })
+        .map(|diag| {
+            let suffix = diag
+                .loser
+                .as_deref()
+                .filter(|path| !diag.message.contains(path))
+                .map(|path| format!(" ({path})"))
+                .unwrap_or_default();
+            format!("[{}] {}{suffix}", diag.category, diag.message)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::format_non_tui_plugin_diagnostics;
+    use pi_session::StartupResourceDiagnostic;
+
+    #[test]
+    fn formats_only_plugin_and_extension_issues_without_repeating_paths() {
+        let lines = format_non_tui_plugin_diagnostics(&[
+            StartupResourceDiagnostic {
+                category: "Skill warnings".to_string(),
+                message: "ignored warning".to_string(),
+                winner: None,
+                loser: Some("/tmp/skill/SKILL.md".to_string()),
+            },
+            StartupResourceDiagnostic {
+                category: "Extension issues".to_string(),
+                message: "Failed to load extension \"/tmp/ext.ts\": Cannot find module 'x'"
+                    .to_string(),
+                winner: None,
+                loser: Some("/tmp/ext.ts".to_string()),
+            },
+            StartupResourceDiagnostic {
+                category: "Native plugin issues".to_string(),
+                message: "failed to initialize".to_string(),
+                winner: None,
+                loser: Some("/tmp/plugin.dylib".to_string()),
+            },
+        ]);
+        assert_eq!(
+            lines,
+            vec![
+                "[Extension issues] Failed to load extension \"/tmp/ext.ts\": Cannot find module 'x'",
+                "[Native plugin issues] failed to initialize (/tmp/plugin.dylib)",
+            ]
+        );
+    }
 }

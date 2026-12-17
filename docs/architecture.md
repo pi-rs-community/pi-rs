@@ -1751,8 +1751,17 @@ extensions, skills, and prompt templates from its current manifest/convention la
 its owning generation plugin. Package manifests and
 filters, ignore files, canonical-path deduplication, managed npm/git installation, custom
 `npmCommand`, and `PI_OFFLINE` are hidden behind that Interface. The Node Adapter receives only the
-ordered `extensionPaths` load list and loads TS/JS with Jiti `moduleCache: false`; it has no settings,
-source, installation, filtering, or precedence policy. JavaScript functions stay in a Node-owned
+ordered `extensionPaths` load list and loads TS/JS with Jiti `moduleCache: false` (canonicalizing
+symlink targets before `jiti.import` while keeping logical paths for source info and diagnostics);
+it has no settings, source, installation, filtering, or precedence policy. Matching `legacy/pi`, a
+per-extension import or factory failure rolls back only that extension's partial registrations
+(callbacks, hooks, tools, commands, flags, providers, MCP servers, event listeners, shortcuts, and
+transcript renderers) and emits an error diagnostic surfaced under `[Extension issues]` (and stderr
+in non-TUI modes) instead of aborting session startup. Similarly, `ProductSessionFactory` uses
+`NativePluginLoader::discover_with_diagnostics` and `NativePlugins::apply_runtime_resilient` so
+native plugin reconciliation, ABI/manifest, or initialization errors degrade to
+`[Native plugin issues]` diagnostics while healthy plugins still load (`NativePluginLoader::discover`
+remains strict for authoring/bundle validation). JavaScript functions stay in a Node-owned
 callback table. `snapshotHooks` returns the active callback IDs and their extension owners for one
 hook in extension load order, then subscription order within each extension. The host reserves
 every extension's position during generation preparation, including extensions with no initial

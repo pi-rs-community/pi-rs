@@ -36,6 +36,10 @@ export class GenerationHookRegistry {
     );
   }
 
+  removePlugin(pluginId: string): void {
+    this.#registrations.delete(pluginId);
+  }
+
   clear(): void {
     this.#registrations.clear();
   }

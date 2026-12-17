@@ -513,6 +513,9 @@ impl GenerationComponents<'_> {
             builder
         };
         let native_descriptors = self.native.descriptors();
+        let captured_native_init_diagnostics: Arc<
+            Mutex<Vec<pi_plugin_manager::NativePluginDiagnostic>>,
+        > = Arc::new(Mutex::new(Vec::new()));
         let workspace = config
             .workspace
             .clone()
@@ -520,7 +523,8 @@ impl GenerationComponents<'_> {
         let mut builder = builder.map_runtime_builder(|inner| {
             #[cfg(feature = "ratatui")]
             let inner = inner.with_tui_overlay_launcher(tui_overlay_launcher.clone());
-            self.native.apply_runtime(inner)
+            self.native
+                .apply_runtime_resilient(inner, Arc::clone(&captured_native_init_diagnostics))
         });
         #[cfg(feature = "ratatui")]
         {
@@ -698,10 +702,25 @@ impl GenerationComponents<'_> {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         diagnostics.extend(skill_diagnostics);
+        if let Ok(mut native_init_diagnostics) = captured_native_init_diagnostics.lock() {
+            for diag in native_init_diagnostics.drain(..) {
+                diagnostics.push(StartupResourceDiagnostic {
+                    category: "Native plugin issues".to_string(),
+                    message: diag.message,
+                    winner: None,
+                    loser: Some(diag.path.display().to_string()),
+                });
+            }
+        }
         for diag in runtime.resource_diagnostics() {
+            let category = match diag.source.as_deref() {
+                Some("extension") => "Extension issues",
+                Some("native_plugin") => "Native plugin issues",
+                _ => "Resource warnings",
+            };
             let loser = diag.display_source();
             diagnostics.push(StartupResourceDiagnostic {
-                category: "Resource warnings".to_string(),
+                category: category.to_string(),
                 message: diag.message,
                 winner: None,
                 loser,

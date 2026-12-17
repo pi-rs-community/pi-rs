@@ -20,7 +20,7 @@ import type { McpServerConfig } from "../protocol/mcp-servers.js";
 import type { MessagePresenter, ToolPresenter } from "../protocol/presentation.js";
 import type { ToolRenderers } from "../protocol/ui-types.js";
 import { isRecord, parseJson, parseWithSchema } from "../shared/validation.js";
-import { createExtensionEventBus } from "./event-bus.js";
+import { createExtensionEventBus, type ExtensionEventBus } from "./event-bus.js";
 import type { ExecOptions } from "./extension-runtime.js";
 import {
   AGENT_HOOKS,
@@ -221,6 +221,7 @@ export interface CreateExtensionApiParams {
   diagnostics: ExtensionDiagnostic[];
   sourceInfo: CommandManifest["sourceInfo"];
   mcpServersChanged: boolean;
+  events?: ExtensionEventBus;
 }
 
 export function createExtensionApi({
@@ -232,6 +233,7 @@ export function createExtensionApi({
   diagnostics,
   sourceInfo,
   mcpServersChanged,
+  events,
 }: CreateExtensionApiParams): PiExtensionApi {
   const state = host.requireGeneration(generationId);
   const registeredFlags = new Set<string>();
@@ -765,7 +767,7 @@ export function createExtensionApi({
       host.requireGeneration(generationId);
       return structuredClone(state.settings);
     },
-    events: state.events,
+    events: events ?? state.events,
   };
 }
 

@@ -114,6 +114,18 @@ pub enum NativePluginError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePluginDiagnostic {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Default)]
+pub struct NativePluginDiscovery {
+    pub plugins: NativePlugins,
+    pub diagnostics: Vec<NativePluginDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePluginDescriptor {
     pub id: String,
     pub version: String,
@@ -176,6 +188,67 @@ impl NativePluginLoader {
             }
         }
         Ok(plugins)
+    }
+
+    /// Discovers and loads native plugins without aborting on individual plugin errors.
+    ///
+    /// Broken manifests, incompatible ABIs/fingerprints, unreadable artifacts, and duplicate
+    /// plugin identities are recorded as diagnostics and skipped so healthy plugins still load.
+    pub fn discover_with_diagnostics(&self) -> NativePluginDiscovery {
+        let mut discovery = NativePluginDiscovery::default();
+        let mut sources = Vec::new();
+        let user_root = self.options.agent_dir.join("plugins");
+        match discover_manifests(&user_root) {
+            Ok(manifests) => sources.extend(manifests),
+            Err(error) => discovery.diagnostics.push(NativePluginDiagnostic {
+                path: user_root,
+                message: error.to_string(),
+            }),
+        }
+        if self.options.project_trusted {
+            let project_root = self.options.cwd.join(".pi/plugins");
+            match discover_manifests(&project_root) {
+                Ok(manifests) => sources.extend(manifests),
+                Err(error) => discovery.diagnostics.push(NativePluginDiagnostic {
+                    path: project_root,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        sources.extend(self.options.explicit_paths.iter().cloned());
+
+        let mut identities = HashSet::new();
+        for source in sources {
+            let loaded = match self.load_source(source.clone()) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    discovery.diagnostics.push(NativePluginDiagnostic {
+                        path: source,
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let descriptor = loaded.descriptor().clone();
+            let identity = (descriptor.kind, descriptor.id.clone());
+            if !identities.insert(identity) {
+                let duplicate = NativePluginError::DuplicatePlugin {
+                    kind: kind_name(descriptor.kind),
+                    id: descriptor.id,
+                };
+                discovery.diagnostics.push(NativePluginDiagnostic {
+                    path: source,
+                    message: duplicate.to_string(),
+                });
+                continue;
+            }
+            match loaded {
+                LoadedFactory::Plugin(factory) => discovery.plugins.plugins.push(factory),
+                LoadedFactory::Provider(factory) => discovery.plugins.provider.push(factory),
+                LoadedFactory::Channel(factory) => discovery.plugins.channel.push(factory),
+            }
+        }
+        discovery
     }
 
     fn load_source(&self, path: PathBuf) -> Result<LoadedFactory, NativePluginError> {
@@ -250,6 +323,69 @@ impl NativePlugins {
         for factory in &self.provider {
             let factory = factory.clone();
             builder = builder.prepare_provider_with(move |context| factory.create(context));
+        }
+        builder
+    }
+
+    /// Registers session/agent and provider plugins onto `builder`, degrading individual
+    /// initialization failures into diagnostics instead of aborting runtime construction.
+    pub fn apply_runtime_resilient(
+        &self,
+        mut builder: PiRuntimeBuilder,
+        diagnostics: Arc<Mutex<Vec<NativePluginDiagnostic>>>,
+    ) -> PiRuntimeBuilder {
+        for factory in &self.plugins {
+            let factory = factory.clone();
+            let diagnostics = Arc::clone(&diagnostics);
+            #[cfg(feature = "ratatui")]
+            if factory.has_tui() {
+                builder = builder.prepare_tui_plugin_with(move |context| {
+                    match factory.create_tui(context) {
+                        Ok(plugin) => Ok::<_, NativePluginError>(plugin),
+                        Err(error) => {
+                            diagnostics
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(NativePluginDiagnostic {
+                                    path: factory.descriptor().artifact.clone(),
+                                    message: error.to_string(),
+                                });
+                            Ok(None)
+                        }
+                    }
+                });
+                continue;
+            }
+            builder = builder.prepare_plugin_with(move |context| match factory.create(context) {
+                Ok(plugin) => Ok::<_, NativePluginError>(plugin),
+                Err(error) => {
+                    diagnostics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(NativePluginDiagnostic {
+                            path: factory.descriptor().artifact.clone(),
+                            message: error.to_string(),
+                        });
+                    Ok(None)
+                }
+            });
+        }
+        for factory in &self.provider {
+            let factory = factory.clone();
+            let diagnostics = Arc::clone(&diagnostics);
+            builder = builder.prepare_provider_with(move |context| match factory.create(context) {
+                Ok(provider) => Ok::<_, NativePluginError>(provider),
+                Err(error) => {
+                    diagnostics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(NativePluginDiagnostic {
+                            path: factory.descriptor().artifact.clone(),
+                            message: error.to_string(),
+                        });
+                    Ok(None)
+                }
+            });
         }
         builder
     }
@@ -1058,6 +1194,85 @@ artifact = "plugin.dylib"
             NativePluginLoader::new(options).discover(),
             Err(NativePluginError::LibraryLoad { .. })
         ));
+    }
+
+    #[test]
+    fn discover_with_diagnostics_isolates_broken_plugins_without_failing() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        let project_dir = root.path().join("project");
+
+        // 1. Broken manifest TOML in user plugins
+        let bad_toml_dir = agent_dir.join("plugins/bad-toml");
+        std::fs::create_dir_all(&bad_toml_dir).unwrap();
+        let bad_toml_manifest = bad_toml_dir.join(MANIFEST_FILE_NAME);
+        std::fs::write(&bad_toml_manifest, "not = [valid toml").unwrap();
+
+        // 2. Corrupt dylib in user plugins
+        let bad_lib_dir = agent_dir.join("plugins/bad-lib");
+        std::fs::create_dir_all(&bad_lib_dir).unwrap();
+        let bad_lib_manifest = bad_lib_dir.join(MANIFEST_FILE_NAME);
+        std::fs::write(bad_lib_dir.join("plugin.dylib"), b"not a dynamic library").unwrap();
+        std::fs::write(
+            &bad_lib_manifest,
+            r#"schema = 1
+[plugin]
+id = "bad-lib"
+version = "0.1.0"
+kind = "plugin"
+artifact = "plugin.dylib"
+"#,
+        )
+        .unwrap();
+
+        // 3. Broken project plugin (only scanned when trusted)
+        let proj_bad_dir = project_dir.join(".pi/plugins/untrusted-bad");
+        std::fs::create_dir_all(&proj_bad_dir).unwrap();
+        let proj_bad_manifest = proj_bad_dir.join(MANIFEST_FILE_NAME);
+        std::fs::write(proj_bad_dir.join("plugin.dylib"), b"not a dynamic library").unwrap();
+        std::fs::write(
+            &proj_bad_manifest,
+            r#"schema = 1
+[plugin]
+id = "untrusted-bad"
+version = "0.1.0"
+kind = "plugin"
+artifact = "plugin.dylib"
+"#,
+        )
+        .unwrap();
+
+        // Untrusted: only the 2 user plugin failures are reported; project plugin is untouched.
+        let untrusted =
+            NativePluginLoader::new(NativePluginLoaderOptions::new(&project_dir, &agent_dir))
+                .discover_with_diagnostics();
+        assert!(untrusted.plugins.is_empty());
+        assert_eq!(untrusted.diagnostics.len(), 2);
+        assert!(
+            untrusted
+                .diagnostics
+                .iter()
+                .any(|d| d.path == bad_toml_manifest)
+        );
+        assert!(
+            untrusted
+                .diagnostics
+                .iter()
+                .any(|d| d.path == bad_lib_manifest)
+        );
+
+        // Trusted: all 3 broken plugins are reported without aborting discovery.
+        let mut trusted_opts = NativePluginLoaderOptions::new(&project_dir, &agent_dir);
+        trusted_opts.project_trusted = true;
+        let trusted = NativePluginLoader::new(trusted_opts).discover_with_diagnostics();
+        assert!(trusted.plugins.is_empty());
+        assert_eq!(trusted.diagnostics.len(), 3);
+        assert!(
+            trusted
+                .diagnostics
+                .iter()
+                .any(|d| d.path == proj_bad_manifest)
+        );
     }
 
     #[test]

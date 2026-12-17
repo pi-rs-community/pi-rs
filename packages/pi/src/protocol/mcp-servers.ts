@@ -318,6 +318,17 @@ export class McpServerRegistry {
     return server?.path === path ? jsonClone(server, server.name, server.path) : undefined
   }
 
+  snapshot(): Map<string, McpServerRegistrationManifest> {
+    return new Map(this.#servers)
+  }
+
+  restore(snapshot: ReadonlyMap<string, McpServerRegistrationManifest>): void {
+    this.#servers.clear()
+    for (const [name, server] of snapshot) {
+      this.#servers.set(name, server)
+    }
+  }
+
   list(): McpServerRegistrationManifest[] {
     return [...this.#servers.values()].map(server => jsonClone(server, server.name, server.path))
   }
