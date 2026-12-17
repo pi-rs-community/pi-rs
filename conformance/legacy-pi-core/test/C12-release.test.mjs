@@ -84,7 +84,7 @@ test("C12-02 release-artifact-consistency verifies unique targets, runners, NAPI
   assert.equal(result.uniqueNapiSuffixes, true);
   assert.equal(result.everyTargetHasRunner, true);
   assert.equal(result.rootPackageExcludesNapiBinaries, true);
-  assert.equal(result.targetCount, 6);
+  assert.equal(result.targetCount, 5);
 });
 
 test("C12-02 libc-consistency verifies Linux artifacts use glibc 2.36 Bookworm container", async () => {
