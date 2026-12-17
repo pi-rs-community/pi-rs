@@ -20,12 +20,6 @@ export const supportedNativeTargets = [
     arch: "arm64",
   },
   {
-    rustTarget: "x86_64-apple-darwin",
-    napiSuffix: "darwin-x64",
-    platform: "darwin",
-    arch: "x64",
-  },
-  {
     rustTarget: "aarch64-unknown-linux-gnu",
     napiSuffix: "linux-arm64-gnu",
     platform: "linux",

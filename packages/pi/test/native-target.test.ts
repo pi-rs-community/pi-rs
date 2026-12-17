@@ -22,7 +22,6 @@ test("native targets have unique Rust triples and NAPI suffixes", () => {
 
 test("runtime platform names resolve to exact Rust targets", () => {
   assert.equal(resolveNativeTarget("darwin", "arm64").rustTarget, "aarch64-apple-darwin");
-  assert.equal(resolveNativeTarget("darwin", "x64").rustTarget, "x86_64-apple-darwin");
   assert.equal(
     resolveNativeTarget("linux", "arm64", "glibc").rustTarget,
     "aarch64-unknown-linux-gnu",
@@ -47,6 +46,10 @@ test("Linux libc detection distinguishes glibc from musl", () => {
 });
 
 test("unsupported runtimes fail before attempting to load a binary", () => {
+  assert.throws(
+    () => resolveNativeTarget("darwin", "x64"),
+    /Unsupported native runtime darwin-x64/,
+  );
   assert.throws(
     () => resolveNativeTarget("linux", "x64", "musl"),
     /Unsupported native runtime linux-x64-musl/,
