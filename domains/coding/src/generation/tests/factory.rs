@@ -2515,6 +2515,49 @@ artifact = "broken.dylib"
 }
 
 #[tokio::test]
+async fn explicit_missing_native_plugin_path_still_fails_session_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    let missing_path = project.join("native/missing-plugin");
+    let mut config = native_only_config(&project, &agent_dir);
+    config.native_plugins.push(missing_path.clone());
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Print, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+
+    let error = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .err()
+        .expect("explicit missing native plugin path must fail startup");
+    assert!(
+        error
+            .to_string()
+            .contains(&missing_path.display().to_string()),
+        "expected error to mention missing explicit path, got: {error}"
+    );
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_js_extension_diagnostic_is_categorized_as_extension_issue_and_omitted_from_loaded_inventory()
  {
     struct PartialFailureJsHost;

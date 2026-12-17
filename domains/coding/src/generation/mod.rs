@@ -7,7 +7,7 @@ mod inventory;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -540,7 +540,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
             native_options.project_trusted = project_trusted && config.discover_native_plugins;
             native_options.explicit_paths = config.native_plugins.clone();
             let discovery = NativePluginLoader::new(native_options).discover_with_diagnostics();
+            let explicit_paths: HashSet<&Path> =
+                config.native_plugins.iter().map(PathBuf::as_path).collect();
             for diag in discovery.diagnostics {
+                if explicit_paths.contains(diag.path.as_path()) {
+                    return Err(SessionError::Runtime(diag.message));
+                }
                 settings.diagnostics.push(ResourceDiagnostic {
                     kind: DiagnosticKind::Warning,
                     message: diag.message,

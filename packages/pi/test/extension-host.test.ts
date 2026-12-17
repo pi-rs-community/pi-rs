@@ -2871,3 +2871,24 @@ test('isolates failing extensions into diagnostics and rolls back partial regist
     /Unknown JavaScript extension flag: --partial-flag/,
   )
 })
+
+test('rejects broken extensions during reload so the previous generation stays intact', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-reload-rollback-'))
+  const broken = join(root, 'broken-reload.ts')
+  await writeFile(broken, 'export default function () { throw new Error("C07_INTENTIONAL_BROKEN_RELOAD"); }\n')
+
+  const host = new ExtensionHost()
+  await assert.rejects(
+    host.dispatch(JSON.stringify({
+      type: 'prepareGeneration',
+      request: {
+        projectTrusted: true,
+        cwd: root,
+        extensionPaths: [broken],
+        mode: 'rpc',
+        reason: 'reload',
+      },
+    })),
+    /C07_INTENTIONAL_BROKEN_RELOAD/,
+  )
+})

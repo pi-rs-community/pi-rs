@@ -89,15 +89,17 @@ jobs:
         env:
           PI_BENCH_WARMUP: "1"
           PI_BENCH_SAMPLES: "5"
-          PI_BENCH_OUTPUT: ".eval/nightly-bench"
+          PI_BENCH_OUTPUT: "${{ runner.temp }}/nightly-bench"
         run: |
-          mkdir -p .eval/nightly-bench
+          mkdir -p "$PI_BENCH_OUTPUT"
           cargo bench --locked -p pi-bench --bench session_stream --bench session_io
+          test -s "$PI_BENCH_OUTPUT/session_io.json"
+          test -s "$PI_BENCH_OUTPUT/session_stream.json"
 
       - name: Archive pi.bench.v1 metrics
         uses: actions/upload-artifact@v4
         with:
           name: nightly-pi-bench-metrics
-          path: .eval/nightly-bench
+          path: ${{ runner.temp }}/nightly-bench
           if-no-files-found: error
           retention-days: 30

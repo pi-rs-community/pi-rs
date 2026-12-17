@@ -327,6 +327,10 @@ export async function prepareGeneration(
           state.sources.delete(id);
           diagnostics.length = diagnosticsLength;
           const message = callbackErrorMessage(error);
+          if (request.reason === "reload") {
+            if (message.includes(path)) throw error;
+            throw new Error(`Failed to load extension "${path}": ${message}`, { cause: error });
+          }
           diagnostics.push({
             pluginId: id,
             path,
