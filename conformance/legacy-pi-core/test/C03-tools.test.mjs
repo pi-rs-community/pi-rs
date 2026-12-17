@@ -1,18 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
 import { runProductScenario } from "../drivers/product.mjs";
-import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
-import { sha256File } from "../drivers/artifacts.mjs";
+import { resolveRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
 import {
   C03_01,
   prepareFilesystemJourney,
@@ -61,21 +58,11 @@ const declarations = [
     "tool-result-image-normalization",
   ]],
 ];
-const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 let rustDriverPromise;
 
 async function rustDriver() {
-  rustDriverPromise ??= (async () => {
-    await execFileAsync("cargo", ["build", "--locked", "-p", "pi-cli"], {
-      cwd: repositoryRoot,
-    });
-    const path = await realpath(join(repositoryRoot, "target", "debug", "pi"));
-    return createRustStandaloneDriver({
-      repositoryRoot,
-      rustCli: { path, sha256: await sha256File(path) },
-    });
-  })();
+  rustDriverPromise ??= resolveRustStandaloneDriver({ repositoryRoot });
   return rustDriverPromise;
 }
 

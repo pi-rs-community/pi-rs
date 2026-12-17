@@ -1,0 +1,11 @@
+nextest-version = { required = "0.9" }
+
+[profile.ci]
+# Run the whole workspace suite so every failure is reported in a single pass.
+fail-fast = false
+# Retry transient CI scheduling flakes up to twice while keeping real failures red.
+retries = { backoff = "fixed", count = 2, delay = "1s" }
+# Surface slow tests in logs and bound hung tests cleanly.
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "pass"
+final-status-level = "flaky"

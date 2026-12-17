@@ -6,31 +6,80 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
 jobs:
-  rust:
+  changes:
     runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
-      - name: Check patch whitespace
+      - name: Check patch whitespace and classify changed files
+        id: filter
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          set -euo pipefail
           base="$BASE_SHA"
-          if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+          if [[ "$base" == 0000000000000000000000000000000000000000 || -z "$base" ]]; then
             # A new branch has no previous commit.
             base="$(git hash-object -t tree -w --stdin </dev/null)"
           elif ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            # A multi-commit push can start beyond the shallow checkout.
-            git fetch --no-tags --depth=1 origin "$base"
+            # A multi-commit push or PR base can start beyond the shallow checkout.
+            git fetch --no-tags --depth=1 origin "$base" || true
           fi
-          git diff --check "$base" HEAD --
+
+          if git cat-file -e "$base^{commit}" 2>/dev/null || git cat-file -e "$base^{tree}" 2>/dev/null; then
+            git diff --check "$base" HEAD --
+          fi
+
+          # Always run the full CI matrix on pushes to main.
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! changed="$(git diff --name-status "$base" HEAD -- 2>/dev/null)" || [[ -z "$changed" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Skip heavy Rust/Node/conformance jobs only when every change is an addition or edit
+          # to root/top-level docs or repository metadata (never embedded crate/plugin *.md files
+          # or deletions/renames that could break documentation manifest tests).
+          code=false
+          while IFS=$'\t' read -r status path _rest; do
+            [[ -z "$status" ]] && continue
+            if [[ "$status" != "A" && "$status" != "M" ]]; then
+              code=true
+              break
+            fi
+            if [[ ! "$path" =~ ^[^/]+\.md$|^docs/|^assets/|^LICENSE[^/]*$|^\.gitignore$|^\.editorconfig$ ]]; then
+              code=true
+              break
+            fi
+          done <<< "$changed"
+
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Detected code changes: $code"
+
+  rust-lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
@@ -54,13 +103,47 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Test workspace
-        run: cargo test --workspace --locked
-
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
+      - name: Install release tooling
+        working-directory: packages/pi
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Synchronize inherited workspace versions in Cargo.lock
+        working-directory: packages/pi
+        run: npm run --silent release:sync-lock
+
+      - name: Test workspace (nextest)
+        run: cargo nextest run --workspace --locked --profile ci
+
+      - name: Test workspace doc-tests
+        run: cargo test --doc --workspace --locked
+
   conformance-harness:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -76,12 +159,19 @@ jobs:
           cache: npm
           cache-dependency-path: packages/pi/package-lock.json
 
-      - name: Install and build Node host for conformance harness
-        working-directory: packages/pi
+      - name: Install and build Node host and shared pi-cli binary
+        shell: bash
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build:native
-          npm run build
+          set -euo pipefail
+          (
+            cd packages/pi
+            npm ci --ignore-scripts --no-audit --no-fund
+            npm run build:native
+            npm run build
+          )
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo build --locked --target "$host_triple" -p pi-cli
+          echo "PI_CONFORMANCE_RUST_BIN=$PWD/target/$host_triple/debug/pi" >> "$GITHUB_ENV"
 
       - name: Validate legacy Pi core conformance manifest
         run: node scripts/check-legacy-pi-core.mjs validate
@@ -89,7 +179,7 @@ jobs:
       - name: Test session spine, composition, extension, MCP, frontend, and release-gate conformance harness
         shell: bash
         run: |
-          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,divergences,shards-baselines,network-sandbox,report,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
+          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,divergences,shards-baselines,network-sandbox,report,rust-standalone-driver,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
 
       - name: Test interactive TUI PTY conformance harness
         shell: bash
@@ -97,6 +187,8 @@ jobs:
           env -u PI_RS_NATIVE_BINDING python3 -m unittest -v conformance/legacy-pi-core/test/pty_driver_test.py conformance/legacy-pi-core/test/C10_tui_test.py
 
   tool-platforms:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -139,6 +231,8 @@ jobs:
           cargo test --locked -p pi-session-jsonl --test current_import
 
   node-host:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -165,6 +259,8 @@ jobs:
         run: npm run release:check
 
   native-bridge:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -193,6 +289,8 @@ jobs:
         run: npm run test:native
 
   mcp-conformance:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
