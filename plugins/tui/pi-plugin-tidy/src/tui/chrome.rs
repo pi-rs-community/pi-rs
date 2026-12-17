@@ -597,13 +597,12 @@ pub(crate) fn render_tidy_frame_lines(
     (out, spots)
 }
 
-/// Joins an open vertical rail cleanly onto a framed or ruled box's top and/or bottom edges.
-pub(crate) fn join_box_corners(
-    lines: &mut [Line<'static>],
-    above: bool,
-    below: bool,
-    rail_style: Style,
-) {
+/// Joins an open vertical rail cleanly onto a closed framed box's top and/or bottom corners
+/// (`╭`/`╰` -> `├`), preserving the box's original border style.
+///
+/// Open-sided `rail` boxes (`──`) have no left vertical wall to continue into, so their rules are
+/// left untouched (matching `Andy8647/pi-tidy` `joinBoxCorners`).
+pub(crate) fn join_box_corners(lines: &mut [Line<'static>], above: bool, below: bool) {
     if lines.is_empty() || (!above && !below) {
         return;
     }
@@ -611,10 +610,10 @@ pub(crate) fn join_box_corners(
         replace_first_non_space_char(
             &mut lines[0],
             |ch| match ch {
-                '╭' | '─' => Some('├'),
+                '╭' => Some('├'),
                 _ => None,
             },
-            rail_style,
+            None,
         );
     }
     if below && lines.len() >= 2 {
@@ -622,10 +621,24 @@ pub(crate) fn join_box_corners(
         replace_first_non_space_char(
             &mut lines[last],
             |ch| match ch {
-                '╰' | '─' => Some('├'),
+                '╰' => Some('├'),
                 _ => None,
             },
-            rail_style,
+            None,
+        );
+    }
+}
+
+/// Joins an open turn rail into the top edge of a final reply (`╭` or `─` -> `├`).
+pub(crate) fn join_top_rail_corner(lines: &mut [Line<'static>], rail_style: Style) {
+    if let Some(first) = lines.first_mut() {
+        replace_first_non_space_char(
+            first,
+            |ch| match ch {
+                '╭' | '─' => Some('├'),
+                _ => None,
+            },
+            Some(rail_style),
         );
     }
 }
@@ -639,7 +652,7 @@ pub(crate) fn close_bottom_rail_corner(lines: &mut [Line<'static>], rail_style: 
                 '─' => Some('╰'),
                 _ => None,
             },
-            rail_style,
+            Some(rail_style),
         );
     }
 }
@@ -647,7 +660,7 @@ pub(crate) fn close_bottom_rail_corner(lines: &mut [Line<'static>], rail_style: 
 fn replace_first_non_space_char(
     line: &mut Line<'static>,
     map: impl Fn(char) -> Option<char>,
-    style: Style,
+    style: Option<Style>,
 ) {
     for idx in 0..line.spans.len() {
         let text = line.spans[idx].content.as_ref();
@@ -656,6 +669,7 @@ fn replace_first_non_space_char(
                 return;
             };
             let orig_style = line.spans[idx].style;
+            let replacement_style = style.unwrap_or(orig_style);
             let prefix = text[..byte_idx].to_string();
             let suffix = text[byte_idx + ch.len_utf8()..].to_string();
             let mut new_spans = Vec::with_capacity(line.spans.len() + 2);
@@ -663,7 +677,7 @@ fn replace_first_non_space_char(
             if !prefix.is_empty() {
                 new_spans.push(Span::styled(prefix, orig_style));
             }
-            new_spans.push(Span::styled(replacement.to_string(), style));
+            new_spans.push(Span::styled(replacement.to_string(), replacement_style));
             if !suffix.is_empty() {
                 new_spans.push(Span::styled(suffix, orig_style));
             }
@@ -746,18 +760,39 @@ mod tests {
     }
 
     #[test]
-    fn join_box_corners_connects_rail_to_framed_and_ruled_boxes() {
+    fn join_box_corners_connects_rail_to_framed_boxes_only() {
         let theme = DefaultTuiTheme::default();
-        let style = theme.fg(ThemeToken::Border);
-        let mut lines = vec![
+        let style = theme.fg(ThemeToken::SyntaxVariable);
+        let mut framed = vec![
             Line::from(vec![Span::raw("  "), Span::styled("╭─ edit ─╮", style)]),
             Line::from(vec![Span::raw("  "), Span::styled("│ diff   │", style)]),
             Line::from(vec![Span::raw("  "), Span::styled("╰────────╯", style)]),
         ];
-        join_box_corners(&mut lines, true, true, style);
-        let top: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        let bot: String = lines[2].spans.iter().map(|s| s.content.as_ref()).collect();
+        join_box_corners(&mut framed, true, true);
+        let top: String = framed[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        let bot: String = framed[2].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(top.starts_with("  ├─"));
         assert!(bot.starts_with("  ├─"));
+        assert_eq!(framed[0].spans[1].style, style);
+        assert_eq!(framed[2].spans[1].style, style);
+
+        // Rail-style boxes have no left vertical wall, so `join_box_corners` leaves them untouched.
+        let mut rail = vec![
+            Line::from(vec![Span::raw("  "), Span::styled("── edit ──", style)]),
+            Line::from(vec![Span::raw("  "), Span::raw("  diff    ")]),
+            Line::from(vec![Span::raw("  "), Span::styled("──────────", style)]),
+        ];
+        join_box_corners(&mut rail, true, true);
+        let rail_top: String = rail[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        let rail_bot: String = rail[2].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rail_top, "  ── edit ──");
+        assert_eq!(rail_bot, "  ──────────");
+
+        // Final replies explicitly join the open-turn rail into both framed and ruled top edges.
+        let reply_style = theme.fg(ThemeToken::Border);
+        join_top_rail_corner(&mut rail, reply_style);
+        let reply_top: String = rail[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(reply_top, "  ├─ edit ──");
+        assert_eq!(rail[0].spans[1].style, reply_style);
     }
 }

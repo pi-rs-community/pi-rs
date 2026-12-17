@@ -29,7 +29,7 @@ use crate::nested_calls::nested_run_of;
 
 use super::super::chrome::{
     ACTION_NOTICE_ROW, ACTION_QUOTE_CHIP, ACTION_TURN_HEADER, FRAME_PADDING_Y, TidyFrameOptions,
-    clip_spans_to_width, close_bottom_rail_corner, decode_copy_chip_payload, join_box_corners,
+    clip_spans_to_width, close_bottom_rail_corner, decode_copy_chip_payload, join_top_rail_corner,
     make_copy_chip_spot, make_spot, message_header_spans, render_tidy_frame_lines, spans_width,
     trim_blank_line_edges_with_offset,
 };
@@ -396,24 +396,33 @@ pub(super) fn render_turn_summary_block(
     }
 }
 
+/// Hangs a rendered block on an open turn's vertical rail (`│` at col `pad`).
+///
+/// Tool groups already carry their own 1-cell lead (`" ▾"` / `" │"`), so they pass
+/// `extra_space = false` (`TURN_RAIL_CELLS = 1`). Boxes and intermediate prose start right at
+/// col `pad`, so they pass `extra_space = true` (`TURN_RAIL_BOX_CELLS = 2`, emitting `"│ "`) so
+/// they stand one cell clear of the open-turn rail and line up with neighbouring group rails.
 pub(super) fn apply_open_turn_rail(
     block: &RenderedBlock,
     pad: usize,
     rail_style: Style,
     ascii: bool,
+    extra_space: bool,
     host: &dyn TuiHost,
 ) -> RenderedBlock {
     let rail_glyph = if ascii { "|" } else { "│" };
     let pad_str = " ".repeat(pad);
+    let col_shift = 1 + usize::from(extra_space);
     let new_lines: Vec<Line<'static>> = block
         .lines
         .iter()
         .map(|line| {
-            let mut spans = Vec::with_capacity(line.spans.len() + 2);
+            let mut spans = Vec::with_capacity(line.spans.len() + 3);
             if pad > 0 {
                 spans.push(Span::raw(pad_str.clone()));
             }
             spans.push(Span::styled(rail_glyph, rail_style));
+            let mut rest_spans = Vec::with_capacity(line.spans.len());
             let mut remaining_pad = pad;
             for sp in &line.spans {
                 if remaining_pad > 0 {
@@ -423,12 +432,16 @@ pub(super) fn apply_open_turn_rail(
                     remaining_pad -= take;
                     let rest = &s[take..];
                     if !rest.is_empty() {
-                        spans.push(Span::styled(rest.to_string(), sp.style));
+                        rest_spans.push(Span::styled(rest.to_string(), sp.style));
                     }
                 } else {
-                    spans.push(sp.clone());
+                    rest_spans.push(sp.clone());
                 }
             }
+            if extra_space && !rest_spans.is_empty() {
+                spans.push(Span::raw(" "));
+            }
+            spans.extend(rest_spans);
             Line::from(spans)
         })
         .collect();
@@ -437,20 +450,20 @@ pub(super) fn apply_open_turn_rail(
         .iter()
         .cloned()
         .map(|mut s| {
-            s.col_start = s.col_start.saturating_add(1);
-            s.col_end = s.col_end.saturating_add(1);
+            s.col_start = s.col_start.saturating_add(col_shift);
+            s.col_end = s.col_end.saturating_add(col_shift);
             s
         })
         .collect();
     let new_scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = block
         .scroll_regions
         .iter()
-        .map(|r| r.shifted(0, 1))
+        .map(|r| r.shifted(0, col_shift))
         .collect();
     let host_attachments = host.transform_attachments(
         block.host_attachments.clone(),
         AttachmentTransform {
-            col_offset: 1,
+            col_offset: col_shift,
             ..AttachmentTransform::default()
         },
     );
@@ -705,7 +718,7 @@ pub(super) fn render_final_reply_block(
     }
 
     if rail_open && !ascii {
-        join_box_corners(&mut frame_lines, true, false, border_style);
+        join_top_rail_corner(&mut frame_lines, border_style);
         if !is_closed_frame {
             let last_idx = frame_lines.len().saturating_sub(1);
             for line in frame_lines.iter_mut().take(last_idx).skip(1) {

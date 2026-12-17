@@ -276,7 +276,8 @@ pub(crate) fn render_tidy_user_message(
         trimmed_lines
     };
 
-    let border_style = theme.resolve_color_or(&cfg.message_border_colors.user, ThemeToken::Border);
+    let border_style =
+        theme.resolve_color_or(&cfg.message_border_colors.user, ThemeToken::BorderAccent);
     let time_str = if icons && cfg.user_message_time {
         timestamp_ms
             .map(|ts| format_message_time(ts, &cfg.message_time_format, env.now_ms))
@@ -485,7 +486,7 @@ pub(crate) fn render_tidy_shell_card(
     let border_style = if excluded_from_context {
         theme.fg(ThemeToken::Dim)
     } else {
-        theme.resolve_color_or(&cfg.message_border_colors.user, ThemeToken::Border)
+        theme.resolve_color_or(&cfg.message_border_colors.user, ThemeToken::BorderAccent)
     };
 
     let mut cmd_spans = Vec::new();

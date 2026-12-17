@@ -1974,7 +1974,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         assert_eq!(link.col_end, link.col_start + label.len());
     }
 
-    // 4. Open turn rail (`apply_open_turn_rail`) shifts step block links by +1 column.
+    // 4. Open turn rail (`apply_open_turn_rail`) shifts step block links by +2 columns (`"│ "`).
     let (_open_plugin, open_reg) = build_tidy_registry(TidyConfig {
         enabled: true,
         style: TidyStyle::Frame,
@@ -2448,7 +2448,7 @@ fn tidy_level3_grouped_tool_scroll_clips_invalidates_cache_and_resets_on_collaps
 }
 
 #[test]
-fn tidy_open_turn_rail_shifts_scroll_regions_right_by_one_column() {
+fn tidy_open_turn_rail_shifts_boxed_tool_scroll_regions_right_by_two_columns() {
     let cfg = TidyConfig {
         collapse_turns: TidyCollapseTurns::AfterRun,
         group_tools: false,
@@ -2529,11 +2529,476 @@ fn tidy_open_turn_rail_shifts_scroll_regions_right_by_one_column() {
         .find(|b| b.transcript_index == Some(1))
         .expect("railed tool block");
     assert_eq!(railed_tool.scroll_regions.len(), 1);
-    // Normal tool card content starts at `pad + 2 = 3`; open-turn rail shifts right by 1 -> col 4!
+    // Normal tool card content starts at `pad + 2 = 3`; open-turn rail for a boxed card adds
+    // `"│ "` (`TURN_RAIL_BOX_CELLS = 2`) -> shifts right by 2 -> col `pad + 4`.
     assert_eq!(
         railed_tool.scroll_regions[0].col_start,
-        host.pad + 3,
-        "open-turn rail must shift scroll region right by 1 col"
+        host.pad + 4,
+        "open-turn box rail must shift scroll region right by 2 cols"
     );
     let _ = plugin;
+}
+
+#[test]
+fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
+    let make_entries = || {
+        vec![
+            TranscriptEntry {
+                index: 0,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::User {
+                    text: "update models".into(),
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 1,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Assistant {
+                    text: "Updating models.json.".into(),
+                    thinking: String::new(),
+                    segments: vec![TranscriptAssistantSegment::Text(
+                        "Updating models.json.".into(),
+                    )],
+                    streaming: false,
+                    error: None,
+                },
+                meta: TranscriptEntryMeta {
+                    has_tool_calls: true,
+                    ..Default::default()
+                },
+            },
+            TranscriptEntry {
+                index: 2,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Assistant {
+                    text: String::new(),
+                    thinking: "Considering edit placement".into(),
+                    segments: vec![TranscriptAssistantSegment::Thinking(
+                        "Considering edit placement".into(),
+                    )],
+                    streaming: false,
+                    error: None,
+                },
+                meta: TranscriptEntryMeta {
+                    has_tool_calls: true,
+                    ..Default::default()
+                },
+            },
+            TranscriptEntry {
+                index: 3,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("g1-read"),
+                    name: "read".into(),
+                    detail: None,
+                    input: Some(json!({"path": "models.json"}).to_string()),
+                    output: Some("{\"models\":[]}\n".into()),
+                    render_result: Some(json!({"durationMs": 50.0})),
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 4,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("pinned-edit"),
+                    name: "edit".into(),
+                    detail: None,
+                    input: Some(json!({"path": "/tmp/models.json"}).to_string()),
+                    output: Some("ok".into()),
+                    render_result: Some(json!({
+                        "durationMs": 3.0,
+                        "details": { "diff": "-1 old\n+1 new" }
+                    })),
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 5,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("g2-read"),
+                    name: "read".into(),
+                    detail: None,
+                    input: Some(json!({"path": "models.json"}).to_string()),
+                    output: Some("{\"models\":[\"ok\"]}\n".into()),
+                    render_result: Some(json!({"durationMs": 20.0})),
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 6,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Assistant {
+                    text: "Done.".into(),
+                    thinking: String::new(),
+                    segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
+                    streaming: false,
+                    error: None,
+                },
+                meta: TranscriptEntryMeta {
+                    provider: Some("openai".into()),
+                    model: Some("gpt-test".into()),
+                    ..Default::default()
+                },
+            },
+        ]
+    };
+
+    let open_turn = |style: TidyStyle, group_open: bool| {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style,
+            collapse_turns: TidyCollapseTurns::AfterRun,
+            group_tools: true,
+            group_open,
+            ..TidyConfig::default()
+        });
+        let host = MockHost::new(Arc::clone(&reg), make_entries());
+        let folded = host.run_layout();
+        let turn_spot = folded
+            .blocks
+            .iter()
+            .flat_map(|b| b.spots.iter())
+            .find(|s| s.action_id == crate::tui::chrome::ACTION_TURN_HEADER)
+            .expect("turn header spot")
+            .clone();
+        let env = host.layout_env();
+        reg.dispatch_spot_event(&turn_spot, TuiSpotEvent::Click, &host.entries, &env);
+        let layout = host.run_layout();
+        (host, layout)
+    };
+
+    // 1. Rail style with open groups above and below pinned `edit`:
+    //    - Intermediate text keeps a 1-cell space after open-turn `│` (`" │ Updating..."`).
+    //    - Group gutter sits at col `pad + 2` (`" │ │ ..."`).
+    //    - Pinned `edit` top & bottom rules start at col `pad + 2` (`" │ ── ..."`), NEVER
+    //      colliding into `│├─` and NEVER turning open-sided `─` into dangling `├`.
+    //    - Copy-chip hit-spot aligns with the actual chip glyph column.
+    //    - Final reply still connects the open-turn rail (`" ├─ "` -> `" │ "` -> `" ╰─"`).
+    {
+        let (host, layout) = open_turn(TidyStyle::Rail, true);
+        let full_text = layout_text(&layout);
+        assert!(
+            full_text.contains(" │ Updating models.json."),
+            "intermediate assistant text must have a space after open-turn rail:\n{full_text}"
+        );
+        assert!(
+            full_text.contains(" │ ▾ 1 call"),
+            "open group header must align at pad + 2:\n{full_text}"
+        );
+        assert!(
+            full_text.contains(" │ │ "),
+            "open group gutter must align at pad + 2:\n{full_text}"
+        );
+        let edit_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(4))
+            .expect("pinned edit block");
+        let top_plain = edit_block.lines[0].to_string();
+        let bot_plain = edit_block.lines.last().unwrap().to_string();
+        assert!(
+            top_plain.starts_with(" │ ── "),
+            "rail pinned edit top must start with ` │ ── ` (no `│├─` collision or dangling `├`): {top_plain:?}\n{full_text}"
+        );
+        assert!(
+            bot_plain.starts_with(" │ ──"),
+            "rail pinned edit bottom must start with ` │ ──` (no dangling `├`): {bot_plain:?}\n{full_text}"
+        );
+        let reply_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(6))
+            .expect("final reply block");
+        assert_eq!(
+            crate::tui::chrome::line_width(&edit_block.lines[0]),
+            crate::tui::chrome::line_width(&reply_block.lines[0]),
+            "railed pinned box right edge must match final reply right edge"
+        );
+        assert!(
+            reply_block.lines[0].to_string().starts_with(" ├─ "),
+            "rail final reply still connects to open-turn rail:\n{full_text}"
+        );
+        assert!(
+            reply_block
+                .lines
+                .last()
+                .unwrap()
+                .to_string()
+                .starts_with(" ╰─"),
+            "rail final reply still closes open-turn rail:\n{full_text}"
+        );
+        let chip_spot = edit_block
+            .spots
+            .iter()
+            .find(|s| s.action_id == ACTION_COPY_CHIP)
+            .expect("edit path copy chip spot");
+        let mut col = 0usize;
+        let mut slice = String::new();
+        for ch in top_plain.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col >= chip_spot.col_start && col < chip_spot.col_end {
+                slice.push(ch);
+            }
+            col += w;
+        }
+        assert_eq!(
+            slice,
+            crate::icons::COPY_CHIP,
+            "railed edit copy spot {:?}..{:?} must hit chip in {top_plain:?} (pad={})",
+            chip_spot.col_start,
+            chip_spot.col_end,
+            host.pad
+        );
+    }
+
+    // 2. Frame style with open groups above and below pinned `edit`:
+    //    - Pinned box joins both corners at col `pad + 2` (`" │ ├─ ... ╮"` and `" │ ├─...╯"`),
+    //      preserving the `edit` box's own border style (not overwritten to `BorderMuted`).
+    {
+        let (host, layout) = open_turn(TidyStyle::Frame, true);
+        let full_text = layout_text(&layout);
+        let edit_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(4))
+            .expect("pinned edit block");
+        let top_plain = edit_block.lines[0].to_string();
+        let bot_plain = edit_block.lines.last().unwrap().to_string();
+        assert!(
+            top_plain.starts_with(" │ ├─ ") && top_plain.ends_with('╮'),
+            "frame pinned edit top must join group rail at pad + 2: {top_plain:?}\n{full_text}"
+        );
+        assert!(
+            bot_plain.starts_with(" │ ├─") && bot_plain.ends_with('╯'),
+            "frame pinned edit bottom must join group rail at pad + 2: {bot_plain:?}\n{full_text}"
+        );
+        let expected_edit_border = host
+            .theme()
+            .fg(pi_plugin::ratatui::ThemeToken::SyntaxVariable);
+        let top_joint_style = edit_block.lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content == "├")
+            .expect("top joint span")
+            .style;
+        assert_eq!(
+            top_joint_style, expected_edit_border,
+            "joined frame corner must preserve box border style"
+        );
+    }
+
+    // 3. Frame style with folded groups above and below pinned `edit`:
+    //    - No group rail meets the box -> keeps `╭` and `╰` cleanly separated from open-turn `│`.
+    {
+        let (_host, layout) = open_turn(TidyStyle::Frame, false);
+        let edit_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(4))
+            .expect("pinned edit block");
+        let top_plain = edit_block.lines[0].to_string();
+        let bot_plain = edit_block.lines.last().unwrap().to_string();
+        assert!(
+            top_plain.starts_with(" │ ╭─ ") && top_plain.ends_with('╮'),
+            "folded neighbors keep ` │ ╭─ `: {top_plain:?}"
+        );
+        assert!(
+            bot_plain.starts_with(" │ ╰─") && bot_plain.ends_with('╯'),
+            "folded neighbors keep ` │ ╰─`: {bot_plain:?}"
+        );
+    }
+}
+
+#[test]
+fn pinned_tool_outside_open_turn_keeps_unjoined_corners() {
+    for (style, expected_top, expected_bot) in [
+        (TidyStyle::Frame, " ╭─ ", " ╰─"),
+        (TidyStyle::Rail, " ── ", " ──"),
+    ] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style,
+            collapse_turns: TidyCollapseTurns::Off,
+            group_tools: true,
+            group_open: true,
+            ..TidyConfig::default()
+        });
+        let entries = vec![
+            TranscriptEntry {
+                index: 0,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("r1"),
+                    name: "read".into(),
+                    detail: None,
+                    input: Some(json!({"path": "a.rs"}).to_string()),
+                    output: Some("ok\n".into()),
+                    render_result: None,
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 1,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("e1"),
+                    name: "edit".into(),
+                    detail: None,
+                    input: Some(json!({"path": "/tmp/a.rs"}).to_string()),
+                    output: Some("ok".into()),
+                    render_result: Some(json!({"details": { "diff": "-1 a\n+1 b" }})),
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 2,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Tool {
+                    id: ToolCallId::new("r2"),
+                    name: "read".into(),
+                    detail: None,
+                    input: Some(json!({"path": "b.rs"}).to_string()),
+                    output: Some("ok\n".into()),
+                    render_result: None,
+                    state: TranscriptToolState::Succeeded,
+                    started_elapsed_ms: None,
+                    expanded: false,
+                    preview_diff: None,
+                    has_extension_override: false,
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+        ];
+        let host = MockHost::new(Arc::clone(&reg), entries);
+        let layout = host.run_layout();
+        let edit_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(1))
+            .expect("pinned edit block");
+        let top_plain = edit_block.lines[0].to_string();
+        let bot_plain = edit_block.lines.last().unwrap().to_string();
+        assert!(
+            top_plain.starts_with(expected_top),
+            "{style:?}: expected {expected_top:?}, got {top_plain:?}"
+        );
+        assert!(
+            bot_plain.starts_with(expected_bot),
+            "{style:?}: expected {expected_bot:?}, got {bot_plain:?}"
+        );
+        assert_eq!(edit_block.gap_before, Some(crate::tui::chrome::GAP_PART));
+    }
+}
+
+#[test]
+fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
+    let cfg = TidyConfig::default();
+    assert_eq!(cfg.message_border_colors.user, "borderAccent");
+    assert_eq!(cfg.message_border_colors.assistant, "border");
+
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "hello".into(),
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "world".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("world".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                provider: Some("openai".into()),
+                model: Some("gpt-test".into()),
+                ..Default::default()
+            },
+        },
+    ];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let layout = host.run_layout();
+
+    let user_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("user block");
+    let reply_block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(1))
+        .expect("assistant block");
+
+    let user_border = user_block.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains('─'))
+        .expect("user top rule span")
+        .style;
+    let assistant_border = reply_block.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains('─'))
+        .expect("assistant top rule span")
+        .style;
+
+    assert_eq!(
+        user_border,
+        host.theme()
+            .fg(pi_plugin::ratatui::ThemeToken::BorderAccent)
+    );
+    assert_eq!(
+        assistant_border,
+        host.theme().fg(pi_plugin::ratatui::ThemeToken::Border)
+    );
+    assert_ne!(user_border, assistant_border);
 }

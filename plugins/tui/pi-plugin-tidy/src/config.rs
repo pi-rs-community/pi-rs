@@ -236,7 +236,7 @@ impl Default for TidyMessageBorderColors {
     fn default() -> Self {
         Self {
             assistant: "border".to_string(),
-            user: "border".to_string(),
+            user: "borderAccent".to_string(),
             compaction: "customMessageLabel".to_string(),
             branch: "mdCode".to_string(),
             custom: "warning".to_string(),

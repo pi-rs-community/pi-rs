@@ -535,7 +535,8 @@ impl TidyTranscriptMiddleware {
                 host,
             );
             if let Some((pad, rail_style, ascii)) = rail {
-                group_block = apply_open_turn_rail(&group_block, pad, rail_style, ascii, host);
+                group_block =
+                    apply_open_turn_rail(&group_block, pad, rail_style, ascii, false, host);
             }
             if delay.is_none() {
                 self.cache_store(epoch, block_key, &Some(group_block.clone()));
@@ -553,7 +554,7 @@ impl TidyTranscriptMiddleware {
             host,
         );
         if let Some((pad, rail_style, ascii)) = rail {
-            group_block = apply_open_turn_rail(&group_block, pad, rail_style, ascii, host);
+            group_block = apply_open_turn_rail(&group_block, pad, rail_style, ascii, false, host);
         }
         (group_block, delay)
     }
@@ -1253,7 +1254,12 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                             &cfg.message_border_colors.assistant,
                             ThemeToken::Border,
                         );
+                        // Tool groups bring their own 1-cell lead (`" ▾"` / `" │"`), so they use
+                        // 1 cell for the rail (`TURN_RAIL_CELLS`). Boxes and intermediate prose
+                        // start at col `pad` and take 2 cells (`"│ "`, `TURN_RAIL_BOX_CELLS`) so
+                        // their left edge clears the open-turn rail and aligns with group rails.
                         let rail_width = width.saturating_sub(1).max(4);
+                        let rail_box_width = width.saturating_sub(2).max(4);
                         let final_idx = (turn.outcome != TurnOutcome::Running)
                             .then_some(turn.final_reply_index)
                             .flatten();
@@ -1324,24 +1330,26 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 &cfg,
                                 entries,
                                 idx,
-                                rail_width,
+                                rail_box_width,
                                 env,
                                 host,
                             ) {
                                 let is_pinned = fold_groups && is_pinned_tool(&cfg, &entries[idx]);
+                                let has_anchored_notices = match &entries[idx].kind {
+                                    TranscriptEntryKind::Tool { id, .. } => {
+                                        anchored_by_tool.contains_key(id.as_str())
+                                    }
+                                    _ => false,
+                                };
                                 let below_open = is_pinned
+                                    && !has_anchored_notices
                                     && process_indices.get(p + 1).is_some_and(|&next_i| {
                                         next_group_is_open(&self.ui_state, &cfg, entries, next_i)
                                     });
                                 let above_open = is_pinned && turn_prev_open_group;
                                 if above_open || below_open {
                                     let mut lines_vec = (*step_block.lines).clone();
-                                    join_box_corners(
-                                        &mut lines_vec,
-                                        above_open,
-                                        below_open,
-                                        theme.fg(ThemeToken::BorderMuted),
-                                    );
+                                    join_box_corners(&mut lines_vec, above_open, below_open);
                                     step_block.lines = Arc::new(lines_vec);
                                 }
                                 if step_emitted && !above_open {
@@ -1352,6 +1360,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                     pad,
                                     rail_style,
                                     ascii,
+                                    true,
                                     host,
                                 ));
                                 step_emitted = true;
@@ -1369,7 +1378,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                             false,
                                             &prefix,
                                             pad,
-                                            rail_width,
+                                            rail_box_width,
                                             env,
                                             host,
                                         );
@@ -1385,7 +1394,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                             },
                                         );
                                         blocks.push(apply_open_turn_rail(
-                                            &n_block, pad, rail_style, ascii, host,
+                                            &n_block, pad, rail_style, ascii, true, host,
                                         ));
                                     }
                                 }
@@ -1516,30 +1525,16 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                     entries[i].kind,
                     TranscriptEntryKind::User { .. } | TranscriptEntryKind::SkillInvocation { .. }
                 );
-                let is_pinned = fold_groups && is_pinned_tool(&cfg, &entries[i]);
-                let below_open =
-                    is_pinned && next_group_is_open(&self.ui_state, &cfg, entries, i + 1);
-                let above_open = is_pinned && prev_was_open_group;
-                let gap = if above_open {
-                    0
-                } else if is_run_start && !blocks.is_empty() {
+                let gap = if is_run_start && !blocks.is_empty() {
                     GAP_RUN
                 } else {
                     GAP_PART
                 };
-                if above_open || below_open {
-                    let mut lines_vec = (*block.lines).clone();
-                    join_box_corners(
-                        &mut lines_vec,
-                        above_open,
-                        below_open,
-                        theme.fg(ThemeToken::BorderMuted),
-                    );
-                    block.lines = Arc::new(lines_vec);
-                }
+                // Outside an open-turn rail, group gutters sit at `pad + 1` while full-width
+                // pinned boxes start at `pad`, so their corners stay unjoined.
                 block.gap_before = Some(gap);
                 blocks.push(block);
-                prev_was_open_group = below_open;
+                prev_was_open_group = false;
             } else {
                 prev_was_open_group = false;
             }

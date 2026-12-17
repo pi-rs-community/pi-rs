@@ -162,7 +162,7 @@ pub fn message_border_color(
 ) -> StyleColor {
     let (raw, fallback) = match kind {
         MessageColorKind::Assistant => (&colors.assistant, SemanticColor::Border),
-        MessageColorKind::User => (&colors.user, SemanticColor::Border),
+        MessageColorKind::User => (&colors.user, SemanticColor::BorderAccent),
         MessageColorKind::Compaction => (&colors.compaction, SemanticColor::CustomMessageLabel),
         MessageColorKind::Branch => (&colors.branch, SemanticColor::MdCode),
         MessageColorKind::Custom => (&colors.custom, SemanticColor::Warning),
