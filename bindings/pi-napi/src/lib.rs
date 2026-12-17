@@ -547,7 +547,33 @@ impl JsPluginHost for NativePiHost {
 pub async fn run_pi(arguments: Vec<String>, dispatch: DispatchFunction) -> napi::Result<i32> {
     dotenvy::dotenv().ok();
     let host = native_host(dispatch);
-    let result = pi_cli::run_with_js_host_and_exit_code(arguments, host.clone()).await;
+    // Match the 8 MiB main-thread stack used by the standalone binary so deeply
+    // nested debug async futures (such as print-mode turns) cannot overflow
+    // napi's default 2 MiB Tokio worker thread stack.
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let run_host = host.clone();
+    std::thread::Builder::new()
+        .name("pi-napi-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let result = handle.block_on(Box::pin(pi_cli::run_with_js_host_and_exit_code(
+                arguments, run_host,
+            )));
+            let _ = tx.send(result);
+        })
+        .map_err(|error| {
+            napi::Error::new(
+                Status::GenericFailure,
+                format!("failed to spawn CLI thread: {error}"),
+            )
+        })?;
+    let result = rx.await.map_err(|_| {
+        napi::Error::new(
+            Status::GenericFailure,
+            "CLI execution thread terminated unexpectedly",
+        )
+    })?;
     finish_native_run(result, host.flush_retirements().await)
 }
 
