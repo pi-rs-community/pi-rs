@@ -100,6 +100,7 @@ impl TidyTranscriptMiddleware {
             ThemeToken::Text,
             ThemeToken::Accent,
             ThemeToken::Border,
+            ThemeToken::BorderAccent,
             ThemeToken::BorderMuted,
             ThemeToken::Muted,
             ThemeToken::Dim,

@@ -608,7 +608,7 @@ pub(super) fn render_final_reply_block(
         .or_else(|| (!env.active_model.is_empty()).then_some(env.active_model));
     let identity = vec![Span::styled(
         reply_label(provider, model, icons),
-        theme.fg(ThemeToken::Accent),
+        border_style,
     )];
 
     let time_part = entry

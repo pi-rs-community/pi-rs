@@ -2964,7 +2964,7 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
             },
         },
     ];
-    let host = MockHost::new(Arc::clone(&reg), entries);
+    let host = MockHost::new(Arc::clone(&reg), entries.clone());
     let layout = host.run_layout();
 
     let user_block = layout
@@ -2984,11 +2984,23 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
         .find(|s| s.content.contains('─'))
         .expect("user top rule span")
         .style;
+    let user_identity = user_block.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains(crate::icons::MESSAGE_ICON_USER))
+        .expect("user identity span")
+        .style;
     let assistant_border = reply_block.lines[0]
         .spans
         .iter()
         .find(|s| s.content.contains('─'))
         .expect("assistant top rule span")
+        .style;
+    let assistant_identity = reply_block.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains("gpt-test"))
+        .expect("assistant model identity span")
         .style;
 
     assert_eq!(
@@ -2996,9 +3008,46 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
         host.theme()
             .fg(pi_plugin::ratatui::ThemeToken::BorderAccent)
     );
+    assert_eq!(user_identity, user_border);
     assert_eq!(
         assistant_border,
         host.theme().fg(pi_plugin::ratatui::ThemeToken::Border)
     );
+    assert_eq!(assistant_identity, assistant_border);
     assert_ne!(user_border, assistant_border);
+    assert_ne!(user_identity, assistant_identity);
+
+    // Customizing `messageBorderColors.assistant` updates both the reply rule and its model label.
+    let mut custom_cfg = TidyConfig {
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    };
+    custom_cfg.message_border_colors.assistant = "success".to_string();
+    let (_custom_plugin, custom_reg) = build_tidy_registry(custom_cfg);
+    let custom_host = MockHost::new(Arc::clone(&custom_reg), entries);
+    let custom_layout = custom_host.run_layout();
+    let custom_reply = custom_layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(1))
+        .expect("custom assistant block");
+    let custom_border = custom_reply.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains('─'))
+        .expect("custom assistant top rule span")
+        .style;
+    let custom_identity = custom_reply.lines[0]
+        .spans
+        .iter()
+        .find(|s| s.content.contains("gpt-test"))
+        .expect("custom assistant model identity span")
+        .style;
+    assert_eq!(
+        custom_border,
+        custom_host
+            .theme()
+            .fg(pi_plugin::ratatui::ThemeToken::Success)
+    );
+    assert_eq!(custom_identity, custom_border);
 }
