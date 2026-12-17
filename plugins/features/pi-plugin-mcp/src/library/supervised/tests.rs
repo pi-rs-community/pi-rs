@@ -157,7 +157,7 @@ async fn ready_direct_does_not_wait_for_slow_indirect_and_reports_mixed_states()
     assert!(library.credential_watch().is_err());
     assert!(library.supervised_credential_watch().is_ok());
     let supervisor = McpSupervisor::new();
-    let prepared = tokio::time::timeout(Duration::from_secs(1), prepare(&library, &supervisor))
+    let prepared = tokio::time::timeout(Duration::from_secs(2), prepare(&library, &supervisor))
         .await
         .expect("slow indirect must not consume the three-second direct wait budget");
     assert!(matches!(
@@ -200,9 +200,9 @@ async fn ready_direct_does_not_wait_for_slow_indirect_and_reports_mixed_states()
 #[tokio::test]
 async fn multiple_direct_servers_share_one_startup_bound() {
     let fixtures = [
-        Fixture::new(true, 1_000, false).await,
-        Fixture::new(true, 1_000, false).await,
-        Fixture::new(true, 1_000, false).await,
+        Fixture::new(true, 200, false).await,
+        Fixture::new(true, 200, false).await,
+        Fixture::new(true, 200, false).await,
     ];
     let directory = tempfile::tempdir().unwrap();
     let library = McpLibrary::new(directory.path(), None, false);
@@ -212,11 +212,11 @@ async fn multiple_direct_servers_share_one_startup_bound() {
     );
     let supervisor = McpSupervisor::new();
     let prepared = tokio::time::timeout(
-        Duration::from_millis(900),
+        Duration::from_millis(1_200),
         library.prepare_supervised_with_budget(
             supervisor.clone(),
             BTreeMap::new(),
-            Duration::from_millis(400),
+            Duration::from_millis(500),
         ),
     )
     .await

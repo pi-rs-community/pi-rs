@@ -1052,10 +1052,18 @@ async fn new_authorization_manager(
     {
         return Err("Insecure OAuth authorization-server metadata URL".into());
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "OAuth metadata client initialization failed".to_string())?;
+    static METADATA_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = METADATA_CLIENT
+        .get_or_init(|| {
+            if rustls::crypto::CryptoProvider::get_default().is_none() {
+                crate::install_default_tls_provider();
+            }
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("OAuth metadata reqwest client should initialize")
+        })
+        .clone();
     let response = client
         .get(metadata_url)
         .send()

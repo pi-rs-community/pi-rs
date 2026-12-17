@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::stream::BoxStream;
@@ -108,8 +108,26 @@ impl HttpBackendError {
     }
 }
 
-#[derive(Clone, Default)]
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            if rustls::crypto::CryptoProvider::get_default().is_none() {
+                crate::install_default_tls_provider();
+            }
+            reqwest::Client::new()
+        })
+        .clone()
+}
+
+#[derive(Clone)]
 pub(crate) struct HttpBackend(reqwest::Client);
+
+impl Default for HttpBackend {
+    fn default() -> Self {
+        Self(shared_http_client())
+    }
+}
 
 impl HttpBackend {
     pub(crate) fn new() -> Self {
