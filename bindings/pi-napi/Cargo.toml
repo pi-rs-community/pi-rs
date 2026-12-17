@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 pi-plugin.workspace = true
 async-trait.workspace = true
 dotenvy.workspace = true
-napi = { version = "=3.17.0", default-features = false, features = ["napi4", "tokio_rt"] }
+napi = { version = "=3.17.0", default-features = false, features = ["napi4", "dyn-symbols", "tokio_rt"] }
 napi-derive = "=3.8.0"
 pi-cli = { path = "../../apps/pi-cli" }
 pi-core.workspace = true

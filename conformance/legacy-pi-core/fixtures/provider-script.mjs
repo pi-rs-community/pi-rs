@@ -120,6 +120,7 @@ export async function configureScriptedProvider({
         models: [{
           id: "fixture-model",
           name: "Fixture Model",
+          input: ["text", "image"],
           contextWindow: 32_000,
           maxTokens: 1_024,
         }],

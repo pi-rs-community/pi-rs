@@ -551,6 +551,8 @@ test("C04-06 startup reduces an interrupted v4 operation through the real produc
         stdin: [
           JSON.stringify({ type: "get_state", id: "interrupted-state" }),
           JSON.stringify({ type: "get_entries", id: "interrupted-entries" }),
+          JSON.stringify({ type: "abandon_interrupted", id: "interrupted-abandon" }),
+          JSON.stringify({ type: "get_state", id: "interrupted-state-after" }),
           "",
         ].join("\n"),
       };
@@ -561,9 +563,14 @@ test("C04-06 startup reduces an interrupted v4 operation through the real produc
     "interrupted-v4-recovery",
   );
   try {
-    assert.equal(response(records, "interrupted-state").data.pendingMessageCount, 1);
+    const initialState = response(records, "interrupted-state").data;
+    assert.equal(initialState.pendingMessageCount, 0);
+    assert.equal(initialState.pendingRecovery?.runId, "interrupted-run");
+    assert.equal(initialState.pendingRecovery?.kind, "run");
     const entries = response(records, "interrupted-entries").data.entries;
     assert.equal(entries.filter((entry) => entry.id === "accepted-entry").length, 1);
+    assert.equal(response(records, "interrupted-abandon").data.abandoned, true);
+    assert.equal(response(records, "interrupted-state-after").data.pendingRecovery, undefined);
     const stored = (await readFile(sessionPath, "utf8"))
       .trim()
       .split("\n")

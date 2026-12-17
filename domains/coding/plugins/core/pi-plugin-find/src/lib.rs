@@ -290,7 +290,11 @@ impl Tool for FindTool {
             let mut entries = all_entries
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries.sort_unstable();
+            entries.sort_unstable_by(|left, right| {
+                left.to_lowercase()
+                    .cmp(&right.to_lowercase())
+                    .then_with(|| left.cmp(right))
+            });
             Ok(entries)
         })
         .await
@@ -739,5 +743,22 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(limited_lines.len(), 25);
         assert_eq!(details(&limited)["resultLimitReached"], 25);
+    }
+
+    #[tokio::test]
+    async fn sorts_results_case_insensitively_with_deterministic_tie_break() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "").unwrap();
+        std::fs::write(dir.path().join("Beta.txt"), "").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/gamma.txt"), "").unwrap();
+
+        let result = run_find(dir.path(), json!({"pattern": "**/*.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result_text(&result),
+            "alpha.txt\nBeta.txt\nnested/gamma.txt"
+        );
     }
 }
