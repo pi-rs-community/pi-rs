@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.2](https://github.com/pi-rs-community/pi-rs/compare/v1.0.1...v1.0.2) (2026-12-18)
+
+
+### Features
+
+* **tui,session:** refine scrollbar/tidy symmetry and add prompt cache warming ([0b664e0](https://github.com/pi-rs-community/pi-rs/commit/0b664e00a4073f7f0ec2f79585a67e9e1ebcabaa))
+
+
+### Miscellaneous Chores
+
+* set next release version to 1.0.2 ([8f49b0f](https://github.com/pi-rs-community/pi-rs/commit/8f49b0fe12adeb1a37d91fb12506915458bb79a6))
+
 ## [1.0.1](https://github.com/pi-rs-community/pi-rs/compare/v1.0.0...v1.0.1) (2026-12-18)
 
 
