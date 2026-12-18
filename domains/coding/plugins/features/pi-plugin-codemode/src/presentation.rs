@@ -1,9 +1,11 @@
 //! Frontend-agnostic [`Presentation`] IR presenter for `codemode`.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use pi_plugin::{
-    FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
-    StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan,
-    ViewStyle,
+    ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, PresentationDensity,
+    PresentationIconSet, SemanticColor, StatusIcon, StyleColor, ToolPresentationContext,
+    ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
 use serde_json::Value;
 
@@ -17,6 +19,10 @@ impl ToolPresenter for CodemodePresenter {
         tool_name == CODEMODE_TOOL_NAME
     }
 
+    fn subscribes_to_activities(&self, _tool_name: &str) -> bool {
+        true
+    }
+
     fn present_tool(
         &self,
         ctx: &ToolPresentationContext<'_>,
@@ -26,10 +32,26 @@ impl ToolPresenter for CodemodePresenter {
         let sep = if ascii { " | " } else { " · " };
         let compact = ctx.preferences.density == PresentationDensity::Compact;
 
-        let calls = ctx
-            .details()
+        let linked_codemode = ctx
+            .activities
+            .by_tool_call(ctx.tool_call_id)
+            .filter(|activity| activity.kind == CODEMODE_TOOL_NAME);
+        let activity_detail = linked_codemode.and_then(|activity| {
+            activity
+                .detail
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        });
+
+        let calls = activity_detail
+            .as_ref()
             .and_then(|d| d.get("calls"))
             .and_then(Value::as_array)
+            .or_else(|| {
+                ctx.details()
+                    .and_then(|d| d.get("calls"))
+                    .and_then(Value::as_array)
+            })
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let running_calls = calls
@@ -134,54 +156,142 @@ impl ToolPresenter for CodemodePresenter {
             body.push(ViewBlock::Tree { nodes });
         }
 
-        let output = extract_text(ctx);
-        let trimmed = output.trim();
-        if !trimmed.is_empty() {
-            let output_lines: Vec<&str> = trimmed.split('\n').collect();
-            let limit = if ctx.expanded {
-                output_lines.len()
-            } else if compact {
-                3
-            } else {
-                6
-            };
-            let shown = output_lines
-                .iter()
-                .take(limit)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
-            body.push(ViewBlock::Line(ViewLine::default()));
-            body.push(ViewBlock::Paragraph {
-                text: shown,
-                style: ViewStyle::semantic(if ctx.is_error {
-                    SemanticColor::Error
-                } else {
-                    SemanticColor::ToolOutput
-                }),
-                max_lines: None,
-                tail: false,
-            });
-            if output_lines.len() > limit {
-                body.push(ViewBlock::Line(ViewLine::new(vec![
-                    ViewSpan::styled(
-                        format!("... ({} more lines, ", output_lines.len() - limit),
-                        ViewStyle::semantic(SemanticColor::Muted),
-                    ),
-                    ViewSpan::styled(ctx.expand_hint, ViewStyle::semantic(SemanticColor::Dim)),
-                    ViewSpan::styled(" to expand)", ViewStyle::semantic(SemanticColor::Muted)),
-                ])));
+        if let Some(activity) = linked_codemode {
+            let task_id = activity_detail
+                .as_ref()
+                .and_then(|d| d.get("taskId"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| activity.id.as_str());
+            let output_path = activity_detail
+                .as_ref()
+                .and_then(|d| d.get("outputPath"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    ctx.details()
+                        .and_then(|d| d.get("outputPath"))
+                        .and_then(Value::as_str)
+                });
+            let preview_tail = activity_detail
+                .as_ref()
+                .and_then(|d| d.get("previewTail"))
+                .and_then(Value::as_str)
+                .map(|s| s.replace('\r', ""));
+            let (status_label, status_color) = codemode_activity_status(activity.status);
+            let mut status_spans = vec![
+                ViewSpan::styled(
+                    format!("↳ {task_id}{sep}"),
+                    ViewStyle::semantic(SemanticColor::Muted),
+                ),
+                ViewSpan::styled(status_label, ViewStyle::semantic(status_color)),
+            ];
+            if let Some(elapsed_ms) = activity_elapsed_ms(activity) {
+                status_spans.push(ViewSpan::styled(
+                    format!(" {}", format_duration(elapsed_ms as f64)),
+                    ViewStyle::semantic(SemanticColor::Muted),
+                ));
             }
-        } else if ctx.is_error
-            && let Some(err) = ctx.error_message.filter(|s| !s.trim().is_empty())
-        {
+            if let Some(path) = output_path.filter(|p| !p.is_empty()) {
+                status_spans.push(ViewSpan::styled(
+                    format!("{sep}{path}"),
+                    ViewStyle::semantic(SemanticColor::Dim),
+                ));
+            }
             body.push(ViewBlock::Line(ViewLine::default()));
-            body.push(ViewBlock::Paragraph {
-                text: err.trim().to_string(),
-                style: ViewStyle::semantic(SemanticColor::Error),
-                max_lines: None,
-                tail: false,
-            });
+            body.push(ViewBlock::Line(ViewLine::new(status_spans)));
+
+            let display_output = preview_tail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| extract_text(ctx).trim().to_string());
+            if !display_output.is_empty() {
+                let limit = if ctx.expanded {
+                    None
+                } else if compact {
+                    Some(3)
+                } else {
+                    Some(5)
+                };
+                body.push(ViewBlock::Line(ViewLine::default()));
+                body.push(ViewBlock::Paragraph {
+                    text: display_output,
+                    style: ViewStyle::semantic(SemanticColor::ToolOutput),
+                    max_lines: limit,
+                    tail: !ctx.expanded,
+                });
+            }
+        } else {
+            let output = extract_text(ctx);
+            let trimmed = output.trim();
+            if !trimmed.is_empty() {
+                let output_lines: Vec<&str> = trimmed.split('\n').collect();
+                let limit = if ctx.expanded {
+                    output_lines.len()
+                } else if compact {
+                    3
+                } else {
+                    6
+                };
+                let shown = output_lines
+                    .iter()
+                    .take(limit)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                body.push(ViewBlock::Line(ViewLine::default()));
+                body.push(ViewBlock::Paragraph {
+                    text: shown,
+                    style: ViewStyle::semantic(if ctx.is_error {
+                        SemanticColor::Error
+                    } else {
+                        SemanticColor::ToolOutput
+                    }),
+                    max_lines: None,
+                    tail: false,
+                });
+                if output_lines.len() > limit {
+                    body.push(ViewBlock::Line(ViewLine::new(vec![
+                        ViewSpan::styled(
+                            format!("... ({} more lines, ", output_lines.len() - limit),
+                            ViewStyle::semantic(SemanticColor::Muted),
+                        ),
+                        ViewSpan::styled(ctx.expand_hint, ViewStyle::semantic(SemanticColor::Dim)),
+                        ViewSpan::styled(" to expand)", ViewStyle::semantic(SemanticColor::Muted)),
+                    ])));
+                }
+            } else if ctx.is_error
+                && let Some(err) = ctx.error_message.filter(|s| !s.trim().is_empty())
+            {
+                body.push(ViewBlock::Line(ViewLine::default()));
+                body.push(ViewBlock::Paragraph {
+                    text: err.trim().to_string(),
+                    style: ViewStyle::semantic(SemanticColor::Error),
+                    max_lines: None,
+                    tail: false,
+                });
+            }
+
+            if ctx.is_partial() {
+                let mut hint_spans = Vec::new();
+                if let Some(ms) = ctx.duration_ms {
+                    hint_spans.push(ViewSpan::styled(
+                        format!("Elapsed {}", format_duration(ms)),
+                        ViewStyle::semantic(SemanticColor::Muted),
+                    ));
+                    hint_spans.push(ViewSpan::styled(
+                        format!("{sep}Ctrl+B to background"),
+                        ViewStyle::semantic(SemanticColor::Dim),
+                    ));
+                } else {
+                    hint_spans.push(ViewSpan::styled(
+                        "Ctrl+B to background",
+                        ViewStyle::semantic(SemanticColor::Dim),
+                    ));
+                }
+                body.push(ViewBlock::Line(ViewLine::default()));
+                body.push(ViewBlock::Line(ViewLine::new(hint_spans)));
+            }
         }
 
         if let Some(full_path) = ctx
@@ -199,7 +309,20 @@ impl ToolPresenter for CodemodePresenter {
 
         push_result_images(&mut body, ctx.render_result);
 
-        let bg = if ctx.is_partial() {
+        let bg = if let Some(activity) = linked_codemode {
+            if activity.status.is_in_flight() {
+                SemanticColor::ToolPendingBg
+            } else if matches!(
+                activity.status,
+                ActivityStatus::Failed | ActivityStatus::TimedOut
+            ) {
+                SemanticColor::ToolErrorBg
+            } else if activity.status == ActivityStatus::Completed {
+                SemanticColor::ToolSuccessBg
+            } else {
+                SemanticColor::ToolPendingBg
+            }
+        } else if ctx.is_partial() {
             SemanticColor::ToolPendingBg
         } else if ctx.is_error {
             SemanticColor::ToolErrorBg
@@ -349,10 +472,152 @@ fn push_result_images(body: &mut Vec<ViewBlock>, render_result: Option<&Value>) 
     }
 }
 
+fn codemode_activity_status(status: ActivityStatus) -> (&'static str, SemanticColor) {
+    match status {
+        ActivityStatus::Queued => ("queued", SemanticColor::Muted),
+        ActivityStatus::Starting => ("starting", SemanticColor::Accent),
+        ActivityStatus::Running => ("running", SemanticColor::Accent),
+        ActivityStatus::Suspending => ("suspending", SemanticColor::Warning),
+        ActivityStatus::Suspended => ("paused", SemanticColor::Warning),
+        ActivityStatus::Interrupting => ("stopping", SemanticColor::Warning),
+        ActivityStatus::Completed => ("completed", SemanticColor::Success),
+        ActivityStatus::Failed => ("failed", SemanticColor::Error),
+        ActivityStatus::Interrupted => ("stopped", SemanticColor::Warning),
+        ActivityStatus::TimedOut => ("timed out", SemanticColor::Error),
+    }
+}
+
+fn activity_elapsed_ms(activity: &ActivitySnapshot) -> Option<u64> {
+    let start = activity.started_at_ms?;
+    let end = if activity.status.is_in_flight() {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .or(activity.updated_at_ms)?
+    } else {
+        activity.updated_at_ms?
+    };
+    Some(end.saturating_sub(start))
+}
+
 fn format_duration(ms: f64) -> String {
     if ms < 1_000.0 {
         format!("{}ms", ms.round() as u64)
     } else {
         format!("{:.1}s", (ms / 1_000.0).max(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi_core::ToolCallId;
+    use pi_plugin::{ActivityId, ActivityLookup, EmptyActivityLookup, PresentationPreferences};
+    use serde_json::json;
+
+    struct SingleActivity(ActivitySnapshot);
+
+    impl ActivityLookup for SingleActivity {
+        fn get(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
+            (self.0.id == *id).then_some(&self.0)
+        }
+
+        fn by_tool_call(&self, id: &ToolCallId) -> Option<&ActivitySnapshot> {
+            (self.0.linked_tool_call_id.as_ref() == Some(id)).then_some(&self.0)
+        }
+
+        fn all(&self) -> Vec<&ActivitySnapshot> {
+            vec![&self.0]
+        }
+    }
+
+    #[test]
+    fn codemode_presenter_subscribes_and_renders_linked_activity_and_ctrl_b_hint() {
+        let presenter = CodemodePresenter;
+        assert!(presenter.subscribes_to_activities("codemode"));
+
+        let args = json!({"code": "await tools.bash({command: 'sleep 10'});"});
+        let tool_call_id = ToolCallId::new("cm-1");
+        let empty = EmptyActivityLookup;
+        let partial_ctx = ToolPresentationContext {
+            tool_call_id: &tool_call_id,
+            tool_name: "codemode",
+            args: &args,
+            render_result: None,
+            preview: None,
+            is_pending: false,
+            is_running: true,
+            is_error: false,
+            error_message: None,
+            fallback_output: None,
+            fallback_detail: None,
+            duration_ms: Some(1_200.0),
+            expanded: false,
+            expand_hint: "ctrl+o",
+            width: 100,
+            cwd: "/tmp",
+            preferences: PresentationPreferences::default(),
+            activities: &empty,
+        };
+        let partial = presenter.present_tool(&partial_ctx, &|| None).unwrap();
+        let partial_lines: String = partial
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ViewBlock::Line(l) => {
+                    Some(l.spans.iter().map(|s| s.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(partial_lines.contains("Ctrl+B to background"));
+
+        let lookup = SingleActivity(ActivitySnapshot {
+            id: ActivityId::new("bg-2"),
+            parent_id: None,
+            linked_tool_call_id: Some(tool_call_id.clone()),
+            kind: "codemode".into(),
+            status: ActivityStatus::Running,
+            status_bar_label: Some("bg-2: codemode (bash · 0/1 calls)".into()),
+            status_bar_compact_label: Some("bg-2".into()),
+            started_at_ms: Some(1_000),
+            updated_at_ms: Some(5_000),
+            detail: Some(crate::raw(&json!({
+                "taskId": "bg-2",
+                "outputPath": "/tmp/pi-codemode-bg2.log",
+                "previewTail": "step 1 ok",
+                "calls": [{"name": "bash", "status": "running"}]
+            }))),
+        });
+        let linked_ctx = ToolPresentationContext {
+            is_running: false,
+            activities: &lookup,
+            ..partial_ctx
+        };
+        let linked = presenter.present_tool(&linked_ctx, &|| None).unwrap();
+        assert_eq!(
+            linked.frame,
+            FrameStyle::Boxed {
+                bg: Some(StyleColor::semantic(SemanticColor::ToolPendingBg)),
+            }
+        );
+        let rendered_text: String = linked
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ViewBlock::Line(l) => {
+                    Some(l.spans.iter().map(|s| s.text.as_str()).collect::<String>())
+                }
+                ViewBlock::Paragraph { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_text.contains("bg-2"));
+        assert!(rendered_text.contains("running"));
+        assert!(rendered_text.contains("step 1 ok"));
+        assert!(rendered_text.contains("/tmp/pi-codemode-bg2.log"));
     }
 }

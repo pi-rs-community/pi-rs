@@ -57,6 +57,7 @@ pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
+pi-tool-support.workspace = true
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 serde.workspace = true

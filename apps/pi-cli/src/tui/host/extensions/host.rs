@@ -24,31 +24,16 @@ pub(in crate::tui) fn set_progress(active: bool) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-pub(in crate::tui) fn set_program_status(
-    state: &str,
-    text: Option<&str>,
-    progress: Option<u8>,
-) -> Result<(), String> {
-    if !matches!(state, "working" | "error" | "success" | "clear") {
-        return Err(format!("Unknown program status: {state}"));
-    }
-    let mut sequence = format!("\x1b]7501;state={state}");
-    if state != "clear" {
-        sequence.push_str(":app=pi");
-        if let Some(text) = text {
-            let text: String = text
-                .chars()
-                .filter(|c| !c.is_control() && !matches!(c, ':' | ';' | '='))
-                .collect();
-            sequence.push_str(&format!(":text={text}"));
-        }
-        if let Some(progress) = progress {
-            sequence.push_str(&format!(":progress={}", progress.min(100)));
-        }
-    }
-    sequence.push_str("\x1b\\");
+pub(in crate::tui) fn write_raw_osc(sequence: &str) -> Result<(), String> {
     crossterm::execute!(std::io::stdout(), crossterm::style::Print(sequence))
         .map_err(|error| error.to_string())
+}
+
+pub(in crate::tui) fn write_program_status(
+    status: &crate::tui::platform::program_protocol::ProgramStatus,
+) -> Result<(), String> {
+    let sequence = crate::tui::platform::program_protocol::format_program_status(status);
+    write_raw_osc(&sequence)
 }
 
 pub(in crate::tui) fn theme(name: &str) -> Option<crate::tui::terminal::UiPalette> {
@@ -120,6 +105,7 @@ async fn edit(text: String, command: Option<String>, cwd: &Path) -> Result<Strin
         .args(parts)
         .arg(&path)
         .current_dir(cwd)
+        .env_remove(crate::tui::platform::program_protocol::PROGRAM_RESUME_TOKEN_ENV)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

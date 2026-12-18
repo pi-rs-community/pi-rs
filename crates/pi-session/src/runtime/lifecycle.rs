@@ -17,14 +17,14 @@ use super::options::SessionPersistenceConfig;
 use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
 use super::{Generation, bridge};
-#[cfg(test)]
-use crate::SessionJournal;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
-    SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent,
-    SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
+    SessionHeader, SessionIdentity, SessionModel, SessionOptions, SessionStartEvent, SessionStore,
+    ThinkingLevelEntry, next_unique_id,
 };
+#[cfg(test)]
+use crate::{SessionJournal, SessionStartReason};
 
 /// A fully constructed generation whose `session_start` lifecycle event has not
 /// been emitted yet.
@@ -80,6 +80,7 @@ impl PreparedGeneration {
 
 impl Generation {
     /// Creates and activates a pure ephemeral generation with no filesystem path or disk I/O.
+    #[cfg(test)]
     pub(crate) async fn create_ephemeral(
         runtime: PiRuntime,
         options: SessionOptions,
@@ -222,6 +223,7 @@ impl Generation {
 
     /// Restores only data state from an already-opened [`SessionStore`].
     /// Plugin code, registries and resources always come from the supplied runtime.
+    #[cfg(test)]
     pub(crate) async fn open_store(
         runtime: PiRuntime,
         log: SessionStore,
@@ -403,6 +405,8 @@ impl Generation {
             lifecycle: SessionLifecycle::new(),
             usage_recording_open: Arc::new(AtomicBool::new(true)),
             events,
+            scope_activities: RwLock::new(None),
+            scope_context: RwLock::new(None),
             activity,
             initial_model_fallback_message: std::sync::Mutex::new(
                 options.initial_model_fallback_message,
@@ -454,6 +458,17 @@ impl Drop for GenerationShutdownGuard<'_> {
         }
         self.0.events.close_observers();
         self.0.runtime.retire_plugin_context();
+        self.0.runtime.agent().set_live_target_resolver(None);
+        *self
+            .0
+            .scope_context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .0
+            .scope_activities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

@@ -299,6 +299,25 @@ async fn run_loop(
     let mut auto_scroll_tick = tokio::time::interval(state::SELECTION_AUTO_SCROLL_INTERVAL);
     auto_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut generation_status_override = None;
+    let mut program_status = crate::tui::platform::program_protocol::ProgramStatusReporter::new(
+        app.session.session_name.clone(),
+    );
+    if let Some(status) = program_status.take_if_changed() {
+        let _ = terminal.set_auto_program_status(status);
+    }
+    let _ = terminal.emit_program_status_query();
+    let mut program_resume =
+        crate::tui::platform::program_protocol::ProgramResumeReporter::from_env();
+    if let Some(reporter) = program_resume.as_mut() {
+        let session_file = session.history().materialized_file_path();
+        let command = crate::tui::platform::program_protocol::build_program_resume_command(
+            session_file.as_deref(),
+            &session_cwd(&session),
+        );
+        if let Some(sequence) = reporter.report(command) {
+            let _ = terminal.write_program_resume_sequence(&sequence);
+        }
+    }
     let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
     let mut surface = ScreenTextSurface::default();
     let mut surface_dirty = true;
@@ -348,6 +367,8 @@ async fn run_loop(
                                 generation_status_override: &mut generation_status_override,
                                 preview_sender: &preview_sender,
                                 cached_terminal_size: &mut cached_terminal_size,
+                                program_status: &mut program_status,
+                                program_resume: &mut program_resume,
                             },
                             true,
                             sync_tx_dirty,
@@ -406,6 +427,8 @@ async fn run_loop(
                             generation_status_override: &mut generation_status_override,
                             preview_sender: &preview_sender,
                             cached_terminal_size: &mut cached_terminal_size,
+                            program_status: &mut program_status,
+                            program_resume: &mut program_resume,
                         },
                         do_snapshot_sync,
                         do_transcript_dirty,
@@ -458,6 +481,8 @@ async fn run_loop(
                             generation_status_override: &mut generation_status_override,
                             preview_sender: &preview_sender,
                             cached_terminal_size: &mut cached_terminal_size,
+                            program_status: &mut program_status,
+                            program_resume: &mut program_resume,
                         },
                         true,
                         sync_tx_dirty,
@@ -513,9 +538,27 @@ async fn run_loop(
                 let mut next_update = session_update;
                 let mut applied_events = false;
                 let mut saw_reset_or_quit = false;
+                let mut check_resume_after_events = false;
                 for _ in 0..MAX_DRAINED_SESSION_UPDATES {
                     match next_update {
                         Some(SessionUpdate::Event { event, .. }) => {
+                            if let Some(status) = program_status.handle_session_event(&event) {
+                                let _ = terminal.set_auto_program_status(status);
+                            }
+                            if matches!(
+                                &event,
+                                pi_session::AgentSessionEvent::Agent(agent_event)
+                                    if matches!(
+                                        agent_event.as_ref(),
+                                        pi_core::AgentEvent::MessageEnd { .. }
+                                    )
+                            ) || matches!(
+                                event,
+                                pi_session::AgentSessionEvent::AgentSettled { .. }
+                                    | pi_session::AgentSessionEvent::EntryAppended { .. }
+                            ) {
+                                check_resume_after_events = true;
+                            }
                             app.viewport.screen_selection = None;
                             app.apply_session_event(event);
                             applied_events = true;
@@ -533,6 +576,22 @@ async fn run_loop(
                                     status_override: generation_status_override.take(),
                                 },
                             );
+                            if let Some(status) =
+                                program_status.reset(app.session.session_name.clone())
+                            {
+                                let _ = terminal.set_auto_program_status(status);
+                            }
+                            if let Some(reporter) = program_resume.as_mut() {
+                                let session_file = session.history().materialized_file_path();
+                                let command =
+                                    crate::tui::platform::program_protocol::build_program_resume_command(
+                                        session_file.as_deref(),
+                                        &session_cwd(&session),
+                                    );
+                                if let Some(sequence) = reporter.report(command) {
+                                    let _ = terminal.write_program_resume_sequence(&sequence);
+                                }
+                            }
                             applied_events = false;
                             saw_reset_or_quit = true;
                             break;
@@ -547,6 +606,17 @@ async fn run_loop(
                                 detected_palette.terminal_appearance,
                                 SessionRebindScope::LagRecovery,
                             );
+                            if let Some(reporter) = program_resume.as_mut() {
+                                let session_file = session.history().materialized_file_path();
+                                let command =
+                                    crate::tui::platform::program_protocol::build_program_resume_command(
+                                        session_file.as_deref(),
+                                        &session_cwd(&session),
+                                    );
+                                if let Some(sequence) = reporter.report(command) {
+                                    let _ = terminal.write_program_resume_sequence(&sequence);
+                                }
+                            }
                             applied_events = false;
                             saw_reset_or_quit = true;
                             break;
@@ -564,7 +634,21 @@ async fn run_loop(
                     }
                 }
                 if applied_events {
-                    app.sync_snapshot(&session.snapshot());
+                    let snapshot = session.snapshot();
+                    if check_resume_after_events
+                        && let Some(reporter) = program_resume.as_mut()
+                    {
+                        let session_file = session.history().materialized_file_path();
+                        let command =
+                            crate::tui::platform::program_protocol::build_program_resume_command(
+                                session_file.as_deref(),
+                                &session_cwd(&session),
+                            );
+                        if let Some(sequence) = reporter.report_if_none(command) {
+                            let _ = terminal.write_program_resume_sequence(&sequence);
+                        }
+                    }
+                    app.sync_snapshot(&snapshot);
                     let _ = drain_tui_effects_and_commands(
                         &mut app,
                         &session,
@@ -1022,6 +1106,8 @@ async fn run_loop(
                 generation_status_override: &mut generation_status_override,
                 preview_sender: &preview_sender,
                 cached_terminal_size: &mut cached_terminal_size,
+                program_status: &mut program_status,
+                program_resume: &mut program_resume,
             },
             sync_snapshot,
             transcript_dirty,
@@ -1030,6 +1116,11 @@ async fn run_loop(
         if mark_redraw {
             redraw_pending = true;
         }
+    }
+    if let Some(reporter) = program_resume.as_mut()
+        && let Some(sequence) = reporter.clear()
+    {
+        let _ = terminal.write_program_resume_sequence(&sequence);
     }
     session.abort();
     session.abort_shell();
@@ -1331,6 +1422,10 @@ async fn process_terminal_input_batch(
                     }
                 }
                 if let Some(raw) = packet.data.as_deref() {
+                    if crate::tui::platform::program_protocol::is_program_status_reply(raw) {
+                        let _ = ctx.terminal.on_program_status_reply();
+                        continue;
+                    }
                     if let Some(next_appearance) = terminal::parse_color_scheme_report(raw) {
                         ctx.detected_palette.terminal_appearance = next_appearance;
                         if ctx.app.host.theme_override.is_none() {
@@ -1588,6 +1683,8 @@ struct PostEventContext<'a> {
     generation_status_override: &'a mut Option<String>,
     preview_sender: &'a tokio::sync::mpsc::UnboundedSender<EditPreviewDone>,
     cached_terminal_size: &'a mut Option<ratatui::layout::Size>,
+    program_status: &'a mut crate::tui::platform::program_protocol::ProgramStatusReporter,
+    program_resume: &'a mut Option<crate::tui::platform::program_protocol::ProgramResumeReporter>,
 }
 
 async fn sync_post_event_state(
@@ -1608,6 +1705,8 @@ async fn sync_post_event_state(
         generation_status_override,
         preview_sender,
         cached_terminal_size,
+        program_status,
+        program_resume,
     } = ctx;
     let app: &mut App = app;
     let terminal: &mut TerminalSession = terminal;
@@ -1654,6 +1753,16 @@ async fn sync_post_event_state(
                 app.status = format!("Error: {error}");
             }
         }
+        if let Some(reporter) = program_resume.as_mut() {
+            let session_file = session.history().materialized_file_path();
+            let command = crate::tui::platform::program_protocol::build_program_resume_command(
+                session_file.as_deref(),
+                &cwd,
+            );
+            if let Some(sequence) = reporter.report_again(command) {
+                let _ = terminal.write_program_resume_sequence(&sequence);
+            }
+        }
     }
     if let Some(request) = app.modal.pending_auth.take() {
         match request.operation {
@@ -1697,6 +1806,7 @@ async fn sync_post_event_state(
             }
         }
     }
+    sync_program_status_blocked_and_name(app, terminal, program_status);
     if sync_snapshot {
         let size = match *cached_terminal_size {
             Some(size) => size,
@@ -1776,6 +1886,44 @@ async fn sync_post_event_state(
     }
     spawn_pending_edit_previews(app, preview_sender);
     Ok(())
+}
+
+fn sync_program_status_blocked_and_name(
+    app: &App,
+    terminal: &mut TerminalSession,
+    program_status: &mut crate::tui::platform::program_protocol::ProgramStatusReporter,
+) {
+    use crate::tui::platform::program_protocol::{BlockedKind, BlockedStatus};
+
+    if let Some(status) = program_status.set_session_name(app.session.session_name.clone()) {
+        let _ = terminal.set_auto_program_status(status);
+    }
+
+    let trust_blocked = app.modal.trust_prompt.as_ref().map(|prompt| {
+        BlockedStatus::from_dialog(
+            BlockedKind::Permission,
+            &format!("Trust project {}", prompt.cwd.display()),
+        )
+    });
+    if let Some(status) = program_status.set_blocked("trust-prompt", trust_blocked) {
+        let _ = terminal.set_auto_program_status(status);
+    }
+
+    let login_blocked = app.modal.login_dialog.as_ref().map(|dialog| BlockedStatus {
+        kind: BlockedKind::Auth,
+        message: format!("Log in to {}", dialog.provider),
+    });
+    if let Some(status) = program_status.set_blocked("login", login_blocked) {
+        let _ = terminal.set_auto_program_status(status);
+    }
+
+    let overlay_blocked = app.host.plugin_overlay.as_ref().map(|_| BlockedStatus {
+        kind: BlockedKind::Question,
+        message: "Waiting for input".to_owned(),
+    });
+    if let Some(status) = program_status.set_blocked("plugin-overlay", overlay_blocked) {
+        let _ = terminal.set_auto_program_status(status);
+    }
 }
 
 #[cfg(test)]

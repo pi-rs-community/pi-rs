@@ -3,13 +3,13 @@ use std::time::Instant;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use pi_core::{
-    AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal, Message,
-    RunId, SuspendReason, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult,
-    ToolResultMessage,
+    AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal,
+    Environment, Message, RunId, SuspendReason, ToolCall, ToolCallId, ToolExecutionMode,
+    ToolReplay, ToolResult, ToolResultMessage,
 };
 use pi_plugin::{
-    FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent, ToolContext,
-    ToolResultEvent, ToolUpdateSink,
+    ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
+    ToolContext, ToolResultEvent, ToolUpdateSink,
 };
 
 use crate::AgentEventSink;
@@ -17,6 +17,30 @@ use crate::AgentEventSink;
 mod nested;
 
 use nested::{InvocationLifetime, InvocationNestedExecutor};
+
+/// Generation-local execution target resolved dynamically for detached nested tool execution.
+#[derive(Clone)]
+pub struct LiveSchedulerTarget {
+    pub registries: Arc<FrozenRegistries>,
+    pub plugins: Arc<PluginDriver>,
+    pub context_parts: ContextParts,
+}
+
+/// Failure while resolving the active runtime generation for detached nested tool execution.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LiveTargetError {
+    #[error("runtime scope closed")]
+    Closed,
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// Resolves the live runtime generation for detached nested tool calls that outlive
+/// a single generation (for example, background `codemode` scripts surviving `/reload`).
+#[async_trait::async_trait]
+pub trait LiveTargetResolver: Send + Sync {
+    async fn resolve_live(&self) -> Result<LiveSchedulerTarget, LiveTargetError>;
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolExecutionIntent {
@@ -185,6 +209,9 @@ pub struct ToolScheduler {
     nested_assistant: Option<Arc<AssistantMessage>>,
     intent_sink: Option<Arc<dyn ToolIntentSink>>,
     active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
+    live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
+    context_parts_override: Option<ContextParts>,
+    env_override: Option<Environment>,
 }
 
 impl ToolScheduler {
@@ -221,6 +248,9 @@ impl ToolScheduler {
             nested_assistant: None,
             intent_sink: None,
             active_detach: None,
+            live_target_resolver: None,
+            context_parts_override: None,
+            env_override: None,
         }
     }
 
@@ -236,6 +266,15 @@ impl ToolScheduler {
         active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     ) -> Self {
         self.active_detach = active_detach;
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_target_resolver(
+        mut self,
+        live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
+    ) -> Self {
+        self.live_target_resolver = live_target_resolver;
         self
     }
 
@@ -743,20 +782,27 @@ impl ToolScheduler {
 
         let lifetime = InvocationLifetime::new();
         let is_nested = self.parent_call_id.is_some();
-        let mut tool_context =
-            ToolContext::with_plugin_context(lifetime.signal(), self.plugins.context_parts())
-                .with_detach_signal(if is_nested {
-                    DetachSignal::none()
-                } else {
-                    detach_signal.clone()
-                })
-                .with_nested(is_nested)
-                .with_run_id(run_id.clone())
-                .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
+        let context_parts = self
+            .context_parts_override
+            .clone()
+            .unwrap_or_else(|| self.plugins.context_parts());
+        let mut tool_context = ToolContext::with_plugin_context(lifetime.signal(), context_parts)
+            .with_detach_signal(if is_nested {
+                DetachSignal::none()
+            } else {
+                detach_signal.clone()
+            })
+            .with_nested(is_nested)
+            .with_run_id(run_id.clone())
+            .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
+        if let Some(env) = &self.env_override {
+            tool_context = tool_context.with_env(env.clone());
+        }
         if self.parent_call_id.is_none() {
             let nested_tools = self.nested_catalog.clone().unwrap_or_default();
             let executor = InvocationNestedExecutor::new(
-                self.clone(),
+                self,
+                tool_context.env().clone(),
                 run_id.clone(),
                 self.nested_assistant
                     .clone()
@@ -1153,23 +1199,30 @@ impl ToolScheduler {
 
         let lifetime = InvocationLifetime::new();
         let is_nested = self.parent_call_id.is_some();
-        let mut tool_context =
-            ToolContext::with_plugin_context(lifetime.signal(), self.plugins.context_parts())
-                .with_detach_signal(if is_nested {
-                    DetachSignal::none()
-                } else {
-                    detach_signal.clone()
-                })
-                .with_nested(is_nested)
-                .with_run_id(run_id.clone())
-                .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
+        let context_parts = self
+            .context_parts_override
+            .clone()
+            .unwrap_or_else(|| self.plugins.context_parts());
+        let mut tool_context = ToolContext::with_plugin_context(lifetime.signal(), context_parts)
+            .with_detach_signal(if is_nested {
+                DetachSignal::none()
+            } else {
+                detach_signal.clone()
+            })
+            .with_nested(is_nested)
+            .with_run_id(run_id.clone())
+            .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
+        if let Some(env) = &self.env_override {
+            tool_context = tool_context.with_env(env.clone());
+        }
         // The first slice supports a model-issued compositor calling ordinary
         // tools. Further nesting needs an explicit reentrant scheduling model;
         // it must never silently bypass a sequential tool's exclusive lease.
         if self.parent_call_id.is_none() {
             let nested_tools = self.nested_catalog.clone().unwrap_or_default();
             let executor = InvocationNestedExecutor::new(
-                self.clone(),
+                self,
+                tool_context.env().clone(),
                 run_id.clone(),
                 self.nested_assistant
                     .clone()
@@ -1515,11 +1568,18 @@ impl ToolScheduler {
                     // A cancelled compositor may own futures awaiting nested
                     // calls. Drop it first, then finish those tracked pipelines
                     // before the parent's result hook and terminal end event.
-                    lifetime.close();
+                    // When the compositor transferred ownership to a background
+                    // task via `detach_nested_lifetime`, leave the lifetime open.
+                    let detached = lifetime.is_detached();
+                    if !detached {
+                        lifetime.close();
+                    }
                     drop(execution);
-                    let nested_usage = lifetime.settle().await;
-                    if interrupted {
-                        result.usage = nested_usage.map(Box::new);
+                    if !detached {
+                        let nested_usage = lifetime.settle().await;
+                        if interrupted {
+                            result.usage = nested_usage.map(Box::new);
+                        }
                     }
                     // Dropping the execution future closes its update sink. Drain
                     // updates accepted before settlement; sends after settlement fail
@@ -1528,7 +1588,7 @@ impl ToolScheduler {
                         Self::emit_update(&events, signal, &call, update).await;
                     }
                     // Retained contexts and unawaited nested calls lose their
-                    // capability as soon as the owning tool settles.
+                    // capability as soon as the owning tool settles unless detached.
                     drop(lifetime);
                     (
                         source_index,

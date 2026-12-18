@@ -17,6 +17,7 @@ use super::generation::{
 };
 use super::latch::ManagedOwnerLatch;
 use super::options::SessionPersistenceConfig;
+use super::runtime_scope::LiveRuntimeScope;
 use crate::runtime::{Generation, PreparedGeneration, SessionRecoveryPlan};
 use crate::{
     ForkOptions, ForkPosition, GenerationHandle, OpenedJournal, SessionBeforeForkEvent,
@@ -117,13 +118,22 @@ pub(crate) struct SessionSlot {
 
 pub(crate) struct SessionSlotInner {
     current: watch::Sender<Arc<Generation>>,
-    runtime_scope: std::sync::Mutex<LiveRuntimeScopeId>,
+    runtime_scope: std::sync::Mutex<Arc<LiveRuntimeScope>>,
     persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
     state: Arc<SessionSlotState>,
     shutdown_gate: tokio::sync::Mutex<()>,
     factory: Option<Arc<dyn SessionGenerationFactory>>,
     generation_overlay: SessionGenerationOverlay,
+}
+
+impl Drop for SessionSlotInner {
+    fn drop(&mut self) {
+        self.runtime_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
+    }
 }
 
 #[derive(Default)]
@@ -174,10 +184,34 @@ struct CloseObservation<'a>(&'a SessionSlot);
 
 impl Drop for CloseObservation<'_> {
     fn drop(&mut self) {
-        // Wake observers even when shutdown is cancelled while awaiting a hook.
+        // Wake observers and close the live runtime scope even when shutdown
+        // is cancelled while awaiting a hook.
+        self.0.runtime_scope_handle().close();
         self.0.inner.current.send_modify(|_| {
             self.0.inner.state.closed.store(true, Ordering::Release);
         });
+    }
+}
+
+struct ScopeTransitionGuard {
+    scope: Option<Arc<LiveRuntimeScope>>,
+}
+
+impl ScopeTransitionGuard {
+    fn new(scope: Arc<LiveRuntimeScope>) -> Self {
+        Self { scope: Some(scope) }
+    }
+
+    fn disarm(&mut self) {
+        self.scope = None;
+    }
+}
+
+impl Drop for ScopeTransitionGuard {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            scope.close();
+        }
     }
 }
 
@@ -382,7 +416,7 @@ impl SessionSlot {
             reason: SessionStartReason::Startup,
             previous_session_file: None,
         };
-        let runtime_scope = LiveRuntimeScopeId::new();
+        let runtime_scope = LiveRuntimeScope::new();
         let candidate = Self::prepare_session(
             factory.as_ref(),
             initial_target,
@@ -390,7 +424,7 @@ impl SessionSlot {
             generation_overlay.clone(),
             initial_state,
             None,
-            runtime_scope,
+            runtime_scope.id(),
             Some(Arc::clone(&owner_latch)),
         )
         .await?;
@@ -401,6 +435,7 @@ impl SessionSlot {
         if let Some(seed) = initial_context {
             prepared.session().initialize_isolated_context(seed).await?;
         }
+        runtime_scope.attach_to_generation(&prepared.session());
         let session = prepared.activate(start_event).await;
         let slot = Self::from_parts(
             session,
@@ -419,21 +454,24 @@ impl SessionSlot {
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
         let snapshot = snapshot_for_persistence(&persistence);
-        let generation = match persistence {
-            SessionPersistenceConfig::Ephemeral => {
-                Generation::create_ephemeral(runtime, options).await?
-            }
-            persistence => {
-                Generation::prepare_create_with_persistence(runtime, persistence, options)
-                    .await?
-                    .activate(SessionStartEvent {
-                        reason: SessionStartReason::Startup,
-                        previous_session_file: None,
-                    })
-                    .await
-            }
-        };
-        Ok(Self::standalone(generation, snapshot))
+        let runtime_scope = LiveRuntimeScope::new();
+        let prepared =
+            Generation::prepare_create_with_persistence(runtime, persistence, options).await?;
+        runtime_scope.attach_to_generation(&prepared.session());
+        let generation = prepared
+            .activate(SessionStartEvent {
+                reason: SessionStartReason::Startup,
+                previous_session_file: None,
+            })
+            .await;
+        Ok(Self::from_parts(
+            generation,
+            None,
+            None,
+            SessionGenerationOverlay::default(),
+            runtime_scope,
+            snapshot,
+        ))
     }
 
     pub(super) async fn open_standalone(
@@ -451,22 +489,25 @@ impl SessionSlot {
         options: SessionOptions,
     ) -> Result<Self, SessionError> {
         let snapshot = snapshot_for_existing_store(&log);
-        let generation = Generation::open_store(runtime, log, options).await?;
-        Ok(Self::standalone(generation, snapshot))
-    }
-
-    pub(crate) fn standalone(
-        generation: Arc<Generation>,
-        persistence: SessionPersistenceSnapshot,
-    ) -> Self {
-        Self::from_parts(
+        let recovery = SessionRecoveryPlan::prepare(&log)?;
+        let runtime_scope = LiveRuntimeScope::new();
+        let prepared =
+            Generation::prepare_reuse_with_recovery(runtime, log, options, recovery).await?;
+        runtime_scope.attach_to_generation(&prepared.session());
+        let generation = prepared
+            .activate(SessionStartEvent {
+                reason: SessionStartReason::Startup,
+                previous_session_file: None,
+            })
+            .await;
+        Ok(Self::from_parts(
             generation,
             None,
             None,
             SessionGenerationOverlay::default(),
-            LiveRuntimeScopeId::new(),
-            persistence,
-        )
+            runtime_scope,
+            snapshot,
+        ))
     }
 
     fn from_parts(
@@ -474,9 +515,10 @@ impl SessionSlot {
         factory: Option<Arc<dyn SessionGenerationFactory>>,
         owner_latch: Option<Arc<ManagedOwnerLatch>>,
         generation_overlay: SessionGenerationOverlay,
-        runtime_scope: LiveRuntimeScopeId,
+        runtime_scope: Arc<LiveRuntimeScope>,
         persistence: SessionPersistenceSnapshot,
     ) -> Self {
+        runtime_scope.enter_live(Arc::clone(&session));
         let (current, _) = watch::channel(session);
         Self {
             inner: Arc::new(SessionSlotInner {
@@ -528,12 +570,14 @@ impl SessionSlot {
         Arc::clone(&self.inner.state.submission_abort_epoch)
     }
 
-    fn runtime_scope(&self) -> LiveRuntimeScopeId {
-        *self
-            .inner
-            .runtime_scope
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn runtime_scope_handle(&self) -> Arc<LiveRuntimeScope> {
+        Arc::clone(
+            &self
+                .inner
+                .runtime_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn require_factory(&self) -> Result<&dyn SessionGenerationFactory, SessionError> {
@@ -590,7 +634,7 @@ impl SessionSlot {
     fn publish(
         &self,
         next: Arc<Generation>,
-        runtime_scope: LiveRuntimeScopeId,
+        runtime_scope: Arc<LiveRuntimeScope>,
         persistence: SessionPersistenceSnapshot,
     ) {
         self.inner.current.send_modify(|current| {
@@ -600,15 +644,18 @@ impl SessionSlot {
                 .inner
                 .runtime_scope
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime_scope;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&runtime_scope);
             *self
                 .inner
                 .persistence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
-            *current = next;
+            *current = Arc::clone(&next);
             self.inner.state.epoch.fetch_add(1, Ordering::Release);
         });
+        // Wake background tasks waiting across the reload barrier strictly after
+        // G2 has finished session_start activation AND subscribers see G2.
+        runtime_scope.enter_live(next);
     }
 
     pub(crate) async fn transition(
@@ -811,7 +858,8 @@ impl SessionSlot {
             reason: SessionStartReason::Fork,
             previous_session_file,
         };
-        let runtime_scope = LiveRuntimeScopeId::new();
+        let current_scope = self.runtime_scope_handle();
+        let next_scope = LiveRuntimeScope::new();
         let candidate = Self::prepare_session(
             factory,
             SessionTarget::reuse_store(fork),
@@ -819,7 +867,7 @@ impl SessionSlot {
             self.inner.generation_overlay.clone(),
             None,
             None,
-            runtime_scope,
+            next_scope.id(),
             self.replacement_owner_latch(),
         )
         .await?;
@@ -833,14 +881,18 @@ impl SessionSlot {
             session: prepared,
             persistence,
         } = candidate;
+        let mut scope_guard = ScopeTransitionGuard::new(Arc::clone(&next_scope));
+        current_scope.close();
         current
             .shutdown_with(SessionShutdownEvent {
                 reason: SessionShutdownReason::Fork,
                 target_session_file,
             })
             .await;
+        next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start_event).await;
-        self.publish(next, runtime_scope, persistence);
+        self.publish(next, next_scope, persistence);
+        scope_guard.disarm();
         if let Some(guard) = publication_guard {
             guard.commit();
         }
@@ -909,6 +961,7 @@ impl SessionSlot {
         self.bump_submission_abort_epoch();
         let _transition = current.begin_replacement().await?;
         let _close = CloseObservation(self);
+        self.runtime_scope_handle().close();
         current.shutdown().await;
         Ok(())
     }
@@ -937,10 +990,12 @@ impl SessionSlot {
                 .map(|tool| tool.name)
                 .collect()
         });
-        let runtime_scope = if start.reason == SessionStartReason::Reload {
-            self.runtime_scope()
+        let is_reload = start.reason == SessionStartReason::Reload;
+        let current_scope = self.runtime_scope_handle();
+        let next_scope = if is_reload {
+            Arc::clone(&current_scope)
         } else {
-            LiveRuntimeScopeId::new()
+            LiveRuntimeScope::new()
         };
         let candidate = Self::prepare_session(
             self.require_factory()?,
@@ -949,7 +1004,7 @@ impl SessionSlot {
             self.inner.generation_overlay.clone(),
             initial_state,
             reload_registered_tools,
-            runtime_scope,
+            next_scope.id(),
             self.replacement_owner_latch(),
         )
         .await?;
@@ -970,9 +1025,17 @@ impl SessionSlot {
             session: prepared,
             persistence,
         } = candidate;
+        let mut scope_guard = ScopeTransitionGuard::new(Arc::clone(&next_scope));
+        if is_reload {
+            current_scope.enter_reloading();
+        } else {
+            current_scope.close();
+        }
         current.shutdown_with(shutdown).await;
+        next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start).await;
-        self.publish(next, runtime_scope, persistence);
+        self.publish(next, next_scope, persistence);
+        scope_guard.disarm();
         if let Some(publication) = publication {
             publication.commit();
         }

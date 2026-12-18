@@ -325,6 +325,27 @@ impl AgentSessionEventHub {
         self.publish(AgentSessionEvent::PluginError { diagnostic }, |_| {});
     }
 
+    pub(crate) fn seed_activities(&self, activities: Vec<pi_plugin::ActivitySnapshot>) {
+        if activities.is_empty() {
+            return;
+        }
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for activity in activities {
+            if let Some(existing) = snapshot
+                .activities
+                .iter_mut()
+                .find(|entry| entry.id == activity.id)
+            {
+                *existing = activity;
+            } else {
+                snapshot.activities.push(activity);
+            }
+        }
+    }
+
     pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
         self.publish(
             AgentSessionEvent::ActivityUpdated {

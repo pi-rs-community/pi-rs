@@ -242,13 +242,14 @@ const fn is_activity_segment(segment: StarlineSegment) -> bool {
 
 fn activity_row_action(row: &ActivityRow, key: TuiKeyCode) -> Option<PopoverAction> {
     use pi_plugin::ActivityStatus;
-    let safe_shell_id = !row.id.is_empty() && !row.id.chars().any(char::is_whitespace);
+    let safe_task_id = !row.id.is_empty() && !row.id.chars().any(char::is_whitespace);
+    let is_bg_task = matches!(row.kind.as_str(), "shell" | "codemode");
     match key {
         TuiKeyCode::Char('x') => {
             if !row.status.is_in_flight() {
                 return None;
             }
-            if row.kind == "shell" && safe_shell_id {
+            if is_bg_task && safe_task_id {
                 Some(PopoverAction::RunCommand(format!("/tasks stop {}", row.id)))
             } else if row.kind == "subagent" {
                 Some(PopoverAction::RunCommand(format!(
@@ -260,7 +261,7 @@ fn activity_row_action(row: &ActivityRow, key: TuiKeyCode) -> Option<PopoverActi
             }
         }
         TuiKeyCode::Enter | TuiKeyCode::Char('l') => {
-            if row.kind == "shell" && safe_shell_id {
+            if is_bg_task && safe_task_id {
                 Some(PopoverAction::RunCommand(format!("/tasks log {}", row.id)))
             } else {
                 None
@@ -451,7 +452,9 @@ impl TuiOverlay for PillPopoverOverlay {
                 .effective_activity_selection(rows)
                 .and_then(|i| rows.get(i));
             match sel {
-                Some(row) if row.kind == "shell" => " ↑/↓ · x stop · Enter log · esc ",
+                Some(row) if matches!(row.kind.as_str(), "shell" | "codemode") => {
+                    " ↑/↓ · x stop · Enter log · esc "
+                }
                 Some(row) if row.kind == "subagent" => " ↑/↓ · p/r pause/resume · x stop · esc ",
                 Some(_) => " ↑/↓ select · esc ",
                 None => " esc to close ",

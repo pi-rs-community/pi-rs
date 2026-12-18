@@ -84,9 +84,9 @@ pub(super) fn build_pills(
         .filter(|a| a.status.is_in_flight())
         .collect();
     let active_activity_count = active_activities.len();
-    let active_shell_count = active_activities
+    let active_bg_task_count = active_activities
         .iter()
-        .filter(|a| a.kind == "shell")
+        .filter(|a| matches!(a.kind.as_str(), "shell" | "codemode"))
         .count();
 
     let active_model = if !env.active_model.is_empty() {
@@ -293,9 +293,9 @@ pub(super) fn build_pills(
             }
             StarlineSegment::Subagents => {
                 if active_activity_count > 0 {
-                    let prefix = if active_shell_count == active_activity_count {
+                    let prefix = if active_bg_task_count == active_activity_count {
                         if use_nerd { "󰆍 " } else { "bg:" }
-                    } else if active_shell_count > 0 {
+                    } else if active_bg_task_count > 0 {
                         if use_nerd { "󱜙 " } else { "tasks:" }
                     } else if use_nerd {
                         "󱜙 "

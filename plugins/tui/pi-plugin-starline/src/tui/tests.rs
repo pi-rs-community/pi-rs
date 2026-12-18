@@ -1292,3 +1292,70 @@ fn starline_activities_reads_real_subagent_suspend_summary_and_pins_preview_with
         "expected real subagent lastReport.summary in pinned preview:\n{text2}"
     );
 }
+
+#[test]
+fn codemode_activity_renders_bg_pill_and_supports_stop_and_log_popover_actions() {
+    let (runtime, _host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(Arc::clone(&ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: false },
+        extension_statuses: Vec::new(),
+    };
+    let runtime_env = sample_runtime_env();
+
+    let rows = vec![ActivitySnapshot {
+        id: ActivityId::new("bg-3"),
+        parent_id: None,
+        linked_tool_call_id: None,
+        kind: "codemode".to_string(),
+        status: ActivityStatus::Running,
+        status_bar_label: Some("bg-3: codemode (bash · 1/3 calls)".to_string()),
+        status_bar_compact_label: Some("bg-3".to_string()),
+        started_at_ms: Some(1_000_000),
+        updated_at_ms: Some(1_005_000),
+        detail: Some(raw_detail(serde_json::json!({
+            "taskId": "bg-3",
+            "outputPath": "/tmp/pi-codemode-bg3.log",
+            "previewTail": "[call] start bash: cargo test",
+            "runningCalls": ["bash"],
+            "completedCalls": 1,
+            "totalCalls": 3,
+        }))),
+    }];
+    let activities = TestActivityLookup(rows);
+    let mut env = sample_env(&runtime_env);
+    env.now_ms = 1_005_000;
+    env.activities = &activities;
+    let footer_area = Rect::new(0, 0, 120, 1);
+    let mut footer_buf = Buffer::empty(footer_area);
+    footer.render(footer_area, &mut footer_buf, &env, &host);
+    let footer_text = buffer_text(&footer_buf);
+    assert!(
+        footer_text.contains("bg:1") || footer_text.contains("󰆍 1"),
+        "expected codemode activity to render as a bg pill:\n{footer_text}"
+    );
+
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    let pop_area = Rect::new(0, 0, 68, 10);
+    let mut buf = Buffer::empty(pop_area);
+    pop.render(pop_area, &mut buf, &host);
+    let pop_text = buffer_text(&buf);
+    assert!(pop_text.contains("bg-3: codemode"));
+    assert!(pop_text.contains("x stop · Enter log"));
+
+    let stop = pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('x')), pop_area);
+    assert!(matches!(
+        stop,
+        TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand(cmd)) if cmd == "/tasks stop bg-3"
+    ));
+
+    let log = pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), pop_area);
+    assert!(matches!(
+        log,
+        TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand(cmd)) if cmd == "/tasks log bg-3"
+    ));
+}

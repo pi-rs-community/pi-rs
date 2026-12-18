@@ -8,9 +8,11 @@ pub(crate) struct Source {
     pub timeout: Option<Duration>,
     /// Four UTF-16 code units per estimated token, not UTF-8 bytes.
     pub output_chars: usize,
+    pub background: bool,
 }
 
 const FIELDS: &str = "`max_output_tokens` and `timeout_ms`";
+const FIELDS_WITH_BG: &str = "`max_output_tokens`, `timeout_ms`, and `background`";
 fn whitespace(ch: char) -> bool {
     matches!(
         ch,
@@ -32,7 +34,17 @@ fn integer(value: &Value, max: f64) -> Option<u64> {
 }
 
 impl Source {
+    #[allow(dead_code)]
     pub fn parse(code: &str) -> Result<Self, String> {
+        Self::parse_with_background(code, false)
+    }
+
+    pub fn parse_with_background(code: &str, allow_background: bool) -> Result<Self, String> {
+        let fields_label = if allow_background {
+            FIELDS_WITH_BG
+        } else {
+            FIELDS
+        };
         if code.trim_matches(whitespace).is_empty() {
             return Err("Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`.".into());
         }
@@ -49,6 +61,7 @@ impl Source {
             code: code.into(),
             timeout: None,
             output_chars: 10_000 * 4,
+            background: false,
         };
         let first = code
             .split('\n')
@@ -71,18 +84,23 @@ impl Source {
         let options = options.trim_matches(whitespace);
         if options.is_empty() {
             return Err(format!(
-                "@options must be a JSON object with supported fields {FIELDS}"
+                "@options must be a JSON object with supported fields {fields_label}"
             ));
         }
         let options: Value = serde_json::from_str(options).map_err(|error| {
-            format!("@options must be valid JSON with supported fields {FIELDS}: {error}")
+            format!("@options must be valid JSON with supported fields {fields_label}: {error}")
         })?;
         let fields = options.as_object().ok_or_else(|| {
-            format!("@options must be a JSON object with supported fields {FIELDS}")
+            format!("@options must be a JSON object with supported fields {fields_label}")
         })?;
         for key in fields.keys() {
-            if key != "max_output_tokens" && key != "timeout_ms" {
-                return Err(format!("@options only supports {FIELDS}; got `{key}`"));
+            let allowed = key == "max_output_tokens"
+                || key == "timeout_ms"
+                || (allow_background && key == "background");
+            if !allowed {
+                return Err(format!(
+                    "@options only supports {fields_label}; got `{key}`"
+                ));
             }
         }
         if let Some(value) = fields.get("max_output_tokens") {
@@ -95,6 +113,11 @@ impl Source {
                 .filter(|v| *v > 0)
                 .ok_or("@options field `timeout_ms` must be a positive integer up to 2147483647")?;
             parsed.timeout = Some(Duration::from_millis(millis));
+        }
+        if let Some(value) = fields.get("background") {
+            parsed.background = value
+                .as_bool()
+                .ok_or("@options field `background` must be a boolean")?;
         }
         Ok(parsed)
     }

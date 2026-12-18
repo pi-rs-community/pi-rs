@@ -5214,42 +5214,78 @@ from first-class Rust Ratatui TUI plugins:
   For managed child sessions, `IsolatedSessionHandle::subscribe_progress()` exposes a read-only
   `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakSession`) so background
   progress bridges never create shutdown/drop reference cycles.
-- **Cooperative Tool Detachment & Background Shell Tasks (`pi-core::detach`, `pi-agent`, `pi-shell`, `pi-plugin-bash`, `pi-plugin-powershell`, `pi-coding`, `apps/pi-cli`):**
+- **Cooperative Tool Detachment, `LiveRuntimeScope`, & Unified Background Tasks (`pi-core::detach`, `pi-plugin`, `pi-agent`, `pi-session`, `pi-shell`, `pi-tool-support`, `pi-plugin-bash`, `pi-plugin-powershell`, `pi-plugin-codemode`, `pi-coding`, `pi-plugin-starline`, `apps/pi-cli`):**
   Execution control separates three orthogonal signals: `AbortSignal` (destructive kill/cancel),
   `SuspendSignal` (run-level safepoint pause freezing queues), and `DetachSignal` (`DetachHandle` /
   `DetachSignal` in `pi-core`, carried on `ToolContext::detach_signal()` alongside
   `ToolContext::is_nested()`). Triggering `Session::detach_active_tools()` /
   `Agent::detach_active_tools()` (bound to `Ctrl+B` / `AppAction::BackgroundTask` /
   `"app.task.background"` in `apps/pi-cli`) signals only the active tool batch without aborting work
-  or freezing `steering`/`follow_up` queues: detach-capable tools settle an immediate normal
-  `ToolResult` (zero dangling Pi v4 `ToolCall`s), unstarted later calls in sequential or multi-wave
-  parallel batches settle with an explicit skipped `ToolResult`, and queued steering messages drain
-  immediately on the next turn. Nested tool execution (`InvocationNestedExecutor`, e.g., `codemode`)
-  always receives `DetachSignal::none()` and `is_nested() == true`.
-  - **Detachable shell ownership (`pi-shell`):** `execute_detachable` and
-    `execute_configured_detachable` return `ShellOutcome::{Completed(ShellResult), Detached(Box<DetachedShell>)}`.
-    On detach (guarding against exit-vs-detach races via `try_wait`), `DetachedShell` transfers live
-    ownership of the child process group (`ProcessTree`, preserving Unix `SIGSTOP`/`SIGCONT`
-    `ACTIVE_SHELL_PGIDS` tracking), live rolling `OutputCapture` flushed to its temp log file, and
-    the remaining timeout budget to a background worker driving `DetachedShell::run_to_completion`.
-  - **Deliberate `legacy/pi` divergence (configured shell plugins only):** Bare `BashTool` and
-    `PowerShellTool` remain bit-for-bit oracle-compatible with `legacy/pi`. In interactive primary
-    user sessions (`!is_subagent && matches!(presentation_mode, PresentationMode::Tui | PresentationMode::Rpc)`),
-    `ProductSessionFactory` enables `BackgroundShellRuntime` on `ConfiguredBashPlugin` and
-    `ConfiguredPowerShellPlugin` (no opt-in `Features` flag): `bash`/`powershell` gain an optional
-    `background?: boolean` parameter with a 1500ms startup error-probe window (fast failures still
-    return synchronously), plus `shell_task` (`list`/`status`/`stop`), `/tasks` (`/bg`), live
-    `ActivitySnapshot(kind: "shell", linked_tool_call_id)` updates rendered on shell cards, Tidy
-    groups, and Starline's unified interactive Activities pill/popover, and bounded push completion
-    notifications (`custom_type: "shell_task_settled"`, <= 30 lines / <= 4 KiB tail, suppressed when
-    manually stopped). Tasks survive `SessionShutdownReason::Reload` (buffering notifications until
-    `session_start` rebinds) and terminate cleanly on `Quit | New | Resume | Fork`.
-  - **v1 scope & Phase 2 reserved seams:** Isolated `Subagent` sessions, single-shot `Print`/`Json`
-    modes, and `domains/daemon` keep `background_tasks: false` (strictly synchronous) in v1 because
-    daemon/subagent lifecycles need external-wake / Inbox routing rather than local TUI session
-    lifetimes. `DetachSignal` is session-origin agnostic, `BackgroundShellRuntime` isolates delivery
-    behind a `CompletionDispatcher` seam, and `BashToolOptions.background_tasks` /
-    `PowerShellToolOptions.background_tasks` cleanly gate future opt-in without ABI/API churn.
+  or freezing `steering`/`follow_up` queues: detach-capable tools reserve background capacity, call
+  `DetachSignal::acknowledge_detached()`, and settle an immediate normal `ToolResult` (zero dangling
+  Pi v4 `ToolCall`s); unstarted later calls in sequential or multi-wave parallel batches settle with
+  an explicit skipped `ToolResult`, and queued steering messages drain immediately on the next turn.
+  Nested tool execution (`InvocationNestedExecutor`, e.g., inside `codemode`) always receives
+  `DetachSignal::none()` and `is_nested() == true`.
+  - **First-class `LiveRuntimeScope` & `/reload` barrier (`pi-session`, `pi-plugin`, `pi-agent`):**
+    `pi-session` upgrades `LiveRuntimeScopeId` into a live conversation scope (`LiveRuntimeScope`)
+    with `ScopePhase::{Pending, Live(Arc<Generation>), Reloading, Closed}`, a unified `scope_abort`
+    cancellation tree, and a `ScopeActivityMirror` injected into `Generation` before activation
+    (preserving `src/runtime/` → `src/management/` boundary isolation). Ordinary single-generation
+    `SessionContext` / `ModelsContext` / `UiContext` handles still strictly retire via
+    `PluginContextEpoch::retire()`. Long-lived user-session background managers upgrade via
+    `SessionContext::upgrade_to_scope()` → `ScopeContext::{scope_id, scope_signal, resolve_live}`.
+    On `SessionShutdownReason::Reload`, `SessionSlot` transitions `Live(G1)` → `Reloading` before
+    shutting down `G1`, inherits active `ActivitySnapshot`s directly into `G2`'s initial
+    `AgentSessionEventHub` snapshot (zero TUI flicker), and enters `Live(G2)` strictly after `G2`
+    completes `session_start` activation and slot publication—waking any waiting `resolve_live()`
+    calls onto `G2` with zero `Retired` errors while releasing `G1`'s registries. Failed reloads
+    roll back without leaving `Live(G1)`; `Quit | New | Resume | Fork` and slot drop immediately
+    close the scope, abort `scope_abort`, and clear activities.
+  - **Detached nested execution & generation rebinding (`pi-plugin`, `pi-agent`):**
+    `ToolContext::detach_nested_lifetime(bg_abort)` transfers `InvocationLifetime` ownership into a
+    `DetachedNestedGuard` (skipping `ToolScheduler`'s post-execution `close()/settle()`), mutes and
+    drops foreground `NestedEvents`, switches both in-flight and future nested cancellation sources
+    from foreground `run_signal` to `bg_abort` via a `watch::Sender<AbortSignal>`, materializes the
+    launch-time `allowed` tool whitelist, drops `G1` registries/driver immediately, and resolves new
+    nested tool invocations dynamically through `Agent`'s `LiveTargetResolver` (implemented by
+    `LiveRuntimeScope`) while pinning launch `Environment` (`cwd`/`WorkspaceSnapshot`) and launch
+    tool permissions (new tools added on reload stay denied; tools removed on reload fail clearly).
+  - **Unified `BackgroundTaskRegistry` & `BackgroundTasksPlugin` (`pi-tool-support`):**
+    Shell (`bash`/`powershell`) and `codemode` background tasks share one generation-surviving
+    `Arc<BackgroundTaskRegistry>` (owned by `ProductSessionFactory`) with monotonic IDs (`bg-1`,
+    …), RAII `SlotReservation` concurrency capping (default `8`), `ScopeContext::resolve_live()`
+    completion delivery behind `CompletionDispatcher`, one unified AI tool `bg_task`
+    (`list`/`status`/`stop`), zero-token slash commands `/tasks` and `/bg` (`list`/`stop`/`log`),
+    and `BackgroundTaskSettledPresenter` for bounded `custom_type: "background_task_settled"` push
+    notifications (<= 30 lines / <= 4 KiB tail, `trigger_turn: Some(true)`, suppressed on manual or
+    tool stop). Starline's Activities pill/popover (`"shell" | "codemode"`), Tidy activity groups,
+    `present_shell_tool`, and `CodemodePresenter` all render live linked activities.
+  - **Detachable shell ownership (`pi-shell`, `pi-plugin-bash`, `pi-plugin-powershell`):**
+    `execute_detachable` and `execute_configured_detachable` return
+    `ShellOutcome::{Completed(ShellResult), Detached(Box<DetachedShell>)}`, transferring the live
+    `ProcessTree` (preserving Unix `ACTIVE_SHELL_PGIDS`), rolling `OutputCapture` temp log, and
+    remaining timeout budget to a background worker registered in `BackgroundTaskRegistry`.
+  - **Top-level `codemode` detachment (`pi-plugin-codemode`):**
+    Bare `CodemodeTool` / `CodemodeOptions::default()` (`background_tasks: false`) stays bit-for-bit
+    oracle-compatible with `legacy/pi`. When enabled in primary user TUI/RPC sessions, `codemode`
+    accepts optional `background?: boolean` (JSON parameter or `// @options: {"background": true}`)
+    with a 1500ms startup probe and responds to mid-execution `DetachSignal` (`Ctrl+B`, deferred
+    while `replaying == true`). Detaching atomically swaps the QuickJS thread's `PermitSlot` from
+    `FOREGROUND_WORKERS` (default `2`) to `BACKGROUND_WORKERS` (default `4`,
+    `PI_CODEMODE_MAX_BACKGROUND_WORKERS`) to prevent foreground starvation, severs the foreground
+    `Esc` `CancelRelay`, deletes the active `CodemodeReplayLog`, enforces a default `1h` (`3600s`,
+    `PI_CODEMODE_MAX_BACKGROUND_TIMEOUT_SECS`) background timeout cap when unspecified, streams
+    `console`/`text`/`[call]` lines to `pi-codemode-*.log`, and resolves `models.*`,
+    `store::persist_with_session`, and post-detach `SessionContext::record_usage` through
+    `ScopeContext::resolve_live()` across `/reload`.
+  - **Deliberate `legacy/pi` divergence & Phase 2 reserved seams:** Bare `BashTool`,
+    `PowerShellTool`, and default `CodemodeOptions` remain oracle-exact with `legacy/pi`; configured
+    background execution is gated in `ProductSessionFactory` to
+    `!is_subagent && matches!(presentation_mode, PresentationMode::Tui | PresentationMode::Rpc)`.
+    Isolated `Subagent` sessions, single-shot `Print`/`Json` modes, and `domains/daemon` keep
+    `background_tasks: false` (strictly synchronous) while `DetachSignal`, `CompletionDispatcher`,
+    and options gates preserve clean opt-in seams for future external-wake / daemon Inbox routing.
 - **User display & composer preferences (`pi-settings` & `/settings`):** `presentationDensity`
   (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), `expandedToolMaxLines`
   (`0..=500`, default `24`, `0` = unlimited, additionally viewport-clamped to

@@ -2704,9 +2704,9 @@ async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
             .await
             .unwrap();
         let active = session.snapshot().agent.active_tools;
-        let has_shell_task = active.iter().any(|t| t == "shell_task");
+        let has_bg_task = active.iter().any(|t| t == "bg_task");
         assert_eq!(
-            has_shell_task, expect_enabled,
+            has_bg_task, expect_enabled,
             "mode={mode:?}, active={active:?}"
         );
         let bash_spec = session
@@ -2724,7 +2724,7 @@ async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
         manager.shutdown().await.unwrap();
     }
 
-    // Isolated subagent sessions under PresentationMode::Tui must stay synchronous (no shell_task,
+    // Isolated subagent sessions under PresentationMode::Tui must stay synchronous (no bg_task,
     // no `background` parameter on bash).
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -2760,8 +2760,8 @@ async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
             .agent
             .active_tools
             .iter()
-            .any(|t| t == "shell_task"),
-        "Subagent sessions must not register shell_task"
+            .any(|t| t == "bg_task"),
+        "Subagent sessions must not register bg_task"
     );
     let sub_bash_spec = subagent_session
         .catalog()

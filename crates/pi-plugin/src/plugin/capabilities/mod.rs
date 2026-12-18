@@ -7,6 +7,7 @@
 
 mod epoch;
 mod models;
+mod scope;
 mod session;
 mod surface;
 mod types;
@@ -25,6 +26,7 @@ use async_trait::async_trait;
 
 pub use epoch::{PluginContextEpoch, PluginContextHandle, PluginContextReplacement};
 pub use models::{CommandModelsContext, ModelsContext, ModelsContextAccess};
+pub use scope::{DEFAULT_SCOPE_RELOAD_TIMEOUT, ScopeContext, ScopeContextAccess};
 pub use session::{
     CommandSessionContext, CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest,
     EphemeralCompactionOptions, EphemeralSessionOutcome, EphemeralSessionRequest,

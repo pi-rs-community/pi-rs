@@ -25,6 +25,21 @@ impl SessionContextAccess for PiPluginContext {
         Ok(self.session()?.runtime().execution_origin())
     }
 
+    fn upgrade_to_scope(
+        &self,
+        _scope: PluginContextScope,
+    ) -> Result<pi_plugin::ScopeContext, PluginContextError> {
+        let session = self.session()?;
+        if session.runtime().execution_origin() != pi_plugin::SessionExecutionOrigin::User {
+            return Err(PluginContextError::Unavailable(
+                "runtime scope upgrade is only available in user sessions".into(),
+            ));
+        }
+        session.scope_context().ok_or_else(|| {
+            PluginContextError::Unavailable("runtime scope is not attached to this session".into())
+        })
+    }
+
     async fn run_ephemeral(
         &self,
         _scope: PluginContextScope,

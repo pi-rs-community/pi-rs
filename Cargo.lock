@@ -3062,6 +3062,7 @@ dependencies = [
  "pi-plugin-anthropic",
  "pi-plugin-bash",
  "pi-plugin-budget",
+ "pi-plugin-codemode",
  "pi-plugin-copilot",
  "pi-plugin-edit",
  "pi-plugin-feishu",
@@ -3096,6 +3097,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "similar",
  "tempfile",
  "termina 0.4.0",
@@ -3155,6 +3157,7 @@ dependencies = [
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
+ "pi-tool-support",
  "pi-utils",
  "pi-workspace",
  "serde",
@@ -3553,6 +3556,7 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-plugin-tool-search",
+ "pi-tool-support",
  "pi-utils",
  "rquickjs",
  "ryu-js",
@@ -4392,6 +4396,7 @@ dependencies = [
 name = "pi-tool-support"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "pi-core",
  "pi-plugin",
  "pi-workspace",

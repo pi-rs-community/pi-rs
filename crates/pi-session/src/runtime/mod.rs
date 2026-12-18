@@ -154,6 +154,14 @@ impl From<&str> for SessionInput {
     }
 }
 
+/// Scope-owned activity mirror injected when a generation joins a live runtime
+/// scope so active background tasks survive `/reload` without flickering.
+pub(crate) trait ScopeActivityMirror: Send + Sync {
+    fn publish(&self, activity: pi_plugin::ActivitySnapshot);
+    fn clear(&self, id: &pi_plugin::ActivityId);
+    fn snapshot(&self) -> Vec<pi_plugin::ActivitySnapshot>;
+}
+
 pub(crate) struct Generation {
     runtime: PiRuntime,
     log: SessionStore,
@@ -168,6 +176,8 @@ pub(crate) struct Generation {
     lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
     events: Arc<AgentSessionEventHub>,
+    scope_activities: std::sync::RwLock<Option<Arc<dyn ScopeActivityMirror>>>,
+    scope_context: std::sync::RwLock<Option<pi_plugin::ScopeContext>>,
     activity: Arc<SessionActivity>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
@@ -297,11 +307,54 @@ impl Generation {
         self.events.snapshot()
     }
 
+    pub(crate) fn attach_runtime_scope(
+        &self,
+        scope_context: pi_plugin::ScopeContext,
+        activities: Arc<dyn ScopeActivityMirror>,
+        live_target_resolver: Arc<dyn pi_agent::LiveTargetResolver>,
+    ) {
+        self.events.seed_activities(activities.snapshot());
+        *self
+            .scope_activities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(activities);
+        *self
+            .scope_context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope_context);
+        self.runtime
+            .agent()
+            .set_live_target_resolver(Some(live_target_resolver));
+    }
+
+    pub(crate) fn scope_context(&self) -> Option<pi_plugin::ScopeContext> {
+        self.scope_context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
+        if let Some(mirror) = self
+            .scope_activities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            mirror.publish(activity.clone());
+        }
         self.events.publish_activity(activity);
     }
 
     pub(crate) fn clear_activity(&self, id: pi_plugin::ActivityId) {
+        if let Some(mirror) = self
+            .scope_activities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            mirror.clear(&id);
+        }
         self.events.clear_activity(id);
     }
 

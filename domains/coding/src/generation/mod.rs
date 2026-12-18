@@ -117,7 +117,7 @@ fn subagent_overlay_excludes_mcp(
         "edit",
         "bash",
         "powershell",
-        "shell_task",
+        "bg_task",
         "grep",
         "find",
         "ls",
@@ -159,7 +159,7 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
-    background_shells: Arc<pi_plugin_bash::BackgroundShellRuntime>,
+    background_tasks: Arc<pi_tool_support::background::BackgroundTaskRegistry>,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     budget_origin_override: Option<String>,
     daemon_native_only: bool,
@@ -194,7 +194,7 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
-            background_shells: Arc::new(pi_plugin_bash::BackgroundShellRuntime::new()),
+            background_tasks: Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new()),
             budget_service,
             budget_origin_override: None,
             daemon_native_only: false,
@@ -529,7 +529,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 self.presentation_mode,
                 PresentationMode::Tui | PresentationMode::Rpc
             );
-        let background_shells_enabled = !is_subagent
+        let background_tasks_enabled = !is_subagent
             && matches!(
                 self.presentation_mode,
                 PresentationMode::Tui | PresentationMode::Rpc
@@ -586,7 +586,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             mcp: mcp_phase.plugin.as_ref(),
             memory: memory.as_ref(),
             subagents: &self.subagents,
-            background_shells: background_shells_enabled.then_some(&self.background_shells),
+            background_tasks: background_tasks_enabled.then_some(&self.background_tasks),
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
         };

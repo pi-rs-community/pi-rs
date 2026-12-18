@@ -1,26 +1,78 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_core::{
-    AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal, RunId,
-    ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
+    AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal,
+    Environment, RunId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
 };
-use pi_plugin::{LazyToolCatalog, NestedToolExecutor, NestedToolResult, ToolError};
+use pi_plugin::{
+    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
+    NestedToolResult, PluginDriver, ToolError,
+};
 use serde_json::value::RawValue;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
-use super::ToolScheduler;
+use super::{LiveTargetError, LiveTargetResolver, ToolScheduler};
 use crate::{AgentEventSink, EventError};
 
-/// Only the invocation owner can keep task admission open. A retained executor
-/// cannot keep an invocation alive after preparation/execution settles.
-pub(super) struct InvocationLifetime {
+struct InvocationLifetimeInner {
     handle: AbortHandle,
     signal: AbortSignal,
-    tasks: Arc<Mutex<InvocationTasks>>,
+    tasks: Mutex<InvocationTasks>,
+    detached: AtomicBool,
+}
+
+impl InvocationLifetimeInner {
+    fn close(&self) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.closed = true;
+        self.handle.abort();
+    }
+
+    async fn settle(&self) -> Option<Usage> {
+        let mut running = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.closed = true;
+            self.handle.abort();
+            std::mem::take(&mut tasks.running)
+        };
+        let completed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            while running.join_next().await.is_some() {}
+        })
+        .await;
+        if completed.is_err() {
+            running.shutdown().await;
+        }
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage
+            .clone()
+    }
+
+    fn abort_all_sync(&self) {
+        self.handle.abort();
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.closed = true;
+            tasks.running.abort_all();
+        }
+    }
+}
+
+/// Only the invocation owner can keep task admission open. A retained executor
+/// cannot keep an invocation alive after preparation/execution settles unless
+/// ownership was explicitly transferred via `detach_for_background`.
+pub(super) struct InvocationLifetime {
+    inner: Arc<InvocationLifetimeInner>,
 }
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -36,74 +88,106 @@ impl InvocationLifetime {
     pub(super) fn new() -> Self {
         let (handle, signal) = AbortHandle::new();
         Self {
-            handle,
-            signal,
-            tasks: Arc::default(),
+            inner: Arc::new(InvocationLifetimeInner {
+                handle,
+                signal,
+                tasks: Mutex::default(),
+                detached: AtomicBool::new(false),
+            }),
         }
     }
 
     pub(super) fn signal(&self) -> AbortSignal {
-        self.signal.clone()
+        self.inner.signal.clone()
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        self.inner.detached.load(Ordering::Acquire)
     }
 
     pub(super) fn close(&self) {
-        let mut tasks = self.tasks.lock().unwrap();
-        tasks.closed = true;
-        self.handle.abort();
+        self.inner.close();
     }
 
     /// Close admission before cancellation, then let started calls report
     /// interruption through the ordinary result hooks. A stuck async hook is
     /// aborted after the fixed cleanup window; no task is detached.
     pub(super) async fn settle(&self) -> Option<Usage> {
-        let mut running = {
-            let mut tasks = self.tasks.lock().unwrap();
-            tasks.closed = true;
-            self.handle.abort();
-            std::mem::take(&mut tasks.running)
-        };
-        let completed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
-            while running.join_next().await.is_some() {}
-        })
-        .await;
-        if completed.is_err() {
-            running.shutdown().await;
-        }
-        self.tasks.lock().unwrap().usage.clone()
+        self.inner.settle().await
     }
 }
 
 impl Drop for InvocationLifetime {
     fn drop(&mut self) {
-        self.handle.abort();
-        // Fallback for a dropped scheduler/prepare future: a JoinSet aborts
-        // children on drop, rather than allowing retained generation work.
-        if let Ok(mut tasks) = self.tasks.lock() {
-            tasks.closed = true;
-            tasks.running.abort_all();
+        if !self.is_detached() {
+            // Fallback for a dropped scheduler/prepare future: a JoinSet aborts
+            // children on drop, rather than allowing retained generation work.
+            self.inner.abort_all_sync();
         }
     }
 }
 
+struct NoopEventSink;
+
+#[async_trait]
+impl AgentEventSink for NoopEventSink {
+    async fn emit(
+        &self,
+        event: AgentEvent,
+        _signal: AbortSignal,
+    ) -> Result<AgentEvent, EventError> {
+        Ok(event)
+    }
+}
+
+async fn wait_active_run_signal(mut rx: watch::Receiver<AbortSignal>) {
+    loop {
+        let current = rx.borrow_and_update().clone();
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    current.wait().await;
+                    return;
+                }
+            }
+            () = current.wait() => {
+                if rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+}
+
+type InitialTarget = (Arc<FrozenRegistries>, Arc<PluginDriver>);
+
 #[derive(Clone)]
 pub(super) struct InvocationNestedExecutor {
-    scheduler: ToolScheduler,
+    initial_target: Arc<RwLock<Option<InitialTarget>>>,
+    live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
+    max_parallel_tools: usize,
+    nested_gate: Arc<tokio::sync::RwLock<()>>,
+    sequential_nested: bool,
+    pinned_env: Environment,
     run_id: RunId,
     assistant: Arc<AssistantMessage>,
     context: Arc<AgentContext>,
     parent: ToolCall,
-    run_signal: AbortSignal,
-    lifetime: AbortSignal,
-    events: Arc<dyn AgentEventSink>,
-    allowed: LazyToolCatalog,
+    run_signal_tx: Arc<watch::Sender<AbortSignal>>,
+    lifetime: Arc<InvocationLifetimeInner>,
+    events: Arc<RwLock<Option<Arc<dyn AgentEventSink>>>>,
+    events_muted: Arc<AtomicBool>,
+    allowed: Arc<RwLock<LazyToolCatalog>>,
     next_id: Arc<AtomicU64>,
-    tasks: Arc<Mutex<InvocationTasks>>,
 }
 
 impl InvocationNestedExecutor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        scheduler: ToolScheduler,
+        scheduler: &ToolScheduler,
+        pinned_env: Environment,
         run_id: RunId,
         assistant: Arc<AssistantMessage>,
         context: Arc<AgentContext>,
@@ -113,19 +197,92 @@ impl InvocationNestedExecutor {
         events: Arc<dyn AgentEventSink>,
         allowed: LazyToolCatalog,
     ) -> Self {
+        let (run_signal_tx, _) = watch::channel(run_signal);
         Self {
-            scheduler,
+            initial_target: Arc::new(RwLock::new(Some((
+                Arc::clone(&scheduler.registries),
+                Arc::clone(&scheduler.plugins),
+            )))),
+            live_target_resolver: scheduler.live_target_resolver.clone(),
+            max_parallel_tools: scheduler.max_parallel_tools,
+            nested_gate: Arc::clone(&scheduler.nested_gate),
+            sequential_nested: scheduler.sequential_nested,
+            pinned_env,
             run_id,
             assistant,
             context,
             parent,
-            run_signal,
-            lifetime: lifetime.signal(),
-            events,
-            allowed,
+            run_signal_tx: Arc::new(run_signal_tx),
+            lifetime: Arc::clone(&lifetime.inner),
+            events: Arc::new(RwLock::new(Some(events))),
+            events_muted: Arc::new(AtomicBool::new(false)),
+            allowed: Arc::new(RwLock::new(allowed)),
             next_id: Arc::new(AtomicU64::new(1)),
-            tasks: Arc::clone(&lifetime.tasks),
         }
+    }
+
+    fn is_active_run_aborted(&self) -> bool {
+        self.run_signal_tx.borrow().is_aborted()
+    }
+
+    fn find_allowed_mode(&self, name: &str) -> Option<ToolExecutionMode> {
+        let allowed = self
+            .allowed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        allowed
+            .as_slice()
+            .iter()
+            .find(|tool| tool.spec.name == name)
+            .map(|tool| tool.spec.execution_mode)
+    }
+
+    async fn resolve_target(
+        &self,
+        name: &str,
+        signal: &AbortSignal,
+    ) -> Result<
+        (
+            Arc<FrozenRegistries>,
+            Arc<PluginDriver>,
+            Option<ContextParts>,
+            Arc<dyn pi_plugin::Tool>,
+        ),
+        ToolError,
+    > {
+        if self.lifetime.detached.load(Ordering::Acquire)
+            && let Some(resolver) = &self.live_target_resolver
+        {
+            let target = tokio::select! {
+                biased;
+                () = signal.wait() => return Err(ToolError::Aborted),
+                () = self.lifetime.signal.wait() => return Err(ToolError::Aborted),
+                resolved = resolver.resolve_live() => resolved.map_err(|error| match error {
+                    LiveTargetError::Closed => ToolError::Aborted,
+                    LiveTargetError::Unavailable(message) => ToolError::Execution(message),
+                })?,
+            };
+            let tool = target.registries.tool(name).ok_or_else(|| {
+                ToolError::Execution(format!("Tool '{name}' is no longer available after reload"))
+            })?;
+            return Ok((
+                target.registries,
+                target.plugins,
+                Some(target.context_parts),
+                tool,
+            ));
+        }
+
+        let (registries, plugins) = self
+            .initial_target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(ToolError::Aborted)?;
+        let tool = registries
+            .tool(name)
+            .ok_or_else(|| ToolError::Execution(format!("Tool {name} not found")))?;
+        Ok((registries, plugins, None, tool))
     }
 
     async fn execute_scoped(
@@ -134,26 +291,19 @@ impl InvocationNestedExecutor {
         arguments: Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
-        // Check the snapshot before resolving a tool. Guessed names must not
-        // reach inactive direct tools, model-only tools or scoped-out tools.
+        // Check the launch snapshot before resolving a tool. Guessed names must not
+        // reach inactive direct tools, model-only tools, scoped-out tools, or new
+        // tools introduced across a reload.
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
-        if !self
-            .allowed
-            .as_slice()
-            .iter()
-            .any(|allowed| allowed.spec.name == name)
-        {
+        if self.find_allowed_mode(name).is_none() {
             return Err(ToolError::Execution(format!(
                 "Tool {name} is not available for nested execution"
             )));
         }
-        let tool = self
-            .scheduler
-            .registries
-            .tool(name)
-            .ok_or_else(|| ToolError::Execution(format!("Tool {name} not found")))?;
+        let (registries, plugins, context_parts_override, tool) =
+            self.resolve_target(name, &signal).await?;
         let call = ToolCall::new(
             ToolCallId::new(format!(
                 "{}/{}",
@@ -163,18 +313,40 @@ impl InvocationNestedExecutor {
             name,
             arguments,
         );
-        let events: Arc<dyn AgentEventSink> = Arc::new(NestedEvents {
-            parent: self.parent.clone(),
-            events: Arc::clone(&self.events),
-            lifetime: self.lifetime.clone(),
-        });
+        let events: Arc<dyn AgentEventSink> = if self.events_muted.load(Ordering::Acquire) {
+            Arc::new(NoopEventSink)
+        } else if let Some(inner_events) = self
+            .events
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            Arc::new(NestedEvents {
+                parent: self.parent.clone(),
+                events: inner_events,
+                lifetime: self.lifetime.signal.clone(),
+                muted: Arc::clone(&self.events_muted),
+            })
+        } else {
+            Arc::new(NoopEventSink)
+        };
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
         let scheduler = ToolScheduler {
+            registries,
+            plugins,
+            max_parallel_tools: self.max_parallel_tools,
+            nested_gate: Arc::clone(&self.nested_gate),
             parent_call_id: Some(self.parent.id.clone()),
+            sequential_nested: self.sequential_nested,
+            nested_catalog: None,
+            nested_assistant: None,
             intent_sink: None,
-            ..self.scheduler.clone()
+            active_detach: None,
+            live_target_resolver: None,
+            context_parts_override,
+            env_override: Some(self.pinned_env.clone()),
         };
         scheduler
             .emit_start(&call, &signal, Arc::clone(&events))
@@ -225,11 +397,12 @@ impl InvocationNestedExecutor {
     ) -> Result<NestedToolResult, ToolError> {
         let (handle, call_signal) = AbortHandle::new();
         let _cancel = CancelOnDrop(handle.clone());
+        let run_signal_rx = self.run_signal_tx.subscribe();
         let cancel = async {
             tokio::select! {
                 biased;
-                () = self.lifetime.wait() => {},
-                () = self.run_signal.wait() => {},
+                () = self.lifetime.signal.wait() => {},
+                () = wait_active_run_signal(run_signal_rx) => {},
                 () = signal.wait() => {},
                 () = caller_dropped.wait() => {},
             }
@@ -259,10 +432,68 @@ impl Drop for CancelOnDrop {
 #[async_trait]
 impl NestedToolExecutor for InvocationNestedExecutor {
     fn record_usage(&self, usage: &Usage) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self
+            .lifetime
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !tasks.closed {
             add_usage(&mut tasks.usage, Some(usage));
         }
+    }
+
+    fn detach_for_background(&self, background_signal: AbortSignal) -> Option<DetachedNestedGuard> {
+        {
+            let tasks = self
+                .lifetime
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tasks.closed
+                || self
+                    .lifetime
+                    .detached
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return None;
+            }
+        }
+        // Mute and drop the foreground event sink immediately so neither in-flight
+        // nor future detached nested calls touch the settled foreground turn or
+        // retain generation-bound PluginDriver/Agent handles.
+        self.events_muted.store(true, Ordering::Release);
+        *self
+            .events
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // Switch cancellation source from foreground run_signal to background_signal,
+        // waking any in-flight `wait_active_run_signal` loops onto the new signal.
+        self.run_signal_tx.send_replace(background_signal);
+        // Materialize `allowed` into a plain `Vec<ToolInfo>` so any lazy catalog
+        // closure capturing G1's `Arc<FrozenRegistries>` is released right away.
+        {
+            let mut allowed = self
+                .allowed
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let snapshot = Arc::new(allowed.as_slice().to_vec());
+            *allowed = LazyToolCatalog::ready(snapshot);
+        }
+        // When a LiveTargetResolver is present, drop G1's registries/driver so G1
+        // can be reclaimed right after `/reload`.
+        if self.live_target_resolver.is_some() {
+            *self
+                .initial_target
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        let settle_inner = Arc::clone(&self.lifetime);
+        let drop_inner = Arc::clone(&self.lifetime);
+        Some(DetachedNestedGuard::new(
+            Box::new(move || Box::pin(async move { settle_inner.settle().await })),
+            move || drop_inner.abort_all_sync(),
+        ))
     }
 
     async fn execute(
@@ -273,27 +504,23 @@ impl NestedToolExecutor for InvocationNestedExecutor {
     ) -> Result<NestedToolResult, ToolError> {
         let (handle, caller_dropped) = AbortHandle::new();
         let _cancel = CancelOnDrop(handle);
-        if self.lifetime.is_aborted() || self.run_signal.is_aborted() || signal.is_aborted() {
+        if self.lifetime.signal.is_aborted() || self.is_active_run_aborted() || signal.is_aborted()
+        {
             return Err(ToolError::Aborted);
         }
-        let tool = self
-            .allowed
-            .as_slice()
-            .iter()
-            .find(|tool| tool.spec.name == name)
-            .ok_or_else(|| {
-                ToolError::Execution(format!("Tool {name} is not available for nested execution"))
-            })?;
-        let exclusive = self.scheduler.sequential_nested
-            || tool.spec.execution_mode == ToolExecutionMode::Sequential;
+        let execution_mode = self.find_allowed_mode(name).ok_or_else(|| {
+            ToolError::Execution(format!("Tool {name} is not available for nested execution"))
+        })?;
+        let exclusive = self.sequential_nested || execution_mode == ToolExecutionMode::Sequential;
         // Enter the fair queue in caller order, before moving execution to a
         // task. Task scheduling must not reorder sequential mutations. Queued
         // calls have not started a pipeline and can simply be dropped.
-        let gate = Arc::clone(&self.scheduler.nested_gate);
+        let gate = Arc::clone(&self.nested_gate);
+        let run_signal_rx = self.run_signal_tx.subscribe();
         let lease = tokio::select! {
             biased;
-            () = self.lifetime.wait() => return Err(ToolError::Aborted),
-            () = self.run_signal.wait() => return Err(ToolError::Aborted),
+            () = self.lifetime.signal.wait() => return Err(ToolError::Aborted),
+            () = wait_active_run_signal(run_signal_rx) => return Err(ToolError::Aborted),
             () = signal.wait() => return Err(ToolError::Aborted),
             lease = async {
                 if exclusive {
@@ -305,10 +532,14 @@ impl NestedToolExecutor for InvocationNestedExecutor {
         };
         let (reply, result) = oneshot::channel();
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self
+                .lifetime
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if tasks.closed
-                || self.lifetime.is_aborted()
-                || self.run_signal.is_aborted()
+                || self.lifetime.signal.is_aborted()
+                || self.is_active_run_aborted()
                 || signal.is_aborted()
             {
                 return Err(ToolError::Aborted);
@@ -323,7 +554,12 @@ impl NestedToolExecutor for InvocationNestedExecutor {
                     .await;
                 if let Ok(result) = &outcome {
                     add_usage(
-                        &mut executor.tasks.lock().unwrap().usage,
+                        &mut executor
+                            .lifetime
+                            .tasks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .usage,
                         result.result.usage.as_deref(),
                     );
                 }
@@ -370,12 +606,13 @@ struct NestedEvents {
     parent: ToolCall,
     events: Arc<dyn AgentEventSink>,
     lifetime: AbortSignal,
+    muted: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl AgentEventSink for NestedEvents {
     async fn emit(&self, event: AgentEvent, signal: AbortSignal) -> Result<AgentEvent, EventError> {
-        if self.lifetime.is_aborted() {
+        if self.lifetime.is_aborted() || self.muted.load(Ordering::Acquire) {
             return Ok(event);
         }
         let (id, name, status) = match &event {

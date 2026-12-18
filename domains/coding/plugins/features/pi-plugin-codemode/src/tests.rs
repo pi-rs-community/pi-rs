@@ -722,6 +722,10 @@ async fn with_context_and_workers(
             models: false,
             docs_path: CodemodeOptions::default().docs_path,
             workers,
+            background_workers: workers::BACKGROUND_WORKERS.clone(),
+            background_tasks: false,
+            background_registry: None,
+            max_background_timeout: Duration::from_secs(DEFAULT_MAX_BACKGROUND_TIMEOUT_SECS),
             replay: None,
         },
     )
@@ -2049,5 +2053,949 @@ mod codemode_replay_tests {
         );
         assert!(!path_c.exists());
         let _ = raw_value(res_c.details.as_ref().unwrap());
+    }
+}
+
+mod background_detach_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use pi_core::{
+        AbortHandle, AbortSignal, AnyModelSpec, ClassifierModelSpec, CustomMessageInput,
+        DetachHandle, ModelCost, ModelId, ModelInput, ModelType, ProviderId, RunId, ToolCallId,
+        ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
+    };
+    use pi_plugin::{
+        ActivityId, ActivitySnapshot, ActivityStatus, ContextParts, DetachedNestedGuard,
+        ModelsContextAccess, NestedToolExecutor, NestedToolResult, NoticeLevel, PluginContextEpoch,
+        PluginContextError, PluginContextResult, PluginContextScope, ScopeContext,
+        ScopeContextAccess, SendMessageOptions, SessionContextAccess, SessionEntryView,
+        SessionExecutionOrigin, SessionShutdownReason, SessionSnapshot, Tool, ToolContext,
+        ToolDiscovery, ToolError, ToolInfo, ToolUpdateSink, UiContextAccess,
+    };
+    use pi_tool_support::background::{
+        BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::{Notify, watch};
+
+    use crate::{
+        Catalog, CodemodeOptions, CodemodeReplayKey, CodemodeReplayStore, CodemodeTool,
+        FileCodemodeReplayStore, RunOptions, Source, raw, run, text_of, workers,
+    };
+
+    #[derive(Clone)]
+    enum MockScopePhase {
+        Live(ContextParts),
+        Reloading,
+        Closed,
+    }
+
+    struct MockScope {
+        id: u64,
+        phase: watch::Sender<MockScopePhase>,
+        abort: AbortHandle,
+        signal: AbortSignal,
+    }
+
+    impl MockScope {
+        fn new(id: u64, parts: ContextParts) -> Arc<Self> {
+            let (phase, _) = watch::channel(MockScopePhase::Live(parts));
+            let (abort, signal) = AbortHandle::new();
+            Arc::new(Self {
+                id,
+                phase,
+                abort,
+                signal,
+            })
+        }
+
+        fn enter_reloading(&self) {
+            self.phase.send_replace(MockScopePhase::Reloading);
+        }
+
+        fn enter_live(&self, parts: ContextParts) {
+            self.phase.send_replace(MockScopePhase::Live(parts));
+        }
+
+        fn close(&self) {
+            self.phase.send_replace(MockScopePhase::Closed);
+            self.abort.abort();
+        }
+    }
+
+    #[async_trait]
+    impl ScopeContextAccess for MockScope {
+        fn scope_id(&self) -> u64 {
+            self.id
+        }
+
+        fn scope_signal(&self) -> AbortSignal {
+            self.signal.child()
+        }
+
+        async fn resolve_live(&self, timeout: Duration) -> PluginContextResult<ContextParts> {
+            let mut rx = self.phase.subscribe();
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let current = rx.borrow_and_update().clone();
+                match current {
+                    MockScopePhase::Live(parts) => return Ok(parts),
+                    MockScopePhase::Closed => return Err(PluginContextError::Retired),
+                    MockScopePhase::Reloading => {
+                        match tokio::time::timeout_at(deadline, rx.changed()).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(_)) => return Err(PluginContextError::Retired),
+                            Err(_) => {
+                                return Err(PluginContextError::Failed(
+                                    "mock reload timeout".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct BgSessionState {
+        activities: Mutex<Vec<ActivitySnapshot>>,
+        sent_messages: Mutex<Vec<(CustomMessageInput, SendMessageOptions)>>,
+        notices: Mutex<Vec<(NoticeLevel, String)>>,
+        entries: Mutex<Vec<(String, Option<Arc<serde_json::value::RawValue>>)>>,
+        recorded_usage: Mutex<Vec<(Usage, Option<Arc<serde_json::value::RawValue>>)>>,
+        scope: Mutex<Option<ScopeContext>>,
+        models: Mutex<Vec<AnyModelSpec>>,
+    }
+
+    struct BgMockSession {
+        id: String,
+        dir: PathBuf,
+        state: Arc<BgSessionState>,
+    }
+
+    impl BgMockSession {
+        fn create(
+            id: &str,
+            dir: PathBuf,
+        ) -> (PluginContextEpoch, ContextParts, Arc<BgSessionState>) {
+            let state = Arc::new(BgSessionState::default());
+            let access: Arc<dyn pi_plugin::PluginContext> = Arc::new(Self {
+                id: id.into(),
+                dir,
+                state: Arc::clone(&state),
+            });
+            let epoch = PluginContextEpoch::new(access);
+            let parts = epoch.context();
+            (epoch, parts, state)
+        }
+    }
+
+    impl ModelsContextAccess for BgMockSession {
+        fn models_of_type(
+            &self,
+            kind: ModelType,
+            _provider: Option<&ProviderId>,
+        ) -> PluginContextResult<Vec<AnyModelSpec>> {
+            Ok(self
+                .state
+                .models
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.model_type() == kind)
+                .cloned()
+                .collect())
+        }
+    }
+
+    impl UiContextAccess for BgMockSession {
+        fn ui_notify(&self, level: NoticeLevel, message: String) -> PluginContextResult<()> {
+            self.state.notices.lock().unwrap().push((level, message));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SessionContextAccess for BgMockSession {
+        fn session_id(&self) -> PluginContextResult<String> {
+            Ok(self.id.clone())
+        }
+
+        fn session_dir(&self) -> PluginContextResult<PathBuf> {
+            Ok(self.dir.clone())
+        }
+
+        fn session_file(&self) -> PluginContextResult<Option<PathBuf>> {
+            Ok(Some(self.dir.join(format!("{}.jsonl", self.id))))
+        }
+
+        fn execution_origin(&self) -> PluginContextResult<SessionExecutionOrigin> {
+            Ok(SessionExecutionOrigin::User)
+        }
+
+        fn upgrade_to_scope(
+            &self,
+            _scope: PluginContextScope,
+        ) -> PluginContextResult<ScopeContext> {
+            self.state
+                .scope
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| PluginContextError::Unavailable("no scope".into()))
+        }
+
+        fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+            Ok(SessionSnapshot::new(
+                self.id.clone(),
+                self.dir.clone(),
+                Some(self.dir.join(format!("{}.jsonl", self.id))),
+                None,
+                None,
+                Vec::<SessionEntryView>::new(),
+                Vec::<SessionEntryView>::new(),
+                BTreeMap::new(),
+                raw(&json!({"type":"session","version":4,"id":self.id})),
+            ))
+        }
+
+        async fn append_entry(
+            &self,
+            custom_type: String,
+            data: Option<Arc<serde_json::value::RawValue>>,
+        ) -> PluginContextResult<()> {
+            self.state.entries.lock().unwrap().push((custom_type, data));
+            Ok(())
+        }
+
+        async fn record_usage(
+            &self,
+            usage: Usage,
+            details: Option<Arc<serde_json::value::RawValue>>,
+        ) -> PluginContextResult<()> {
+            self.state
+                .recorded_usage
+                .lock()
+                .unwrap()
+                .push((usage, details));
+            Ok(())
+        }
+
+        fn publish_activity(
+            &self,
+            _scope: PluginContextScope,
+            activity: ActivitySnapshot,
+        ) -> PluginContextResult<()> {
+            self.state.activities.lock().unwrap().push(activity);
+            Ok(())
+        }
+
+        fn clear_activity(
+            &self,
+            _scope: PluginContextScope,
+            _id: ActivityId,
+        ) -> PluginContextResult<()> {
+            Ok(())
+        }
+
+        async fn send_message(
+            &self,
+            message: CustomMessageInput,
+            options: SendMessageOptions,
+        ) -> PluginContextResult<()> {
+            self.state
+                .sent_messages
+                .lock()
+                .unwrap()
+                .push((message, options));
+            Ok(())
+        }
+    }
+
+    struct ControlledNestedExecutor {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        detached_called: AtomicBool,
+        settled_called: Arc<AtomicBool>,
+        calls: AtomicUsize,
+        usage: Option<Usage>,
+    }
+
+    impl ControlledNestedExecutor {
+        fn new(usage: Option<Usage>) -> Arc<Self> {
+            Arc::new(Self {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                detached_called: AtomicBool::new(false),
+                settled_called: Arc::new(AtomicBool::new(false)),
+                calls: AtomicUsize::new(0),
+                usage,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl NestedToolExecutor for ControlledNestedExecutor {
+        fn detach_for_background(
+            &self,
+            _background_signal: AbortSignal,
+        ) -> Option<DetachedNestedGuard> {
+            self.detached_called.store(true, Ordering::Release);
+            let settled = Arc::clone(&self.settled_called);
+            let settled_drop = Arc::clone(&self.settled_called);
+            Some(DetachedNestedGuard::new(
+                Box::new(move || {
+                    Box::pin(async move {
+                        settled.store(true, Ordering::Release);
+                        None
+                    })
+                }),
+                move || {
+                    settled_drop.store(true, Ordering::Release);
+                },
+            ))
+        }
+
+        async fn execute(
+            &self,
+            name: &str,
+            _arguments: Arc<serde_json::value::RawValue>,
+            signal: AbortSignal,
+        ) -> Result<NestedToolResult, ToolError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if name == "wait_gate" {
+                self.entered.notify_waiters();
+                tokio::select! {
+                    biased;
+                    () = signal.wait() => return Err(ToolError::Aborted),
+                    () = self.release.notified() => {}
+                }
+            }
+            let mut result = ToolResult::text(format!("{name}:{n}"));
+            result.usage = self.usage.clone().map(Box::new);
+            Ok(NestedToolResult {
+                call_id: ToolCallId::new(format!("nested/{n}")),
+                result,
+                structured_content: None,
+            })
+        }
+    }
+
+    fn wait_gate_tool_info() -> ToolInfo {
+        ToolInfo {
+            spec: ToolSpec {
+                name: "wait_gate".into(),
+                label: "wait_gate".into(),
+                description: "waits on test gate".into(),
+                parameters: raw(&json!({"type":"object","properties":{}})),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            },
+            discovery: ToolDiscovery::default(),
+            replay: ToolReplay::Safe,
+        }
+    }
+
+    fn quick_read_tool_info() -> ToolInfo {
+        ToolInfo {
+            spec: ToolSpec {
+                name: "read".into(),
+                label: "read".into(),
+                description: "quick read".into(),
+                parameters: raw(&json!({"type":"object","properties":{"value":{"type":"string"}}})),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            },
+            discovery: ToolDiscovery::default(),
+            replay: ToolReplay::Safe,
+        }
+    }
+
+    #[tokio::test]
+    async fn background_true_detaches_isolates_fg_esc_persists_store_usage_and_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            Arc::new(BackgroundTaskRegistry::new().with_startup_probe(Duration::from_millis(60)));
+        let (_epoch, parts, state) = BgMockSession::create("cm-bg-1", dir.path().to_path_buf());
+        let scope = MockScope::new(1, parts.clone());
+        *state.scope.lock().unwrap() = Some(ScopeContext::new(
+            Arc::clone(&scope) as Arc<dyn ScopeContextAccess>
+        ));
+        registry.bind_session("cm-bg-1", parts.session.clone());
+
+        let nested_usage = Usage {
+            input: 42,
+            output: 18,
+            total_tokens: 60,
+            ..Usage::default()
+        };
+        let executor = ControlledNestedExecutor::new(Some(nested_usage));
+        let (fg_abort, fg_signal) = AbortHandle::new();
+        let (_detach_handle, detach_signal) = DetachHandle::new();
+        let ctx = ToolContext::with_plugin_context(fg_signal, parts)
+            .with_detach_signal(detach_signal.clone())
+            .with_nested_executor(vec![wait_gate_tool_info()], executor.clone());
+
+        let tool = CodemodeTool::new(
+            CodemodeOptions::default().with_background_tasks(true, Arc::clone(&registry)),
+            None,
+        );
+        let code = r#"
+            console.log("before-wait");
+            const out = await tools.wait_gate({});
+            console.log("after-wait:" + out);
+            store("bg_key", "saved-value");
+            return out;
+        "#;
+        let res = tool
+            .execute(
+                ctx,
+                ToolCallId::new("cm-call-1"),
+                raw(&json!({"code": code, "background": true})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+
+        assert!(!res.is_error);
+        assert!(
+            detach_signal.was_acknowledged(),
+            "codemode must call acknowledge_detached() after reserving slots"
+        );
+        assert!(executor.detached_called.load(Ordering::Acquire));
+        let details: Value = serde_json::from_str(res.details.as_ref().unwrap().get()).unwrap();
+        assert_eq!(details["background"], true);
+        assert_eq!(details["taskId"], "bg-1");
+        assert_eq!(details["kind"], "codemode");
+        let log_path = PathBuf::from(details["outputPath"].as_str().unwrap());
+        assert!(log_path.exists());
+        assert!(text_of(&res).contains("Avoid editing the same files concurrently"));
+
+        // Foreground Esc after detach must NOT abort the detached QuickJS VM!
+        fg_abort.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Release the nested call so the background script finishes cleanly.
+        executor.release.notify_waiters();
+
+        for _ in 0..80 {
+            if !state.sent_messages.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let msgs = state.sent_messages.lock().unwrap().clone();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0.custom_type, BACKGROUND_TASK_SETTLED_CUSTOM_TYPE);
+        assert_eq!(msgs[0].1.trigger_turn, Some(true));
+        let entries = state.entries.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "store() write must persist after detach");
+        assert_eq!(entries[0].0, "codemode-store");
+        let recorded = state.recorded_usage.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "post-detach usage must be recorded");
+        assert_eq!(recorded[0].0.total_tokens, 60);
+        assert!(executor.settled_called.load(Ordering::Acquire));
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("before-wait"));
+        assert!(log_text.contains("after-wait:wait_gate:1"));
+
+        scope.close();
+        registry
+            .handle_session_shutdown("cm-bg-1", SessionShutdownReason::Quit)
+            .await;
+        let _ = std::fs::remove_file(log_path);
+    }
+
+    #[tokio::test]
+    async fn detached_codemode_survives_reload_barrier_for_models_store_usage_and_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            Arc::new(BackgroundTaskRegistry::new().with_startup_probe(Duration::from_millis(50)));
+        let (_e1, parts1, state1) = BgMockSession::create("cm-reload", dir.path().to_path_buf());
+        let (_e2, parts2, state2) = BgMockSession::create("cm-reload", dir.path().to_path_buf());
+        state2
+            .models
+            .lock()
+            .unwrap()
+            .push(AnyModelSpec::Classifier(ClassifierModelSpec {
+                provider: ProviderId::new("g2-provider"),
+                id: ModelId::new("g2-cls"),
+                name: "G2 Classifier".into(),
+                api: "g2".into(),
+                base_url: None,
+                headers: Default::default(),
+                input: vec![ModelInput::Text],
+                input_limits: None,
+                cost: ModelCost::default(),
+                context_window: 8192,
+                compat: None,
+            }));
+        let scope = MockScope::new(7, parts1.clone());
+        let scope_ctx = ScopeContext::new(Arc::clone(&scope) as Arc<dyn ScopeContextAccess>);
+        *state1.scope.lock().unwrap() = Some(scope_ctx.clone());
+        *state2.scope.lock().unwrap() = Some(scope_ctx);
+        registry.bind_session("cm-reload", parts1.session.clone());
+
+        let executor = ControlledNestedExecutor::new(Some(Usage {
+            input: 10,
+            output: 5,
+            total_tokens: 15,
+            ..Usage::default()
+        }));
+        let ctx = ToolContext::with_plugin_context(AbortHandle::new().1, parts1)
+            .with_detach_signal(DetachHandle::new().1)
+            .with_nested_executor(vec![wait_gate_tool_info()], executor.clone());
+        let tool = CodemodeTool::new(
+            CodemodeOptions {
+                models: true,
+                ..CodemodeOptions::default()
+            }
+            .with_background_tasks(true, Arc::clone(&registry)),
+            None,
+        );
+        let code = r#"// @options: {"background": true}
+            await tools.wait_gate({});
+            const cls = await models.getModelsOfType("classifier");
+            store("cls_provider", cls[0]?.provider ?? "missing");
+            return cls[0]?.id ?? "none";
+        "#;
+        let res = tool
+            .execute(
+                ctx,
+                ToolCallId::new("cm-reload-call"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        let details: Value = serde_json::from_str(res.details.as_ref().unwrap().get()).unwrap();
+        let log_path = PathBuf::from(details["outputPath"].as_str().unwrap());
+
+        // Enter Reloading barrier, release nested call so script invokes models.* during Reloading!
+        scope.enter_reloading();
+        registry
+            .handle_session_shutdown("cm-reload", SessionShutdownReason::Reload)
+            .await;
+        executor.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(state1.sent_messages.lock().unwrap().is_empty());
+
+        // Publish G2: script's models.getModelsOfType, store(), record_usage, and completion all land on G2!
+        registry.bind_session("cm-reload", parts2.session.clone());
+        scope.enter_live(parts2);
+
+        for _ in 0..80 {
+            if !state2.sent_messages.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(state2.sent_messages.lock().unwrap().len(), 1);
+        assert_eq!(state2.recorded_usage.lock().unwrap().len(), 1);
+        let entries2 = state2.entries.lock().unwrap().clone();
+        assert_eq!(entries2.len(), 1);
+        assert!(
+            entries2[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .get()
+                .contains("g2-provider"),
+            "store write must reflect G2's models catalog: {:?}",
+            entries2[0].1
+        );
+
+        scope.close();
+        registry
+            .handle_session_shutdown("cm-reload", SessionShutdownReason::Quit)
+            .await;
+        let _ = std::fs::remove_file(log_path);
+    }
+
+    #[tokio::test]
+    async fn split_worker_pools_prevent_starvation_and_full_bg_pool_declines_ctrl_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let fg_pool = Arc::new(workers::Workers::new(|| 2));
+        let bg_pool = Arc::new(workers::Workers::new(|| 2));
+        let registry =
+            Arc::new(BackgroundTaskRegistry::new().with_startup_probe(Duration::from_millis(40)));
+        let (_e, parts, state) = BgMockSession::create("cm-pools", dir.path().to_path_buf());
+        registry.bind_session("cm-pools", parts.session.clone());
+
+        let exec1 = ControlledNestedExecutor::new(None);
+        let exec2 = ControlledNestedExecutor::new(None);
+        let mut logs = Vec::new();
+        for (idx, exec) in [(1, exec1.clone()), (2, exec2.clone())] {
+            let ctx = ToolContext::with_plugin_context(AbortHandle::new().1, parts.clone())
+                .with_detach_signal(DetachHandle::new().1)
+                .with_nested_executor(vec![wait_gate_tool_info()], exec);
+            let catalog = Arc::new(Catalog::new(ctx.nested_tools()).unwrap());
+            let res = run(
+                ctx,
+                ToolCallId::new(format!("pool-{idx}")),
+                Source::parse_with_background("await tools.wait_gate({}); return 1;", true)
+                    .map(|mut s| {
+                        s.background = true;
+                        s
+                    })
+                    .unwrap(),
+                catalog,
+                Default::default(),
+                ToolUpdateSink::channel().0,
+                RunOptions {
+                    models: false,
+                    docs_path: CodemodeOptions::default().docs_path,
+                    workers: Arc::clone(&fg_pool),
+                    background_workers: Arc::clone(&bg_pool),
+                    background_tasks: true,
+                    background_registry: Some(Arc::clone(&registry)),
+                    max_background_timeout: Duration::from_secs(60),
+                    replay: None,
+                },
+            )
+            .await
+            .unwrap();
+            let details: Value = serde_json::from_str(res.details.as_ref().unwrap().get()).unwrap();
+            logs.push(PathBuf::from(details["outputPath"].as_str().unwrap()));
+        }
+
+        // Now 2 scripts are running in background (filling bg_pool=2), while fg_pool=2 is completely free!
+        // A 3rd foreground script must acquire fg_pool immediately and finish cleanly.
+        let ctx3 = ToolContext::with_plugin_context(AbortHandle::new().1, parts.clone())
+            .with_detach_signal(DetachHandle::new().1);
+        let fg3 = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(
+                ctx3,
+                ToolCallId::new("pool-fg-3"),
+                Source::parse("return 'fg-fast';").unwrap(),
+                Arc::new(Catalog::new(&[]).unwrap()),
+                Default::default(),
+                ToolUpdateSink::channel().0,
+                RunOptions {
+                    models: false,
+                    docs_path: CodemodeOptions::default().docs_path,
+                    workers: Arc::clone(&fg_pool),
+                    background_workers: Arc::clone(&bg_pool),
+                    background_tasks: true,
+                    background_registry: Some(Arc::clone(&registry)),
+                    max_background_timeout: Duration::from_secs(60),
+                    replay: None,
+                },
+            ),
+        )
+        .await
+        .expect("foreground script must not starve behind 2 background scripts")
+        .unwrap();
+        assert!(!fg3.is_error);
+        assert!(text_of(&fg3).contains("fg-fast"));
+
+        // Pressing Ctrl+B on a 4th foreground script while bg_pool is full must warn, NOT acknowledge detach,
+        // and let it complete foreground once released.
+        let exec4 = ControlledNestedExecutor::new(None);
+        let (dh4, ds4) = DetachHandle::new();
+        let ctx4 = ToolContext::with_plugin_context(AbortHandle::new().1, parts.clone())
+            .with_detach_signal(ds4.clone())
+            .with_nested_executor(vec![wait_gate_tool_info()], exec4.clone());
+        let catalog4 = Arc::new(Catalog::new(ctx4.nested_tools()).unwrap());
+        let exec4_release = Arc::clone(&exec4.release);
+        let exec4_entered = Arc::clone(&exec4.entered);
+        tokio::spawn(async move {
+            exec4_entered.notified().await;
+            dh4.detach();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            exec4_release.notify_waiters();
+        });
+        let fg4 = run(
+            ctx4,
+            ToolCallId::new("pool-fg-4"),
+            Source::parse("return await tools.wait_gate({});").unwrap(),
+            catalog4,
+            Default::default(),
+            ToolUpdateSink::channel().0,
+            RunOptions {
+                models: false,
+                docs_path: CodemodeOptions::default().docs_path,
+                workers: Arc::clone(&fg_pool),
+                background_workers: Arc::clone(&bg_pool),
+                background_tasks: true,
+                background_registry: Some(Arc::clone(&registry)),
+                max_background_timeout: Duration::from_secs(60),
+                replay: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ds4.was_acknowledged());
+        assert!(text_of(&fg4).contains("wait_gate:1"));
+        assert!(
+            state
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(lvl, msg)| *lvl == NoticeLevel::Warning && msg.contains("pool is full"))
+        );
+
+        exec1.release.notify_waiters();
+        exec2.release.notify_waiters();
+        registry
+            .handle_session_shutdown("cm-pools", SessionShutdownReason::Quit)
+            .await;
+        for log in logs {
+            let _ = std::fs::remove_file(log);
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_defers_detach_and_removes_journal_when_detaching() {
+        let dir = tempfile::tempdir().unwrap();
+        let replay_store = Arc::new(FileCodemodeReplayStore::new(dir.path()));
+        let registry =
+            Arc::new(BackgroundTaskRegistry::new().with_startup_probe(Duration::from_millis(40)));
+        let (_e, parts, _state) = BgMockSession::create("cm-replay-bg", dir.path().to_path_buf());
+        registry.bind_session("cm-replay-bg", parts.session.clone());
+
+        let code = r#"
+            const first = await tools.read({value: "one"});
+            const second = await tools.wait_gate({});
+            return first + "+" + second;
+        "#;
+        // Phase 1: abort during second call so journal has 1 settled (`read`) + 1 admitted (`wait_gate`).
+        let exec1 = ControlledNestedExecutor::new(None);
+        let (abort1, signal1) = AbortHandle::new();
+        let ctx1 = ToolContext::with_plugin_context(signal1, parts.clone())
+            .with_run_id(RunId::new("run-r1"))
+            .with_nested_executor(
+                vec![quick_read_tool_info(), wait_gate_tool_info()],
+                exec1.clone(),
+            );
+        let entered1 = Arc::clone(&exec1.entered);
+        tokio::spawn(async move {
+            entered1.notified().await;
+            abort1.abort();
+        });
+        let tool_fg = CodemodeTool::new(CodemodeOptions::default(), Some(replay_store.clone()));
+        let _ = tool_fg
+            .execute(
+                ctx1,
+                ToolCallId::new("cm-r1"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        // Keep a simulated crash journal by re-writing a minimal replay journal with 1 settled `read`!
+        let key = CodemodeReplayKey {
+            session_id: "cm-replay-bg".into(),
+            run_id: "run-r2".into(),
+            tool_call_id: "cm-r2".into(),
+        };
+        let journal_path = replay_store.file_path(&key);
+        let tools_list = vec![quick_read_tool_info(), wait_gate_tool_info()];
+        let cat = Catalog::new(&tools_list).unwrap();
+        let (tools_snap, ns_snap) = cat.freeze();
+        {
+            let mut log = replay_store.open_or_create(&key).unwrap();
+            log.append(&crate::replay::ReplayRecord::Header(
+                crate::replay::HeaderRecord {
+                    version: 1,
+                    run_id: "run-r2".into(),
+                    code_sha256: crate::replay::sha256_hex(code.as_bytes()),
+                    fingerprint: crate::vm::sandbox_fingerprint(false),
+                    seed: 1,
+                    started_at_ms: 1,
+                    timeout_ms: None,
+                    tools_snapshot: tools_snap,
+                    namespaces_snapshot: ns_snap,
+                    globals_snapshot: crate::vm::default_globals(false),
+                    store_snapshot: BTreeMap::new(),
+                },
+            ))
+            .unwrap();
+            log.append(&crate::replay::ReplayRecord::Admitted(
+                crate::replay::AdmittedRecord {
+                    request_id: 1,
+                    call_kind: "call".into(),
+                    name: "read".into(),
+                    args_sha256: crate::replay::sha256_hex(b"{\"value\":\"one\"}"),
+                    replay: ToolReplay::Safe,
+                },
+            ))
+            .unwrap();
+            log.append(&crate::replay::ReplayRecord::Settled(
+                crate::replay::SettledRecord {
+                    delivery_seq: 0,
+                    request_id: 1,
+                    issued_before_delivery: 1,
+                    now_ms: 2,
+                    reply: crate::replay::SettledReply {
+                        ok: true,
+                        payload: Some("\"replayed-one\"".into()),
+                    },
+                    call_record: Some(json!({"id":"cm-r2/1","name":"read","status":"ok"})),
+                    usage: None,
+                    generated_images_delta: 0,
+                },
+            ))
+            .unwrap();
+        }
+        assert!(journal_path.exists());
+
+        // Trigger DetachSignal UP FRONT while replaying == true: replay must finish `read`
+        // without re-executing it, then detach on `wait_gate` and delete the journal!
+        let (dh, ds) = DetachHandle::new();
+        dh.detach();
+        let exec2 = ControlledNestedExecutor::new(None);
+        let ctx2 = ToolContext::with_plugin_context(AbortHandle::new().1, parts)
+            .with_detach_signal(ds.clone())
+            .with_run_id(RunId::new("run-r2"))
+            .with_nested_executor(tools_list, exec2.clone());
+        let tool_bg = CodemodeTool::new(
+            CodemodeOptions::default().with_background_tasks(true, Arc::clone(&registry)),
+            Some(replay_store.clone()),
+        );
+        let res = tool_bg
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-r2"),
+                raw(&json!({"code": code})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+        assert!(ds.was_acknowledged());
+        assert!(
+            !journal_path.exists(),
+            "replay journal must be deleted immediately upon background detach"
+        );
+        // `read` was replayed from journal (never called live); only `wait_gate` runs live.
+        let details: Value = serde_json::from_str(res.details.as_ref().unwrap().get()).unwrap();
+        let log_path = PathBuf::from(details["outputPath"].as_str().unwrap());
+        exec2.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(exec2.calls.load(Ordering::Acquire), 1);
+
+        registry
+            .handle_session_shutdown("cm-replay-bg", SessionShutdownReason::Quit)
+            .await;
+        let _ = std::fs::remove_file(log_path);
+    }
+
+    #[tokio::test]
+    async fn background_timeout_cap_and_manual_stop_or_scope_close_terminate_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            Arc::new(BackgroundTaskRegistry::new().with_startup_probe(Duration::from_millis(30)));
+        let (_e, parts, state) = BgMockSession::create("cm-cap", dir.path().to_path_buf());
+        let scope = MockScope::new(33, parts.clone());
+        *state.scope.lock().unwrap() = Some(ScopeContext::new(
+            Arc::clone(&scope) as Arc<dyn ScopeContextAccess>
+        ));
+        registry.bind_session("cm-cap", parts.session.clone());
+
+        // 1. No explicit timeout -> enforces max_background_timeout cap (120ms here) on infinite loop!
+        let ctx = ToolContext::with_plugin_context(AbortHandle::new().1, parts.clone())
+            .with_detach_signal(DetachHandle::new().1);
+        let res = run(
+            ctx,
+            ToolCallId::new("cm-timeout"),
+            Source::parse_with_background("while (true) {}", true)
+                .map(|mut s| {
+                    s.background = true;
+                    s
+                })
+                .unwrap(),
+            Arc::new(Catalog::new(&[]).unwrap()),
+            Default::default(),
+            ToolUpdateSink::channel().0,
+            RunOptions {
+                models: false,
+                docs_path: CodemodeOptions::default().docs_path,
+                workers: Arc::new(workers::Workers::new(|| 2)),
+                background_workers: Arc::new(workers::Workers::new(|| 2)),
+                background_tasks: true,
+                background_registry: Some(Arc::clone(&registry)),
+                max_background_timeout: Duration::from_millis(120),
+                replay: None,
+            },
+        )
+        .await
+        .unwrap();
+        let details: Value = serde_json::from_str(res.details.as_ref().unwrap().get()).unwrap();
+        let log1 = PathBuf::from(details["outputPath"].as_str().unwrap());
+
+        for _ in 0..80 {
+            if state
+                .activities
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.id.as_str() == "bg-1" && a.status == ActivityStatus::TimedOut)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            state
+                .activities
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.id.as_str() == "bg-1" && a.status == ActivityStatus::TimedOut),
+            "background codemode without timeout must hit background timeout cap"
+        );
+        state.sent_messages.lock().unwrap().clear();
+
+        // 2. Manual stop via registry.stop_task terminates VM and suppresses AI wakeup (0 tokens).
+        let exec2 = ControlledNestedExecutor::new(None);
+        let ctx2 = ToolContext::with_plugin_context(AbortHandle::new().1, parts.clone())
+            .with_detach_signal(DetachHandle::new().1)
+            .with_nested_executor(vec![wait_gate_tool_info()], exec2.clone());
+        let tool = CodemodeTool::new(
+            CodemodeOptions::default().with_background_tasks(true, Arc::clone(&registry)),
+            None,
+        );
+        let res2 = tool
+            .execute(
+                ctx2,
+                ToolCallId::new("cm-stop"),
+                raw(&json!({"code": "await tools.wait_gate({});", "background": true})),
+                ToolUpdateSink::channel().0,
+            )
+            .await
+            .unwrap();
+        let details2: Value = serde_json::from_str(res2.details.as_ref().unwrap().get()).unwrap();
+        let log2 = PathBuf::from(details2["outputPath"].as_str().unwrap());
+
+        let stopped = registry.stop_task("cm-cap", "bg-2").await.unwrap();
+        assert!(stopped);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            state.sent_messages.lock().unwrap().is_empty(),
+            "manual stop must suppress AI wakeup"
+        );
+        assert!(exec2.settled_called.load(Ordering::Acquire));
+
+        scope.close();
+        registry
+            .handle_session_shutdown("cm-cap", SessionShutdownReason::Quit)
+            .await;
+        let _ = std::fs::remove_file(log1);
+        let _ = std::fs::remove_file(log2);
     }
 }

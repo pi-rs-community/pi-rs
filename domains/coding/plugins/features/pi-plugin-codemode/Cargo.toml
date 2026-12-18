@@ -15,6 +15,7 @@ ryu-js = "1.0"
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-tool-search.workspace = true
+pi-tool-support.workspace = true
 pi-utils.workspace = true
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 serde_json.workspace = true

@@ -7,10 +7,19 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(crate) struct Output {
     items: Vec<(ContentBlock, bool)>,
+    log_file: Option<std::fs::File>,
 }
 
 fn text(value: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(TextContent::new(value))
+}
+
+pub(crate) fn create_background_log_file() -> std::io::Result<(std::fs::File, PathBuf)> {
+    let temp = tempfile::Builder::new()
+        .prefix("pi-codemode-")
+        .suffix(".log")
+        .tempfile()?;
+    temp.keep().map_err(|error| error.error)
 }
 
 impl Output {
@@ -23,7 +32,60 @@ impl Output {
         } else {
             text(value)
         };
+        if let Some(file) = &mut self.log_file {
+            if kind == "image" {
+                let _ = writeln!(file, "[image {mime}]");
+            } else if kind == "console" {
+                let _ = writeln!(file, "[console] {value}");
+            } else {
+                let _ = writeln!(file, "{value}");
+            }
+            let _ = file.flush();
+        }
         self.items.push((block, kind == "console"));
+    }
+
+    pub fn attach_log_file(&mut self, mut file: std::fs::File, preamble_lines: &[String]) {
+        for line in preamble_lines {
+            let _ = writeln!(file, "{line}");
+        }
+        for (block, is_console) in &self.items {
+            match block {
+                ContentBlock::Text(text) if *is_console => {
+                    let _ = writeln!(file, "[console] {}", text.text);
+                }
+                ContentBlock::Text(text) => {
+                    let _ = writeln!(file, "{}", text.text);
+                }
+                ContentBlock::Image(img) => {
+                    let _ = writeln!(file, "[image {}]", img.mime_type);
+                }
+                _ => {}
+            }
+        }
+        let _ = file.flush();
+        self.log_file = Some(file);
+    }
+
+    pub fn append_host_log(&mut self, line: &str) {
+        if let Some(file) = &mut self.log_file {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
+
+    pub fn plain_text_snapshot(&self) -> String {
+        let mut lines = Vec::new();
+        for (block, is_console) in &self.items {
+            if let ContentBlock::Text(text) = block {
+                if *is_console {
+                    lines.push(format!("[console] {}", text.text));
+                } else {
+                    lines.push(text.text.clone());
+                }
+            }
+        }
+        lines.join("\n")
     }
 
     /// Formatting and token truncation are host policy, applied after the script

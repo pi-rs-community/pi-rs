@@ -7,7 +7,7 @@ use pi_core::{
     AbortSignal, ClassifierContext, ClassifierOptions, ImagesContext, ImagesOptions, ModelId,
     ModelType, ProviderId, ToolCallId, ToolResult, Usage,
 };
-use pi_plugin::{NestedToolResult, ToolContext, ToolError};
+use pi_plugin::{ModelsContext, NestedToolResult, SessionContext, ToolContext, ToolError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -91,6 +91,15 @@ impl ModelRequest {
         arguments: &Value,
         docs_path: &std::path::Path,
     ) -> Result<Self, ToolError> {
+        Self::prepare_with_models(&context.models, operation, arguments, docs_path)
+    }
+
+    pub fn prepare_with_models(
+        models: &ModelsContext,
+        operation: ModelOperation,
+        arguments: &Value,
+        docs_path: &std::path::Path,
+    ) -> Result<Self, ToolError> {
         let args = arguments
             .as_array()
             .ok_or_else(|| invalid("model arguments must be an array"))?;
@@ -157,14 +166,11 @@ impl ModelRequest {
                 let model_id = ModelId::new(id);
                 // Validate against the frozen catalogue. Extra fields on the
                 // supplied object are deliberately ignored, as in Pi.
-                let resolved = context.models.model_of_type(kind, &provider, &model_id)?;
+                let resolved = models.model_of_type(kind, &provider, &model_id)?;
                 let Some(resolved) = resolved else {
                     for other in [ModelType::Chat, ModelType::Image, ModelType::Classifier] {
                         if other != kind
-                            && context
-                                .models
-                                .model_of_type(other, &provider, &model_id)?
-                                .is_some()
+                            && models.model_of_type(other, &provider, &model_id)?.is_some()
                         {
                             return Err(invalid(format!(
                                 "\"{provider}/{model_id}\" is {} model, not {} model. {hint}",
@@ -209,6 +215,37 @@ impl ModelCalls {
     pub async fn execute(
         &self,
         context: &ToolContext,
+        parent_signal: &AbortSignal,
+        id: ToolCallId,
+        request: ModelRequest,
+        signal: AbortSignal,
+        generated_images: &AtomicUsize,
+    ) -> Result<NestedToolResult, ToolError> {
+        let outcome = self
+            .execute_with(
+                &context.models,
+                &context.session,
+                parent_signal,
+                id,
+                request,
+                signal,
+                generated_images,
+            )
+            .await?;
+        // The ordinary successful result carries usage itself. This ledger is
+        // used by the parent scheduler only on interruption, avoiding double billing.
+        if let Some(usage) = outcome.result.usage.as_deref() {
+            context.record_usage(usage);
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with(
+        &self,
+        models: &ModelsContext,
+        session: &SessionContext,
+        parent_signal: &AbortSignal,
         id: ToolCallId,
         request: ModelRequest,
         signal: AbortSignal,
@@ -220,23 +257,21 @@ impl ModelCalls {
                 provider,
                 available,
             } => {
-                let models = if available {
-                    context
-                        .models
+                let list = if available {
+                    models
                         .query_available_models_of_type(kind, provider.as_ref(), signal)
                         .await?
                 } else {
-                    context.models.models_of_type(kind, provider.as_ref())?
+                    models.models_of_type(kind, provider.as_ref())?
                 };
-                return Ok(result(id, Some(to_value(models)?), None, false));
+                return Ok(result(id, Some(to_value(list)?), None, false));
             }
             ModelRequest::Find {
                 kind,
                 provider,
                 model_id,
             } => {
-                let model = context
-                    .models
+                let model = models
                     .model_of_type(kind, &provider, &model_id)?
                     .map(to_value)
                     .transpose()?;
@@ -247,10 +282,10 @@ impl ModelCalls {
         let _permit = tokio::select! {
             biased;
             () = signal.wait() => return Err(ToolError::Aborted),
-            () = context.signal().wait() => return Err(ToolError::Aborted),
+            () = parent_signal.wait() => return Err(ToolError::Aborted),
             permit = self.inference.acquire() => permit.map_err(|_| invalid("model calls are unavailable"))?,
         };
-        let session_id = context.session.id().ok().filter(|id| !id.is_empty());
+        let session_id = session.id().ok().filter(|id| !id.is_empty());
         let (value, usage) = match request {
             ModelRequest::Classifier {
                 provider,
@@ -258,8 +293,7 @@ impl ModelCalls {
                 input,
             } => {
                 let options = ClassifierOptions { session_id };
-                let result = context
-                    .models
+                let result = models
                     .classify(provider, model_id, input, options, signal)
                     .await?;
                 let usage = result.usage.clone();
@@ -272,8 +306,7 @@ impl ModelCalls {
                 mut options,
             } => {
                 options.session_id = session_id;
-                let result = context
-                    .models
+                let result = models
                     .generate_images(provider, model_id, input, options, signal)
                     .await?;
                 generated_images.fetch_add(
@@ -291,11 +324,6 @@ impl ModelCalls {
                 unreachable!("catalog queries returned above")
             }
         };
-        // The ordinary successful result carries usage itself. This ledger is
-        // used by the parent scheduler only on interruption, avoiding double billing.
-        if let Some(usage) = &usage {
-            context.record_usage(usage);
-        }
         let failed = value["stopReason"] != "stop";
         Ok(result(id, Some(value), usage, failed))
     }

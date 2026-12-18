@@ -685,3 +685,409 @@ async fn external_parent_abort_finalizes_nested_hook_once_and_bounds_stalled_cle
         );
     }
 }
+
+#[derive(Debug, Clone)]
+struct TestEnvTag(&'static str);
+
+struct EnvTagTool {
+    name: &'static str,
+    tag: &'static str,
+}
+
+#[async_trait]
+impl Tool for EnvTagTool {
+    fn spec(&self) -> ToolSpec {
+        spec(self.name, ToolExecutionMode::Parallel)
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        _tool_call_id: ToolCallId,
+        _arguments: Arc<RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        let env_tag = context
+            .env()
+            .get::<TestEnvTag>()
+            .map(|t| t.0)
+            .unwrap_or("none");
+        Ok(ToolResult::text(format!("{}:{env_tag}", self.tag)))
+    }
+}
+
+struct DetachedPayload {
+    guard: pi_plugin::DetachedNestedGuard,
+    executor: Arc<dyn pi_plugin::NestedToolExecutor>,
+}
+
+struct DetachingParent {
+    bg_signal: pi_core::AbortSignal,
+    out: Arc<Mutex<Option<DetachedPayload>>>,
+}
+
+#[async_trait]
+impl Tool for DetachingParent {
+    fn spec(&self) -> ToolSpec {
+        spec("detacher", ToolExecutionMode::Parallel)
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        _tool_call_id: ToolCallId,
+        _arguments: Arc<RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
+        let guard = context
+            .detach_nested_lifetime(self.bg_signal.clone())
+            .expect("scheduler provides detachable nested lifetime");
+        let executor = context
+            .nested_executor()
+            .expect("scheduler provides nested executor");
+        *self.out.lock().unwrap() = Some(DetachedPayload { guard, executor });
+        Ok(ToolResult::text("detached"))
+    }
+}
+
+struct SwitchableResolver {
+    target: tokio::sync::watch::Receiver<Option<crate::LiveSchedulerTarget>>,
+}
+
+#[async_trait]
+impl crate::LiveTargetResolver for SwitchableResolver {
+    async fn resolve_live(&self) -> Result<crate::LiveSchedulerTarget, crate::LiveTargetError> {
+        self.target
+            .borrow()
+            .clone()
+            .ok_or(crate::LiveTargetError::Closed)
+    }
+}
+
+#[tokio::test]
+async fn detached_nested_executor_rebinds_generation_drops_g1_and_pins_env_and_whitelist() {
+    let observed = Arc::new(Observed::default());
+    let (bg_abort, bg_signal) = AbortHandle::new();
+    let detached_out = Arc::new(Mutex::new(None));
+
+    let g1_env = pi_core::Environment::builder()
+        .extension(TestEnvTag("g1-workspace"))
+        .build();
+    let g2_env = pi_core::Environment::builder()
+        .extension(TestEnvTag("g2-workspace"))
+        .build();
+
+    let mut g1_builder = RegistriesBuilder::new();
+    g1_builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(DetachingParent {
+                bg_signal: bg_signal.clone(),
+                out: Arc::clone(&detached_out),
+            }),
+        )
+        .unwrap();
+    g1_builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(EnvTagTool {
+                name: "echo",
+                tag: "g1",
+            }),
+        )
+        .unwrap();
+    g1_builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(EnvTagTool {
+                name: "removed_later",
+                tag: "g1",
+            }),
+        )
+        .unwrap();
+    let (g1_plugins, _, g1_registries) = g1_builder
+        .register_plugin_sets_with_context(
+            Vec::new(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                g1_env.clone(),
+            ),
+        )
+        .unwrap();
+    let g1_registries = Arc::new(g1_registries);
+    let g1_plugins = Arc::new(g1_plugins);
+    let g1_weak = Arc::downgrade(&g1_registries);
+
+    let mut g2_builder = RegistriesBuilder::new();
+    g2_builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(EnvTagTool {
+                name: "echo",
+                tag: "g2",
+            }),
+        )
+        .unwrap();
+    g2_builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(EnvTagTool {
+                name: "new_tool",
+                tag: "g2",
+            }),
+        )
+        .unwrap();
+    let (g2_plugins, _, g2_registries) = g2_builder
+        .register_plugin_sets_with_context(
+            Vec::new(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                g2_env,
+            ),
+        )
+        .unwrap();
+    let g2_registries = Arc::new(g2_registries);
+    let g2_plugins = Arc::new(g2_plugins);
+
+    let (target_tx, target_rx) = tokio::sync::watch::channel(Some(crate::LiveSchedulerTarget {
+        registries: Arc::clone(&g1_registries),
+        plugins: Arc::clone(&g1_plugins),
+        context_parts: g1_plugins.context_parts(),
+    }));
+    let resolver: Arc<dyn crate::LiveTargetResolver> =
+        Arc::new(SwitchableResolver { target: target_rx });
+
+    let (run_abort, run_signal) = AbortHandle::new();
+    let assistant = assistant();
+    {
+        let scheduler = ToolScheduler::new(Arc::clone(&g1_registries), Arc::clone(&g1_plugins), 2)
+            .with_live_target_resolver(Some(Arc::clone(&resolver)));
+        let batch = scheduler
+            .execute_batch(
+                &RunId::new("detach-run"),
+                &assistant,
+                Arc::new(AgentContext {
+                    system_prompt: String::new(),
+                    messages: vec![Message::assistant(assistant.clone())],
+                    active_tools: vec!["detacher".into(), "echo".into(), "removed_later".into()],
+                }),
+                vec![ToolCall::new("outer", "detacher", raw_json("{}"))],
+                ToolExecutionMode::Parallel,
+                run_signal,
+                observed.clone(),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        assert!(!batch.messages[0].is_error);
+    }
+
+    // Switch live generation to G2 and drop all local G1 strong references.
+    target_tx.send_replace(Some(crate::LiveSchedulerTarget {
+        registries: Arc::clone(&g2_registries),
+        plugins: Arc::clone(&g2_plugins),
+        context_parts: g2_plugins.context_parts(),
+    }));
+    drop(g1_registries);
+    drop(g1_plugins);
+
+    // G1's FrozenRegistries must already be reclaimed even while the detached executor lives.
+    assert!(
+        g1_weak.upgrade().is_none(),
+        "detached nested executor must not retain G1 registries after detach"
+    );
+
+    // Aborting the foreground turn must not affect the detached nested executor.
+    run_abort.abort();
+
+    let payload = detached_out.lock().unwrap().take().unwrap();
+    let nested = payload
+        .executor
+        .execute("echo", raw_json("{}"), AbortHandle::new().1)
+        .await
+        .expect("detached nested call resolves through G2");
+    let text = nested
+        .result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            pi_core::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    assert_eq!(
+        text, "g2:g1-workspace",
+        "detached nested call must execute G2's tool with G1's pinned launch Environment"
+    );
+
+    // A tool introduced only in G2 must stay blocked by the launch whitelist.
+    let err = payload
+        .executor
+        .execute("new_tool", raw_json("{}"), AbortHandle::new().1)
+        .await
+        .expect_err("new G2 tool must not bypass launch whitelist");
+    assert!(
+        err.to_string()
+            .contains("not available for nested execution")
+    );
+
+    // A tool removed in G2 must report a clear reload-removal error.
+    let err = payload
+        .executor
+        .execute("removed_later", raw_json("{}"), AbortHandle::new().1)
+        .await
+        .expect_err("removed tool should fail clearly after reload");
+    assert!(
+        err.to_string()
+            .contains("Tool 'removed_later' is no longer available after reload"),
+        "unexpected error: {err}"
+    );
+
+    // Foreground event sink must have received no nested updates after parent ToolExecutionEnd.
+    {
+        let events = observed.events.lock().unwrap();
+        let ended = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+            .unwrap();
+        assert!(
+            !events[ended + 1..]
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolExecutionUpdate { .. }))
+        );
+    }
+
+    // Closing the scope turns subsequent calls into ToolError::Aborted.
+    target_tx.send_replace(None);
+    let err = payload
+        .executor
+        .execute("echo", raw_json("{}"), AbortHandle::new().1)
+        .await
+        .expect_err("closed scope must abort nested call");
+    assert!(matches!(err, ToolError::Aborted));
+
+    // Settling the guard closes the detached lifetime cleanly.
+    let _ = payload.guard.settle().await;
+    drop(bg_abort);
+}
+
+#[tokio::test]
+async fn detached_inflight_nested_call_survives_foreground_abort_and_cancels_on_bg_abort() {
+    type ChildTaskSlot =
+        Arc<Mutex<Option<tokio::task::JoinHandle<Result<NestedToolResult, ToolError>>>>>;
+
+    struct InFlightDetacher {
+        bg_signal: pi_core::AbortSignal,
+        started: Arc<tokio::sync::Notify>,
+        detached_guard: Arc<Mutex<Option<pi_plugin::DetachedNestedGuard>>>,
+        child_task: ChildTaskSlot,
+    }
+
+    #[async_trait]
+    impl Tool for InFlightDetacher {
+        fn spec(&self) -> ToolSpec {
+            spec("inflight_detacher", ToolExecutionMode::Parallel)
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _tool_call_id: ToolCallId,
+            _arguments: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            let executor = context.nested_executor().unwrap();
+            let handle = tokio::spawn(async move {
+                executor
+                    .execute("wait", raw_json("{}"), AbortHandle::new().1)
+                    .await
+            });
+            self.started.notified().await;
+            let guard = context
+                .detach_nested_lifetime(self.bg_signal.clone())
+                .unwrap();
+            *self.detached_guard.lock().unwrap() = Some(guard);
+            *self.child_task.lock().unwrap() = Some(handle);
+            Ok(ToolResult::text("detached"))
+        }
+    }
+
+    let observed = Arc::new(Observed::default());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (bg_abort, bg_signal) = AbortHandle::new();
+    let detached_guard = Arc::new(Mutex::new(None));
+    let child_task = Arc::new(Mutex::new(None));
+
+    let mut builder = RegistriesBuilder::new();
+    builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(InFlightDetacher {
+                bg_signal,
+                started: Arc::clone(&started),
+                detached_guard: Arc::clone(&detached_guard),
+                child_task: Arc::clone(&child_task),
+            }),
+        )
+        .unwrap();
+    builder
+        .register_tool(
+            PluginId::new("test"),
+            Arc::new(WaitingChild {
+                started: Arc::clone(&started),
+                cancelled_on_drop: Arc::clone(&cancelled),
+            }),
+        )
+        .unwrap();
+    let (plugins, registries) = builder.register_plugins(Vec::new()).unwrap();
+    let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 2);
+    let (run_abort, run_signal) = AbortHandle::new();
+    let assistant = assistant();
+    let batch = scheduler
+        .execute_batch(
+            &RunId::new("inflight-detach"),
+            &assistant,
+            Arc::new(AgentContext {
+                system_prompt: String::new(),
+                messages: vec![Message::assistant(assistant.clone())],
+                active_tools: vec!["inflight_detacher".into(), "wait".into()],
+            }),
+            vec![ToolCall::new("outer", "inflight_detacher", raw_json("{}"))],
+            ToolExecutionMode::Parallel,
+            run_signal,
+            observed,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(!batch.messages[0].is_error);
+
+    // Abort the foreground run signal: the already-in-flight nested child must NOT cancel!
+    run_abort.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !cancelled.load(Ordering::SeqCst),
+        "foreground run abort must not cancel detached in-flight nested call"
+    );
+
+    // Aborting the background signal cancels the in-flight nested child immediately.
+    bg_abort.abort();
+    let handle = child_task.lock().unwrap().take().unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("bg abort must terminate detached nested call")
+        .unwrap();
+    assert!(
+        outcome.is_err() || outcome.as_ref().is_ok_and(|res| res.result.is_error),
+        "expected aborted nested outcome, got {outcome:?}"
+    );
+    assert!(cancelled.load(Ordering::SeqCst));
+
+    let guard = detached_guard.lock().unwrap().take().unwrap();
+    let _ = guard.settle().await;
+}

@@ -341,6 +341,12 @@ macro_rules! impl_session_context {
                     .access()?
                     .clear_activity(self.handle.scope(), id.into())
             }
+
+            /// Upgrades this generation-bound context into a reload-surviving [`crate::ScopeContext`]
+            /// for session-scoped background tasks.
+            pub fn upgrade_to_scope(&self) -> PluginContextResult<crate::ScopeContext> {
+                self.handle.access()?.upgrade_to_scope(self.handle.scope())
+            }
         }
     };
 }

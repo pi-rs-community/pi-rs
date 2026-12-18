@@ -453,6 +453,16 @@ pub trait SessionContextAccess: Send + Sync {
         Ok(())
     }
 
+    /// Upgrades a live generation-bound session context into a reload-surviving [`crate::ScopeContext`].
+    fn upgrade_to_scope(
+        &self,
+        _scope: PluginContextScope,
+    ) -> PluginContextResult<crate::ScopeContext> {
+        Err(crate::PluginContextError::Unavailable(
+            "live runtime scope is unavailable in this host".to_string(),
+        ))
+    }
+
     async fn new_session(
         &self,
         _scope: PluginContextScope,

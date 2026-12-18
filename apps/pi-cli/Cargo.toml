@@ -80,6 +80,7 @@ regex = "1"
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.11.3"
 similar.workspace = true
 termina = "0.4.0"
 tempfile = "3.21.0"
@@ -97,6 +98,7 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
 pi-plugin-bash.workspace = true
+pi-plugin-codemode.workspace = true
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true
 pi-plugin-tidy = { workspace = true, features = ["ratatui"] }

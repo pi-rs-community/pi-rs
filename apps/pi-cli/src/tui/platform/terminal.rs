@@ -71,6 +71,26 @@ pub(in crate::tui) fn write_osc22_pointer_shape(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramStatusMode {
+    Disabled,
+    Probing,
+    Enabled,
+}
+
+impl ProgramStatusMode {
+    fn from_env() -> Self {
+        match std::env::var(super::program_protocol::PROGRAM_STATUS_ENV)
+            .ok()
+            .as_deref()
+        {
+            Some("0") => Self::Disabled,
+            Some("1") => Self::Enabled,
+            _ => Self::Probing,
+        }
+    }
+}
+
 pub(crate) struct TerminalSession {
     terminal: TuiTerminal,
     pub(in crate::tui) fullscreen: bool,
@@ -78,7 +98,9 @@ pub(crate) struct TerminalSession {
     pointer_shape: PointerShape,
     in_tmux: bool,
     progress_owner: Option<String>,
-    program_status: Option<(String, String, Option<String>, Option<u8>)>,
+    program_status_mode: ProgramStatusMode,
+    auto_program_status: Option<super::program_protocol::ProgramStatus>,
+    extension_program_status: Option<(String, super::program_protocol::ProgramStatus)>,
 }
 
 impl TerminalSession {
@@ -90,7 +112,9 @@ impl TerminalSession {
             pointer_shape: PointerShape::Default,
             in_tmux: std::env::var_os("TMUX").is_some(),
             progress_owner: None,
-            program_status: None,
+            program_status_mode: ProgramStatusMode::from_env(),
+            auto_program_status: None,
+            extension_program_status: None,
         })
     }
 
@@ -150,6 +174,76 @@ impl TerminalSession {
         Ok(())
     }
 
+    /// Emit the OSC 7501 capability query when probing, or flush the current status if enabled.
+    pub(in crate::tui) fn emit_program_status_query(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        match self.program_status_mode {
+            ProgramStatusMode::Disabled => Ok(()),
+            ProgramStatusMode::Probing => {
+                let backend = self.terminal.backend_mut();
+                backend.write_all(super::program_protocol::PROGRAM_STATUS_QUERY.as_bytes())?;
+                backend.flush()
+            }
+            ProgramStatusMode::Enabled => {
+                self.flush_active_program_status().map_err(io::Error::other)
+            }
+        }
+    }
+
+    /// Record terminal confirmation of OSC 7501 support and flush the latest status immediately.
+    pub(in crate::tui) fn on_program_status_reply(&mut self) -> Result<(), String> {
+        if self.program_status_mode == ProgramStatusMode::Probing {
+            self.program_status_mode = ProgramStatusMode::Enabled;
+            self.flush_active_program_status()?;
+        }
+        Ok(())
+    }
+
+    /// Update the automatic TUI lifecycle OSC 7501 status.
+    pub(in crate::tui) fn set_auto_program_status(
+        &mut self,
+        status: super::program_protocol::ProgramStatus,
+    ) -> Result<(), String> {
+        self.auto_program_status =
+            (status.state != super::program_protocol::ProgramStatusState::Clear).then_some(status);
+        if self.program_status_mode == ProgramStatusMode::Enabled
+            && self.extension_program_status.is_none()
+        {
+            self.flush_active_program_status()?;
+        }
+        Ok(())
+    }
+
+    /// Write an OSC 7577 resume sequence directly to the terminal backend.
+    pub(in crate::tui) fn write_program_resume_sequence(
+        &mut self,
+        sequence: &str,
+    ) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let backend = self.terminal.backend_mut();
+        backend.write_all(sequence.as_bytes())?;
+        backend.flush()
+    }
+
+    fn flush_active_program_status(&self) -> Result<(), String> {
+        if !self.active || self.program_status_mode == ProgramStatusMode::Disabled {
+            return Ok(());
+        }
+        if let Some((_, status)) = &self.extension_program_status {
+            return extensions::host::write_program_status(status);
+        }
+        if self.program_status_mode == ProgramStatusMode::Enabled
+            && let Some(status) = &self.auto_program_status
+        {
+            return extensions::host::write_program_status(status);
+        }
+        Ok(())
+    }
+
     pub(in crate::tui) fn set_program_status(
         &mut self,
         owner: &str,
@@ -157,9 +251,33 @@ impl TerminalSession {
         text: Option<String>,
         progress: Option<u8>,
     ) -> Result<(), String> {
-        extensions::host::set_program_status(&state, text.as_deref(), progress)?;
-        self.program_status =
-            (state != "clear").then_some((owner.to_owned(), state, text, progress));
+        use super::program_protocol::{APP_NAME, ProgramStatus, ProgramStatusState};
+
+        let Some(parsed) = ProgramStatusState::parse(&state) else {
+            return Err(format!("Unknown program status: {state}"));
+        };
+        if parsed == ProgramStatusState::Clear {
+            self.extension_program_status = None;
+            if self.program_status_mode == ProgramStatusMode::Enabled
+                && let Some(auto) = &self.auto_program_status
+            {
+                extensions::host::write_program_status(auto)?;
+            } else if self.program_status_mode != ProgramStatusMode::Disabled {
+                extensions::host::write_program_status(&ProgramStatus::clear())?;
+            }
+            return Ok(());
+        }
+        let status = ProgramStatus {
+            state: parsed,
+            app: Some(APP_NAME.to_owned()),
+            kind: None,
+            message: text,
+            progress,
+        };
+        if self.program_status_mode != ProgramStatusMode::Disabled {
+            extensions::host::write_program_status(&status)?;
+        }
+        self.extension_program_status = Some((owner.to_owned(), status));
         Ok(())
     }
 
@@ -168,9 +286,9 @@ impl TerminalSession {
             self.set_progress(owner, false)?;
         }
         if self
-            .program_status
+            .extension_program_status
             .as_ref()
-            .is_some_and(|(current, ..)| current == owner)
+            .is_some_and(|(current, _)| current == owner)
         {
             self.set_program_status(owner, "clear".into(), None, None)?;
         }
@@ -193,9 +311,18 @@ impl TerminalSession {
         self.terminal = setup_terminal(self.fullscreen)?;
         self.active = true;
         extensions::host::set_progress(self.progress_owner.is_some()).map_err(io::Error::other)?;
-        if let Some((_, state, text, progress)) = &self.program_status {
-            extensions::host::set_program_status(state, text.as_deref(), *progress)
-                .map_err(io::Error::other)?;
+        match self.program_status_mode {
+            ProgramStatusMode::Probing => {
+                self.emit_program_status_query()?;
+                if let Some((_, status)) = &self.extension_program_status {
+                    extensions::host::write_program_status(status).map_err(io::Error::other)?;
+                }
+            }
+            ProgramStatusMode::Enabled => {
+                self.flush_active_program_status()
+                    .map_err(io::Error::other)?;
+            }
+            ProgramStatusMode::Disabled => {}
         }
         Ok(())
     }
@@ -420,7 +547,9 @@ pub(in crate::tui) enum OscColorTarget {
 /// appearance report (which must not be discarded by input coalescing).
 pub(in crate::tui) fn is_color_or_scheme_report(data: Option<&str>) -> bool {
     data.is_some_and(|raw| {
-        parse_color_scheme_report(raw).is_some() || parse_osc_color_response(raw).is_some()
+        parse_color_scheme_report(raw).is_some()
+            || parse_osc_color_response(raw).is_some()
+            || super::program_protocol::is_program_status_reply(raw)
     })
 }
 

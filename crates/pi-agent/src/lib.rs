@@ -27,8 +27,8 @@ pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
 pub use pi_core::AgentContext;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
 pub use tool_scheduler::{
-    ExecutedRecoveryToolBatch, ExecutedToolBatch, ToolCallRecoveryPlan, ToolExecutionIntent,
-    ToolIntentSink, ToolScheduler,
+    ExecutedRecoveryToolBatch, ExecutedToolBatch, LiveSchedulerTarget, LiveTargetError,
+    LiveTargetResolver, ToolCallRecoveryPlan, ToolExecutionIntent, ToolIntentSink, ToolScheduler,
 };
 
 #[cfg(test)]

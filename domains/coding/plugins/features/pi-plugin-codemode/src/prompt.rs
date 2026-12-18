@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use pi_plugin::{ToolExposure, ToolInfo};
+use pi_tool_support::background::BackgroundTaskRegistry;
 
 use crate::CODEMODE_TOOL_NAME;
 use crate::declarations::{character_count, describe_script_call, identifier, sample};
@@ -26,6 +27,11 @@ pub struct CodemodeOptions {
     pub docs_path: PathBuf,
     /// Expose the generation-bound model catalog and non-chat operations to scripts.
     pub models: bool,
+    /// Allow top-level `codemode` invocations to detach to background (`Ctrl+B` or `background: true`).
+    /// Defaults to `false` so standalone, subagent, and oracle declarations stay unchanged.
+    pub background_tasks: bool,
+    /// Shared session-scoped background task registry when `background_tasks` is enabled.
+    pub background_registry: Option<Arc<BackgroundTaskRegistry>>,
 }
 
 impl Default for CodemodeOptions {
@@ -35,7 +41,21 @@ impl Default for CodemodeOptions {
             inline_budget: DEFAULT_CODEMODE_INLINE_BUDGET,
             docs_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("codemode.md"),
             models: false,
+            background_tasks: false,
+            background_registry: None,
         }
+    }
+}
+
+impl CodemodeOptions {
+    pub fn with_background_tasks(
+        mut self,
+        enabled: bool,
+        registry: Arc<BackgroundTaskRegistry>,
+    ) -> Self {
+        self.background_tasks = enabled;
+        self.background_registry = enabled.then_some(registry);
+        self
     }
 }
 
@@ -43,6 +63,7 @@ const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The inpu
 
 pub(crate) const PROMPT_SNIPPET: &str = "Run JavaScript that calls other tools";
 pub(crate) const PROMPT_GUIDELINE: &str = "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.";
+pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true (or first line `// @options: {\"background\": true}`) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
 
 fn describe_globals(options: &CodemodeOptions) -> String {
     let mut description = String::from(

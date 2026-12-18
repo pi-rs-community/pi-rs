@@ -381,6 +381,7 @@ struct AgentInner {
     convert_to_llm: RwLock<ConvertToLlm>,
     composed_turn_control: RwLock<Option<Arc<dyn AgentTurnControl>>>,
     intent_sink: RwLock<Option<Arc<dyn crate::ToolIntentSink>>>,
+    live_target_resolver: RwLock<Option<Arc<dyn crate::LiveTargetResolver>>>,
     config: AgentOptions,
 }
 
@@ -422,6 +423,14 @@ impl Agent {
             .intent_sink
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+    }
+
+    pub fn set_live_target_resolver(&self, resolver: Option<Arc<dyn crate::LiveTargetResolver>>) {
+        *self
+            .inner
+            .live_target_resolver
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolver;
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -502,6 +511,7 @@ impl Agent {
                 convert_to_llm: RwLock::new(options.convert_to_llm.clone()),
                 composed_turn_control: RwLock::new(None),
                 intent_sink: RwLock::new(None),
+                live_target_resolver: RwLock::new(None),
                 config: options,
             }),
         }
@@ -1429,6 +1439,12 @@ impl Agent {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let live_target_resolver = self
+            .inner
+            .live_target_resolver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let services = AgentLoopServices {
             default_stream_fn: Some(runtime.default_stream_fn().clone()),
             generation: runtime.generation(),
@@ -1438,6 +1454,7 @@ impl Agent {
             queues: queue_adapter,
             turn_control,
             intent_sink,
+            live_target_resolver,
             suspend: suspend_signal,
             active_detach: Some(active_detach),
             telemetry: self.inner.config.telemetry.clone(),

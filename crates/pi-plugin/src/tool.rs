@@ -84,12 +84,68 @@ pub struct NestedToolResult {
     pub structured_content: Option<Arc<RawValue>>,
 }
 
+/// Async settlement callback owned by [`DetachedNestedGuard`].
+type DetachedSettleFn = Box<
+    dyn FnOnce()
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::Usage>> + Send>>
+        + Send,
+>;
+
+/// RAII ownership guard for a detached nested-tool execution lifetime (for example a backgrounded
+/// `codemode` script).
+///
+/// Dropping this guard synchronously closes admission and aborts any remaining nested pipelines;
+/// callers can also await [`Self::settle`] for deterministic async cleanup and usage collection.
+pub struct DetachedNestedGuard {
+    on_settle: Option<DetachedSettleFn>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl DetachedNestedGuard {
+    #[doc(hidden)]
+    pub fn new(on_settle: DetachedSettleFn, on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            on_settle: Some(on_settle),
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    /// Closes admission and awaits cleanup of any still-running nested pipelines, returning any
+    /// uncollected nested usage recorded before settlement.
+    pub async fn settle(mut self) -> Option<crate::Usage> {
+        self.on_drop = None;
+        match self.on_settle.take() {
+            Some(settle) => settle().await,
+            None => None,
+        }
+    }
+}
+
+impl Drop for DetachedNestedGuard {
+    fn drop(&mut self) {
+        self.on_settle = None;
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
 /// Host-injected capability tied to one invocation and its immutable scope.
 #[async_trait]
 pub trait NestedToolExecutor: Send + Sync {
     /// Accounts for work outside nested tool calls, so parent cancellation can
     /// preserve usage even when it replaces the outer tool result.
     fn record_usage(&self, _usage: &crate::Usage) {}
+
+    /// Transfers ownership of this invocation's nested-tool lifetime out of the foreground
+    /// scheduler so a backgrounded compositor (such as `codemode`) can continue running nested
+    /// tools under `background_signal` after its foreground `ToolResult` settles.
+    fn detach_for_background(
+        &self,
+        _background_signal: AbortSignal,
+    ) -> Option<DetachedNestedGuard> {
+        None
+    }
 
     async fn execute(
         &self,
@@ -277,6 +333,28 @@ impl ToolContext {
         if let Some(executor) = &self.nested_executor {
             executor.record_usage(usage);
         }
+    }
+
+    /// Transfers ownership of this invocation's nested-tool lifetime to the caller for
+    /// background execution under `background_signal`. Returns `None` for standalone contexts or
+    /// executors that do not support background detachment.
+    pub fn detach_nested_lifetime(
+        &self,
+        background_signal: AbortSignal,
+    ) -> Option<DetachedNestedGuard> {
+        self.nested_executor
+            .as_ref()
+            .and_then(|executor| executor.detach_for_background(background_signal))
+    }
+
+    /// Returns the underlying nested tool executor when available.
+    ///
+    /// Background-detaching compositors use this alongside
+    /// [`Self::detach_nested_lifetime`] so they can drop the foreground
+    /// `ToolContext` (releasing generation-bound references) while continuing
+    /// to run nested calls under the detached lifetime.
+    pub fn nested_executor(&self) -> Option<Arc<dyn NestedToolExecutor>> {
+        self.nested_executor.clone()
     }
 
     /// Runs through the host's preparation, validation and tool hooks. Tool
@@ -710,5 +788,42 @@ mod tests {
         assert!(!configured.detach_signal().is_detached());
         assert!(detach_handle.detach());
         assert!(configured.detach_signal().is_detached());
+    }
+
+    #[tokio::test]
+    async fn detached_nested_guard_runs_settle_or_drop_exclusively() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let settles = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DetachedNestedGuard::new(
+            {
+                let settles = Arc::clone(&settles);
+                Box::new(move || {
+                    Box::pin(async move {
+                        settles.fetch_add(1, Ordering::SeqCst);
+                        None
+                    })
+                })
+            },
+            {
+                let drops = Arc::clone(&drops);
+                move || {
+                    drops.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(guard.settle().await.is_none());
+        assert_eq!(settles.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let drop_guard = DetachedNestedGuard::new(Box::new(|| Box::pin(async { None })), {
+            let drops = Arc::clone(&drops);
+            move || {
+                drops.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        drop(drop_guard);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

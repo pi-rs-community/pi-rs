@@ -15,7 +15,9 @@ pub use serde_json::Value as PluginOptionsValue;
 /// `EphemeralSessionStatus::Suspended`, and `SessionContextAccess::{suspend,
 /// suspend_isolated_session, suspend_isolated_session_turn, continue_isolated_session}`),
 /// plus cooperative tool-detachment primitives (`DetachHandle`, `DetachSignal`,
-/// `ToolContext::{detach_signal, is_nested}`).
+/// `ToolContext::{detach_signal, is_nested, detach_nested_lifetime}`, `DetachedNestedGuard`,
+/// `NestedToolExecutor::detach_for_background`, and reload-surviving `ScopeContext` /
+/// `ScopeContextAccess` / `SessionContextAccess::upgrade_to_scope`).
 /// ABI 48 compacts core wire/event enums (`StreamEvent`, `SessionEntry`, `Message`, `ContentBlock`,
 /// `AgentEvent`, `ModelSpec`, `ToolResult`) via `Box`/`Arc` boxing of cold/large variants, adds O(1)
 /// `AssistantStreamView::{usage, content_block}` read accessors, and freezes `Arc<ToolSpec>` /

@@ -12,18 +12,18 @@ use pi_core::{
     ToolUpdate,
 };
 use pi_plugin::{
-    PluginError, Presentation, SessionExecutionOrigin, SessionPluginContext, SessionShutdownEvent,
-    SessionStartEvent, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
-    ToolUpdateSink,
+    Presentation, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolPresentationContext,
+    ToolPresenter, ToolUpdateSink,
 };
 use pi_shell::{
     MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellOutcome, ShellRequest, TruncatedBy,
 };
 use serde_json::{Value, json, value::RawValue};
 
-pub use background::{
-    BackgroundShellRuntime, BackgroundTaskRegistration, BackgroundTaskSnapshot,
-    BackgroundTaskStatus, CompletionDispatcher, ShellTaskSettledPresenter, ShellTaskTool,
+pub use background::{BackgroundTaskRegistration, register_detached_shell};
+pub use pi_tool_support::background::{
+    BackgroundTaskRegistry, BackgroundTaskSettledPresenter, BackgroundTaskSnapshot,
+    BackgroundTaskStatus, BackgroundTaskTool, BackgroundTasksPlugin, CompletionDispatcher,
     TasksCommand,
 };
 
@@ -61,7 +61,7 @@ pub struct BashToolOptions {
     pub command_prefix: Option<String>,
     pub expose_session_environment: bool,
     pub background_tasks: bool,
-    pub background_runtime: Option<Arc<BackgroundShellRuntime>>,
+    pub background_registry: Option<Arc<BackgroundTaskRegistry>>,
 }
 
 impl PartialEq for BashToolOptions {
@@ -70,7 +70,7 @@ impl PartialEq for BashToolOptions {
             && self.command_prefix == other.command_prefix
             && self.expose_session_environment == other.expose_session_environment
             && self.background_tasks == other.background_tasks
-            && match (&self.background_runtime, &other.background_runtime) {
+            && match (&self.background_registry, &other.background_registry) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
@@ -93,17 +93,17 @@ impl BashToolOptions {
             command_prefix,
             expose_session_environment: true,
             background_tasks: false,
-            background_runtime: None,
+            background_registry: None,
         }
     }
 
     pub fn with_background_tasks(
         mut self,
         enabled: bool,
-        runtime: Arc<BackgroundShellRuntime>,
+        registry: Arc<BackgroundTaskRegistry>,
     ) -> Self {
         self.background_tasks = enabled;
-        self.background_runtime = enabled.then_some(runtime);
+        self.background_registry = enabled.then_some(registry);
         self
     }
 }
@@ -147,44 +147,6 @@ impl pi_plugin::Plugin for ConfiguredBashPlugin {
             options: self.options.clone(),
         }))?;
         context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
-        if self.options.background_tasks
-            && let Some(runtime) = self.options.background_runtime.as_ref()
-        {
-            context.register_tool(Arc::new(ShellTaskTool::new(Arc::clone(runtime))))?;
-            context.register_command(Arc::new(TasksCommand::new(Arc::clone(runtime), "tasks")))?;
-            context.register_command(Arc::new(TasksCommand::new(Arc::clone(runtime), "bg")))?;
-            context.register_message_presenter(Arc::new(ShellTaskSettledPresenter));
-        }
-        Ok(())
-    }
-
-    async fn session_start(
-        &self,
-        context: &SessionPluginContext,
-        _event: &SessionStartEvent,
-    ) -> Result<(), PluginError> {
-        if self.options.background_tasks
-            && let Some(runtime) = self.options.background_runtime.as_ref()
-        {
-            runtime
-                .bind_session(&context.identity().id, context.session.clone())
-                .await;
-        }
-        Ok(())
-    }
-
-    async fn session_shutdown(
-        &self,
-        context: &SessionPluginContext,
-        event: &SessionShutdownEvent,
-    ) -> Result<(), PluginError> {
-        if self.options.background_tasks
-            && let Some(runtime) = self.options.background_runtime.as_ref()
-        {
-            runtime
-                .handle_session_shutdown(&context.identity().id, event.reason)
-                .await;
-        }
         Ok(())
     }
 }
@@ -276,7 +238,7 @@ pub fn with_background_shell_spec(mut tool: ToolSpec) -> ToolSpec {
         tool.parameters = raw_json(params);
     }
     tool.prompt_guidelines.push(
-        "Set background=true for long-running commands (CI watchers, dev servers, large builds/tests) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use shell_task or read on the log file only if asked for progress or to stop a task.".to_string(),
+        "Set background=true for long-running commands (CI watchers, dev servers, large builds/tests) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.".to_string(),
     );
     tool
 }
@@ -381,26 +343,26 @@ pub async fn execute_shell_tool(
                 "Background execution is only supported in interactive user sessions",
             ));
         }
-        let runtime = options
-            .background_runtime
+        let registry = options
+            .background_registry
             .as_ref()
-            .ok_or_else(|| execution("Background shell runtime is not configured"))?;
+            .ok_or_else(|| execution("Background task registry is not configured"))?;
         let session_id = context.session.id().map_err(|error| {
             execution(format!("session unavailable for background task: {error}"))
         })?;
-        let reservation = runtime.try_reserve_slot(&session_id).map_err(execution)?;
+        let reservation = registry.try_reserve_slot(&session_id).map_err(execution)?;
         (
-            Some((session_id, Arc::clone(runtime))),
+            Some((session_id, Arc::clone(registry))),
             Arc::new(Mutex::new(Some(reservation))),
         )
     } else if options.background_tasks
         && !context.is_nested()
         && context.session.execution_origin().ok() == Some(SessionExecutionOrigin::User)
-        && let Some(runtime) = options.background_runtime.as_ref()
+        && let Some(registry) = options.background_registry.as_ref()
         && let Ok(session_id) = context.session.id()
     {
         (
-            Some((session_id, Arc::clone(runtime))),
+            Some((session_id, Arc::clone(registry))),
             Arc::new(Mutex::new(None)),
         )
     } else {
@@ -494,16 +456,17 @@ pub async fn execute_shell_tool(
     let result = match outcome {
         ShellOutcome::Completed(result) => result,
         ShellOutcome::Detached(detached) => {
-            let (session_id, runtime) =
-                bg_session.expect("detach signal is only armed when background runtime is bound");
+            let (session_id, registry) =
+                bg_session.expect("detach signal is only armed when background registry is bound");
             let reservation = reserved_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
                 .expect("detach only triggers while holding an atomic slot reservation");
-            let reg = runtime.register_detached(
+            let reg = background::register_detached_shell(
+                &registry,
                 &session_id,
-                context.session.clone(),
+                &context.session,
                 tool_call_id,
                 shell_kind,
                 visible_command.to_string(),

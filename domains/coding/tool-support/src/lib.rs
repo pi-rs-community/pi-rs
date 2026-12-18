@@ -1,3 +1,4 @@
+pub mod background;
 pub mod diff;
 mod file_mutation;
 pub mod presentation;

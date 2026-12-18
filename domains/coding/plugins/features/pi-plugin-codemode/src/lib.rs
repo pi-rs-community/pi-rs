@@ -27,12 +27,20 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use pi_core::{
-    AbortHandle, ConstrainedSampling, ContentBlock, GrammarFormat, PluginId, ToolCallId,
-    ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, ToolUpdate, Usage,
+    AbortHandle, AbortSignal, ConstrainedSampling, ContentBlock, DetachHandle, DetachSignal,
+    GrammarFormat, PluginId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec,
+    ToolUpdate, Usage,
 };
 use pi_plugin::{
-    AgentPluginContext, AgentSettledEvent, NestedToolResult, Plugin, PluginError, RegisterContext,
-    Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges, ToolUpdateSink,
+    ActivityStatus, AgentPluginContext, AgentSettledEvent, DetachedNestedGuard, ModelsContext,
+    NestedToolExecutor, NestedToolResult, NoticeLevel, Plugin, PluginError, RegisterContext,
+    ScopeContext, SessionContext, SessionExecutionOrigin, Tool, ToolContext, ToolError,
+    ToolLoadout, ToolLoadoutChanges, ToolUpdateSink,
+};
+use pi_tool_support::background::{
+    BackgroundTaskHandle, BackgroundTaskOutcome, BackgroundTaskRegistry, BackgroundTaskSpec,
+    INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
+    SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::{Deserialize, Serialize};
@@ -48,6 +56,7 @@ use store::transaction::CodemodeStore;
 use vm::{Outcome, Reply, VmInput, VmMessage};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
+pub const DEFAULT_MAX_BACKGROUND_TIMEOUT_SECS: u64 = 3_600;
 pub use presentation::CodemodePresenter;
 pub use prompt::{CodemodeMode, CodemodeOptions, DEFAULT_CODEMODE_INLINE_BUDGET};
 pub use replay::{
@@ -256,20 +265,41 @@ fn loadout_fingerprint(loadout: &ToolLoadout) -> u64 {
 #[async_trait]
 impl Tool for CodemodeTool {
     fn spec(&self) -> ToolSpec {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Raw JavaScript source."}
+            },
+            "required": ["code"]
+        });
+        let mut prompt_guidelines = vec![prompt::PROMPT_GUIDELINE.into()];
+        if self.options.background_tasks {
+            if let Some(props) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.insert(
+                    "background".into(),
+                    json!({
+                        "type": "boolean",
+                        "description": "Run this script in the background when it is long-running (CI watchers, builds, large multi-step batches). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
+                    }),
+                );
+            }
+            prompt_guidelines.push(prompt::BACKGROUND_PROMPT_GUIDELINE.into());
+        }
         ToolSpec {
             name: CODEMODE_TOOL_NAME.into(),
             label: CODEMODE_TOOL_NAME.into(),
             description: prompt::description(&[], &self.options),
-            parameters: raw(
-                &json!({"type":"object","properties":{"code":{"type":"string","description":"Raw JavaScript source."}},"required":["code"]}),
-            ),
+            parameters: raw(&parameters),
             output_schema: None,
             constrained_sampling: Some(ConstrainedSampling::Grammar {
                 variants: [(GrammarFormat::OpenAiLark, CODEMODE_SOURCE_GRAMMAR.into())].into(),
             }),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(prompt::PROMPT_SNIPPET.into()),
-            prompt_guidelines: vec![prompt::PROMPT_GUIDELINE.into()],
+            prompt_guidelines,
         }
     }
 
@@ -311,7 +341,7 @@ impl Tool for CodemodeTool {
     }
 
     fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
-        parse_input(input).map(|_| ())
+        parse_input_with_options(input, self.options.background_tasks).map(|_| ())
     }
 
     async fn execute(
@@ -321,7 +351,7 @@ impl Tool for CodemodeTool {
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        let source = parse_input(&input)?;
+        let source = parse_input_with_options(&input, self.options.background_tasks)?;
         let catalog = Arc::new(Catalog::new(context.nested_tools()).map_err(ToolError::Execution)?);
         let store = store::read(&context)?;
         if let Ok(session_id) = context.session.id() {
@@ -339,6 +369,10 @@ impl Tool for CodemodeTool {
                 models: self.options.models,
                 docs_path: self.options.docs_path.clone(),
                 workers: workers::WORKERS.clone(),
+                background_workers: workers::BACKGROUND_WORKERS.clone(),
+                background_tasks: self.options.background_tasks,
+                background_registry: self.options.background_registry.clone(),
+                max_background_timeout: max_background_timeout(),
                 replay: replay_binding,
             },
         )
@@ -346,10 +380,26 @@ impl Tool for CodemodeTool {
     }
 }
 
+fn max_background_timeout() -> Duration {
+    std::env::var("PI_CODEMODE_MAX_BACKGROUND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_MAX_BACKGROUND_TIMEOUT_SECS))
+}
+
+#[allow(dead_code)]
 fn parse_input(input: &RawValue) -> Result<Source, ToolError> {
+    parse_input_with_options(input, false)
+}
+
+fn parse_input_with_options(input: &RawValue, allow_background: bool) -> Result<Source, ToolError> {
     #[derive(Deserialize)]
     struct Input {
         code: String,
+        #[serde(default)]
+        background: Option<Value>,
     }
     let mut deserializer = serde_json::Deserializer::from_str(input.get());
     deserializer.disable_recursion_limit();
@@ -358,7 +408,24 @@ fn parse_input(input: &RawValue) -> Result<Source, ToolError> {
     deserializer
         .end()
         .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
-    Source::parse(&input.code).map_err(ToolError::InvalidArguments)
+    let json_background = match input.background {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => flag,
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "Invalid background: must be a boolean".into(),
+            ));
+        }
+    };
+    let mut source = Source::parse_with_background(&input.code, allow_background)
+        .map_err(ToolError::InvalidArguments)?;
+    source.background |= json_background;
+    if source.background && !allow_background {
+        return Err(ToolError::InvalidArguments(
+            "Background execution is not enabled in this session".into(),
+        ));
+    }
+    Ok(source)
 }
 
 fn deserialize_json<T>(bytes: &[u8]) -> Result<T, serde_json::Error>
@@ -376,12 +443,26 @@ struct CancelOnDrop {
     abort: AbortHandle,
     wake_tx: mpsc::Sender<VmMessage>,
     wake_task: tokio::task::JoinHandle<()>,
+    fg_relay_task: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.abort.abort();
         let _ = self.wake_tx.send(VmMessage::Wake);
         self.wake_task.abort();
+        if let Some(relay) = self.fg_relay_task.take() {
+            relay.abort();
+        }
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -423,6 +504,10 @@ struct RunOptions {
     models: bool,
     docs_path: std::path::PathBuf,
     workers: Arc<workers::Workers>,
+    background_workers: Arc<workers::Workers>,
+    background_tasks: bool,
+    background_registry: Option<Arc<BackgroundTaskRegistry>>,
+    max_background_timeout: Duration,
     replay: Option<ReplayBinding>,
 }
 
@@ -469,8 +554,61 @@ async fn run(
     options: RunOptions,
 ) -> Result<ToolResult, ToolError> {
     let started = Instant::now();
+    let started_wall_ms = unix_now_ms();
+    let script_summary = script_summary_text(&source.code);
+    let request_background = source.background;
     let timeout = source.timeout;
     let output_chars = source.output_chars;
+
+    // Validate and atomically reserve background resources up front for explicit `background: true`,
+    // or capture the eligible session/registry for mid-execution `Ctrl+B` (`DetachSignal`).
+    let (bg_eligible, mut reserved_slot, mut reserved_bg_permit) = if request_background {
+        if !options.background_tasks {
+            return Err(ToolError::InvalidArguments(
+                "Background execution is not enabled in this session".into(),
+            ));
+        }
+        if context.is_nested() {
+            return Err(ToolError::InvalidArguments(
+                "Background execution is not supported inside nested tool calls".into(),
+            ));
+        }
+        if context.session.execution_origin().ok() != Some(SessionExecutionOrigin::User) {
+            return Err(ToolError::InvalidArguments(
+                "Background execution is only supported in interactive user sessions".into(),
+            ));
+        }
+        let registry = options.background_registry.as_ref().ok_or_else(|| {
+            ToolError::Execution("Background task registry is not configured".into())
+        })?;
+        let session_id = context.session.id().map_err(|error| {
+            ToolError::Execution(format!("session unavailable for background task: {error}"))
+        })?;
+        let slot = registry
+            .try_reserve_slot(&session_id)
+            .map_err(ToolError::Execution)?;
+        let bg_permit = options.background_workers.try_reserve().ok_or_else(|| {
+            ToolError::Execution(format!(
+                "Background codemode worker pool is full ({} active background scripts). Stop an existing task with bg_task before starting another.",
+                options.background_workers.limit()
+            ))
+        })?;
+        (
+            Some((session_id, Arc::clone(registry))),
+            Some(slot),
+            Some(bg_permit),
+        )
+    } else if options.background_tasks
+        && !context.is_nested()
+        && context.session.execution_origin().ok() == Some(SessionExecutionOrigin::User)
+        && let Some(registry) = options.background_registry.as_ref()
+        && let Ok(session_id) = context.session.id()
+    {
+        (Some((session_id, Arc::clone(registry))), None, None)
+    } else {
+        (None, None, None)
+    };
+
     publish(&updates, &[]);
 
     // Prepare replay journal (if bound to a persisted session or explicit replay store) BEFORE
@@ -603,6 +741,7 @@ async fn run(
             ..ToolResult::text("")
         });
     };
+    let permit_slot = workers::PermitSlot::new(permit);
     // The coding-agent deadline includes admission. Match its rounded remaining
     // timeout when reporting a timeout after a worker was acquired.
     source.timeout = timeout.map(|timeout| {
@@ -612,35 +751,40 @@ async fn run(
                 .max(1.0) as u64,
         )
     });
-    let timeout = source.timeout;
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
-    let (abort, signal) = AbortHandle::new();
+    let mut timeout = source.timeout;
+    let mut deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let (vm_abort, vm_signal) = AbortHandle::new();
+    let fg_relay_task = {
+        let fg_signal = context.signal().clone();
+        let vm_abort = vm_abort.clone();
+        tokio::spawn(async move {
+            fg_signal.wait().await;
+            vm_abort.abort();
+        })
+    };
     let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let (replies_tx, replies) = mpsc::channel();
     let wake_task = {
         let wake_tx = replies_tx.clone();
-        let wake_signal = signal.clone();
-        let wake_parent = context.signal().clone();
+        let wake_signal = vm_signal.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = wake_signal.wait() => {}
-                _ = wake_parent.wait() => {}
-            }
+            wake_signal.wait().await;
             let _ = wake_tx.send(VmMessage::Wake);
         })
     };
-    let cancel = CancelOnDrop {
-        abort,
+    let mut cancel = CancelOnDrop {
+        abort: vm_abort.clone(),
         wake_tx: replies_tx.clone(),
         wake_task,
+        fg_relay_task: Some(fg_relay_task),
     };
     let output = Arc::new(Mutex::new(Output::default()));
     let input = VmInput {
         source,
         catalog: vm_catalog.clone(),
         store: vm_store,
-        signal: signal.clone(),
-        parent_signal: context.signal().clone(),
+        signal: vm_signal.clone(),
+        parent_signal: vm_signal.clone(),
         output: output.clone(),
         requests: requests_tx,
         replies,
@@ -652,14 +796,22 @@ async fn run(
     };
     // QuickJS checks native-stack distance itself, so run it on a single explicitly-sized
     // OS thread delivering its Outcome over a oneshot channel (avoiding a double-hop
-    // Tokio blocking thread wrapping std::thread::spawn). The OS thread owns `_permit`,
-    // so dropping this future cannot release admission while native execution is active.
+    // Tokio blocking thread wrapping std::thread::spawn). The OS thread releases `permit_slot`
+    // on exit, so dropping this future cannot release admission while native execution is active,
+    // while detaching can atomically swap the foreground permit for a background permit.
     let (worker_tx, mut worker) = tokio::sync::oneshot::channel();
+    let thread_permit_slot = permit_slot.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("pi-codemode-vm".into())
         .stack_size(vm::WORKER_STACK_SIZE)
         .spawn(move || {
-            let _permit = permit;
+            struct ReleasePermitOnExit(workers::PermitSlot);
+            impl Drop for ReleasePermitOnExit {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+            let _release = ReleasePermitOnExit(thread_permit_slot);
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm::execute(input)))
                     .unwrap_or_else(|_| Outcome {
@@ -669,6 +821,7 @@ async fn run(
             let _ = worker_tx.send(outcome);
         })
     {
+        permit_slot.release();
         let (err_tx, err_rx) = tokio::sync::oneshot::channel();
         let _ = err_tx.send(Outcome {
             error: Some(format!(
@@ -678,6 +831,36 @@ async fn run(
         });
         worker = err_rx;
     }
+
+    // Arm the cooperative detachment trigger (startup probe for `background: true`, or
+    // foreground `DetachSignal` for `Ctrl+B`).
+    let (detach_trigger, _detach_watcher_guard) = if let Some((_, ref registry)) = bg_eligible {
+        let (combined_handle, combined_signal) = DetachHandle::new();
+        let parent_detach = context.detach_signal().clone();
+        let probe = request_background.then(|| registry.startup_probe_duration());
+        let watcher = tokio::spawn(async move {
+            match probe {
+                Some(duration) => {
+                    tokio::select! {
+                        () = parent_detach.wait() => {
+                            combined_handle.detach();
+                        }
+                        () = tokio::time::sleep(duration) => {
+                            combined_handle.detach();
+                        }
+                    }
+                }
+                None => {
+                    parent_detach.wait().await;
+                    combined_handle.detach();
+                }
+            }
+        });
+        (combined_signal, AbortOnDrop(Some(watcher)))
+    } else {
+        (DetachSignal::none(), AbortOnDrop(None))
+    };
+
     let mut pending: FuturesUnordered<PendingCallFuture> = FuturesUnordered::new();
     let closing = Arc::new(AtomicBool::new(false));
     let mut calls = Vec::<Value>::new();
@@ -692,6 +875,7 @@ async fn run(
     let mut replaying = replay_state
         .as_ref()
         .is_some_and(|r| !r.admitted.is_empty());
+    let mut detach_declined = false;
     let mut matched_admitted: HashSet<u32> = HashSet::new();
     let mut inflight_requests: BTreeMap<u32, vm::Request> = BTreeMap::new();
 
@@ -700,6 +884,156 @@ async fn run(
             biased;
             _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None },
             _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None },
+            () = detach_trigger.wait(), if !replaying && !detach_declined && bg_eligible.is_some() => {
+                let (session_id, registry) = bg_eligible.as_ref().expect("checked bg_eligible");
+                let slot = match reserved_slot.take() {
+                    Some(slot) => slot,
+                    None => match registry.try_reserve_slot(session_id) {
+                        Ok(slot) => slot,
+                        Err(message) => {
+                            let _ = context.ui.notify(NoticeLevel::Warning, message);
+                            detach_declined = true;
+                            continue;
+                        }
+                    },
+                };
+                let bg_permit = match reserved_bg_permit.take() {
+                    Some(permit) => permit,
+                    None => match options.background_workers.try_reserve() {
+                        Some(permit) => permit,
+                        None => {
+                            let _ = context.ui.notify(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "Background codemode worker pool is full ({} active background scripts). Stop an existing task with bg_task before moving another script to background.",
+                                    options.background_workers.limit()
+                                ),
+                            );
+                            drop(slot);
+                            detach_declined = true;
+                            continue;
+                        }
+                    },
+                };
+                // 1. Swap worker reservation immediately so foreground codemode pool is freed.
+                permit_slot.replace(bg_permit);
+                // 2. Acknowledge detachment so ToolScheduler skips unstarted sibling tool calls.
+                context.detach_signal().acknowledge_detached();
+                // 3. Sever foreground Esc forwarding before foreground turn finishes.
+                if let Some(relay) = cancel.fg_relay_task.take() {
+                    relay.abort();
+                }
+                // 4. Close and delete replay journal (parent ToolResultMessage is about to settle).
+                if let Some((binding, log)) = active_log.take() {
+                    drop(log);
+                    let _ = binding.store.remove(&binding.key);
+                }
+                // 5. Detach nested lifetime onto vm_signal and extract reload-rebindable executor.
+                let nested_executor = context.nested_executor();
+                let detached_guard = context.detach_nested_lifetime(vm_signal.clone());
+                // 6. Upgrade to LiveRuntimeScope (fallback to static parts only in scope-less tests).
+                let scope_ctx = context.session.upgrade_to_scope().ok();
+                let fallback_parts = scope_ctx
+                    .is_none()
+                    .then(|| (context.session.clone(), context.models.clone()));
+                // 7. Enforce default 1h background timeout cap when script specified no timeout.
+                if deadline.is_none() {
+                    let cap = options.max_background_timeout;
+                    timeout = Some(cap);
+                    deadline = Some(Instant::now() + cap);
+                }
+                // 8. Create and attach real-time log file flushed immediately.
+                let (log_file, log_path) = output::create_background_log_file()
+                    .map_err(|error| ToolError::Execution(format!("failed to create codemode log file: {error}")))?;
+                let preamble = format_calls_log_preamble(&calls);
+                let initial_text = {
+                    let mut out = output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    out.attach_log_file(log_file, &preamble);
+                    out.plain_text_snapshot()
+                };
+                let initial_tail = bound_tail(
+                    &initial_text,
+                    INITIAL_TAIL_MAX_LINES,
+                    INITIAL_TAIL_MAX_BYTES,
+                );
+                let preview_tail = bound_tail(
+                    &initial_text,
+                    PREVIEW_TAIL_MAX_LINES,
+                    PREVIEW_TAIL_MAX_BYTES,
+                );
+                let extra_detail = codemode_extra_detail(&calls);
+                // 9. Register in unified BackgroundTaskRegistry.
+                let registered = registry.register_task(
+                    session_id,
+                    &context.session,
+                    BackgroundTaskSpec {
+                        linked_tool_call_id: id.clone(),
+                        kind: "codemode".to_string(),
+                        subkind: "codemode".to_string(),
+                        summary: script_summary.clone(),
+                        started_at_ms: started_wall_ms,
+                        output_path: log_path.clone(),
+                        initial_tail: initial_tail.clone(),
+                        preview_tail,
+                        extra_detail: Some(extra_detail),
+                    },
+                    slot,
+                );
+                let bg_cancel_signal = registered.cancel_signal.clone();
+                let bg_cancel_relay = {
+                    let cancel_sig = bg_cancel_signal.clone();
+                    let vm_abort = vm_abort.clone();
+                    tokio::spawn(async move {
+                        cancel_sig.wait().await;
+                        vm_abort.abort();
+                    })
+                };
+                let task_id = registered.task_id.clone();
+                let initial_calls = calls.clone();
+                let fg_usage = usage.take();
+                let bg_handle = registered.handle.clone();
+                // 10. Drop foreground ToolContext before returning; move only scope-bound state
+                // into the background loop so G1's registries can be reclaimed after `/reload`.
+                drop(context);
+                let bg_worker = tokio::spawn(run_background_loop(BackgroundLoopState {
+                    task_handle: bg_handle.clone(),
+                    outer_id: id,
+                    scope_ctx,
+                    fallback_parts,
+                    nested_executor,
+                    detached_guard,
+                    bg_cancel_signal,
+                    bg_cancel_relay,
+                    cancel,
+                    vm_signal,
+                    requests,
+                    replies_tx,
+                    pending,
+                    worker,
+                    deadline,
+                    timeout,
+                    output,
+                    calls,
+                    vm_catalog,
+                    docs_path: options.docs_path,
+                    closing,
+                    model_calls,
+                    generated_images,
+                    model_call_count,
+                    vm_deterministic,
+                    started,
+                }));
+                bg_handle.attach_worker(bg_worker);
+                return Ok(format_detached_codemode_result(
+                    &task_id,
+                    &log_path,
+                    &initial_tail,
+                    &initial_calls,
+                    fg_usage,
+                ));
+            }
             Some(request) = requests.recv() => {
                 issued_count = issued_count.saturating_add(1);
                 let call_kind = if request.discovery || request.model_operation.is_some() {
@@ -801,7 +1135,7 @@ async fn run(
                                     &context,
                                     &vm_catalog,
                                     &options.docs_path,
-                                    &signal,
+                                    &vm_signal,
                                     &closing,
                                     &model_calls,
                                     &generated_images,
@@ -904,7 +1238,7 @@ async fn run(
                     &context,
                     &vm_catalog,
                     &options.docs_path,
-                    &signal,
+                    &vm_signal,
                     &closing,
                     &model_calls,
                     &generated_images,
@@ -1193,7 +1527,14 @@ fn dispatch_live_request(
         let result = match model_request {
             Some(Ok(req)) => {
                 model_calls
-                    .execute(&context, call_id, req, signal, &generated_images)
+                    .execute(
+                        &context,
+                        &signal,
+                        call_id,
+                        req,
+                        signal.clone(),
+                        &generated_images,
+                    )
                     .await
             }
             Some(Err(error)) => Err(error),
@@ -1370,6 +1711,565 @@ fn add_usage(total: &mut Option<Usage>, next: Option<&Usage>) {
     total.cost.cache_read += next.cost.cache_read;
     total.cost.cache_write += next.cost.cache_write;
     total.cost.total += next.cost.total;
+}
+
+struct BackgroundLoopState {
+    task_handle: BackgroundTaskHandle,
+    outer_id: ToolCallId,
+    scope_ctx: Option<ScopeContext>,
+    fallback_parts: Option<(SessionContext, ModelsContext)>,
+    nested_executor: Option<Arc<dyn NestedToolExecutor>>,
+    detached_guard: Option<DetachedNestedGuard>,
+    bg_cancel_signal: AbortSignal,
+    bg_cancel_relay: tokio::task::JoinHandle<()>,
+    cancel: CancelOnDrop,
+    vm_signal: AbortSignal,
+    requests: tokio::sync::mpsc::UnboundedReceiver<vm::Request>,
+    replies_tx: mpsc::Sender<VmMessage>,
+    pending: FuturesUnordered<PendingCallFuture>,
+    worker: tokio::sync::oneshot::Receiver<Outcome>,
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+    output: Arc<Mutex<Output>>,
+    calls: Vec<Value>,
+    vm_catalog: Arc<Catalog>,
+    docs_path: std::path::PathBuf,
+    closing: Arc<AtomicBool>,
+    model_calls: Arc<ModelCalls>,
+    generated_images: Arc<AtomicUsize>,
+    model_call_count: usize,
+    vm_deterministic: Option<vm::DeterministicVmConfig>,
+    started: Instant,
+}
+
+async fn resolve_live_context_parts(
+    scope_ctx: Option<&ScopeContext>,
+    fallback_parts: Option<&(SessionContext, ModelsContext)>,
+) -> Result<(SessionContext, ModelsContext), ToolError> {
+    if let Some(scope) = scope_ctx {
+        let parts = scope.resolve_live().await.map_err(|error| match error {
+            pi_plugin::PluginContextError::Retired => ToolError::Aborted,
+            other => ToolError::Execution(other.to_string()),
+        })?;
+        return Ok((parts.session, parts.models));
+    }
+    fallback_parts
+        .cloned()
+        .ok_or_else(|| ToolError::Execution("live session context is unavailable".into()))
+}
+
+async fn run_background_loop(mut state: BackgroundLoopState) {
+    let mut bg_usage: Option<Usage> = None;
+    let mut timed_out = false;
+    let mut progress_tick = tokio::time::interval(Duration::from_millis(400));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut outcome = loop {
+        tokio::select! {
+            biased;
+            () = state.bg_cancel_signal.wait() => {
+                break Outcome {
+                    error: Some("Script aborted: Execution aborted".into()),
+                    writes: None,
+                };
+            }
+            () = wait_until(state.deadline) => {
+                timed_out = true;
+                break Outcome {
+                    error: Some(vm::timeout_error(state.timeout)),
+                    writes: None,
+                };
+            }
+            Some(request) = state.requests.recv() => {
+                dispatch_background_request(
+                    request,
+                    &mut state,
+                )
+                .await;
+            }
+            Some((index, request_id, elapsed, model, _images_before, result)) = state.pending.next(), if !state.pending.is_empty() => {
+                record_completion(
+                    &mut state.calls,
+                    &mut bg_usage,
+                    index,
+                    elapsed,
+                    &result,
+                    false,
+                    model,
+                );
+                let projected = project(result).map_err(|error| {
+                    if error.is_empty() {
+                        format!(
+                            "Tool \"{}\" failed",
+                            index
+                                .and_then(|idx| state.calls[idx]["name"].as_str())
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        error
+                    }
+                }).map(|value| {
+                    if model {
+                        let envelope: Value = serde_json::from_str(&value).unwrap_or_default();
+                        (envelope["found"] == true).then(|| envelope["value"].to_string())
+                    } else {
+                        Some(value)
+                    }
+                });
+                if let Some(idx) = index {
+                    if let Err(error) = &projected {
+                        state.calls[idx]["status"] = json!("error");
+                        state.calls[idx]["error"] = json!(preview(error, 500));
+                    }
+                    let call_name = state.calls[idx]["name"].as_str().unwrap_or("tool");
+                    let call_status = state.calls[idx]["status"].as_str().unwrap_or("ok");
+                    let log_line = format!("[call] {call_status} {call_name} ({elapsed}ms)");
+                    let preview_tail = {
+                        let mut out = state
+                            .output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        out.append_host_log(&log_line);
+                        bound_tail(
+                            &out.plain_text_snapshot(),
+                            PREVIEW_TAIL_MAX_LINES,
+                            PREVIEW_TAIL_MAX_BYTES,
+                        )
+                    };
+                    state
+                        .task_handle
+                        .update_progress(
+                            Some(preview_tail),
+                            Some(codemode_extra_detail(&state.calls)),
+                        )
+                        .await;
+                }
+                let settled_now = now_ms();
+                let reply_res = capture_reply_result(request_id, projected);
+                let _ = state.replies_tx.send(VmMessage::Reply(Reply {
+                    id: request_id,
+                    result: reply_res,
+                    settled_at_ms: state.vm_deterministic.map(|_| settled_now),
+                }));
+            }
+            finished = &mut state.worker => {
+                break finished.unwrap_or_else(|error| Outcome {
+                    error: Some(format!("Script sandbox failed: Script worker failed: {error}")),
+                    writes: None,
+                });
+            }
+            _ = progress_tick.tick() => {
+                let preview_tail = {
+                    let out = state
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    bound_tail(
+                        &out.plain_text_snapshot(),
+                        PREVIEW_TAIL_MAX_LINES,
+                        PREVIEW_TAIL_MAX_BYTES,
+                    )
+                };
+                state
+                    .task_handle
+                    .update_progress(Some(preview_tail), None)
+                    .await;
+            }
+        }
+    };
+
+    state.closing.store(true, Ordering::Relaxed);
+    while let Some(Some((index, _, elapsed, model, _, result))) =
+        state.pending.next().now_or_never()
+    {
+        record_completion(
+            &mut state.calls,
+            &mut bg_usage,
+            index,
+            elapsed,
+            &result,
+            false,
+            model,
+        );
+    }
+    state.bg_cancel_relay.abort();
+    drop(state.cancel);
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some((index, _, elapsed, model, _, result)) = state.pending.next().await {
+            record_completion(
+                &mut state.calls,
+                &mut bg_usage,
+                index,
+                elapsed,
+                &result,
+                true,
+                model,
+            );
+        }
+    })
+    .await;
+    drop(state.pending);
+    for call in &mut state.calls {
+        if call["status"] == "running" {
+            call["status"] = json!("cancelled");
+        }
+    }
+    if let Some(guard) = state.detached_guard.take() {
+        let _ = guard.settle().await;
+    }
+
+    if outcome.error.is_none() {
+        if state.bg_cancel_signal.is_aborted() {
+            outcome.error = Some("Script aborted: Execution aborted".into());
+        } else if let Some(writes) = outcome.writes.take()
+            && !writes.is_empty()
+        {
+            match resolve_live_context_parts(
+                state.scope_ctx.as_ref(),
+                state.fallback_parts.as_ref(),
+            )
+            .await
+            {
+                Ok((live_session, _)) => {
+                    if let Err(error) = store::persist_with_session(&live_session, writes).await {
+                        outcome.error = Some(error.to_string());
+                    }
+                }
+                Err(error) => {
+                    outcome.error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(usage) = bg_usage
+        && let Ok((live_session, _)) =
+            resolve_live_context_parts(state.scope_ctx.as_ref(), state.fallback_parts.as_ref())
+                .await
+    {
+        let _ = live_session
+            .record_usage(
+                usage,
+                Some(raw(&json!({
+                    "source": "codemode",
+                    "taskId": state.task_handle.task_id(),
+                }))),
+            )
+            .await;
+    }
+
+    let final_status = if state.bg_cancel_signal.is_aborted() {
+        ActivityStatus::Interrupted
+    } else if timed_out {
+        ActivityStatus::TimedOut
+    } else if outcome.error.is_some() {
+        ActivityStatus::Failed
+    } else {
+        ActivityStatus::Completed
+    };
+
+    let raw_output = {
+        let mut out = state
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(err) = &outcome.error {
+            out.append_host_log(&format!("[error] {err}"));
+        }
+        out.append_host_log(&format!(
+            "[done] status={:?} wall_secs={:.1}",
+            final_status,
+            state.started.elapsed().as_secs_f64()
+        ));
+        let mut snap = out.plain_text_snapshot();
+        if let Some(err) = &outcome.error {
+            if !snap.is_empty() {
+                snap.push('\n');
+            }
+            snap.push_str("Script error: ");
+            snap.push_str(err);
+        }
+        snap
+    };
+
+    let preview_tail = bound_tail(&raw_output, PREVIEW_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES);
+    let settled_tail = bound_tail(&raw_output, SETTLED_TAIL_MAX_LINES, SETTLED_TAIL_MAX_BYTES);
+    let summary_lines = format_settled_calls_summary(&state.calls, outcome.error.as_deref());
+    let extra_detail = codemode_extra_detail(&state.calls);
+
+    state
+        .task_handle
+        .finish(BackgroundTaskOutcome {
+            status: final_status,
+            exit_code: None,
+            timed_out,
+            preview_tail,
+            settled_tail,
+            extra_detail: Some(extra_detail),
+            settled_summary_lines: summary_lines,
+        })
+        .await;
+}
+
+async fn dispatch_background_request(request: vm::Request, state: &mut BackgroundLoopState) {
+    if request.discovery {
+        let projected = state
+            .vm_catalog
+            .query(
+                &request.name,
+                request.arguments_json.as_deref().unwrap_or("[]"),
+            )
+            .and_then(|json| {
+                serde_json::from_str::<Value>(&json).map_err(|error| error.to_string())
+            })
+            .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()));
+        let settled_now = now_ms();
+        let reply_res = capture_reply_result(request.id, projected);
+        let _ = state.replies_tx.send(VmMessage::Reply(Reply {
+            id: request.id,
+            result: reply_res,
+            settled_at_ms: state.vm_deterministic.map(|_| settled_now),
+        }));
+        return;
+    }
+
+    let model_op = request.model_operation;
+    let call_id = model_op.map_or_else(
+        || ToolCallId::new(format!("{}/?", state.outer_id)),
+        |operation| {
+            if operation.is_inference() {
+                state.model_call_count += 1;
+            }
+            ToolCallId::new(format!(
+                "{}/models.{}/{}",
+                state.outer_id,
+                operation.name(),
+                state.model_call_count
+            ))
+        },
+    );
+    let index = if model_op.is_none_or(|operation| operation.is_inference()) {
+        let index = state.calls.len();
+        let (name, args) = match model_op {
+            Some(operation) => (
+                format!("models.{}", operation.name()),
+                models::reference_summary(&request.arguments),
+            ),
+            None => (
+                request.name.clone(),
+                request.arguments_json.clone().unwrap_or_default(),
+            ),
+        };
+        let preview_args = preview(&args, 200);
+        state.calls.push(json!({
+            "id": call_id,
+            "name": name,
+            "args": preview_args,
+            "status": "running",
+        }));
+        let log_line = format!("[call] start {name}: {}", truncate_single_line(&args, 120));
+        let preview_tail = {
+            let mut out = state
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            out.append_host_log(&log_line);
+            bound_tail(
+                &out.plain_text_snapshot(),
+                PREVIEW_TAIL_MAX_LINES,
+                PREVIEW_TAIL_MAX_BYTES,
+            )
+        };
+        state
+            .task_handle
+            .update_progress(
+                Some(preview_tail),
+                Some(codemode_extra_detail(&state.calls)),
+            )
+            .await;
+        Some(index)
+    } else {
+        None
+    };
+
+    let nested_executor = state.nested_executor.clone();
+    let scope_ctx = state.scope_ctx.clone();
+    let fallback_parts = state.fallback_parts.clone();
+    let docs_path = state.docs_path.clone();
+    let signal = state.vm_signal.clone();
+    let closing = Arc::clone(&state.closing);
+    let model_calls = Arc::clone(&state.model_calls);
+    let generated_images = Arc::clone(&state.generated_images);
+    let started = Instant::now();
+    state.pending.push(Box::pin(async move {
+        let model = model_op.is_some();
+        let images_before = generated_images.load(Ordering::Relaxed);
+        if closing.load(Ordering::Relaxed) {
+            return (
+                index,
+                request.id,
+                0,
+                model,
+                images_before,
+                Err(ToolError::Aborted),
+            );
+        }
+        let result = match model_op {
+            Some(operation) => {
+                match resolve_live_context_parts(scope_ctx.as_ref(), fallback_parts.as_ref()).await
+                {
+                    Ok((live_session, live_models)) => {
+                        match ModelRequest::prepare_with_models(
+                            &live_models,
+                            operation,
+                            &request.arguments,
+                            &docs_path,
+                        ) {
+                            Ok(req) => {
+                                model_calls
+                                    .execute_with(
+                                        &live_models,
+                                        &live_session,
+                                        &signal,
+                                        call_id,
+                                        req,
+                                        signal.clone(),
+                                        &generated_images,
+                                    )
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => match nested_executor {
+                Some(executor) => {
+                    executor
+                        .execute(&request.name, request.raw_arguments, signal)
+                        .await
+                }
+                None => Err(ToolError::Execution(
+                    "nested tool execution is unavailable in this context".into(),
+                )),
+            },
+        };
+        (
+            index,
+            request.id,
+            started.elapsed().as_millis(),
+            model,
+            images_before,
+            result,
+        )
+    }));
+}
+
+fn script_summary_text(code: &str) -> String {
+    let first_meaningful = code
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("// @options:"))
+        .unwrap_or("codemode script");
+    truncate_single_line(first_meaningful, 120)
+}
+
+fn codemode_extra_detail(calls: &[Value]) -> Value {
+    let running_calls: Vec<&str> = calls
+        .iter()
+        .filter(|call| call["status"].as_str() == Some("running"))
+        .filter_map(|call| call["name"].as_str())
+        .collect();
+    let total_calls = calls.len();
+    let completed_calls = total_calls.saturating_sub(running_calls.len());
+    let recent_calls: Vec<&Value> = calls.iter().rev().take(10).rev().collect();
+    json!({
+        "runningCalls": running_calls,
+        "completedCalls": completed_calls,
+        "totalCalls": total_calls,
+        "calls": recent_calls,
+    })
+}
+
+fn format_calls_log_preamble(calls: &[Value]) -> Vec<String> {
+    calls
+        .iter()
+        .map(|call| {
+            let name = call["name"].as_str().unwrap_or("tool");
+            let status = call["status"].as_str().unwrap_or("running");
+            format!("[call] {status} {name}")
+        })
+        .collect()
+}
+
+fn format_settled_calls_summary(calls: &[Value], error: Option<&str>) -> Option<String> {
+    let mut lines = Vec::new();
+    if !calls.is_empty() {
+        let summary = calls
+            .iter()
+            .take(15)
+            .map(|call| {
+                format!(
+                    "{} ({})",
+                    call["name"].as_str().unwrap_or("tool"),
+                    call["status"].as_str().unwrap_or("ok")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if calls.len() > 15 {
+            format!(" (+{} more)", calls.len() - 15)
+        } else {
+            String::new()
+        };
+        lines.push(format!("Nested calls ({}): {summary}{suffix}", calls.len()));
+    }
+    if let Some(error) = error {
+        lines.push(format!("Error: {}", truncate_single_line(error, 300)));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn format_detached_codemode_result(
+    task_id: &str,
+    output_path: &std::path::Path,
+    initial_tail: &str,
+    calls: &[Value],
+    fg_usage: Option<Usage>,
+) -> ToolResult {
+    let running: Vec<&str> = calls
+        .iter()
+        .filter(|call| call["status"].as_str() == Some("running"))
+        .filter_map(|call| call["name"].as_str())
+        .collect();
+    let active_clause = if running.is_empty() {
+        "still running".to_string()
+    } else {
+        format!("still running; active nested calls: {}", running.join(", "))
+    };
+    let mut text = format!(
+        "Script moved to background as {task_id} ({active_clause}).\nLog file: {}",
+        output_path.display()
+    );
+    if !initial_tail.trim().is_empty() {
+        text.push_str("\n\nRecent output:\n");
+        text.push_str(initial_tail.trim_end());
+    }
+    text.push_str(&format!(
+        "\n\nAvoid editing the same files concurrently until {task_id} finishes. You will be notified automatically when {task_id} finishes. Do not poll with sleep; inspect the log file with read or use bg_task if the user asks for status or wants to stop it."
+    ));
+    let mut result = ToolResult::text(text);
+    result.usage = fg_usage.map(Box::new);
+    result.details = Some(raw(&json!({
+        "background": true,
+        "taskId": task_id,
+        "kind": "codemode",
+        "status": "running",
+        "outputPath": output_path,
+        "calls": calls,
+    })));
+    result
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use pi_plugin::{
     ToolPresenter, ToolUpdateSink,
 };
 use pi_plugin_bash::{
-    BackgroundShellRuntime, BashToolOptions, execute_shell_tool, shell_tool_spec,
+    BackgroundTaskRegistry, BashToolOptions, execute_shell_tool, shell_tool_spec,
     with_background_shell_spec,
 };
 use pi_shell::ShellConfiguration;
@@ -49,14 +49,14 @@ impl ToolPresenter for PowerShellPresenter {
 pub struct PowerShellToolOptions {
     pub expose_session_environment: bool,
     pub background_tasks: bool,
-    pub background_runtime: Option<Arc<BackgroundShellRuntime>>,
+    pub background_registry: Option<Arc<BackgroundTaskRegistry>>,
 }
 
 impl PartialEq for PowerShellToolOptions {
     fn eq(&self, other: &Self) -> bool {
         self.expose_session_environment == other.expose_session_environment
             && self.background_tasks == other.background_tasks
-            && match (&self.background_runtime, &other.background_runtime) {
+            && match (&self.background_registry, &other.background_registry) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
@@ -71,7 +71,7 @@ impl Default for PowerShellToolOptions {
         Self {
             expose_session_environment: true,
             background_tasks: false,
-            background_runtime: None,
+            background_registry: None,
         }
     }
 }
@@ -80,10 +80,10 @@ impl PowerShellToolOptions {
     pub fn with_background_tasks(
         mut self,
         enabled: bool,
-        runtime: Arc<BackgroundShellRuntime>,
+        registry: Arc<BackgroundTaskRegistry>,
     ) -> Self {
         self.background_tasks = enabled;
-        self.background_runtime = enabled.then_some(runtime);
+        self.background_registry = enabled.then_some(registry);
         self
     }
 }
@@ -117,9 +117,9 @@ impl Plugin for PowerShellPlugin {
 
 /// Configured PowerShell plugin for Coding hosts.
 ///
-/// When `background_tasks` is enabled, this plugin shares a [`BackgroundShellRuntime`] with
-/// [`pi_plugin_bash::ConfiguredBashPlugin`], which owns `session_start`/`session_shutdown`,
-/// `shell_task`, and `/tasks` registrations.
+/// When `background_tasks` is enabled, this plugin shares a [`BackgroundTaskRegistry`] with
+/// [`pi_tool_support::background::BackgroundTasksPlugin`], which owns `session_start`/`session_shutdown`,
+/// `bg_task`, and `/tasks` registrations.
 #[pi_plugin::plugin]
 impl Plugin for ConfiguredPowerShellPlugin {
     fn id(&self) -> PluginId {
@@ -206,7 +206,7 @@ async fn execute_powershell(
     let options = BashToolOptions {
         expose_session_environment: options.expose_session_environment,
         background_tasks: options.background_tasks,
-        background_runtime: options.background_runtime.clone(),
+        background_registry: options.background_registry.clone(),
         ..Default::default()
     };
     execute_shell_tool(

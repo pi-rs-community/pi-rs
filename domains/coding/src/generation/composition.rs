@@ -22,7 +22,7 @@ use pi::subagents::{
 use pi::tool_images::ToolResultImageNormalizer;
 use pi::{GenerationBuilder, ModelSelection};
 use pi_js_plugin::JsPluginGeneration;
-use pi_plugin_bash::{BackgroundShellRuntime, BashToolOptions, ConfiguredBashPlugin};
+use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
 use pi_plugin_edit::EditPlugin;
 use pi_plugin_find::FindPlugin;
@@ -45,6 +45,7 @@ use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
 use pi_plugin_write::WritePlugin;
+use pi_tool_support::background::{BackgroundTaskRegistry, BackgroundTasksPlugin};
 use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_prepare_context};
 
 use super::activation::ScopedBaseToolLease;
@@ -170,7 +171,7 @@ pub(super) struct GenerationComponents<'a> {
     pub mcp: Option<&'a Arc<dyn Plugin>>,
     pub memory: Option<&'a ActiveMemoryPlugin>,
     pub subagents: &'a SubagentRuntime,
-    pub background_shells: Option<&'a Arc<BackgroundShellRuntime>>,
+    pub background_tasks: Option<&'a Arc<BackgroundTaskRegistry>>,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
 }
@@ -283,10 +284,10 @@ impl GenerationComponents<'_> {
             settings.values.shell_command_prefix.clone(),
         );
         let mut powershell_options = PowerShellToolOptions::default();
-        if let Some(bg_runtime) = self.background_shells {
-            bash_options = bash_options.with_background_tasks(true, Arc::clone(bg_runtime));
+        if let Some(bg_registry) = self.background_tasks {
+            bash_options = bash_options.with_background_tasks(true, Arc::clone(bg_registry));
             powershell_options =
-                powershell_options.with_background_tasks(true, Arc::clone(bg_runtime));
+                powershell_options.with_background_tasks(true, Arc::clone(bg_registry));
         }
 
         let initial_selection = ModelSelection::new(
@@ -296,7 +297,7 @@ impl GenerationComponents<'_> {
         let builder = GenerationBuilder::new(initial_selection)
             .plugin_factory(|| ToolSearchPlugin)
             .plugin_factory({
-                let options = CodemodeOptions {
+                let mut options = CodemodeOptions {
                     mode: match settings.values.codemode.mode {
                         pi_settings::CodemodeModeSetting::On => CodemodeMode::On,
                         pi_settings::CodemodeModeSetting::Only => CodemodeMode::Only,
@@ -304,7 +305,12 @@ impl GenerationComponents<'_> {
                     inline_budget: settings.values.codemode.inline_budget,
                     docs_path: crate::prompt::documentation_root().join("docs/codemode.md"),
                     models: true,
+                    background_tasks: false,
+                    background_registry: None,
                 };
+                if let Some(bg_registry) = self.background_tasks {
+                    options = options.with_background_tasks(true, Arc::clone(bg_registry));
+                }
                 move || ConfiguredCodemodePlugin::new(options.clone())
             })
             .plugin(self.features.clone())
@@ -514,6 +520,12 @@ impl GenerationComponents<'_> {
             .plugin_factory(|| EditPlugin)
             .plugin_factory(move || ConfiguredBashPlugin::new(bash_options.clone()))
             .plugin_factory(move || ConfiguredPowerShellPlugin::new(powershell_options.clone()));
+        let builder = if let Some(bg_registry) = self.background_tasks {
+            let bg_registry = Arc::clone(bg_registry);
+            builder.plugin_factory(move || BackgroundTasksPlugin::new(Arc::clone(&bg_registry)))
+        } else {
+            builder
+        };
         let builder = if features.hashline {
             builder.plugin_factory(|| HashlineEditPlugin)
         } else {

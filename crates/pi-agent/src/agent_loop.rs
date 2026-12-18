@@ -20,8 +20,8 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::llm_callbacks::StreamFnError;
 use crate::{
-    AgentEventSink, AssistantResponse, ConvertToLlm, StreamFn, ToolCallRecoveryPlan,
-    ToolIntentSink, ToolScheduler, TransformContext,
+    AgentEventSink, AssistantResponse, ConvertToLlm, LiveTargetResolver, StreamFn,
+    ToolCallRecoveryPlan, ToolIntentSink, ToolScheduler, TransformContext,
 };
 
 mod response_stream;
@@ -262,6 +262,7 @@ pub struct AgentLoopServices {
     pub queues: Arc<dyn AgentMessageQueues>,
     pub turn_control: Arc<dyn AgentTurnControl>,
     pub intent_sink: Option<Arc<dyn ToolIntentSink>>,
+    pub live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
     pub suspend: SuspendSignal,
     pub active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     pub telemetry: TelemetryContext,
@@ -453,6 +454,7 @@ async fn run_loop(
         queues,
         turn_control,
         intent_sink,
+        live_target_resolver,
         suspend,
         active_detach,
         telemetry,
@@ -471,7 +473,8 @@ async fn run_loop(
         config.max_parallel_tools,
     )
     .with_intent_sink(intent_sink.clone())
-    .with_active_detach(active_detach);
+    .with_active_detach(active_detach)
+    .with_live_target_resolver(live_target_resolver);
     let response_services = AssistantResponseServices {
         stream_fn,
         generation,
