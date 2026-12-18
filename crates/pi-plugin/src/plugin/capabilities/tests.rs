@@ -145,7 +145,7 @@ impl SessionContextAccess for StaticAccess {
         Ok(IsolatedSessionOutcome {
             session_id: "child-session".to_string(),
             messages: Vec::new(),
-            aborted: false,
+            stop: IsolatedSessionStop::Completed,
             usage: Usage::default(),
         })
     }

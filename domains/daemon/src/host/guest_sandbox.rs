@@ -615,6 +615,7 @@ impl Plugin for GuestSessionPlugin {
                 reason: format!("Tool `{name}` is disabled in the isolated guest sandbox."),
                 terminate: false,
             }),
+            ..ToolCallPatch::default()
         })
     }
 }

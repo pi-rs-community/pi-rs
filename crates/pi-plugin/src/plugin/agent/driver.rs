@@ -516,16 +516,25 @@ impl PluginDriver {
             if let Some(replacement) = patch.arguments {
                 arguments = replacement;
             }
+            if let Some(suspend) = patch.suspend {
+                return Ok(ToolCallPatch {
+                    arguments: Some(arguments),
+                    block: None,
+                    suspend: Some(suspend),
+                });
+            }
             if let Some(block) = patch.block {
                 return Ok(ToolCallPatch {
                     arguments: Some(arguments),
                     block: Some(block),
+                    suspend: None,
                 });
             }
         }
         Ok(ToolCallPatch {
             arguments: Some(arguments),
             block: None,
+            suspend: None,
         })
     }
 

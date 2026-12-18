@@ -35,20 +35,6 @@ fn extract_requested_path(parsed: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-pub(super) fn is_personal_notes_args(
-    home_memory: &DaemonHomeMemory,
-    cwd: &Path,
-    raw_args: &str,
-) -> bool {
-    let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
-        return false;
-    };
-    let Some(requested) = extract_requested_path(&parsed) else {
-        return false;
-    };
-    home_memory.classify_tool_path(cwd, requested) == DaemonHomePathKind::PersonalNotes
-}
-
 fn is_signals_config_path(
     home_memory: &DaemonHomeMemory,
     base_cwd: &Path,

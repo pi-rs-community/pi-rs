@@ -645,7 +645,7 @@ async fn managed_session_close_drains_isolated_children_and_is_idempotent() {
         .await
         .unwrap()
         .unwrap();
-    assert!(outcome.aborted);
+    assert!(outcome.is_aborted());
 
     // Second close on an already-closed managed session is idempotent.
     session.close().await.unwrap();
@@ -675,4 +675,136 @@ async fn children_restore_reports_standalone_and_dropped_manager_closed() {
     ));
     managed.close().await.unwrap();
     assert!(managed.is_closed());
+}
+
+#[tokio::test]
+async fn session_detach_active_tools_immediately_drains_queued_steering() {
+    use async_trait::async_trait;
+    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+    use serde_json::value::RawValue;
+    use tokio::sync::Notify;
+
+    struct BlockingDetachTool {
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for BlockingDetachTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "watch_ci".into(),
+                label: "watch_ci".into(),
+                description: "blocking watch".into(),
+                parameters: pi_test_support::raw_json(r#"{"type":"object","properties":{}}"#),
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _id: ToolCallId,
+            _input: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.entered.notify_waiters();
+            tokio::select! {
+                () = context.detach_signal().wait() => {
+                    context.detach_signal().acknowledge_detached();
+                    Ok(ToolResult::text("detached as bg-1"))
+                }
+                () = context.signal().wait() => Err(ToolError::Aborted),
+            }
+        }
+    }
+
+    struct WatchPlugin(Arc<Notify>);
+
+    #[pi_plugin::plugin]
+    impl Plugin for WatchPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("watch-ci-test")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_tool(Arc::new(BlockingDetachTool {
+                entered: Arc::clone(&self.0),
+            }))
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let runtime = PiRuntime::builder()
+        .provider(ScriptedProviderPlugin::scripted([
+            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                "call-1",
+                "watch_ci",
+                pi_test_support::raw_json("{}"),
+            )]),
+            ScriptedTurn::Text("目前 CI 正在跑".into()),
+        ]))
+        .provider(ApiCatalog)
+        .plugin(WatchPlugin(Arc::clone(&entered)))
+        .agent_options(AgentOptions {
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("reasoning"),
+            thinking_level: ThinkingLevel::High,
+            active_tools: vec!["watch_ci".into()],
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = Session::ephemeral(runtime, SessionOptions::default())
+        .await
+        .unwrap();
+    assert!(!session.detach_active_tools());
+
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("监控他").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("watch_ci starts");
+    session.steer("进度如何了").await.unwrap();
+    assert!(session.detach_active_tools());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .expect("prompt settles promptly after detach")
+        .unwrap()
+        .unwrap();
+    let pi_session::PromptOutcome::Agent(agent_outcome) = outcome else {
+        panic!("expected agent outcome");
+    };
+    let tool_results = agent_outcome
+        .final_context
+        .messages
+        .iter()
+        .filter(|m| matches!(m, pi_core::Message::ToolResult(_)))
+        .count();
+    assert_eq!(tool_results, 1, "zero dangling tool calls");
+    let saw_steer = agent_outcome.final_context.messages.iter().any(|m| {
+        matches!(
+            m,
+            pi_core::Message::User(u)
+                if u.content.iter().any(|b| matches!(b, pi_core::ContentBlock::Text(t) if t.text == "进度如何了"))
+        )
+    });
+    assert!(saw_steer, "queued steering must be drained after detach");
+    let persisted_messages = session
+        .history()
+        .load()
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|r| matches!(r.entry.as_ref(), SessionEntry::Message(_)))
+        .count();
+    assert!(persisted_messages >= 4);
+    session.close().await.unwrap();
 }

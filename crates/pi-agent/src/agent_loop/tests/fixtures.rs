@@ -326,6 +326,8 @@ impl TestLoop {
                 queues: Arc::new(NoopMessageQueues),
                 turn_control: Arc::new(NoopAgentTurnControl),
                 intent_sink: None,
+                suspend: pi_core::SuspendSignal::none(),
+                active_detach: None,
                 telemetry: TelemetryContext::noop(),
                 events: events.clone(),
             },

@@ -1082,9 +1082,9 @@ impl SessionActivity {
                         message: format!("agent run stopped with {:?}", outcome.stop),
                     }),
                 ),
-                AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => {
-                    (OperationOutcome::Completed, None)
-                }
+                AgentLoopStop::Completed
+                | AgentLoopStop::TerminatedByTools
+                | AgentLoopStop::Suspended => (OperationOutcome::Completed, None),
             },
             Err(error) => (
                 OperationOutcome::Failed,

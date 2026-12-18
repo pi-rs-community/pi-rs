@@ -309,6 +309,11 @@ impl SessionContextAccess for PiPluginContext {
         Ok(())
     }
 
+    fn suspend(&self, reason: pi_core::SuspendReason) -> Result<(), PluginContextError> {
+        let _ = self.session()?.suspend(reason);
+        Ok(())
+    }
+
     fn compact(&self, options: CompactOptions) -> Result<(), PluginContextError> {
         let session = self.session()?;
         self.runtime.spawn(async move {
@@ -610,6 +615,38 @@ impl SessionContextAccess for PiPluginContext {
             .children()
             .follow_up(&id, content)
             .await
+    }
+
+    async fn continue_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+    ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
+        self.managed_session()?
+            .children()
+            .continue_suspended(&id)
+            .await
+    }
+
+    fn suspend_isolated_session_turn(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+        turn_id: IsolatedSessionTurnId,
+        reason: pi_core::SuspendReason,
+    ) -> Result<(), PluginContextError> {
+        self.managed_session()?
+            .children()
+            .suspend_turn(&id, &turn_id, reason)
+    }
+
+    fn suspend_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+        reason: pi_core::SuspendReason,
+    ) -> Result<(), PluginContextError> {
+        self.managed_session()?.children().suspend(&id, reason)
     }
 
     fn abort_isolated_session_turn(

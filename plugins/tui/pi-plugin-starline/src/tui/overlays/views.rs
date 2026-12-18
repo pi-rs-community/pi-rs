@@ -7,6 +7,8 @@ use pi_plugin::ratatui::text::{Line, Span};
 use pi_plugin::ratatui::{ThemeToken, TuiHost};
 use unicode_width::UnicodeWidthStr;
 
+use pi_tui_support::format::format_elapsed_secs as format_elapsed;
+
 use crate::config::StarlineSegment;
 use crate::context_breakdown::{
     ContextBucketId, ContextPartId, ContextSpaceId, GRID_COLUMNS, GRID_ROWS,
@@ -16,7 +18,7 @@ use crate::probes::GitProbeSnapshot;
 use crate::runtime_state::StarlineSessionSnapshot;
 use crate::tui::footer::format_compact_tokens;
 
-use super::super::state::{StarlineUiState, SubagentRow};
+use super::super::state::{ActivityRow, StarlineUiState};
 use super::one_line_preview;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,10 +435,11 @@ pub(super) fn build_queue_lines(
     lines
 }
 
-pub(super) fn build_subagents_lines(
-    rows: &[SubagentRow],
+pub(super) fn build_activity_list_lines(
+    rows: &[ActivityRow],
+    selected: Option<usize>,
     host: &dyn TuiHost,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, bool)> {
     let theme = host.theme();
     let text = theme.fg(ThemeToken::Text);
     let muted = theme.fg(ThemeToken::Muted);
@@ -447,18 +450,23 @@ pub(super) fn build_subagents_lines(
     let error = theme.fg(ThemeToken::Error);
 
     if rows.is_empty() {
-        return vec![Line::from(Span::styled(
-            "No active or recent subagent activities",
-            muted,
-        ))];
+        return vec![(
+            Line::from(Span::styled("No active or recent activities", muted)),
+            false,
+        )];
     }
 
+    let clamped_selected = selected.map(|i| i.min(rows.len().saturating_sub(1)));
     rows.iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(idx, row)| {
+            let is_selected = clamped_selected == Some(idx);
             let (icon, style) = match row.status {
                 ActivityStatus::Running
                 | ActivityStatus::Starting
+                | ActivityStatus::Suspending
                 | ActivityStatus::Interrupting => ("●", accent),
+                ActivityStatus::Suspended => ("‖", warning),
                 ActivityStatus::Queued => ("○", muted),
                 ActivityStatus::Completed => ("✓", success),
                 ActivityStatus::Failed | ActivityStatus::TimedOut => ("✗", error),
@@ -466,15 +474,71 @@ pub(super) fn build_subagents_lines(
             };
             let elapsed = row
                 .elapsed_secs
-                .map(|s| format!(" {s}s"))
+                .map(|s| format!(" {}", format_elapsed(s)))
                 .unwrap_or_default();
-            Line::from(vec![
-                Span::styled(format!("{icon} "), style),
-                Span::styled(row.label.clone(), text),
-                Span::styled(format!(" [{}]{elapsed}", row.kind), dim),
-            ])
+            let marker = if is_selected { "▸ " } else { "  " };
+            (
+                Line::from(vec![
+                    Span::styled(marker, if is_selected { accent } else { dim }),
+                    Span::styled(format!("{icon} "), style),
+                    Span::styled(row.label.clone(), text),
+                    Span::styled(format!(" [{}]{elapsed}", row.kind), dim),
+                ]),
+                is_selected,
+            )
         })
         .collect()
+}
+
+pub(super) fn build_activity_preview_lines(
+    row: &ActivityRow,
+    host: &dyn TuiHost,
+    inner_w: usize,
+) -> Vec<Line<'static>> {
+    let theme = host.theme();
+    let muted = theme.fg(ThemeToken::Muted);
+    let dim = theme.fg(ThemeToken::Dim);
+    let warning = theme.fg(ThemeToken::Warning);
+
+    let mut details = Vec::new();
+    let preview_w = inner_w.saturating_sub(4).max(16);
+    if let Some(reason) = row.suspend_reason.as_deref() {
+        details.push(Line::from(Span::styled(
+            format!("  paused: {}", one_line_preview(reason, preview_w)),
+            warning,
+        )));
+    }
+    if let Some(path) = row.output_path.as_deref() {
+        details.push(Line::from(Span::styled(
+            format!("  log: {}", truncate_width(path, preview_w)),
+            dim,
+        )));
+    }
+    if let Some(tail) = row.preview_tail.as_deref() {
+        let tail_lines: Vec<&str> = tail
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let start = tail_lines.len().saturating_sub(2);
+        for line in &tail_lines[start..] {
+            details.push(Line::from(Span::styled(
+                format!("  {}", truncate_width(line, preview_w)),
+                muted,
+            )));
+        }
+    }
+    if details.is_empty() {
+        return Vec::new();
+    }
+    let rule_w = inner_w.saturating_sub(2).max(1);
+    let mut lines = Vec::with_capacity(details.len() + 1);
+    lines.push(Line::from(Span::styled(
+        format!(" {}", "─".repeat(rule_w)),
+        dim,
+    )));
+    lines.extend(details);
+    lines
 }
 
 pub(super) fn build_tps_lines(

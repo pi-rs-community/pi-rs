@@ -9,7 +9,10 @@ use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
-use pi_plugin_bash::{BashToolOptions, execute_shell_tool, shell_tool_spec};
+use pi_plugin_bash::{
+    BackgroundShellRuntime, BashToolOptions, execute_shell_tool, shell_tool_spec,
+    with_background_shell_spec,
+};
 use pi_shell::ShellConfiguration;
 use pi_tool_support::{execution, json_value, raw_json, require_str};
 use serde_json::{Value, value::RawValue};
@@ -27,6 +30,10 @@ impl ToolPresenter for PowerShellPresenter {
         tool_name == "powershell"
     }
 
+    fn subscribes_to_activities(&self, _tool_name: &str) -> bool {
+        true
+    }
+
     fn present_tool(
         &self,
         ctx: &ToolPresentationContext<'_>,
@@ -38,16 +45,46 @@ impl ToolPresenter for PowerShellPresenter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PowerShellToolOptions {
     pub expose_session_environment: bool,
+    pub background_tasks: bool,
+    pub background_runtime: Option<Arc<BackgroundShellRuntime>>,
 }
+
+impl PartialEq for PowerShellToolOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.expose_session_environment == other.expose_session_environment
+            && self.background_tasks == other.background_tasks
+            && match (&self.background_runtime, &other.background_runtime) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PowerShellToolOptions {}
 
 impl Default for PowerShellToolOptions {
     fn default() -> Self {
         Self {
             expose_session_environment: true,
+            background_tasks: false,
+            background_runtime: None,
         }
+    }
+}
+
+impl PowerShellToolOptions {
+    pub fn with_background_tasks(
+        mut self,
+        enabled: bool,
+        runtime: Arc<BackgroundShellRuntime>,
+    ) -> Self {
+        self.background_tasks = enabled;
+        self.background_runtime = enabled.then_some(runtime);
+        self
     }
 }
 
@@ -78,6 +115,11 @@ impl Plugin for PowerShellPlugin {
     }
 }
 
+/// Configured PowerShell plugin for Coding hosts.
+///
+/// When `background_tasks` is enabled, this plugin shares a [`BackgroundShellRuntime`] with
+/// [`pi_plugin_bash::ConfiguredBashPlugin`], which owns `session_start`/`session_shutdown`,
+/// `shell_task`, and `/tasks` registrations.
 #[pi_plugin::plugin]
 impl Plugin for ConfiguredPowerShellPlugin {
     fn id(&self) -> PluginId {
@@ -102,28 +144,39 @@ impl Tool for PowerShellTool {
     async fn execute(
         &self,
         context: ToolContext,
-        _id: ToolCallId,
+        id: ToolCallId,
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_powershell(&PowerShellToolOptions::default(), context, input, updates).await
+        execute_powershell(
+            &PowerShellToolOptions::default(),
+            context,
+            id,
+            input,
+            updates,
+        )
+        .await
     }
 }
 
 #[async_trait]
 impl Tool for ConfiguredPowerShellTool {
     fn spec(&self) -> ToolSpec {
-        powershell_spec(self.options.expose_session_environment)
+        let mut spec = powershell_spec(self.options.expose_session_environment);
+        if self.options.background_tasks {
+            spec = with_background_shell_spec(spec);
+        }
+        spec
     }
 
     async fn execute(
         &self,
         context: ToolContext,
-        _id: ToolCallId,
+        id: ToolCallId,
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_powershell(&self.options, context, input, updates).await
+        execute_powershell(&self.options, context, id, input, updates).await
     }
 }
 
@@ -139,21 +192,30 @@ fn powershell_spec(expose_session_environment: bool) -> ToolSpec {
 async fn execute_powershell(
     options: &PowerShellToolOptions,
     context: ToolContext,
+    tool_call_id: ToolCallId,
     input: Arc<RawValue>,
     updates: ToolUpdateSink,
 ) -> Result<ToolResult, ToolError> {
     let mut input = json_value(&input)?;
-    let command = require_str(&input, "command")?;
+    let original_command = require_str(&input, "command")?.to_string();
     let configuration = resolve_powershell()?;
-    input["command"] = Value::String(prepare_command(&configuration.executable, command));
+    input["command"] = Value::String(prepare_command(
+        &configuration.executable,
+        &original_command,
+    ));
     let options = BashToolOptions {
         expose_session_environment: options.expose_session_environment,
+        background_tasks: options.background_tasks,
+        background_runtime: options.background_runtime.clone(),
         ..Default::default()
     };
     execute_shell_tool(
         &options,
         Some(configuration),
+        "powershell",
+        Some(&original_command),
         context,
+        tool_call_id,
         raw_json(input),
         updates,
     )

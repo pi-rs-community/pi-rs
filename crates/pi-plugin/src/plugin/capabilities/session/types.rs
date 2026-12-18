@@ -251,6 +251,7 @@ impl std::fmt::Debug for EphemeralSessionRequest {
 pub enum EphemeralSessionStatus {
     Completed,
     Aborted,
+    Suspended(Option<crate::SuspendReason>),
     TimedOut,
     Failed(String),
 }
@@ -327,17 +328,57 @@ impl IsolatedSessionRequest {
     }
 }
 
+/// Terminal stop classification of one independently running session turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IsolatedSessionStop {
+    Completed,
+    Aborted,
+    Suspended { reason: crate::SuspendReason },
+}
+
+impl IsolatedSessionStop {
+    pub fn is_aborted(&self) -> bool {
+        matches!(self, Self::Aborted)
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        matches!(self, Self::Suspended { .. })
+    }
+
+    pub fn suspend_reason(&self) -> Option<&crate::SuspendReason> {
+        match self {
+            Self::Suspended { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 /// Terminal result of an independently running session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IsolatedSessionOutcome {
     pub session_id: String,
     pub messages: Vec<Message>,
-    pub aborted: bool,
+    pub stop: IsolatedSessionStop,
     /// All usage billed to the isolated session, including metered tools,
     /// compaction, and usage attributed by nested managed children.
     #[serde(default)]
     pub usage: Usage,
+}
+
+impl IsolatedSessionOutcome {
+    pub fn is_aborted(&self) -> bool {
+        self.stop.is_aborted()
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.stop.is_suspended()
+    }
+
+    pub fn suspend_reason(&self) -> Option<&crate::SuspendReason> {
+        self.stop.suspend_reason()
+    }
 }
 
 /// Generation-bound control handle for one independently running session.
@@ -419,6 +460,29 @@ impl IsolatedSessionHandle {
         Ok(IsolatedFollowUp { receipt, turn })
     }
 
+    /// Resumes an idle or suspended isolated session in place without inserting a new user message.
+    pub async fn continue_suspended(&self) -> PluginContextResult<IsolatedFollowUp> {
+        let receipt = self
+            .context
+            .access()?
+            .continue_isolated_session(self.context.scope(), self.id.clone())
+            .await?;
+        let turn = IsolatedSessionTurnHandle::new(
+            self.id.clone(),
+            receipt.turn_id.clone(),
+            self.context.clone(),
+        );
+        Ok(IsolatedFollowUp { receipt, turn })
+    }
+
+    pub fn suspend(&self, reason: crate::SuspendReason) -> PluginContextResult<()> {
+        self.context.access()?.suspend_isolated_session(
+            self.context.scope(),
+            self.id.clone(),
+            reason,
+        )
+    }
+
     pub fn abort(&self) -> PluginContextResult<()> {
         self.context
             .access()?
@@ -477,6 +541,15 @@ impl IsolatedSessionTurnHandle {
                 self.id.clone(),
             )
             .await
+    }
+
+    pub fn suspend(&self, reason: crate::SuspendReason) -> PluginContextResult<()> {
+        self.context.access()?.suspend_isolated_session_turn(
+            self.context.scope(),
+            self.session_id.clone(),
+            self.id.clone(),
+            reason,
+        )
     }
 
     pub fn abort(&self) -> PluginContextResult<()> {

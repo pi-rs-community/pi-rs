@@ -206,7 +206,8 @@ pub(crate) async fn finish_review_as(
             errors.push("Review timed out; completed writes are retained.".into());
         }
         pi_plugin::EphemeralSessionStatus::Completed
-        | pi_plugin::EphemeralSessionStatus::Aborted => {}
+        | pi_plugin::EphemeralSessionStatus::Aborted
+        | pi_plugin::EphemeralSessionStatus::Suspended(_) => {}
     }
     errors
 }

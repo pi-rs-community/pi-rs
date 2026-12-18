@@ -945,11 +945,20 @@ pub(in crate::tui) fn draw_context_panel(
                 .host
                 .keybindings
                 .key_display(crate::tui::keybindings::AppAction::Dequeue);
-            let dequeue_line = if dequeue_hint.is_empty() {
+            let mut dequeue_line = if dequeue_hint.is_empty() {
                 " ↳ edit all queued messages".to_string()
             } else {
                 format!(" ↳ {dequeue_hint} to edit all queued messages")
             };
+            if app.session.is_running && !app.session.queue.steering.is_empty() {
+                let bg_hint = app
+                    .host
+                    .keybindings
+                    .key_display(crate::tui::keybindings::AppAction::BackgroundTask);
+                if !bg_hint.is_empty() {
+                    dequeue_line.push_str(&format!(" · {bg_hint} to background running task"));
+                }
+            }
             queue_lines.push(Line::from(Span::styled(dequeue_line, dim)));
         }
         queue_lines

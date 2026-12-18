@@ -22,7 +22,7 @@ use pi::subagents::{
 use pi::tool_images::ToolResultImageNormalizer;
 use pi::{GenerationBuilder, ModelSelection};
 use pi_js_plugin::JsPluginGeneration;
-use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
+use pi_plugin_bash::{BackgroundShellRuntime, BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
 use pi_plugin_edit::EditPlugin;
 use pi_plugin_find::FindPlugin;
@@ -38,7 +38,7 @@ use pi_plugin_memory::{
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_models::ModelsPlugin;
-use pi_plugin_powershell::PowerShellPlugin;
+use pi_plugin_powershell::{ConfiguredPowerShellPlugin, PowerShellToolOptions};
 use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
@@ -170,6 +170,7 @@ pub(super) struct GenerationComponents<'a> {
     pub mcp: Option<&'a Arc<dyn Plugin>>,
     pub memory: Option<&'a ActiveMemoryPlugin>,
     pub subagents: &'a SubagentRuntime,
+    pub background_shells: Option<&'a Arc<BackgroundShellRuntime>>,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
 }
@@ -277,10 +278,16 @@ impl GenerationComponents<'_> {
             }
             model_options
         });
-        let bash_options = BashToolOptions::new(
+        let mut bash_options = BashToolOptions::new(
             settings.values.shell_path.as_deref().map(expand_tilde_path),
             settings.values.shell_command_prefix.clone(),
         );
+        let mut powershell_options = PowerShellToolOptions::default();
+        if let Some(bg_runtime) = self.background_shells {
+            bash_options = bash_options.with_background_tasks(true, Arc::clone(bg_runtime));
+            powershell_options =
+                powershell_options.with_background_tasks(true, Arc::clone(bg_runtime));
+        }
 
         let initial_selection = ModelSelection::new(
             ProviderId::new(config.provider.clone()),
@@ -506,7 +513,7 @@ impl GenerationComponents<'_> {
             .plugin_factory(|| WritePlugin)
             .plugin_factory(|| EditPlugin)
             .plugin_factory(move || ConfiguredBashPlugin::new(bash_options.clone()))
-            .plugin_factory(|| PowerShellPlugin);
+            .plugin_factory(move || ConfiguredPowerShellPlugin::new(powershell_options.clone()));
         let builder = if features.hashline {
             builder.plugin_factory(|| HashlineEditPlugin)
         } else {

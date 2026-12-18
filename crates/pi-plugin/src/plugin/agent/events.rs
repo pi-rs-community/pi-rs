@@ -190,12 +190,41 @@ pub struct ToolCallEvent {
 pub struct ToolCallPatch {
     pub arguments: Option<Arc<RawValue>>,
     pub block: Option<ToolCallBlock>,
+    pub suspend: Option<ToolCallSuspend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallBlock {
     pub reason: String,
     pub terminate: bool,
+}
+
+/// Suspends the current run at the tool-batch safepoint without executing the gated tool.
+///
+/// The scheduler records a matching `ToolResultMessage` carrying `result_reason` so the
+/// Pi v4 transcript has zero dangling tool calls, skips unstarted sequential siblings, and
+/// stops the run with `AgentLoopStop::Suspended` without draining queued steering or
+/// follow-up messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallSuspend {
+    pub result_reason: String,
+    pub reason: crate::SuspendReason,
+    pub is_error: bool,
+}
+
+impl ToolCallSuspend {
+    pub fn new(result_reason: impl Into<String>, reason: crate::SuspendReason) -> Self {
+        Self {
+            result_reason: result_reason.into(),
+            reason,
+            is_error: true,
+        }
+    }
+
+    pub fn with_error(mut self, is_error: bool) -> Self {
+        self.is_error = is_error;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]

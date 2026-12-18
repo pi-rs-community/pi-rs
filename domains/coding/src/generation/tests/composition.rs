@@ -70,6 +70,7 @@ fn build_runtime_with_codex_credentials(
         mcp: None,
         memory: None,
         subagents: &SubagentRuntime::default(),
+        background_shells: None,
         budget_service: None,
         budget_origin_override: None,
     }
@@ -115,6 +116,7 @@ async fn build_runtime_with_first_party_memory(
         mcp: None,
         memory: memory.as_ref(),
         subagents: &SubagentRuntime::default(),
+        background_shells: None,
         budget_service: None,
         budget_origin_override: None,
     }
@@ -171,6 +173,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 mcp: None,
                 memory: Some(&memory),
                 subagents: &SubagentRuntime::default(),
+                background_shells: None,
                 budget_service: None,
                 budget_origin_override: None,
             };
@@ -1328,6 +1331,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             mcp: None,
             memory: None,
             subagents: &SubagentRuntime::default(),
+            background_shells: None,
             budget_service: None,
             budget_origin_override: None,
         }

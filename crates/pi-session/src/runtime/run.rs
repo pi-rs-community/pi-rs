@@ -316,6 +316,28 @@ impl Generation {
                     .await?;
                 (PreparedSessionPrompt::Continue(prepared), run_id)
             }
+            SessionSubmission::ContinueSuspended => {
+                let messages = self.runtime.agent().state().messages;
+                let can_continue_directly =
+                    !messages.is_empty() && !messages.last().is_some_and(Message::is_assistant);
+                let has_queued = self.activity.has_pending_messages();
+                if !can_continue_directly && !has_queued {
+                    return Ok(None);
+                }
+                self.compact_before_prompt().await?;
+                if self.activity.is_aborted() {
+                    return Ok(None);
+                }
+                let prepared = self.runtime.prepare_continuation_submission().await;
+                if self.activity.is_aborted() {
+                    return Err(SessionError::Cancelled("session continuation"));
+                }
+                let run_id = self
+                    .activity
+                    .begin_continuation(prepared.generation())
+                    .await?;
+                (PreparedSessionPrompt::Continue(prepared), run_id)
+            }
         };
         self.activity
             .activate_idle_queue(self.runtime.agent())
@@ -626,6 +648,16 @@ impl Generation {
         self.runtime.abort();
     }
 
+    /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
+    pub(crate) fn suspend(&self, reason: pi_core::SuspendReason) -> bool {
+        self.runtime.agent().suspend(reason)
+    }
+
+    /// Requests cooperative background detachment of active tools in the current batch.
+    pub(crate) fn detach_active_tools(&self) -> bool {
+        self.runtime.agent().detach_active_tools()
+    }
+
     /// Cancels the current activity and waits for its settlement callbacks to finish.
     pub async fn abort_and_wait(&self) {
         self.abort();
@@ -711,7 +743,9 @@ impl Generation {
             let overflow = if !self.activity.is_aborted()
                 && !matches!(
                     outcome.stop,
-                    AgentLoopStop::Aborted | AgentLoopStop::TerminatedByTools
+                    AgentLoopStop::Aborted
+                        | AgentLoopStop::TerminatedByTools
+                        | AgentLoopStop::Suspended
                 )
                 && let Some(message) = last_assistant(&outcome)
             {
@@ -800,12 +834,19 @@ impl Generation {
             if overflow.is_none()
                 && !matches!(
                     outcome.stop,
-                    AgentLoopStop::Aborted | AgentLoopStop::TerminatedByTools
+                    AgentLoopStop::Aborted
+                        | AgentLoopStop::TerminatedByTools
+                        | AgentLoopStop::Suspended
                 )
             {
                 self.maybe_threshold_compact_locked(false).await?;
             }
-            if !self.activity.is_aborted() && outcome.stop != AgentLoopStop::Aborted {
+            if !self.activity.is_aborted()
+                && !matches!(
+                    outcome.stop,
+                    AgentLoopStop::Aborted | AgentLoopStop::Suspended
+                )
+            {
                 if !self.activity.is_stopped() && self.runtime.agent().has_queued_messages() {
                     continued_messages.append(&mut outcome.new_messages);
                     outcome = self.continue_activity_with_cancellation().await?;

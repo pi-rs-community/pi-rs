@@ -9,7 +9,7 @@ pub use types::{
     EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, IsolatedContextMode,
     IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageDelivery,
     IsolatedMessageReceipt, IsolatedSessionHandle, IsolatedSessionId, IsolatedSessionOptions,
-    IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionTurnHandle,
+    IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionStop, IsolatedSessionTurnHandle,
     IsolatedSessionTurnId, SessionEntryKind, SessionEntryView, SessionExecutionOrigin,
     SessionSnapshot,
 };
@@ -171,6 +171,10 @@ macro_rules! impl_session_context {
 
             pub fn abort(&self) -> PluginContextResult<()> {
                 self.handle.access()?.abort()
+            }
+
+            pub fn suspend(&self, reason: crate::SuspendReason) -> PluginContextResult<()> {
+                self.handle.access()?.suspend(reason)
             }
 
             pub fn shutdown(&self) -> PluginContextResult<()> {

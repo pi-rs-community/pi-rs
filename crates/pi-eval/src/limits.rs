@@ -71,6 +71,7 @@ impl Plugin for MaxTurnsPlugin {
                     reason: max_turns_error_message(self.max_turns),
                     terminate: true,
                 }),
+                ..ToolCallPatch::default()
             });
         }
         Ok(ToolCallPatch::default())

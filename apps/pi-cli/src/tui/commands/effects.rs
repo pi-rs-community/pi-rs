@@ -404,6 +404,7 @@ fn agent_stop_status(stop: AgentLoopStop) -> String {
     match stop {
         AgentLoopStop::Completed => "Ready".to_string(),
         AgentLoopStop::Aborted => "Stopped".to_string(),
+        AgentLoopStop::Suspended => "Suspended".to_string(),
         AgentLoopStop::ProviderError => "Provider error".to_string(),
         AgentLoopStop::MaxToolIterations => "Tool limit reached".to_string(),
         AgentLoopStop::TerminatedByTools => "Stopped by tool".to_string(),

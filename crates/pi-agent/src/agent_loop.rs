@@ -1,12 +1,12 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_core::{
-    AbortSignal, AgentContext, AgentEvent, AssistantMessage, ContentBlock, Message, ModelId,
-    ProviderId, RunId, StopReason, TextContent, ThinkingBudgets, ThinkingLevel, ToolExecutionMode,
-    ToolResult, ToolResultMessage, Usage,
+    AbortSignal, AgentContext, AgentEvent, AssistantMessage, ContentBlock, DetachHandle, Message,
+    ModelId, ProviderId, RunId, StopReason, SuspendReason, SuspendSignal, TextContent,
+    ThinkingBudgets, ThinkingLevel, ToolExecutionMode, ToolResult, ToolResultMessage, Usage,
 };
 use pi_plugin::{
     FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderCallContext, ProviderError,
@@ -75,6 +75,7 @@ pub struct AgentLoopConfig {
 pub enum AgentLoopStop {
     Completed,
     Aborted,
+    Suspended,
     ProviderError,
     MaxToolIterations,
     TerminatedByTools,
@@ -85,6 +86,7 @@ pub struct AgentLoopOutcome {
     pub new_messages: Vec<Message>,
     pub final_context: AgentContext,
     pub stop: AgentLoopStop,
+    pub suspend_reason: Option<SuspendReason>,
 }
 
 /// Shared, immutable state captured after one assistant response and its tool
@@ -260,6 +262,8 @@ pub struct AgentLoopServices {
     pub queues: Arc<dyn AgentMessageQueues>,
     pub turn_control: Arc<dyn AgentTurnControl>,
     pub intent_sink: Option<Arc<dyn ToolIntentSink>>,
+    pub suspend: SuspendSignal,
+    pub active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     pub telemetry: TelemetryContext,
     pub events: Arc<dyn AgentEventSink>,
 }
@@ -449,6 +453,8 @@ async fn run_loop(
         queues,
         turn_control,
         intent_sink,
+        suspend,
+        active_detach,
         telemetry,
         events,
     } = services;
@@ -464,7 +470,8 @@ async fn run_loop(
         Arc::clone(&plugins),
         config.max_parallel_tools,
     )
-    .with_intent_sink(intent_sink.clone());
+    .with_intent_sink(intent_sink.clone())
+    .with_active_detach(active_detach);
     let response_services = AssistantResponseServices {
         stream_fn,
         generation,
@@ -474,9 +481,14 @@ async fn run_loop(
         telemetry,
         events: Arc::clone(&events),
     };
-    let mut pending = queues.drain_steering().await;
+    let mut pending = if suspend.is_suspended() {
+        Vec::new()
+    } else {
+        queues.drain_steering().await
+    };
     let mut tool_iterations = 0usize;
     let mut stop = AgentLoopStop::Completed;
+    let mut suspend_reason: Option<SuspendReason> = None;
     let mut last_batch_terminated = false;
     let mut last_completed_turn: Option<AgentTurnContext> = None;
     let mut last_synced_active_tools: Option<Vec<String>> = None;
@@ -567,6 +579,12 @@ async fn run_loop(
                     &signal,
                 )
                 .await?;
+
+                if batch.suspended.is_some() || suspend.is_suspended() {
+                    stop = AgentLoopStop::Suspended;
+                    suspend_reason = batch.suspended.or_else(|| suspend.reason());
+                    break 'run;
+                }
 
                 let completed_turn = AgentTurnContext {
                     message: Arc::new(assistant),
@@ -681,6 +699,12 @@ async fn run_loop(
                     break 'run;
                 }
 
+                if suspend.is_suspended() {
+                    stop = AgentLoopStop::Suspended;
+                    suspend_reason = suspend.reason();
+                    break 'run;
+                }
+
                 if let Some(intent_sink) = &intent_sink {
                     intent_sink
                         .record_assistant_step_attempt()
@@ -741,6 +765,7 @@ async fn run_loop(
 
             let calls = assistant.tool_calls();
             let mut tool_results = Vec::new();
+            let mut batch_suspended: Option<SuspendReason> = None;
             should_continue = false;
             if !calls.is_empty() {
                 tool_iterations = tool_iterations.saturating_add(1);
@@ -796,8 +821,9 @@ async fn run_loop(
                         .await
                         .map_err(|error| AgentLoopError::ToolScheduling(error.to_string()))?
                 };
-                should_continue = !batch.terminate;
+                should_continue = !batch.terminate && batch.suspended.is_none();
                 last_batch_terminated = batch.terminate;
+                batch_suspended = batch.suspended;
                 tool_results = batch.messages;
                 for result in &tool_results {
                     if !result.is_error
@@ -821,6 +847,12 @@ async fn run_loop(
                 &signal,
             )
             .await?;
+
+            if batch_suspended.is_some() || suspend.is_suspended() {
+                stop = AgentLoopStop::Suspended;
+                suspend_reason = batch_suspended.or_else(|| suspend.reason());
+                break 'run;
+            }
 
             let completed_turn = AgentTurnContext {
                 message: Arc::new(assistant),
@@ -872,6 +904,7 @@ async fn run_loop(
         new_messages: Arc::unwrap_or_clone(new_messages),
         final_context: Arc::unwrap_or_clone(context),
         stop,
+        suspend_reason,
     })
 }
 
@@ -2121,6 +2154,7 @@ where
     Ok(crate::ExecutedToolBatch {
         messages,
         terminate: false,
+        suspended: None,
     })
 }
 

@@ -19,12 +19,12 @@ use crate::config::{StarlineIconMode, StarlineSegment};
 use crate::context_breakdown::StarlineContextBreakdown;
 use crate::runtime_state::StarlineSessionSnapshot;
 
-use super::super::state::StarlineUiState;
+use super::super::state::{ActivityRow, StarlineUiState};
 use super::paint_line;
 use super::views::{
-    PickerRow, PopoverAction, build_context_grid_lines, build_git_lines, build_picker_lines,
-    build_picker_rows, build_queue_lines, build_subagents_lines, build_tps_lines,
-    initial_picker_selection,
+    PickerRow, PopoverAction, build_activity_list_lines, build_activity_preview_lines,
+    build_context_grid_lines, build_git_lines, build_picker_lines, build_picker_rows,
+    build_queue_lines, build_tps_lines, initial_picker_selection,
 };
 
 struct CachedPickerRows {
@@ -43,6 +43,8 @@ pub(crate) struct PillPopoverOverlay {
     selected: Option<usize>,
     /// Last rendered `max_scroll` for read-only popovers so wheel/key down never overshoots.
     last_max_scroll: AtomicUsize,
+    /// Last rendered scrollable row count for activity popovers (excludes pinned preview footer).
+    last_list_visible: AtomicUsize,
     /// Revision-keyed picker row cache avoiding redundant `ModelsContext` queries per event/frame.
     picker_cache: Mutex<CachedPickerRows>,
 }
@@ -60,7 +62,11 @@ impl PillPopoverOverlay {
         } else {
             Arc::from([])
         };
-        let selected = initial_picker_selection(&initial_rows);
+        let selected = if is_activity_segment(segment) {
+            (!ui_state.activities_snapshot().is_empty()).then_some(0)
+        } else {
+            initial_picker_selection(&initial_rows)
+        };
         let initial_visible = 12usize;
         let scroll = selected
             .filter(|&sel| sel >= initial_visible)
@@ -75,6 +81,7 @@ impl PillPopoverOverlay {
             scroll,
             selected,
             last_max_scroll: AtomicUsize::new(usize::MAX),
+            last_list_visible: AtomicUsize::new(12),
             picker_cache: Mutex::new(CachedPickerRows {
                 revision: rev,
                 rows: initial_rows,
@@ -128,6 +135,12 @@ impl PillPopoverOverlay {
             };
             return format!("Context · {prefix}{:.0}%", pct.clamp(0.0, 100.0));
         }
+        if self.segment == StarlineSegment::Subagents {
+            let rows = self.ui_state.activities_snapshot();
+            if rows.iter().any(|row| row.kind != "subagent") {
+                return "Activities".to_string();
+            }
+        }
         self.title().to_string()
     }
 
@@ -163,6 +176,10 @@ impl PillPopoverOverlay {
         }
     }
 
+    fn effective_activity_selection(&self, rows: &[ActivityRow]) -> Option<usize> {
+        (!rows.is_empty()).then(|| self.selected.map_or(0, |i| i.min(rows.len() - 1)))
+    }
+
     fn build_lines(
         &self,
         host: &dyn TuiHost,
@@ -177,6 +194,12 @@ impl PillPopoverOverlay {
         if is_picker_segment(self.segment) {
             let rows = self.picker_rows();
             return build_picker_lines(&rows, self.selected, use_nerd, host);
+        }
+
+        if is_activity_segment(self.segment) {
+            let rows = self.ui_state.activities_snapshot();
+            let selected = self.effective_activity_selection(&rows);
+            return build_activity_list_lines(&rows, selected, host);
         }
 
         let runtime = self.ui_state.runtime();
@@ -199,10 +222,6 @@ impl PillPopoverOverlay {
                 let (steering, follow_up) = runtime.pending_messages();
                 build_queue_lines(&steering, &follow_up, host)
             }
-            StarlineSegment::Subagents => {
-                let rows = self.ui_state.subagents_snapshot();
-                build_subagents_lines(&rows, host)
-            }
             StarlineSegment::Tps => build_tps_lines(snap, host),
             other => vec![Line::from(Span::styled(
                 format!("No popover view for `{}`", other.as_str()),
@@ -215,6 +234,63 @@ impl PillPopoverOverlay {
 
 const fn is_picker_segment(segment: StarlineSegment) -> bool {
     matches!(segment, StarlineSegment::Model | StarlineSegment::Thinking)
+}
+
+const fn is_activity_segment(segment: StarlineSegment) -> bool {
+    matches!(segment, StarlineSegment::Subagents)
+}
+
+fn activity_row_action(row: &ActivityRow, key: TuiKeyCode) -> Option<PopoverAction> {
+    use pi_plugin::ActivityStatus;
+    let safe_shell_id = !row.id.is_empty() && !row.id.chars().any(char::is_whitespace);
+    match key {
+        TuiKeyCode::Char('x') => {
+            if !row.status.is_in_flight() {
+                return None;
+            }
+            if row.kind == "shell" && safe_shell_id {
+                Some(PopoverAction::RunCommand(format!("/tasks stop {}", row.id)))
+            } else if row.kind == "subagent" {
+                Some(PopoverAction::RunCommand(format!(
+                    "/subagents:interrupt {}",
+                    serde_json::json!({ "target": row.id })
+                )))
+            } else {
+                None
+            }
+        }
+        TuiKeyCode::Enter | TuiKeyCode::Char('l') => {
+            if row.kind == "shell" && safe_shell_id {
+                Some(PopoverAction::RunCommand(format!("/tasks log {}", row.id)))
+            } else {
+                None
+            }
+        }
+        TuiKeyCode::Char('p') => {
+            if row.kind == "subagent"
+                && row.status.is_in_flight()
+                && row.status != ActivityStatus::Suspended
+            {
+                Some(PopoverAction::RunCommand(format!(
+                    "/subagents:suspend {}",
+                    serde_json::json!({ "target": row.id })
+                )))
+            } else {
+                None
+            }
+        }
+        TuiKeyCode::Char('r') => {
+            if row.kind == "subagent" && row.status == ActivityStatus::Suspended {
+                Some(PopoverAction::RunCommand(format!(
+                    "/subagents:resume {}",
+                    serde_json::json!({ "target": row.id })
+                )))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 impl TuiOverlay for PillPopoverOverlay {
@@ -244,6 +320,7 @@ impl TuiOverlay for PillPopoverOverlay {
                 let h = (count as u16).saturating_add(2).clamp(4, 10);
                 (34, h)
             }
+            StarlineSegment::Subagents => (64, 16),
             _ => (56, 14),
         };
         TuiOverlayPlacement::Popover {
@@ -308,9 +385,31 @@ impl TuiOverlay for PillPopoverOverlay {
         paint_line(buf, area.x, area.y, area.width, &top_line);
 
         // Content rows
-        let lines = self.build_lines(host, inner_w, &snap, breakdown.as_deref());
         let body_rows = usize::from(area.height.saturating_sub(2));
-        let max_scroll = lines.len().saturating_sub(body_rows);
+        let (lines, pinned_footer, activity_rows) = if is_activity_segment(self.segment) {
+            let rows = self.ui_state.activities_snapshot();
+            let sel = self.effective_activity_selection(&rows);
+            let list_lines = build_activity_list_lines(&rows, sel, host);
+            let mut preview = sel
+                .and_then(|i| rows.get(i))
+                .map(|row| build_activity_preview_lines(row, host, inner_w))
+                .unwrap_or_default();
+            // Keep at least 1 scrollable row above the pinned preview footer.
+            if body_rows <= 2 || preview.len() >= body_rows {
+                preview.clear();
+            }
+            (list_lines, preview, Some(rows))
+        } else {
+            (
+                self.build_lines(host, inner_w, &snap, breakdown.as_deref()),
+                Vec::new(),
+                None,
+            )
+        };
+        let list_rows = body_rows.saturating_sub(pinned_footer.len());
+        self.last_list_visible
+            .store(list_rows.max(1), Ordering::Relaxed);
+        let max_scroll = lines.len().saturating_sub(list_rows);
         self.last_max_scroll.store(max_scroll, Ordering::Relaxed);
         let start = self.scroll.min(max_scroll);
 
@@ -318,11 +417,16 @@ impl TuiOverlay for PillPopoverOverlay {
             let y = area.y + 1 + row_idx as u16;
             buf.set_string(area.x, y, "│", border_style.bg(bg));
             buf.set_string(area.right() - 1, y, "│", border_style.bg(bg));
-            if let Some((line, is_selected)) = lines.get(start + row_idx) {
+            let row_content: Option<(&Line<'static>, bool)> = if row_idx < list_rows {
+                lines.get(start + row_idx).map(|(l, sel)| (l, *sel))
+            } else {
+                pinned_footer.get(row_idx - list_rows).map(|l| (l, false))
+            };
+            if let Some((line, is_selected)) = row_content {
                 let inner_x = area.x + 1;
                 let content_w = area.width.saturating_sub(2);
-                let row_bg = if *is_selected { selected_bg } else { bg };
-                if *is_selected {
+                let row_bg = if is_selected { selected_bg } else { bg };
+                if is_selected {
                     let hi = Style::default().bg(selected_bg);
                     for x in inner_x..inner_x + content_w {
                         buf[(x, y)].set_symbol(" ").set_style(hi);
@@ -342,6 +446,16 @@ impl TuiOverlay for PillPopoverOverlay {
         // Bottom border: ╰── hint ──╯
         let close_hint = if is_picker_segment(self.segment) {
             " ↑/↓ enter · click · esc "
+        } else if let Some(rows) = activity_rows.as_deref() {
+            let sel = self
+                .effective_activity_selection(rows)
+                .and_then(|i| rows.get(i));
+            match sel {
+                Some(row) if row.kind == "shell" => " ↑/↓ · x stop · Enter log · esc ",
+                Some(row) if row.kind == "subagent" => " ↑/↓ · p/r pause/resume · x stop · esc ",
+                Some(_) => " ↑/↓ select · esc ",
+                None => " esc to close ",
+            }
         } else if max_scroll > 0 {
             " ↑/↓ scroll · esc "
         } else {
@@ -365,12 +479,69 @@ impl TuiOverlay for PillPopoverOverlay {
     }
 
     fn handle_key(&mut self, key: TuiKeyEvent, area: Rect) -> TuiOverlayUpdate<Self::Output> {
-        let picker = self.picker_rows();
         let visible = if area.height >= 3 {
             usize::from(area.height.saturating_sub(2))
         } else {
             12
         };
+
+        if is_activity_segment(self.segment) {
+            let rows = self.ui_state.activities_snapshot();
+            let list_visible = self
+                .last_list_visible
+                .load(Ordering::Relaxed)
+                .min(visible.max(1))
+                .max(1);
+            if rows.is_empty() {
+                return match key.code {
+                    TuiKeyCode::Esc | TuiKeyCode::Char('q') | TuiKeyCode::Enter => {
+                        TuiOverlayUpdate::Complete(())
+                    }
+                    _ => TuiOverlayUpdate::Ignored,
+                };
+            }
+            let current = self.effective_activity_selection(&rows).unwrap_or(0);
+            self.selected = Some(current);
+            return match key.code {
+                TuiKeyCode::Esc | TuiKeyCode::Char('q') => TuiOverlayUpdate::Complete(()),
+                TuiKeyCode::Up | TuiKeyCode::Char('k') => {
+                    let next = (current + rows.len() - 1) % rows.len();
+                    self.selected = Some(next);
+                    if next < self.scroll {
+                        self.scroll = next;
+                    }
+                    if next >= self.scroll + list_visible {
+                        self.scroll = next + 1 - list_visible;
+                    }
+                    TuiOverlayUpdate::Handled
+                }
+                TuiKeyCode::Down | TuiKeyCode::Char('j') => {
+                    let next = (current + 1) % rows.len();
+                    self.selected = Some(next);
+                    if next < self.scroll {
+                        self.scroll = next;
+                    }
+                    if next >= self.scroll + list_visible {
+                        self.scroll = next + 1 - list_visible;
+                    }
+                    TuiOverlayUpdate::Handled
+                }
+                code => {
+                    if let Some(row) = rows.get(current)
+                        && let Some(action) = activity_row_action(row, code)
+                    {
+                        return self.execute_action(action);
+                    }
+                    if code == TuiKeyCode::Enter {
+                        TuiOverlayUpdate::Complete(())
+                    } else {
+                        TuiOverlayUpdate::Ignored
+                    }
+                }
+            };
+        }
+
+        let picker = self.picker_rows();
         let selectable: Vec<usize> = picker
             .iter()
             .enumerate()
@@ -481,6 +652,21 @@ impl TuiOverlay for PillPopoverOverlay {
                 TuiOverlayUpdate::Ignored
             }
             TuiMouseEventKind::Move => {
+                if is_activity_segment(self.segment) {
+                    let rows = self.ui_state.activities_snapshot();
+                    let list_visible = self.last_list_visible.load(Ordering::Relaxed);
+                    if let Ok(local_y) = u16::try_from(mouse.y)
+                        && local_y >= 1
+                        && usize::from(local_y - 1) < list_visible
+                        && let Some(idx) = row_at(mouse.y)
+                        && idx < rows.len()
+                        && self.selected != Some(idx)
+                    {
+                        self.selected = Some(idx);
+                        return TuiOverlayUpdate::Handled;
+                    }
+                    return TuiOverlayUpdate::Ignored;
+                }
                 if !picker.is_empty()
                     && let Some(idx) = row_at(mouse.y)
                     && picker.get(idx).is_some_and(|row| row.action.is_some())
@@ -492,6 +678,23 @@ impl TuiOverlay for PillPopoverOverlay {
                 TuiOverlayUpdate::Ignored
             }
             TuiMouseEventKind::Press if mouse.button == TuiMouseButton::Left => {
+                if is_activity_segment(self.segment) {
+                    let rows = self.ui_state.activities_snapshot();
+                    let list_visible = self.last_list_visible.load(Ordering::Relaxed);
+                    if let Ok(local_y) = u16::try_from(mouse.y)
+                        && local_y >= 1
+                        && usize::from(local_y - 1) < list_visible
+                        && let Some(idx) = row_at(mouse.y)
+                        && let Some(row) = rows.get(idx)
+                    {
+                        self.selected = Some(idx);
+                        if let Some(action) = activity_row_action(row, TuiKeyCode::Enter) {
+                            return self.execute_action(action);
+                        }
+                        return TuiOverlayUpdate::Handled;
+                    }
+                    return TuiOverlayUpdate::Effect(TuiEffect::Handled);
+                }
                 if !picker.is_empty()
                     && let Some(idx) = row_at(mouse.y)
                     && let Some(row) = picker.get(idx)
@@ -516,6 +719,16 @@ impl TuiOverlay for PillPopoverOverlay {
             return TuiCursor::Default;
         }
         let idx = self.scroll + usize::from(local_y - 1);
+        if is_activity_segment(self.segment) {
+            let list_visible = self.last_list_visible.load(Ordering::Relaxed);
+            return if usize::from(local_y - 1) < list_visible
+                && idx < self.ui_state.activities_snapshot().len()
+            {
+                TuiCursor::Pointer
+            } else {
+                TuiCursor::Default
+            };
+        }
         let picker = self.picker_rows();
         if picker.get(idx).is_some_and(|row| row.action.is_some()) {
             TuiCursor::Pointer

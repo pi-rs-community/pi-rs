@@ -606,18 +606,40 @@ fn apply_shell_enhancements(
 
 fn remove_trailing_duration_line(body: &mut Vec<ViewBlock>) {
     let is_duration_line = |block: &ViewBlock| match block {
-        ViewBlock::Line(line) if line.spans.len() == 1 => {
+        ViewBlock::Line(line) if !line.spans.is_empty() => {
             let text = line.spans[0].text.as_str();
             text.starts_with("Took ") || text.starts_with("Elapsed ")
         }
         _ => false,
     };
     if let Some(pos) = body.iter().rposition(is_duration_line) {
-        body.remove(pos);
-        if pos > 0
-            && matches!(body.get(pos - 1), Some(ViewBlock::Line(line)) if line.spans.is_empty())
-        {
-            body.remove(pos - 1);
+        let remove_whole =
+            matches!(body.get(pos), Some(ViewBlock::Line(line)) if line.spans.len() == 1);
+        if remove_whole {
+            body.remove(pos);
+            if pos > 0
+                && matches!(body.get(pos - 1), Some(ViewBlock::Line(line)) if line.spans.is_empty())
+            {
+                body.remove(pos - 1);
+            }
+        } else if let Some(ViewBlock::Line(line)) = body.get_mut(pos) {
+            line.spans.remove(0);
+            if let Some(first) = line.spans.first_mut() {
+                for sep in [" · ", " | "] {
+                    if let Some(rest) = first.text.strip_prefix(sep) {
+                        first.text = rest.to_string();
+                        break;
+                    }
+                }
+            }
+            if line.spans.iter().all(|sp| sp.text.trim().is_empty()) {
+                body.remove(pos);
+                if pos > 0
+                    && matches!(body.get(pos - 1), Some(ViewBlock::Line(l)) if l.spans.is_empty())
+                {
+                    body.remove(pos - 1);
+                }
+            }
         }
     }
 }
@@ -1063,5 +1085,50 @@ mod tests {
 
         let plain = "fn main() {\n    println!(\"hello\");\n}";
         assert_eq!(clean_copy_text(plain), plain);
+    }
+
+    #[test]
+    fn running_bash_strips_elapsed_prefix_but_keeps_background_hint() {
+        let presenter = TidyToolPresenter::new(TidyConfig::default());
+        let call_id = pi_core::ToolCallId::new("call_running_bash");
+        let args = json!({"command": "sleep 60"});
+        let mut ctx = make_ctx(&call_id, "bash", &args, None, false, false, Some(12_300.0));
+        ctx.is_running = true;
+        let doc = presenter
+            .present_tool(&ctx, &|| {
+                Some(Presentation {
+                    frame: FrameStyle::Boxed { bg: None },
+                    icon: None,
+                    header: ViewLine::new(vec![ViewSpan::raw("$ sleep 60")]),
+                    body: vec![
+                        ViewBlock::Line(ViewLine::default()),
+                        ViewBlock::Line(ViewLine::new(vec![
+                            ViewSpan::raw("Elapsed 12.3s"),
+                            ViewSpan::raw(" · Ctrl+B to background"),
+                        ])),
+                    ],
+                    footer: None,
+                    collapsible: true,
+                })
+            })
+            .unwrap();
+        let line_texts: Vec<String> = doc
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                ViewBlock::Line(l) => Some(l.spans.iter().map(|s| s.text.as_str()).collect()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !line_texts.iter().any(|t| t.contains("Elapsed 12.3s")),
+            "Tidy must deduplicate Elapsed timer from running shell card: {line_texts:?}"
+        );
+        assert!(
+            line_texts
+                .iter()
+                .any(|t| t.trim() == "Ctrl+B to background"),
+            "Tidy must preserve Ctrl+B backgrounding hint after stripping Elapsed: {line_texts:?}"
+        );
     }
 }

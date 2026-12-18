@@ -203,6 +203,14 @@ pub(in crate::tui) async fn execute_app_action(
             app.host.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
             true
         }
+        A::BackgroundTask => {
+            if app.session.is_running && session.detach_active_tools() {
+                app.status = "Moving active task to background...".to_string();
+            } else {
+                app.status = "No backgroundable task running".to_string();
+            }
+            true
+        }
         A::CopyMessage => {
             handle_copy_command(app, clipboard);
             true
@@ -313,6 +321,7 @@ pub(super) async fn handle_app_action_key(
         A::ModelSelect,
         A::ExternalEditor,
         A::Suspend,
+        A::BackgroundTask,
         A::CopyMessage,
         A::Dequeue,
         A::SessionTree,

@@ -51,6 +51,7 @@ pub(crate) fn check_tool_call_confinement(
                 reason: error.to_string(),
                 terminate: false,
             }),
+            ..ToolCallPatch::default()
         });
     }
 

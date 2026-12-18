@@ -52,6 +52,8 @@ pub enum ActivityStatus {
     Queued,
     Starting,
     Running,
+    Suspending,
+    Suspended,
     Interrupting,
     Completed,
     Failed,
@@ -63,12 +65,20 @@ impl ActivityStatus {
     pub const fn is_in_flight(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Starting | Self::Running | Self::Interrupting
+            Self::Queued
+                | Self::Starting
+                | Self::Running
+                | Self::Suspending
+                | Self::Suspended
+                | Self::Interrupting
         )
     }
 
     pub const fn is_spinning(self) -> bool {
-        matches!(self, Self::Starting | Self::Running | Self::Interrupting)
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::Suspending | Self::Interrupting
+        )
     }
 }
 

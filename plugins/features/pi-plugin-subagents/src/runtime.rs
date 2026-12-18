@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use pi_core::{
-    ContentBlock, CustomMessageContent, CustomMessageInput, Message, ToolCallId, ToolResult, Usage,
+    ContentBlock, CustomMessageContent, CustomMessageInput, Message, SuspendReason, ToolCallId,
+    ToolResult, Usage,
 };
 use pi_plugin::session::SharedSessionRecord;
 use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, IsolatedMessageDelivery, IsolatedSessionHandle,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionRequest,
-    IsolatedSessionTurnHandle, IsolatedToolProgressStatus, IsolatedToolProgressStep,
-    MessageDelivery, SendMessageOptions, SessionContext, SessionSnapshot,
+    IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedToolProgressStatus,
+    IsolatedToolProgressStep, MessageDelivery, SendMessageOptions, SessionContext, SessionSnapshot,
 };
 use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,7 @@ struct AgentRecord {
     handle: Option<IsolatedSessionHandle>,
     current_turn: Option<IsolatedSessionTurnHandle>,
     state: AgentState,
+    suspend_reason: Option<SuspendReason>,
     last_report: Option<AgentTaskReport>,
     usage: Usage,
     warnings: Vec<String>,
@@ -219,6 +221,8 @@ pub(crate) enum AgentState {
     Queued,
     Starting,
     Running,
+    Suspending,
+    Suspended,
     Interrupting,
     Idle,
     Failed,
@@ -228,13 +232,16 @@ pub(crate) enum AgentState {
 
 impl AgentState {
     fn is_active(self) -> bool {
-        matches!(self, Self::Starting | Self::Running | Self::Interrupting)
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::Suspending | Self::Interrupting
+        )
     }
 
     fn is_settled(self) -> bool {
         matches!(
             self,
-            Self::Idle | Self::Failed | Self::Interrupted | Self::TimedOut
+            Self::Suspended | Self::Idle | Self::Failed | Self::Interrupted | Self::TimedOut
         )
     }
 }
@@ -243,6 +250,7 @@ impl AgentState {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TaskOutcome {
     Succeeded,
+    Suspended,
     Failed,
     Interrupted,
     TimedOut,
@@ -274,6 +282,8 @@ struct PersistedAgent {
     pending_request: Option<IsolatedSessionRequest>,
     detached: bool,
     state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suspend_reason: Option<SuspendReason>,
     current_turn_id: Option<String>,
     last_report: Option<AgentTaskReport>,
     usage: Usage,
@@ -295,6 +305,8 @@ struct PersistedAgentPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_request: Option<IsolatedSessionRequest>,
     state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suspend_reason: Option<SuspendReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +359,8 @@ pub(crate) struct AgentSnapshot {
     pub depth: usize,
     pub detached: bool,
     pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_reason: Option<SuspendReason>,
     pub current_turn_id: Option<String>,
     pub last_report: Option<AgentTaskReport>,
     pub usage: Usage,
@@ -361,6 +375,8 @@ impl AgentState {
             Self::Queued => "queued",
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::Suspending => "suspending",
+            Self::Suspended => "suspended",
             Self::Interrupting => "interrupting",
             Self::Idle => "idle",
             Self::Failed => "failed",
@@ -374,6 +390,7 @@ impl TaskOutcome {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
+            Self::Suspended => "suspended",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
             Self::TimedOut => "timed_out",
@@ -576,6 +593,7 @@ impl SubagentRuntime {
                                 task,
                                 pending_request: agent.pending_request.clone(),
                                 state: agent.state,
+                                suspend_reason: agent.suspend_reason.clone(),
                                 current_turn_id: agent
                                     .current_turn
                                     .as_ref()
@@ -949,6 +967,7 @@ impl SubagentRuntime {
                         handle: None,
                         current_turn: None,
                         state: persisted.state,
+                        suspend_reason: persisted.suspend_reason,
                         last_report: persisted.last_report,
                         usage: persisted.usage,
                         warnings: persisted.warnings,
@@ -1248,6 +1267,7 @@ impl SubagentRuntime {
                     handle: None,
                     current_turn: None,
                     state: initial_state,
+                    suspend_reason: None,
                     last_report: None,
                     usage: Usage::default(),
                     warnings: Vec::new(),
@@ -1823,6 +1843,7 @@ impl SubagentRuntime {
                 let agent = owned_agent_mut(&mut state, owner, id)?;
                 agent.current_turn = Some(follow_up.turn.clone());
                 agent.state = AgentState::Running;
+                agent.suspend_reason = None;
                 let now = now_ms();
                 agent.updated_at = now;
                 agent.live.active_tool = None;
@@ -1992,14 +2013,303 @@ impl SubagentRuntime {
         }))
     }
 
+    pub(crate) async fn suspend(
+        &self,
+        owner: &str,
+        id: &str,
+        reason: Option<String>,
+    ) -> Result<AgentSnapshot, String> {
+        let suspend_reason = SuspendReason::user_paused(
+            reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Paused by user"),
+        );
+        let (turn, abort_launch, immediate) = {
+            let mut state = self.lock();
+            let agent = owned_agent_mut(&mut state, owner, id)?;
+            match agent.state {
+                AgentState::Suspended | AgentState::Suspending => {
+                    return Ok(snapshot(agent));
+                }
+                AgentState::Queued if agent.current_turn.is_none() => {
+                    agent.state = AgentState::Suspended;
+                    agent.suspend_reason = Some(suspend_reason.clone());
+                    agent.updated_at = now_ms();
+                    agent.last_report = Some(AgentTaskReport {
+                        turn_id: None,
+                        outcome: TaskOutcome::Suspended,
+                        summary: format!("Paused while queued: {}", suspend_reason.summary),
+                        truncated: false,
+                        usage: Usage::default(),
+                    });
+                    (None, true, Some(snapshot(agent)))
+                }
+                AgentState::Starting | AgentState::Running => {
+                    let Some(turn) = agent.current_turn.clone() else {
+                        return Err(format!("agent {id} has not started a turn yet"));
+                    };
+                    agent.state = AgentState::Suspending;
+                    agent.suspend_reason = Some(suspend_reason.clone());
+                    agent.updated_at = now_ms();
+                    (Some(turn), false, None)
+                }
+                other => {
+                    return Err(format!(
+                        "cannot suspend agent {id} because it is already {}",
+                        other.as_str()
+                    ));
+                }
+            }
+        };
+        if abort_launch
+            && let Some((_, task)) = self
+                .inner
+                .monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&format!("launch:{id}"))
+        {
+            task.abort.abort();
+        }
+        if let Some(turn) = turn {
+            turn.suspend(suspend_reason)
+                .map_err(|error| error.to_string())?;
+        }
+        self.checkpoint_agent(id).await?;
+        self.wake();
+        if let Some(snapshot) = immediate {
+            return Ok(snapshot);
+        }
+        let state = self.lock();
+        Ok(snapshot(owned_agent(&state, owner, id)?))
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        owner: &str,
+        id: &str,
+        task: Option<String>,
+    ) -> Result<(bool, String), String> {
+        self.wait_for_recovered_handle(owner, id).await?;
+        enum ResumeMode {
+            QueuedLaunch {
+                session: SessionContext,
+                request: IsolatedSessionRequest,
+                timeout: Option<Duration>,
+            },
+            FollowUp(String),
+            ContinueInPlace {
+                handle: IsolatedSessionHandle,
+                profile_timeout: Option<Duration>,
+            },
+        }
+        let mode = {
+            let mut state = self.lock();
+            let (root_session_id, is_queued_suspended) = {
+                let agent = owned_agent(&state, owner, id)?;
+                if agent.state != AgentState::Suspended {
+                    return Err(format!(
+                        "cannot resume agent {id} because its state is {} (expected suspended)",
+                        agent.state.as_str()
+                    ));
+                }
+                (
+                    agent.root_session_id.clone(),
+                    agent.handle.is_none() && agent.pending_request.is_some(),
+                )
+            };
+            if is_queued_suspended {
+                let session = state
+                    .sessions
+                    .get(owner)
+                    .map(|registered| registered.session.clone())
+                    .ok_or_else(|| format!("owner session {owner} is no longer bound"))?;
+                let agent = owned_agent_mut(&mut state, owner, id)?;
+                let mut request = agent
+                    .pending_request
+                    .clone()
+                    .ok_or_else(|| LaunchError::NotLaunched(id.to_string()).to_string())?;
+                if let Some(extra) = task.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && let CustomMessageContent::Text(existing) = &mut request.input
+                {
+                    existing.push_str("\n\n");
+                    existing.push_str(extra);
+                }
+                let timeout = agent.profile.timeout;
+                agent.state = AgentState::Queued;
+                agent.suspend_reason = None;
+                agent.updated_at = now_ms();
+                ResumeMode::QueuedLaunch {
+                    session,
+                    request,
+                    timeout,
+                }
+            } else if let Some(task) = task.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            {
+                ResumeMode::FollowUp(task)
+            } else {
+                let active = active_agents_for_root(&state, &root_session_id);
+                if active >= self.inner.limits.max_active_agents {
+                    return Err(LaunchError::Concurrency {
+                        active,
+                        maximum: self.inner.limits.max_active_agents,
+                    }
+                    .to_string());
+                }
+                let agent = owned_agent_mut(&mut state, owner, id)?;
+                let handle = agent
+                    .handle
+                    .clone()
+                    .ok_or_else(|| LaunchError::NotLaunched(id.to_string()).to_string())?;
+                let profile_timeout = agent.profile.timeout;
+                agent.state = AgentState::Starting;
+                agent.updated_at = now_ms();
+                ResumeMode::ContinueInPlace {
+                    handle,
+                    profile_timeout,
+                }
+            }
+        };
+
+        match mode {
+            ResumeMode::QueuedLaunch {
+                session,
+                request,
+                timeout,
+            } => {
+                self.spawn_queued_launch(
+                    owner.to_string(),
+                    id.to_string(),
+                    session,
+                    request,
+                    timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok((true, id.to_string()))
+            }
+            ResumeMode::FollowUp(task) => self.follow_up(owner, id, task).await,
+            ResumeMode::ContinueInPlace {
+                handle,
+                profile_timeout,
+            } => {
+                struct ResumeReservationGuard<'a> {
+                    runtime: &'a SubagentRuntime,
+                    owner: String,
+                    id: String,
+                    armed: bool,
+                }
+
+                impl Drop for ResumeReservationGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
+                        let restored = {
+                            let mut state = self.runtime.lock();
+                            if let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id)
+                                && agent.state == AgentState::Starting
+                                && agent.current_turn.is_none()
+                            {
+                                agent.state = AgentState::Suspended;
+                                agent.updated_at = now_ms();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if restored {
+                            self.runtime.wake();
+                        }
+                    }
+                }
+
+                let mut reservation_guard = ResumeReservationGuard {
+                    runtime: self,
+                    owner: owner.to_string(),
+                    id: id.to_string(),
+                    armed: true,
+                };
+                if let Err(error) = self.checkpoint_agent(id).await {
+                    drop(reservation_guard);
+                    return Err(format!("could not persist resume admission: {error}"));
+                }
+                self.wake();
+                let resumed = match handle.continue_suspended().await {
+                    Ok(resumed) => resumed,
+                    Err(error) => {
+                        reservation_guard.armed = false;
+                        {
+                            let mut state = self.lock();
+                            if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
+                                && agent.state == AgentState::Starting
+                                && agent.current_turn.is_none()
+                            {
+                                agent.state = AgentState::Suspended;
+                                agent.updated_at = now_ms();
+                            }
+                        }
+                        let _ = self.checkpoint_agent(id).await;
+                        self.wake();
+                        return Err(error.to_string());
+                    }
+                };
+                let turn_id = resumed.receipt.turn_id.as_str().to_string();
+                {
+                    let mut state = self.lock();
+                    let agent = owned_agent_mut(&mut state, owner, id)?;
+                    agent.current_turn = Some(resumed.turn.clone());
+                    agent.state = AgentState::Running;
+                    agent.suspend_reason = None;
+                    let now = now_ms();
+                    agent.updated_at = now;
+                    agent.live.active_tool = None;
+                    agent.live.streaming_text.clear();
+                    agent.live.streaming_preview = None;
+                    agent.live.started_at_ms = Some(now);
+                }
+                reservation_guard.armed = false;
+                if let Err(error) = self.checkpoint_agent(id).await {
+                    let _ = resumed.turn.abort();
+                    return Err(format!("could not persist resumed turn: {error}"));
+                }
+                self.wake();
+                self.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
+                self.spawn_monitor(
+                    owner.to_string(),
+                    id.to_string(),
+                    resumed.turn,
+                    profile_timeout,
+                );
+                Ok((resumed.receipt.started, turn_id))
+            }
+        }
+    }
+
     pub(crate) async fn interrupt(&self, owner: &str, id: &str) -> Result<AgentSnapshot, String> {
         let (turn, abort_launch, immediate) = {
             let mut state = self.lock();
             let agent = owned_agent_mut(&mut state, owner, id)?;
-            if matches!(agent.state, AgentState::Queued | AgentState::Starting)
+            if agent.state == AgentState::Suspended {
+                agent.state = AgentState::Interrupted;
+                agent.suspend_reason = None;
+                agent.pending_request = None;
+                agent.updated_at = now_ms();
+                agent.last_report = Some(AgentTaskReport {
+                    turn_id: None,
+                    outcome: TaskOutcome::Interrupted,
+                    summary: "Suspended agent interrupted.".to_string(),
+                    truncated: false,
+                    usage: Usage::default(),
+                });
+                (None, true, Some(snapshot(agent)))
+            } else if matches!(agent.state, AgentState::Queued | AgentState::Starting)
                 && agent.current_turn.is_none()
             {
                 agent.state = AgentState::Interrupted;
+                agent.suspend_reason = None;
                 agent.updated_at = now_ms();
                 agent.last_report = Some(AgentTaskReport {
                     turn_id: None,
@@ -2301,6 +2611,7 @@ impl SubagentRuntime {
             let completion = result.unwrap_or_else(|error| TurnCompletion {
                 outcome: None,
                 state: AgentState::Failed,
+                suspend_reason: None,
                 text: error,
             });
             let usage = completion
@@ -2310,6 +2621,7 @@ impl SubagentRuntime {
                 .unwrap_or_default();
             add_usage(&mut agent.usage, &usage);
             agent.state = completion.state;
+            agent.suspend_reason = completion.suspend_reason;
             agent.current_turn = None;
             agent.updated_at = now_ms();
             agent.live.active_tool = None;
@@ -2409,6 +2721,7 @@ impl SubagentRuntime {
 struct TurnCompletion {
     outcome: Option<IsolatedSessionOutcome>,
     state: AgentState,
+    suspend_reason: Option<SuspendReason>,
     text: String,
 }
 
@@ -2425,6 +2738,7 @@ async fn wait_for_turn(
                 return Ok(TurnCompletion {
                     outcome: Some(outcome),
                     state: AgentState::TimedOut,
+                    suspend_reason: None,
                     text: format!("Agent turn timed out after {} ms.", timeout.as_millis()),
                 });
             }
@@ -2442,19 +2756,31 @@ async fn wait_for_turn(
         })
         .filter(|message| message.stop_reason == pi_core::StopReason::Error)
         .and_then(|message| message.error_message.clone());
-    let text = failure
+    let base_text = failure
         .clone()
         .unwrap_or_else(|| final_text(&outcome.messages));
-    let state = if outcome.aborted {
-        AgentState::Interrupted
-    } else if failure.is_some() {
-        AgentState::Failed
-    } else {
-        AgentState::Idle
+    let (state, suspend_reason, text) = match &outcome.stop {
+        IsolatedSessionStop::Aborted => (AgentState::Interrupted, None, base_text),
+        IsolatedSessionStop::Suspended { reason } => {
+            let summary = if base_text == "Agent completed without a textual response." {
+                format!("Paused: {}", reason.summary)
+            } else {
+                base_text
+            };
+            (AgentState::Suspended, Some(reason.clone()), summary)
+        }
+        IsolatedSessionStop::Completed => {
+            if failure.is_some() {
+                (AgentState::Failed, None, base_text)
+            } else {
+                (AgentState::Idle, None, base_text)
+            }
+        }
     };
     Ok(TurnCompletion {
         outcome: Some(outcome),
         state,
+        suspend_reason,
         text,
     })
 }
@@ -2514,6 +2840,7 @@ fn snapshot(agent: &AgentRecord) -> AgentSnapshot {
         depth: agent.depth,
         detached: agent.detached,
         state: agent.state,
+        suspend_reason: agent.suspend_reason.clone(),
         current_turn_id: agent
             .current_turn
             .as_ref()
@@ -2531,8 +2858,11 @@ fn agent_activity_status(state: AgentState, report: Option<&AgentTaskReport>) ->
         AgentState::Queued => ActivityStatus::Queued,
         AgentState::Starting => ActivityStatus::Starting,
         AgentState::Running => ActivityStatus::Running,
+        AgentState::Suspending => ActivityStatus::Suspending,
+        AgentState::Suspended => ActivityStatus::Suspended,
         AgentState::Interrupting => ActivityStatus::Interrupting,
         AgentState::Idle => match report.map(|r| r.outcome) {
+            Some(TaskOutcome::Suspended) => ActivityStatus::Suspended,
             Some(TaskOutcome::Failed) => ActivityStatus::Failed,
             Some(TaskOutcome::Interrupted) => ActivityStatus::Interrupted,
             Some(TaskOutcome::TimedOut) => ActivityStatus::TimedOut,
@@ -2583,6 +2913,10 @@ fn agent_activity_snapshot(agent: &AgentRecord) -> ActivitySnapshot {
     let status = agent_activity_status(agent.state, agent.last_report.as_ref());
     let status_bar_label = if status == ActivityStatus::Queued {
         Some(format!("{}: queued", agent.profile.name))
+    } else if status == ActivityStatus::Suspending {
+        Some(format!("{}: suspending", agent.profile.name))
+    } else if status == ActivityStatus::Suspended {
+        Some(format!("{}: paused", agent.profile.name))
     } else if let Some(active) = &agent.live.active_tool {
         Some(format!("{}: {}", agent.profile.name, active.name))
     } else {
@@ -2744,12 +3078,14 @@ fn final_text(messages: &[pi_core::Message]) -> String {
 fn task_outcome(state: AgentState) -> TaskOutcome {
     match state {
         AgentState::Idle => TaskOutcome::Succeeded,
+        AgentState::Suspended => TaskOutcome::Suspended,
         AgentState::Interrupted => TaskOutcome::Interrupted,
         AgentState::TimedOut => TaskOutcome::TimedOut,
         AgentState::Failed => TaskOutcome::Failed,
         AgentState::Queued
         | AgentState::Starting
         | AgentState::Running
+        | AgentState::Suspending
         | AgentState::Interrupting => {
             debug_assert!(false, "active agent state cannot produce a terminal report");
             TaskOutcome::Failed
@@ -2760,6 +3096,7 @@ fn task_outcome(state: AgentState) -> TaskOutcome {
 fn task_outcome_name(outcome: TaskOutcome) -> &'static str {
     match outcome {
         TaskOutcome::Succeeded => "succeeded",
+        TaskOutcome::Suspended => "suspended",
         TaskOutcome::Failed => "failed",
         TaskOutcome::Interrupted => "interrupted",
         TaskOutcome::TimedOut => "timed_out",
@@ -2801,6 +3138,7 @@ impl From<&AgentRecord> for PersistedAgent {
             pending_request: agent.pending_request.clone(),
             detached: agent.detached,
             state: agent.state,
+            suspend_reason: agent.suspend_reason.clone(),
             current_turn_id: agent
                 .current_turn
                 .as_ref()
@@ -2918,6 +3256,7 @@ fn apply_agent_patch(agent: &mut PersistedAgent, patch: PersistedAgentPatch) {
     }
     agent.pending_request = patch.pending_request;
     agent.state = patch.state;
+    agent.suspend_reason = patch.suspend_reason;
     agent.current_turn_id = patch.current_turn_id;
     agent.last_report = patch.last_report;
     agent.usage = patch.usage;
@@ -2935,11 +3274,20 @@ fn reconcile_recovered_agents(agents: &mut [PersistedAgent]) {
                 agent,
                 "Queued agent could not be restored because its durable launch request was missing or invalid.",
             ),
-            AgentState::Starting | AgentState::Running | AgentState::Interrupting => {
+            AgentState::Starting
+            | AgentState::Running
+            | AgentState::Suspending
+            | AgentState::Interrupting => {
                 reconcile_persisted_as_interrupted(
                     agent,
                     "Agent turn was interrupted by process restart. No tool call was replayed; use followup_task to continue in the same agent session.",
                 );
+            }
+            AgentState::Suspended => {
+                agent.current_turn_id = None;
+                if !valid_queued_request(agent) {
+                    agent.pending_request = None;
+                }
             }
             AgentState::Idle
             | AgentState::Failed
@@ -2947,6 +3295,7 @@ fn reconcile_recovered_agents(agents: &mut [PersistedAgent]) {
             | AgentState::TimedOut => {
                 agent.current_turn_id = None;
                 agent.pending_request = None;
+                agent.suspend_reason = None;
             }
         }
     }
@@ -3380,7 +3729,7 @@ mod tests {
             outcome: Some(IsolatedSessionOutcome {
                 session_id: "child-session".into(),
                 messages: Vec::new(),
-                aborted: false,
+                stop: IsolatedSessionStop::Completed,
                 usage: Usage {
                     input: 10,
                     output: 5,
@@ -3389,6 +3738,7 @@ mod tests {
                 },
             }),
             state: AgentState::Idle,
+            suspend_reason: None,
             text: "finished".into(),
         };
         let complete_task = {
@@ -3519,6 +3869,7 @@ mod tests {
                 Ok(TurnCompletion {
                     outcome: None,
                     state: AgentState::Idle,
+                    suspend_reason: None,
                     text: "done".into(),
                 }),
             )

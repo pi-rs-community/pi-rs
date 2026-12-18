@@ -307,6 +307,7 @@ mod agent_loop_with_agent_message {
                 ToolCallPatch {
                     arguments: Some(raw_json(r#"{"value":123}"#)),
                     block: None,
+                    ..ToolCallPatch::default()
                 }
             })),
             ..Hooks::default()
@@ -837,6 +838,7 @@ mod agent_loop_with_agent_message {
                     reason: "Blocked by policy".to_string(),
                     terminate: true,
                 }),
+                ..ToolCallPatch::default()
             })),
             ..Hooks::default()
         };
@@ -868,6 +870,7 @@ mod agent_loop_with_agent_message {
                         terminate: true,
                     }
                 }),
+                ..ToolCallPatch::default()
             })),
             ..Hooks::default()
         };
@@ -1060,5 +1063,230 @@ mod agent_loop_continue_with_agent_message {
         };
         assert_eq!(assistant.stop_reason, StopReason::Aborted);
         assert_eq!(text(&assistant.content), "partial");
+    }
+}
+
+mod cooperative_suspension {
+    use super::*;
+    use pi_core::{PluginId, SuspendHandle, SuspendKind, SuspendReason};
+    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
+
+    struct QueuesFixture {
+        steering: Mutex<Vec<Message>>,
+        follow_up: Mutex<Vec<Message>>,
+    }
+
+    impl QueuesFixture {
+        fn with_messages(steering: Vec<Message>, follow_up: Vec<Message>) -> Arc<Self> {
+            Arc::new(Self {
+                steering: Mutex::new(steering),
+                follow_up: Mutex::new(follow_up),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentMessageQueues for QueuesFixture {
+        async fn drain_steering(&self) -> Vec<Message> {
+            std::mem::take(&mut *self.steering.lock().unwrap())
+        }
+
+        async fn drain_follow_up(&self) -> Vec<Message> {
+            std::mem::take(&mut *self.follow_up.lock().unwrap())
+        }
+    }
+
+    type ToolExecuteHook = Box<dyn Fn(&AbortSignal) + Send + Sync>;
+
+    struct CountingTool {
+        name: &'static str,
+        output: &'static str,
+        runs: Arc<AtomicUsize>,
+        on_execute: Option<ToolExecuteHook>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: self.name.to_string(),
+                label: self.name.to_string(),
+                description: format!("test tool {}", self.name),
+                parameters: raw_json(r#"{"type":"object","properties":{}}"#),
+                execution_mode: ToolExecutionMode::default(),
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _call_id: ToolCallId,
+            _args: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            if let Some(callback) = &self.on_execute {
+                callback(context.signal());
+            }
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(self.output))
+        }
+    }
+
+    struct SuspendSpecificTool {
+        target: &'static str,
+        reason: SuspendReason,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for SuspendSpecificTool {
+        fn id(&self) -> PluginId {
+            PluginId::new("suspend-specific-tool")
+        }
+
+        async fn tool_call(
+            &self,
+            _context: AgentPluginContext,
+            event: ToolCallEvent,
+        ) -> Result<ToolCallPatch, PluginError> {
+            if event.tool_call.name == self.target {
+                Ok(ToolCallPatch {
+                    suspend: Some(ToolCallSuspend::new(
+                        format!("Paused pending approval: {}", self.reason.summary),
+                        self.reason.clone(),
+                    )),
+                    ..ToolCallPatch::default()
+                })
+            } else {
+                Ok(ToolCallPatch::default())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_call_suspend_stops_mixed_batch_and_freezes_queues() {
+        for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+            let read_runs = Arc::new(AtomicUsize::new(0));
+            let deploy_runs = Arc::new(AtomicUsize::new(0));
+
+            let read_tool = CountingTool {
+                name: "read",
+                output: "file contents",
+                runs: Arc::clone(&read_runs),
+                on_execute: None,
+            };
+            let deploy_tool = CountingTool {
+                name: "deploy",
+                output: "deployed",
+                runs: Arc::clone(&deploy_runs),
+                on_execute: None,
+            };
+
+            let reason = SuspendReason::awaiting_approval("deploy prod").with_suspend_id("appr-1");
+            let gate: Arc<dyn Plugin> = Arc::new(SuspendSpecificTool {
+                target: "deploy",
+                reason: reason.clone(),
+            });
+
+            let mut harness = TestLoop::new(
+                [
+                    tool_response(vec![
+                        ToolCall::new("c1", "read", raw_json("{}")),
+                        ToolCall::new("c2", "deploy", raw_json("{}")),
+                    ]),
+                    text_response("should not run"),
+                ],
+                vec![Arc::new(read_tool), Arc::new(deploy_tool)],
+                vec![gate],
+            );
+            harness.config.tool_execution = mode;
+            let queues = QueuesFixture::with_messages(Vec::new(), vec![user("queued follow-up")]);
+            harness.services.queues = queues.clone();
+
+            let outcome = run_agent_loop(
+                RunId::new("suspend-mixed-batch"),
+                vec![user("Read and deploy")],
+                harness.context.clone(),
+                harness.config.clone(),
+                harness.services.clone(),
+                pi_core::AbortHandle::new().1,
+            )
+            .await
+            .expect("suspended run settles cleanly");
+
+            assert_eq!(outcome.stop, AgentLoopStop::Suspended, "mode={mode:?}");
+            assert_eq!(outcome.suspend_reason, Some(reason), "mode={mode:?}");
+            assert_eq!(read_runs.load(Ordering::SeqCst), 1, "mode={mode:?}");
+            assert_eq!(deploy_runs.load(Ordering::SeqCst), 0, "mode={mode:?}");
+            assert_eq!(harness.provider.requests().len(), 1, "mode={mode:?}");
+            assert_eq!(
+                queues.follow_up.lock().unwrap().len(),
+                1,
+                "follow_up queue must remain frozen on suspension (mode={mode:?})"
+            );
+            let results = tool_results(&outcome.new_messages);
+            assert_eq!(results.len(), 2, "every toolCall must have a result");
+            assert!(!results[0].is_error);
+            assert!(results[1].is_error);
+            assert!(text(&results[1].content).contains("Paused pending approval"));
+        }
+    }
+
+    #[tokio::test]
+    async fn external_suspend_signal_finishes_active_tool_and_stops_before_next_turn() {
+        let (suspend_handle, suspend_signal) = SuspendHandle::new();
+        let trigger = suspend_handle.clone();
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+
+        let slow_tool = CountingTool {
+            name: "inspect",
+            output: "inspection completed cleanly",
+            runs: Arc::clone(&tool_runs),
+            on_execute: Some(Box::new(move |signal| {
+                trigger.suspend(SuspendReason::user_paused("Paused by user"));
+                assert!(
+                    !signal.is_aborted(),
+                    "cooperative suspend must not abort in-flight tools"
+                );
+            })),
+        };
+
+        let mut harness = TestLoop::new(
+            [
+                tool_response(vec![ToolCall::new("c1", "inspect", raw_json("{}"))]),
+                text_response("second turn should not execute while suspended"),
+            ],
+            vec![Arc::new(slow_tool)],
+            vec![],
+        );
+        let queues = QueuesFixture::with_messages(Vec::new(), vec![user("queued after pause")]);
+        harness.services.queues = queues.clone();
+        harness.services.suspend = suspend_signal;
+
+        let outcome = run_agent_loop(
+            RunId::new("external-suspend-safepoint"),
+            vec![user("Inspect repo")],
+            harness.context.clone(),
+            harness.config.clone(),
+            harness.services.clone(),
+            pi_core::AbortHandle::new().1,
+        )
+        .await
+        .expect("safepoint suspension settles cleanly");
+
+        assert_eq!(outcome.stop, AgentLoopStop::Suspended);
+        assert_eq!(
+            outcome.suspend_reason,
+            Some(SuspendReason::new(
+                SuspendKind::UserPaused,
+                "Paused by user"
+            ))
+        );
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.provider.requests().len(), 1);
+        assert_eq!(queues.follow_up.lock().unwrap().len(), 1);
     }
 }

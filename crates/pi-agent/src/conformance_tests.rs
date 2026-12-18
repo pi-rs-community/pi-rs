@@ -423,6 +423,7 @@ impl Plugin for PatchStrictArguments {
         Ok(ToolCallPatch {
             arguments: Some(raw_json(r#"{"value":123}"#)),
             block: None,
+            ..ToolCallPatch::default()
         })
     }
 }
@@ -446,6 +447,7 @@ impl Plugin for BlockAllTools {
                 reason: "blocked by policy".to_string(),
                 terminate: true,
             }),
+            ..ToolCallPatch::default()
         })
     }
 }
@@ -2210,4 +2212,479 @@ async fn namespace_instructions_are_not_injected_into_system_prompt_or_context_u
             .flat_map(|c| &c.items)
             .any(|i| i.name.contains("instructions"))
     );
+}
+
+mod cooperative_detachment {
+    use super::*;
+    use pi_core::SuspendReason;
+
+    struct DetachableTool {
+        name: &'static str,
+        entered: Arc<Notify>,
+        runs: Arc<AtomicUsize>,
+        observed_detached_on_entry: Arc<Mutex<Vec<bool>>>,
+        observed_nested: Arc<Mutex<Vec<bool>>>,
+        ignore_detach: bool,
+        release: Option<Arc<Notify>>,
+    }
+
+    #[async_trait]
+    impl Tool for DetachableTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: self.name.to_string(),
+                label: self.name.to_string(),
+                description: format!("test tool {}", self.name),
+                parameters: raw_json(r#"{"type":"object","properties":{}}"#),
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _id: ToolCallId,
+            _input: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst);
+            self.observed_detached_on_entry
+                .lock()
+                .unwrap()
+                .push(context.detach_signal().is_detached());
+            self.observed_nested
+                .lock()
+                .unwrap()
+                .push(context.is_nested());
+            self.entered.notify_waiters();
+            if self.ignore_detach {
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                return Ok(ToolResult::text(format!("completed:{run}")));
+            }
+            if run == 0 {
+                tokio::select! {
+                    () = context.detach_signal().wait() => {
+                        context.detach_signal().acknowledge_detached();
+                        Ok(ToolResult::text("moved to bg-1"))
+                    }
+                    () = context.signal().wait() => Err(ToolError::Aborted),
+                }
+            } else {
+                Ok(ToolResult::text(format!("sync:{run}")))
+            }
+        }
+    }
+
+    struct NestedCallerTool {
+        entered: Arc<Notify>,
+        nested_detached: Arc<AtomicBool>,
+        nested_flag: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for NestedCallerTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "nested_caller".into(),
+                label: "nested_caller".into(),
+                description: "calls nested tool".into(),
+                parameters: raw_json(r#"{"type":"object","properties":{}}"#),
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _id: ToolCallId,
+            _input: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            assert!(!context.is_nested());
+            self.entered.notify_waiters();
+            context.detach_signal().wait().await;
+            let nested = context
+                .execute_tool("inner_probe", raw_json("{}"), context.signal().clone())
+                .await?;
+            let nested_text: String = nested
+                .result
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            self.nested_detached
+                .store(nested_text.contains("detached=true"), Ordering::SeqCst);
+            self.nested_flag
+                .store(nested_text.contains("nested=true"), Ordering::SeqCst);
+            Ok(ToolResult::text("parent_detached_cleanly"))
+        }
+    }
+
+    struct InnerProbeTool;
+
+    #[async_trait]
+    impl Tool for InnerProbeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "inner_probe".into(),
+                label: "inner_probe".into(),
+                description: "probes context".into(),
+                parameters: raw_json(r#"{"type":"object","properties":{}}"#),
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _id: ToolCallId,
+            _input: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::text(format!(
+                "detached={} nested={}",
+                context.detach_signal().is_detached(),
+                context.is_nested()
+            )))
+        }
+    }
+
+    struct ToolsVecPlugin(Vec<Arc<dyn Tool>>);
+
+    #[pi_plugin::plugin]
+    impl Plugin for ToolsVecPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("detach-test-tools")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            for tool in &self.0 {
+                context.register_tool(Arc::clone(tool))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_active_tools_unblocks_turn_drains_steering_and_uses_fresh_signal_next_turn() {
+        let entered = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let observed_detached = Arc::new(Mutex::new(Vec::new()));
+        let observed_nested = Arc::new(Mutex::new(Vec::new()));
+
+        let tool = Arc::new(DetachableTool {
+            name: "slow_cmd",
+            entered: Arc::clone(&entered),
+            runs: Arc::clone(&runs),
+            observed_detached_on_entry: Arc::clone(&observed_detached),
+            observed_nested: Arc::clone(&observed_nested),
+            ignore_detach: false,
+            release: None,
+        });
+
+        let (agent, provider) = build_agent(
+            [
+                ScriptedTurn::ToolCalls(vec![ToolCall::new("c1", "slow_cmd", raw_json("{}"))]),
+                ScriptedTurn::ToolCalls(vec![ToolCall::new("c2", "slow_cmd", raw_json("{}"))]),
+                ScriptedTurn::Text("answered progress".into()),
+            ],
+            vec![Arc::new(ToolsVecPlugin(vec![tool]))],
+            AgentOptions {
+                active_tools: vec!["slow_cmd".into()],
+                ..AgentOptions::default()
+            },
+        );
+        assert!(!agent.detach_active_tools(), "idle agent cannot detach");
+
+        let prompt_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.prompt("监控他").await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("tool starts");
+        agent.steer(Message::user(UserMessage::text("进度如何了", 2)));
+        assert!(agent.detach_active_tools(), "first detach succeeds");
+        assert!(
+            !agent.detach_active_tools(),
+            "second detach on same batch is idempotent false"
+        );
+
+        let outcome = prompt_task.await.unwrap().expect("prompt settles cleanly");
+        assert_eq!(outcome.stop, AgentLoopStop::Completed);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(*observed_detached.lock().unwrap(), vec![false, false]);
+        assert_eq!(*observed_nested.lock().unwrap(), vec![false, false]);
+        assert_eq!(provider.requests().len(), 3);
+        let saw_steering = provider.requests()[1].messages.iter().any(|msg| {
+            matches!(msg, Message::User(user) if user.content.iter().any(|b| matches!(b, ContentBlock::Text(t) if t.text == "进度如何了")))
+        });
+        assert!(saw_steering, "Turn 2 must observe queued steering message");
+    }
+
+    #[tokio::test]
+    async fn detach_skips_unstarted_sequential_and_multiwave_siblings() {
+        for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+            let entered = Arc::new(Notify::new());
+            let runs_a = Arc::new(AtomicUsize::new(0));
+            let runs_b = Arc::new(AtomicUsize::new(0));
+            let tool_a = Arc::new(DetachableTool {
+                name: "cmd_a",
+                entered: Arc::clone(&entered),
+                runs: Arc::clone(&runs_a),
+                observed_detached_on_entry: Arc::new(Mutex::new(Vec::new())),
+                observed_nested: Arc::new(Mutex::new(Vec::new())),
+                ignore_detach: false,
+                release: None,
+            });
+            let tool_b = Arc::new(DetachableTool {
+                name: "cmd_b",
+                entered: Arc::new(Notify::new()),
+                runs: Arc::clone(&runs_b),
+                observed_detached_on_entry: Arc::new(Mutex::new(Vec::new())),
+                observed_nested: Arc::new(Mutex::new(Vec::new())),
+                ignore_detach: false,
+                release: None,
+            });
+
+            let (agent, _) = build_agent(
+                [
+                    ScriptedTurn::ToolCalls(vec![
+                        ToolCall::new("c1", "cmd_a", raw_json("{}")),
+                        ToolCall::new("c2", "cmd_b", raw_json("{}")),
+                    ]),
+                    ScriptedTurn::Text("done".into()),
+                ],
+                vec![Arc::new(ToolsVecPlugin(vec![tool_a, tool_b]))],
+                AgentOptions {
+                    active_tools: vec!["cmd_a".into(), "cmd_b".into()],
+                    tool_execution: mode,
+                    max_parallel_tools: 1,
+                    ..AgentOptions::default()
+                },
+            );
+
+            let prompt_task = tokio::spawn({
+                let agent = agent.clone();
+                async move { agent.prompt("build and test").await }
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("cmd_a starts");
+            assert!(agent.detach_active_tools());
+
+            let outcome = prompt_task.await.unwrap().expect("run settles");
+            assert_eq!(outcome.stop, AgentLoopStop::Completed, "mode={mode:?}");
+            assert_eq!(runs_a.load(Ordering::SeqCst), 1, "mode={mode:?}");
+            assert_eq!(runs_b.load(Ordering::SeqCst), 0, "mode={mode:?}");
+            let tool_results: Vec<&ToolResultMessage> = outcome
+                .new_messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::ToolResult(tr) => Some(tr.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tool_results.len(), 2, "zero dangling tool calls");
+            assert_eq!(tool_results[0].tool_call_id.as_str(), "c1");
+            assert!(!tool_results[0].is_error);
+            assert_eq!(tool_results[1].tool_call_id.as_str(), "c2");
+            assert!(!tool_results[1].is_error);
+            let skipped_text = tool_results[1]
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(
+                skipped_text,
+                "Skipped because an earlier tool call in this turn was moved to background."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_and_detach_signals_are_strictly_orthogonal_and_non_detachable_completes() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(DetachableTool {
+            name: "sync_only",
+            entered: Arc::clone(&entered),
+            runs: Arc::clone(&runs),
+            observed_detached_on_entry: Arc::new(Mutex::new(Vec::new())),
+            observed_nested: Arc::new(Mutex::new(Vec::new())),
+            ignore_detach: true,
+            release: Some(Arc::clone(&release)),
+        });
+
+        let (agent, _) = build_agent(
+            [
+                ScriptedTurn::ToolCalls(vec![ToolCall::new("c1", "sync_only", raw_json("{}"))]),
+                ScriptedTurn::Text("should not run while suspended".into()),
+            ],
+            vec![Arc::new(ToolsVecPlugin(vec![tool]))],
+            AgentOptions {
+                active_tools: vec!["sync_only".into()],
+                ..AgentOptions::default()
+            },
+        );
+
+        let prompt_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.prompt("work").await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("tool starts");
+        // Calling suspend must NOT trigger detach, and calling detach on an ignoring tool
+        // must NOT abort it.
+        assert!(agent.suspend(SuspendReason::user_paused("paused")));
+        assert!(agent.detach_active_tools());
+        release.notify_waiters();
+
+        let outcome = prompt_task.await.unwrap().expect("run settles");
+        assert_eq!(outcome.stop, AgentLoopStop::Suspended);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nested_tool_calls_never_observe_parent_detach_signal() {
+        let entered = Arc::new(Notify::new());
+        let nested_detached = Arc::new(AtomicBool::new(true));
+        let nested_flag = Arc::new(AtomicBool::new(false));
+        let caller = Arc::new(NestedCallerTool {
+            entered: Arc::clone(&entered),
+            nested_detached: Arc::clone(&nested_detached),
+            nested_flag: Arc::clone(&nested_flag),
+        });
+
+        let (agent, _) = build_agent(
+            [
+                ScriptedTurn::ToolCalls(vec![ToolCall::new("c1", "nested_caller", raw_json("{}"))]),
+                ScriptedTurn::Text("ok".into()),
+            ],
+            vec![Arc::new(ToolsVecPlugin(vec![
+                caller,
+                Arc::new(InnerProbeTool),
+            ]))],
+            AgentOptions {
+                active_tools: vec!["nested_caller".into(), "inner_probe".into()],
+                ..AgentOptions::default()
+            },
+        );
+
+        let prompt_task = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.prompt("run nested").await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("nested_caller enters");
+        assert!(agent.detach_active_tools());
+
+        let outcome = prompt_task.await.unwrap().expect("run settles");
+        assert_eq!(outcome.stop, AgentLoopStop::Completed);
+        assert!(
+            !nested_detached.load(Ordering::SeqCst),
+            "nested call must receive DetachSignal::none()"
+        );
+        assert!(
+            nested_flag.load(Ordering::SeqCst),
+            "nested call must observe context.is_nested() == true"
+        );
+    }
+
+    #[tokio::test]
+    async fn detach_during_non_detachable_tool_does_not_skip_sibling_calls() {
+        for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let runs = Arc::new(AtomicUsize::new(0));
+            let tool = Arc::new(DetachableTool {
+                name: "sync_only",
+                ignore_detach: true,
+                entered: Arc::clone(&entered),
+                release: Some(Arc::clone(&release)),
+                runs: Arc::clone(&runs),
+                observed_detached_on_entry: Arc::new(Mutex::new(Vec::new())),
+                observed_nested: Arc::new(Mutex::new(Vec::new())),
+            });
+
+            let (agent, _) = build_agent(
+                [
+                    ScriptedTurn::ToolCalls(vec![
+                        ToolCall::new("c1", "sync_only", raw_json("{}")),
+                        ToolCall::new("c2", "sync_only", raw_json("{}")),
+                    ]),
+                    ScriptedTurn::Text("both ran".into()),
+                ],
+                vec![Arc::new(ToolsVecPlugin(vec![tool]))],
+                AgentOptions {
+                    active_tools: vec!["sync_only".into()],
+                    tool_execution: mode,
+                    max_parallel_tools: 1,
+                    ..AgentOptions::default()
+                },
+            );
+
+            let prompt_task = tokio::spawn({
+                let agent = agent.clone();
+                async move { agent.prompt("run both").await }
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("call 1 starts");
+            // User presses Ctrl+B while a non-detachable tool is executing: call 1 completes
+            // synchronously without acknowledging detach, so call 2 must still execute normally.
+            assert!(agent.detach_active_tools());
+            release.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("call 2 should also execute");
+            release.notify_waiters();
+
+            let outcome = prompt_task.await.unwrap().expect("run completes");
+            assert_eq!(outcome.stop, AgentLoopStop::Completed, "mode={mode:?}");
+            assert_eq!(runs.load(Ordering::SeqCst), 2, "mode={mode:?}");
+            let results: Vec<String> = outcome
+                .final_context
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::ToolResult(tr) => Some(
+                        tr.content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results, vec!["completed:0", "completed:1"], "mode={mode:?}");
+        }
+    }
 }

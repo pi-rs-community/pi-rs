@@ -111,6 +111,7 @@ impl Plugin for ReplacementPlugin {
         Ok(ToolCallPatch {
             arguments: Some(raw_json(r#"["hook","replacement"]"#)),
             block: None,
+            ..ToolCallPatch::default()
         })
     }
 

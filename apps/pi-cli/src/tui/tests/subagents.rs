@@ -1098,3 +1098,33 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     manager.shutdown().await.unwrap();
 }
+
+#[test]
+fn suspended_activity_stays_visible_in_border_summary_without_spinning() {
+    let mut store = crate::tui::presentation::ActivityState::from_snapshots(&[subagent_activity(
+        "agent-paused-1",
+        None,
+        "scout",
+        ActivityStatus::Suspended,
+        "scout: paused",
+        serde_json::json!({}),
+    )]);
+    assert!(!store.has_spinning());
+    let summary = store
+        .active_border_summary(2)
+        .expect("suspended activity must remain visible as in-flight");
+    assert_eq!(summary.count, 1);
+    assert!(summary.detail.contains("scout: paused"));
+
+    store.upsert(subagent_activity(
+        "agent-suspending-2",
+        None,
+        "worker",
+        ActivityStatus::Suspending,
+        "worker: suspending",
+        serde_json::json!({}),
+    ));
+    assert!(store.has_spinning());
+    let summary = store.active_border_summary(4).unwrap();
+    assert_eq!(summary.count, 2);
+}

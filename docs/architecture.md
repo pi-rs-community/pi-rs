@@ -339,9 +339,12 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 48** (`PluginCreateV48`, `PluginCreateTuiV48`,
-  `ProviderPluginCreateV48`, and `ChannelPluginCreateV48`), reflecting boxed cold `pi-core`
-  enum variants, `bytes::Bytes` streaming transport frames, and shared `Arc<ToolSpec>` registries.
+  (`env()`). Native plugins use **ABI 49** (`PluginCreateV49`, `PluginCreateTuiV49`,
+  `ProviderPluginCreateV49`, and `ChannelPluginCreateV49`), adding first-class cooperative task
+  suspension (`SuspendHandle`, `SuspendSignal`, `SuspendReason`, `SuspendKind`, `ToolCallSuspend`,
+  `ToolCallPatch::suspend`, `ActivityStatus::{Suspending, Suspended}`, `IsolatedSessionStop`,
+  `EphemeralSessionStatus::Suspended`, and `SessionContextAccess::{suspend,
+  suspend_isolated_session, suspend_isolated_session_turn, continue_isolated_session}`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -1500,7 +1503,7 @@ capability. ABI 4 added
 hook-interest contract, and ABI 2 added the `AgentContext`/`added_tool_names` surface. The native
 agent export macro derives its contract from the callback methods in the annotated impl, so authors
 do not maintain a second hook list. The loader reads the stable C descriptor first and rejects older
-ABIs before resolving any versioned Rust constructor symbol (currently ABI 48), preventing a stale in-process plugin from
+ABIs before resolving any versioned Rust constructor symbol (currently ABI 49), preventing a stale in-process plugin from
 crossing the changed trait boundary.
 
 Callback metadata is read-only and exposed through accessors such as `plugin_id()`, `run_id()`,
@@ -5158,7 +5161,7 @@ from first-class Rust Ratatui TUI plugins:
     `TuiEffect::ResetScroll`, clear, and session rebind), routes mouse-wheel events to hovered
     `TuiScrollRegion`s first (mapping logical rows through `wrapped_row_starts`), and automatically
     chains through to outer transcript scrolling at top/bottom boundaries.
-- **Plugin-Owned State, Shared `pi-tui-support`, & Optional Settings Ports (ABI 48 / Ratatui ABI 4):**
+- **Plugin-Owned State, Shared `pi-tui-support`, & Optional Settings Ports (ABI 49 / Ratatui ABI 5):**
   `pi-plugin` stays free of host settings persistence (`PrepareContext` and `CommandContext` carry
   only domain-neutral `Environment`) and free of Coding/Git/Workspace concepts.
   `SessionContext::context_budget()` and `SessionContext::pending_messages()` alongside existing
@@ -5172,12 +5175,12 @@ from first-class Rust Ratatui TUI plugins:
   (`ratatui` feature) and standalone `cdylib` builds both attach file-backed stores persisting to
   `<agent_dir>/{tidy,starline}.json` and trusted `<cwd>/.pi/{tidy,starline}.json` without leaking
   settings concepts into `pi-plugin` or `pi-settings`.
-- **Native `cdylib` Ratatui Plugins (ABI 48 / Ratatui ABI 4):** External dynamic-library plugins enable
+- **Native `cdylib` Ratatui Plugins (ABI 49 / Ratatui ABI 5):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v48` (headless fallback)
-  and `pi_plugin_create_tui_v48` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v49` (headless fallback)
+  and `pi_plugin_create_tui_v49` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
-  (`RATATUI_PLUGIN_ABI_VERSION = 4`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
+  (`RATATUI_PLUGIN_ABI_VERSION = 5`) and `ratatui_fingerprint` (derived in `crates/pi-plugin/build.rs`
   from `RATATUI_PLUGIN_ABI_VERSION`, `ratatui-core`/`ratatui-widgets` versions, and target/rustc
   metadata) verified by `pi-plugin-manager` before resolving the Ratatui constructor; plain native
   `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and Ratatui `cdylib` plugins load
@@ -5190,13 +5193,63 @@ from first-class Rust Ratatui TUI plugins:
   swapping `FrameStyle` or attaching badges) without forking the owning plugin. Presenters declare
   `subscribes_to_activities()` (`false` by default) so frontends keep settled static tool cards
   cached across spinner ticks while live activity-backed cards update smoothly.
-- **Generic `Activity` push channel (`pi-plugin::activity`):** Feature plugins publish and clear
-  domain-neutral `ActivitySnapshot` records through `SessionContext::publish_activity` /
-  `clear_activity`. `Session` (via internal `Generation`) stores the current activity table in `AgentSessionSnapshot::activities`
+- **Generic `Activity` push channel & Cooperative Task Suspension (`pi-plugin::activity`, `pi-agent`, `pi-session`):**
+  Feature plugins publish and clear domain-neutral `ActivitySnapshot` records through
+  `SessionContext::publish_activity` / `clear_activity`, including `ActivityStatus::Suspending`
+  (`is_in_flight = true, is_spinning = true`) and `ActivityStatus::Suspended` (`is_in_flight = true,
+  is_spinning = false`). `AgentLoop` supports cooperative safepoint suspension via `SuspendSignal`
+  and `ToolCallPatch::suspend` (`ToolCallSuspend`): in-flight sibling tools settle cleanly with zero
+  dangling `ToolCall`s, queued `steering`/`follow_up` messages stay frozen (requeued by `Session`
+  into `QueueKind::NextRun`), the run settles with `AgentLoopStop::Suspended` and Pi v4
+  `OperationOutcome::Completed` (zero schema changes), and callers resume in place via
+  `Session::continue_suspended` or `IsolatedSessionHandle::continue_suspended`. Both
+  `pi-plugin-subagents` (`pause_agent` / `resume_agent` and `/subagents:suspend` /
+  `/subagents:resume`) and `pi-daemon`'s `ApprovalGatePlugin` use this single suspension primitive.
+  On Unix TUI suspension (`Ctrl+Z` / `UiHostOperation::Suspend`), `apps/pi-cli` coordinates with
+  `pi_shell::suspend_active_shell_groups()` / `resume_shell_groups()` via an RAII resume guard so
+  active `pi-shell` child process groups freeze and resume alongside the TUI without touching
+  `pi-mcp` stdio servers or detached helpers.
+  `Session` (via internal `Generation`) stores the current activity table in `AgentSessionSnapshot::activities`
   and broadcasts `AgentSessionEvent::ActivityUpdated` / `ActivityRemoved` to every attached frontend.
   For managed child sessions, `IsolatedSessionHandle::subscribe_progress()` exposes a read-only
   `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakSession`) so background
   progress bridges never create shutdown/drop reference cycles.
+- **Cooperative Tool Detachment & Background Shell Tasks (`pi-core::detach`, `pi-agent`, `pi-shell`, `pi-plugin-bash`, `pi-plugin-powershell`, `pi-coding`, `apps/pi-cli`):**
+  Execution control separates three orthogonal signals: `AbortSignal` (destructive kill/cancel),
+  `SuspendSignal` (run-level safepoint pause freezing queues), and `DetachSignal` (`DetachHandle` /
+  `DetachSignal` in `pi-core`, carried on `ToolContext::detach_signal()` alongside
+  `ToolContext::is_nested()`). Triggering `Session::detach_active_tools()` /
+  `Agent::detach_active_tools()` (bound to `Ctrl+B` / `AppAction::BackgroundTask` /
+  `"app.task.background"` in `apps/pi-cli`) signals only the active tool batch without aborting work
+  or freezing `steering`/`follow_up` queues: detach-capable tools settle an immediate normal
+  `ToolResult` (zero dangling Pi v4 `ToolCall`s), unstarted later calls in sequential or multi-wave
+  parallel batches settle with an explicit skipped `ToolResult`, and queued steering messages drain
+  immediately on the next turn. Nested tool execution (`InvocationNestedExecutor`, e.g., `codemode`)
+  always receives `DetachSignal::none()` and `is_nested() == true`.
+  - **Detachable shell ownership (`pi-shell`):** `execute_detachable` and
+    `execute_configured_detachable` return `ShellOutcome::{Completed(ShellResult), Detached(Box<DetachedShell>)}`.
+    On detach (guarding against exit-vs-detach races via `try_wait`), `DetachedShell` transfers live
+    ownership of the child process group (`ProcessTree`, preserving Unix `SIGSTOP`/`SIGCONT`
+    `ACTIVE_SHELL_PGIDS` tracking), live rolling `OutputCapture` flushed to its temp log file, and
+    the remaining timeout budget to a background worker driving `DetachedShell::run_to_completion`.
+  - **Deliberate `legacy/pi` divergence (configured shell plugins only):** Bare `BashTool` and
+    `PowerShellTool` remain bit-for-bit oracle-compatible with `legacy/pi`. In interactive primary
+    user sessions (`!is_subagent && matches!(presentation_mode, PresentationMode::Tui | PresentationMode::Rpc)`),
+    `ProductSessionFactory` enables `BackgroundShellRuntime` on `ConfiguredBashPlugin` and
+    `ConfiguredPowerShellPlugin` (no opt-in `Features` flag): `bash`/`powershell` gain an optional
+    `background?: boolean` parameter with a 1500ms startup error-probe window (fast failures still
+    return synchronously), plus `shell_task` (`list`/`status`/`stop`), `/tasks` (`/bg`), live
+    `ActivitySnapshot(kind: "shell", linked_tool_call_id)` updates rendered on shell cards, Tidy
+    groups, and Starline's unified interactive Activities pill/popover, and bounded push completion
+    notifications (`custom_type: "shell_task_settled"`, <= 30 lines / <= 4 KiB tail, suppressed when
+    manually stopped). Tasks survive `SessionShutdownReason::Reload` (buffering notifications until
+    `session_start` rebinds) and terminate cleanly on `Quit | New | Resume | Fork`.
+  - **v1 scope & Phase 2 reserved seams:** Isolated `Subagent` sessions, single-shot `Print`/`Json`
+    modes, and `domains/daemon` keep `background_tasks: false` (strictly synchronous) in v1 because
+    daemon/subagent lifecycles need external-wake / Inbox routing rather than local TUI session
+    lifetimes. `DetachSignal` is session-origin agnostic, `BackgroundShellRuntime` isolates delivery
+    behind a `CompletionDispatcher` seam, and `BashToolOptions.background_tasks` /
+    `PowerShellToolOptions.background_tasks` cleanly gate future opt-in without ABI/API churn.
 - **User display & composer preferences (`pi-settings` & `/settings`):** `presentationDensity`
   (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), `expandedToolMaxLines`
   (`0..=500`, default `24`, `0` = unlimited, additionally viewport-clamped to

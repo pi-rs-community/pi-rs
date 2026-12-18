@@ -486,6 +486,7 @@ impl Plugin for WikiMemoryPlugin {
                         ),
                         terminate: false,
                     }),
+                    ..ToolCallPatch::default()
                 });
             }
         }

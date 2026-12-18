@@ -1339,12 +1339,14 @@ impl Plugin for JsPlugin {
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                     }),
+                    ..ToolCallPatch::default()
                 });
             }
         }
         Ok(ToolCallPatch {
             arguments: (arguments.get() != original_arguments.get()).then_some(arguments),
             block: None,
+            ..ToolCallPatch::default()
         })
     }
 

@@ -23,6 +23,8 @@ pub(crate) enum AgentToolKind {
     SendMessage,
     FollowUp,
     Wait,
+    Pause,
+    Resume,
     Interrupt,
     List,
 }
@@ -100,6 +102,22 @@ struct TargetInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PauseInput {
+    target: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeInput {
+    target: String,
+    #[serde(default)]
+    task: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EmptyInput {}
 
 #[async_trait]
@@ -145,7 +163,7 @@ impl Tool for AgentTool {
             AgentToolKind::Wait => (
                 "wait_agent",
                 "Wait for agents",
-                "Wait until any or all exact direct-child agent ids settle or send a message. Assigned children may wait on parent for a parent message. A timeout returns a normal running snapshot and never interrupts work.",
+                "Wait until any or all exact direct-child agent ids settle (including suspended) or send a message. Assigned children may wait on parent for a parent message. A timeout returns a normal running snapshot and never interrupts work.",
                 json!({
                     "targets":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1,"description":"Exact direct-child agent id, or parent inside an assigned child."}},
                     "mode":{"type":"string","enum":["any","all"],"default":"any"},
@@ -153,6 +171,28 @@ impl Tool for AgentTool {
                 }),
                 vec!["targets"],
                 vec!["mode:any is the collaboration equivalent of Promise.race. Re-evaluate the plan after each returned result or message.".to_string()],
+            ),
+            AgentToolKind::Pause => (
+                "pause_agent",
+                "Pause agent",
+                "Cooperatively suspend one direct child at its next safe tool/turn boundary without aborting in-flight work. Preserves the child session at zero token cost until resume_agent or followup_task is called.",
+                json!({
+                    "target":{"type":"string","minLength":1},
+                    "reason":{"type":"string","description":"Optional short note explaining why the child was paused."}
+                }),
+                vec!["target"],
+                vec![],
+            ),
+            AgentToolKind::Resume => (
+                "resume_agent",
+                "Resume agent",
+                "Resume a suspended direct child in its existing session, either continuing in place from its safepoint or with an optional new instruction.",
+                json!({
+                    "target":{"type":"string","minLength":1},
+                    "task":{"type":"string","description":"Optional follow-up instruction to deliver when resuming."}
+                }),
+                vec!["target"],
+                vec![],
             ),
             AgentToolKind::Interrupt => (
                 "interrupt_agent",
@@ -199,6 +239,8 @@ impl Tool for AgentTool {
             AgentToolKind::Wait => {
                 parse::<WaitInput>(input.clone()).and_then(|input| validate_wait(&input))
             }
+            AgentToolKind::Pause => parse::<PauseInput>(input.clone()).map(|_| ()),
+            AgentToolKind::Resume => parse::<ResumeInput>(input.clone()).map(|_| ()),
             AgentToolKind::Interrupt => parse::<TargetInput>(input.clone()).map(|_| ()),
             AgentToolKind::List => parse::<EmptyInput>(input.clone()).map(|_| ()),
         }
@@ -222,6 +264,8 @@ impl Tool for AgentTool {
             AgentToolKind::SendMessage => self.send(context, parse(input)?).await,
             AgentToolKind::FollowUp => self.follow_up(context, parse(input)?).await,
             AgentToolKind::Wait => self.wait(context, parse(input)?).await,
+            AgentToolKind::Pause => self.pause(context, parse(input)?).await,
+            AgentToolKind::Resume => self.resume(context, parse(input)?).await,
             AgentToolKind::Interrupt => self.interrupt(context, parse(input)?).await,
             AgentToolKind::List => self.list(context, parse(input)?),
         }
@@ -493,6 +537,44 @@ impl AgentTool {
         }
     }
 
+    async fn pause(
+        &self,
+        context: ToolContext,
+        input: PauseInput,
+    ) -> Result<ToolResult, ToolError> {
+        let target = non_empty(&input.target, "target")?;
+        let snapshot = self
+            .runtime
+            .suspend(&context.session.id()?, target, input.reason)
+            .await
+            .map_err(ToolError::Execution)?;
+        Ok(result_with_details(
+            format!(
+                "Pause request accepted; the child will settle at its next safepoint and can be resumed with resume_agent.\n\n{}",
+                model_visible_agent_summary(std::slice::from_ref(&snapshot))
+            ),
+            json!({"agent":snapshot}),
+        ))
+    }
+
+    async fn resume(
+        &self,
+        context: ToolContext,
+        input: ResumeInput,
+    ) -> Result<ToolResult, ToolError> {
+        let target = non_empty(&input.target, "target")?;
+        let (started, turn_id) = self
+            .runtime
+            .resume(&context.session.id()?, target, input.task)
+            .await
+            .map_err(ToolError::Execution)?;
+        let state = if started { "running" } else { "queued" };
+        Ok(result_with_details(
+            format!("Resumed agent {target}.\nTurn ID: {turn_id}\nState: {state}"),
+            json!({"target":target,"turnId":turn_id,"started":started}),
+        ))
+    }
+
     async fn interrupt(
         &self,
         context: ToolContext,
@@ -596,6 +678,9 @@ fn model_visible_agent_summary(agents: &[AgentSnapshot]) -> String {
             agent.child_session_id.as_deref().unwrap_or("not launched")
         ));
         lines.push(format!("  State: {}", agent.state.as_str()));
+        if let Some(reason) = &agent.suspend_reason {
+            lines.push(format!("  Suspend reason: {}", reason.summary));
+        }
         if let Some(turn_id) = &agent.current_turn_id {
             lines.push(format!("  Current turn ID: {turn_id}"));
         }
@@ -647,7 +732,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn six_tools_have_distinct_strict_schemas() {
+    fn eight_tools_have_distinct_strict_schemas() {
         let runtime = SubagentRuntime::default();
         let catalog = SubagentCatalog::builtins();
         let kinds = [
@@ -655,6 +740,8 @@ mod tests {
             AgentToolKind::SendMessage,
             AgentToolKind::FollowUp,
             AgentToolKind::Wait,
+            AgentToolKind::Pause,
+            AgentToolKind::Resume,
             AgentToolKind::Interrupt,
             AgentToolKind::List,
         ];
@@ -673,6 +760,8 @@ mod tests {
                 "send_message",
                 "followup_task",
                 "wait_agent",
+                "pause_agent",
+                "resume_agent",
                 "interrupt_agent",
                 "list_agents"
             ]

@@ -189,6 +189,7 @@ pub(crate) enum SessionSubmission {
     Messages(Vec<Message>),
     Queued,
     ContinueStopped,
+    ContinueSuspended,
 }
 
 enum PreparedSessionPrompt {

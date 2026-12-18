@@ -600,6 +600,14 @@ impl<'a> IsolatedSessions<'a> {
         self.waiter(id)?.await
     }
 
+    pub async fn wait_turn(
+        &self,
+        id: &IsolatedSessionId,
+        turn_id: &IsolatedSessionTurnId,
+    ) -> Result<IsolatedSessionOutcome, PluginContextError> {
+        self.turn_waiter(id, turn_id)?.await
+    }
+
     pub(crate) fn waiter(
         &self,
         id: &IsolatedSessionId,
@@ -682,6 +690,46 @@ impl<'a> IsolatedSessions<'a> {
             .isolated_sessions
             .follow_up(self.session.registration_id(), id, content)
             .await
+            .map_err(PluginContextError::Failed)
+    }
+
+    pub async fn continue_suspended(
+        &self,
+        id: &IsolatedSessionId,
+    ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
+        self.session
+            .manager()
+            .map_err(|error| PluginContextError::Failed(error.to_string()))?
+            .isolated_sessions
+            .continue_suspended(self.session.registration_id(), id)
+            .await
+            .map_err(PluginContextError::Failed)
+    }
+
+    pub fn suspend_turn(
+        &self,
+        id: &IsolatedSessionId,
+        turn_id: &IsolatedSessionTurnId,
+        reason: pi_core::SuspendReason,
+    ) -> Result<(), PluginContextError> {
+        self.session
+            .manager()
+            .map_err(|error| PluginContextError::Failed(error.to_string()))?
+            .isolated_sessions
+            .suspend_turn(self.session.registration_id(), id, turn_id, reason)
+            .map_err(PluginContextError::Failed)
+    }
+
+    pub fn suspend(
+        &self,
+        id: &IsolatedSessionId,
+        reason: pi_core::SuspendReason,
+    ) -> Result<(), PluginContextError> {
+        self.session
+            .manager()
+            .map_err(|error| PluginContextError::Failed(error.to_string()))?
+            .isolated_sessions
+            .suspend(self.session.registration_id(), id, reason)
             .map_err(PluginContextError::Failed)
     }
 

@@ -789,6 +789,7 @@ impl Generation {
                             active_tools: state.active_tools,
                         },
                         stop: AgentLoopStop::Completed,
+                        suspend_reason: None,
                     })
                 }
                 _ => {

@@ -1296,6 +1296,7 @@ impl Plugin for ContextToolHookPlugin {
         Ok(ToolCallPatch {
             arguments: Some(raw_json(r#"{"text":"patched-arg"}"#)),
             block: None,
+            ..ToolCallPatch::default()
         })
     }
 
@@ -1737,6 +1738,7 @@ impl Plugin for BlockEchoPlugin {
                     reason: "blocked by test".to_string(),
                     terminate: false,
                 }),
+                ..ToolCallPatch::default()
             }
         } else {
             ToolCallPatch::default()

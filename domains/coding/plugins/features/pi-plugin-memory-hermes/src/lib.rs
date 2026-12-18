@@ -354,6 +354,7 @@ impl Plugin for HermesMemoryPlugin {
                     reason: "Subagents inherit memory as read-only context; durable memory changes must be performed by the parent session.".into(),
                     terminate: false,
                 }),
+                ..ToolCallPatch::default()
             });
         }
         Ok(ToolCallPatch::default())

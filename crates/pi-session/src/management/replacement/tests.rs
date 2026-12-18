@@ -1528,7 +1528,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
     .await
     .expect("child completed")
     .unwrap();
-    assert!(!outcome.aborted);
+    assert!(!outcome.is_aborted());
 
     {
         let handles = observed_handles
@@ -1802,7 +1802,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
         .unwrap()
         .expect("child launched against published session");
     let outcome = session.children().wait(&child_id).await.unwrap();
-    assert!(!outcome.aborted);
+    assert!(!outcome.is_aborted());
 
     manager.shutdown().await.unwrap();
 }
@@ -2802,7 +2802,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
     .await
     .expect("session2 owns isolated child")
     .unwrap();
-    assert!(!outcome.aborted);
+    assert!(!outcome.is_aborted());
     assert!(session1.children().wait(&child_id).await.is_err());
 
     // 2. Dropped pending OwnerLatchGuard with session1 live in shared binding must return Unbound.

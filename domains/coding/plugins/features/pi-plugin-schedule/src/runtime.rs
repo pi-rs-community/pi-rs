@@ -294,7 +294,7 @@ async fn execute(
 
 fn apply_outcome(run: &mut Run, outcome: IsolatedSessionOutcome) {
     run.session_id = Some(outcome.session_id);
-    run.status = if outcome.aborted {
+    run.status = if outcome.stop.is_aborted() {
         Status::Aborted
     } else {
         Status::Completed

@@ -24,13 +24,17 @@ pub(crate) struct PillHitBox {
     pub(crate) clickable: bool,
 }
 
-/// Snapshot of one activity row captured during render for the subagents popover.
+/// Snapshot of one activity row captured during render for the unified Activities popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SubagentRow {
+pub(crate) struct ActivityRow {
+    pub(crate) id: String,
     pub(crate) kind: String,
     pub(crate) label: String,
     pub(crate) status: ActivityStatus,
     pub(crate) elapsed_secs: Option<u64>,
+    pub(crate) preview_tail: Option<String>,
+    pub(crate) output_path: Option<String>,
+    pub(crate) suspend_reason: Option<String>,
 }
 
 /// Shared UI state owned by one generation of [`crate::StarlinePlugin`].
@@ -39,7 +43,7 @@ pub(crate) struct StarlineUiState {
     tui_active: AtomicBool,
     revision: AtomicU64,
     runtime: Arc<StarlineRuntimeState>,
-    subagents: RwLock<Vec<SubagentRow>>,
+    activities: RwLock<Vec<ActivityRow>>,
     pill_hits: RwLock<Vec<PillHitBox>>,
 }
 
@@ -50,7 +54,7 @@ impl StarlineUiState {
             tui_active: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             runtime,
-            subagents: RwLock::new(Vec::new()),
+            activities: RwLock::new(Vec::new()),
             pill_hits: RwLock::new(Vec::new()),
         }
     }
@@ -100,40 +104,21 @@ impl StarlineUiState {
             .wrapping_add(self.runtime.revision())
     }
 
-    /// Synchronizes the cached subagent activity list only when entries actually changed,
+    /// Synchronizes the cached activity list only when entries actually changed,
     /// avoiding per-frame allocations and write locks during steady-state rendering.
-    pub(crate) fn sync_subagents(&self, activities: &[&ActivitySnapshot], now_ms: i64) {
+    pub(crate) fn sync_activities(&self, activities: &[&ActivitySnapshot], now_ms: i64) {
         let now_u64 = u64::try_from(now_ms.max(0)).ok();
         let elapsed_of = |a: &ActivitySnapshot| -> Option<u64> {
             let start = a.started_at_ms?;
-            Some(now_u64?.saturating_sub(start) / 1000)
+            let end = if a.status.is_in_flight() {
+                now_u64?
+            } else {
+                a.updated_at_ms.or(now_u64)?
+            };
+            Some(end.saturating_sub(start) / 1000)
         };
 
-        {
-            let guard = self
-                .subagents
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() == activities.len()
-                && guard.iter().zip(activities.iter()).all(|(row, a)| {
-                    row.kind == a.kind
-                        && row.status == a.status
-                        && row.elapsed_secs == elapsed_of(a)
-                        && match a
-                            .status_bar_label
-                            .as_deref()
-                            .or(a.status_bar_compact_label.as_deref())
-                        {
-                            Some(lbl) => row.label == lbl,
-                            None => row.label == a.id.to_string(),
-                        }
-                })
-            {
-                return;
-            }
-        }
-
-        let rows: Vec<SubagentRow> = activities
+        let next_rows: Vec<ActivityRow> = activities
             .iter()
             .map(|a| {
                 let label = a
@@ -141,22 +126,79 @@ impl StarlineUiState {
                     .clone()
                     .or_else(|| a.status_bar_compact_label.clone())
                     .unwrap_or_else(|| a.id.to_string());
-                SubagentRow {
+                let detail = a
+                    .detail
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok());
+                let preview_tail = detail
+                    .as_ref()
+                    .and_then(|d| d.get("previewTail"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let output_path = detail
+                    .as_ref()
+                    .and_then(|d| d.get("outputPath"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let extract_reason = |v: &serde_json::Value| -> Option<String> {
+                    v.as_str()
+                        .or_else(|| v.get("summary").and_then(serde_json::Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let suspend_reason = detail.as_ref().and_then(|d| {
+                    d.get("suspendReason")
+                        .or_else(|| d.get("pauseReason"))
+                        .or_else(|| d.get("reason"))
+                        .and_then(extract_reason)
+                        .or_else(|| {
+                            (a.status == ActivityStatus::Suspended)
+                                .then(|| {
+                                    d.get("lastReport")
+                                        .and_then(|r| r.get("summary"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                })
+                                .flatten()
+                        })
+                });
+                ActivityRow {
+                    id: a.id.as_str().to_string(),
                     kind: a.kind.clone(),
                     label,
                     status: a.status,
                     elapsed_secs: elapsed_of(a),
+                    preview_tail,
+                    output_path,
+                    suspend_reason,
                 }
             })
             .collect();
+
+        {
+            let guard = self
+                .activities
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == next_rows {
+                return;
+            }
+        }
         *self
-            .subagents
+            .activities
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_rows;
     }
 
-    pub(crate) fn subagents_snapshot(&self) -> Vec<SubagentRow> {
-        self.subagents
+    pub(crate) fn activities_snapshot(&self) -> Vec<ActivityRow> {
+        self.activities
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

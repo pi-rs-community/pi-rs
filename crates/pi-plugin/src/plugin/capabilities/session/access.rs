@@ -197,6 +197,10 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
+    fn suspend(&self, _reason: crate::SuspendReason) -> PluginContextResult<()> {
+        unbound()
+    }
+
     fn compact(&self, _options: CompactOptions) -> PluginContextResult<()> {
         unbound()
     }
@@ -376,6 +380,33 @@ pub trait SessionContextAccess: Send + Sync {
         _id: IsolatedSessionId,
         _content: CustomMessageContent,
     ) -> PluginContextResult<IsolatedFollowUpReceipt> {
+        unbound()
+    }
+
+    async fn continue_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        _id: IsolatedSessionId,
+    ) -> PluginContextResult<IsolatedFollowUpReceipt> {
+        unbound()
+    }
+
+    fn suspend_isolated_session_turn(
+        &self,
+        _scope: PluginContextScope,
+        _id: IsolatedSessionId,
+        _turn_id: IsolatedSessionTurnId,
+        _reason: crate::SuspendReason,
+    ) -> PluginContextResult<()> {
+        unbound()
+    }
+
+    fn suspend_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        _id: IsolatedSessionId,
+        _reason: crate::SuspendReason,
+    ) -> PluginContextResult<()> {
         unbound()
     }
 

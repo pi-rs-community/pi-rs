@@ -6,10 +6,11 @@
 //! sharing consistent path formatting, truncation warnings, preview budgets, and theme slots.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_plugin::{
-    FrameStyle, Presentation, PresentationDensity, SemanticColor, StyleColor,
-    ToolPresentationContext, ViewBlock, ViewLine, ViewSpan, ViewStyle,
+    ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, PresentationDensity, SemanticColor,
+    StyleColor, ToolPresentationContext, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
 use serde_json::Value;
 
@@ -566,6 +567,55 @@ pub fn present_edit_tool(ctx: &ToolPresentationContext<'_>) -> Presentation {
     }
 }
 
+fn shell_activity_elapsed_ms(activity: &ActivitySnapshot) -> Option<f64> {
+    let start = activity.started_at_ms?;
+    let elapsed_ms = if activity.status.is_in_flight() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(start);
+        match activity.updated_at_ms {
+            Some(updated)
+                if updated >= start && now_ms.saturating_sub(updated) > 365 * 86_400_000 =>
+            {
+                updated.saturating_sub(start)
+            }
+            _ => now_ms.saturating_sub(start),
+        }
+    } else {
+        activity
+            .updated_at_ms
+            .unwrap_or(start)
+            .saturating_sub(start)
+    };
+    Some(elapsed_ms as f64)
+}
+
+fn shell_activity_status_label(
+    status: ActivityStatus,
+    exit_code: Option<i64>,
+) -> (String, SemanticColor) {
+    match status {
+        ActivityStatus::Queued => ("Queued".to_string(), SemanticColor::Muted),
+        ActivityStatus::Starting => ("Starting".to_string(), SemanticColor::Accent),
+        ActivityStatus::Running => ("Running".to_string(), SemanticColor::Accent),
+        ActivityStatus::Suspending => ("Suspending".to_string(), SemanticColor::Warning),
+        ActivityStatus::Suspended => ("Suspended".to_string(), SemanticColor::Warning),
+        ActivityStatus::Interrupting => ("Stopping".to_string(), SemanticColor::Warning),
+        ActivityStatus::Completed => match exit_code {
+            Some(code) => (format!("Completed (exit {code})"), SemanticColor::Success),
+            None => ("Completed".to_string(), SemanticColor::Success),
+        },
+        ActivityStatus::Failed => match exit_code {
+            Some(code) => (format!("Failed (exit {code})"), SemanticColor::Error),
+            None => ("Failed".to_string(), SemanticColor::Error),
+        },
+        ActivityStatus::Interrupted => ("Stopped".to_string(), SemanticColor::Muted),
+        ActivityStatus::TimedOut => ("Timed out".to_string(), SemanticColor::Error),
+    }
+}
+
 /// Shared [`Presentation`] builder for `bash` (`$`) and `powershell` (`PS>`) tool cards.
 pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Presentation {
     let command_arg = arg_str(ctx.args, "command").or(ctx.fallback_detail.map(Ok));
@@ -605,6 +655,11 @@ pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Pr
         ));
     }
 
+    let linked_shell = ctx
+        .activities
+        .by_tool_call(ctx.tool_call_id)
+        .filter(|activity| activity.kind == "shell");
+
     let details = ctx.details();
     let truncation = details.and_then(|d| d.get("truncation"));
     let is_truncated = truncation
@@ -618,100 +673,411 @@ pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Pr
         .and_then(|d| d.get("fullOutputError"))
         .and_then(Value::as_str);
 
-    let mut output = extract_result_text(ctx);
-    let footer_marker = full_output_path.or(full_output_error);
-    if !ctx.is_partial()
-        && is_truncated
-        && let Some(marker) = footer_marker
-        && output.trim_end().ends_with(']')
-    {
-        let trimmed_end = output.trim_end();
-        if let Some(footer_start) = trimmed_end.rfind("\n\n[")
-            && trimmed_end[footer_start..].contains(marker)
-        {
-            output = trimmed_end[..footer_start].trim_end().to_string();
-        }
-    }
-
     let mut body = Vec::new();
-    let trimmed = output.trim();
     let preview_lines = preview_limit(
         BASH_PREVIEW_LINES,
         BASH_COMPACT_PREVIEW_LINES,
         ctx.preferences.density,
     );
-    if !trimmed.is_empty() {
-        body.push(blank_line_block());
-        // Match legacy/pi bash.ts: output uses ToolOutput even on error (ToolErrorBg signals error).
-        body.push(ViewBlock::Paragraph {
-            text: trimmed.to_string(),
-            style: ViewStyle::semantic(SemanticColor::ToolOutput),
-            max_lines: (!ctx.expanded).then_some(preview_lines),
-            tail: !ctx.expanded,
-        });
-    } else if ctx.is_error {
-        let error_text = extract_error_text(ctx);
-        if !error_text.is_empty() {
-            push_error_block(&mut body, &error_text);
-        }
-    }
 
-    if is_truncated || full_output_path.is_some() || full_output_error.is_some() {
-        let mut warnings = Vec::new();
-        if let Some(path) = full_output_path {
-            warnings.push(format!("Full output: {path}"));
-        } else if let Some(err) = full_output_error {
-            warnings.push(format!("Could not save the full output: {err}"));
+    let frame = if let Some(activity) = linked_shell {
+        let parsed_detail = activity
+            .detail
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        let task_id = parsed_detail
+            .as_ref()
+            .and_then(|d| d.get("taskId"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| activity.id.as_str());
+        let output_path = parsed_detail
+            .as_ref()
+            .and_then(|d| d.get("outputPath"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                details
+                    .and_then(|d| d.get("outputPath"))
+                    .and_then(Value::as_str)
+            });
+        let preview_tail = parsed_detail
+            .as_ref()
+            .and_then(|d| d.get("previewTail"))
+            .and_then(Value::as_str)
+            .map(normalize_display_text);
+        let exit_code = parsed_detail
+            .as_ref()
+            .and_then(|d| d.get("exitCode"))
+            .and_then(Value::as_i64);
+
+        let (status_label, status_color) = shell_activity_status_label(activity.status, exit_code);
+        let mut status_spans = vec![
+            ViewSpan::styled(
+                format!("↳ {task_id} · "),
+                ViewStyle::semantic(SemanticColor::Muted),
+            ),
+            ViewSpan::styled(status_label, ViewStyle::semantic(status_color)),
+        ];
+        if let Some(elapsed_ms) = shell_activity_elapsed_ms(activity) {
+            status_spans.push(ViewSpan::styled(
+                format!(" {}", format_tool_duration(elapsed_ms)),
+                ViewStyle::semantic(SemanticColor::Muted),
+            ));
         }
-        if is_truncated && let Some(truncation) = truncation {
-            let output_lines = truncation
-                .get("outputLines")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if truncation.get("truncatedBy").and_then(Value::as_str) == Some("lines") {
-                let total_lines = truncation
-                    .get("totalLines")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(output_lines);
-                warnings.push(format!(
-                    "Truncated: showing {output_lines} of {total_lines} lines"
-                ));
-            } else {
-                let max_bytes = truncation
-                    .get("maxBytes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_MAX_BYTES);
-                warnings.push(format!(
-                    "Truncated: {output_lines} lines shown ({} limit)",
-                    format_size(max_bytes)
-                ));
+        if let Some(path) = output_path.filter(|p| !p.is_empty()) {
+            status_spans.push(ViewSpan::styled(
+                format!(" · {}", format_path_relative_or_short(path, ctx.cwd)),
+                ViewStyle::semantic(SemanticColor::Dim),
+            ));
+        }
+        body.push(blank_line_block());
+        body.push(ViewBlock::Line(ViewLine::new(status_spans)));
+
+        let display_output = preview_tail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| extract_result_text(ctx).trim().to_string());
+        if !display_output.is_empty() {
+            body.push(blank_line_block());
+            body.push(ViewBlock::Paragraph {
+                text: display_output,
+                style: ViewStyle::semantic(SemanticColor::ToolOutput),
+                max_lines: (!ctx.expanded).then_some(preview_lines),
+                tail: !ctx.expanded,
+            });
+        }
+
+        if activity.status.is_in_flight() {
+            boxed_bg(SemanticColor::ToolPendingBg)
+        } else if matches!(
+            activity.status,
+            ActivityStatus::Failed | ActivityStatus::TimedOut
+        ) {
+            boxed_bg(SemanticColor::ToolErrorBg)
+        } else if activity.status == ActivityStatus::Completed {
+            boxed_bg(SemanticColor::ToolSuccessBg)
+        } else {
+            tool_frame_for_ctx(ctx)
+        }
+    } else {
+        let mut output = extract_result_text(ctx);
+        let footer_marker = full_output_path.or(full_output_error);
+        if !ctx.is_partial()
+            && is_truncated
+            && let Some(marker) = footer_marker
+            && output.trim_end().ends_with(']')
+        {
+            let trimmed_end = output.trim_end();
+            if let Some(footer_start) = trimmed_end.rfind("\n\n[")
+                && trimmed_end[footer_start..].contains(marker)
+            {
+                output = trimmed_end[..footer_start].trim_end().to_string();
             }
         }
-        if !warnings.is_empty() {
-            body.push(blank_line_block());
-            body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
-                format!("[{}]", warnings.join(". ")),
-                ViewStyle::semantic(SemanticColor::Warning),
-            )])));
-        }
-    }
 
-    if let Some(ms) = ctx.duration_ms {
-        let prefix = if ctx.is_partial() { "Elapsed" } else { "Took" };
-        body.push(blank_line_block());
-        body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
-            format!("{prefix} {}", format_tool_duration(ms)),
-            ViewStyle::semantic(SemanticColor::Muted),
-        )])));
-    }
+        let trimmed = output.trim();
+        if !trimmed.is_empty() {
+            body.push(blank_line_block());
+            // Match legacy/pi bash.ts: output uses ToolOutput even on error (ToolErrorBg signals error).
+            body.push(ViewBlock::Paragraph {
+                text: trimmed.to_string(),
+                style: ViewStyle::semantic(SemanticColor::ToolOutput),
+                max_lines: (!ctx.expanded).then_some(preview_lines),
+                tail: !ctx.expanded,
+            });
+        } else if ctx.is_error {
+            let error_text = extract_error_text(ctx);
+            if !error_text.is_empty() {
+                push_error_block(&mut body, &error_text);
+            }
+        }
+
+        if is_truncated || full_output_path.is_some() || full_output_error.is_some() {
+            let mut warnings = Vec::new();
+            if let Some(path) = full_output_path {
+                warnings.push(format!("Full output: {path}"));
+            } else if let Some(err) = full_output_error {
+                warnings.push(format!("Could not save the full output: {err}"));
+            }
+            if is_truncated && let Some(truncation) = truncation {
+                let output_lines = truncation
+                    .get("outputLines")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if truncation.get("truncatedBy").and_then(Value::as_str) == Some("lines") {
+                    let total_lines = truncation
+                        .get("totalLines")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(output_lines);
+                    warnings.push(format!(
+                        "Truncated: showing {output_lines} of {total_lines} lines"
+                    ));
+                } else {
+                    let max_bytes = truncation
+                        .get("maxBytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(DEFAULT_MAX_BYTES);
+                    warnings.push(format!(
+                        "Truncated: {output_lines} lines shown ({} limit)",
+                        format_size(max_bytes)
+                    ));
+                }
+            }
+            if !warnings.is_empty() {
+                body.push(blank_line_block());
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("[{}]", warnings.join(". ")),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])));
+            }
+        }
+
+        if let Some(ms) = ctx.duration_ms {
+            let prefix = if ctx.is_partial() { "Elapsed" } else { "Took" };
+            let mut spans = vec![ViewSpan::styled(
+                format!("{prefix} {}", format_tool_duration(ms)),
+                ViewStyle::semantic(SemanticColor::Muted),
+            )];
+            if ctx.is_partial() {
+                spans.push(ViewSpan::styled(
+                    " · Ctrl+B to background",
+                    ViewStyle::semantic(SemanticColor::Dim),
+                ));
+            }
+            body.push(blank_line_block());
+            body.push(ViewBlock::Line(ViewLine::new(spans)));
+        }
+
+        tool_frame_for_ctx(ctx)
+    };
 
     push_result_images(&mut body, ctx.render_result);
     Presentation {
-        frame: tool_frame_for_ctx(ctx),
+        frame,
         icon: None,
         header: ViewLine::new(header_spans),
         body,
         footer: None,
         collapsible: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pi_core::ToolCallId;
+    use pi_plugin::{
+        ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
+        FrameStyle, PresentationPreferences, SemanticColor, StyleColor, ToolPresentationContext,
+        ViewBlock,
+    };
+    use serde_json::{Value, json, value::RawValue};
+
+    use super::present_shell_tool;
+
+    struct SingleActivityLookup(ActivitySnapshot);
+
+    impl ActivityLookup for SingleActivityLookup {
+        fn get(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
+            (&self.0.id == id).then_some(&self.0)
+        }
+
+        fn by_tool_call(&self, tool_call_id: &ToolCallId) -> Option<&ActivitySnapshot> {
+            (self.0.linked_tool_call_id.as_ref() == Some(tool_call_id)).then_some(&self.0)
+        }
+
+        fn all(&self) -> Vec<&ActivitySnapshot> {
+            vec![&self.0]
+        }
+    }
+
+    fn body_text(blocks: &[ViewBlock]) -> String {
+        let mut out = Vec::new();
+        for block in blocks {
+            match block {
+                ViewBlock::Line(line) => {
+                    let s: String = line.spans.iter().map(|sp| sp.text.as_str()).collect();
+                    out.push(s);
+                }
+                ViewBlock::Paragraph { text, .. } => out.push(text.clone()),
+                _ => {}
+            }
+        }
+        out.join("\n")
+    }
+
+    fn raw_detail(val: Value) -> Arc<RawValue> {
+        Arc::from(RawValue::from_string(val.to_string()).unwrap())
+    }
+
+    #[test]
+    fn present_shell_tool_renders_linked_running_and_completed_shell_activity() {
+        let tool_call_id = ToolCallId::new("call-shell-bg");
+        let args = json!({ "command": "gh run watch 50119707730" });
+        let render_result = json!({
+            "content": [{ "type": "text", "text": "Command moved to background as bg-1." }],
+            "details": {
+                "background": true,
+                "taskId": "bg-1",
+                "outputPath": "/tmp/pi-bash-1.log"
+            }
+        });
+
+        let running_activity = SingleActivityLookup(ActivitySnapshot {
+            id: ActivityId::new("bg-1"),
+            parent_id: None,
+            linked_tool_call_id: Some(tool_call_id.clone()),
+            kind: "shell".to_string(),
+            status: ActivityStatus::Running,
+            status_bar_label: Some("bg-1: gh run watch 50119707730".to_string()),
+            status_bar_compact_label: Some("bg-1".to_string()),
+            started_at_ms: Some(1_000),
+            updated_at_ms: Some(6_500),
+            detail: Some(raw_detail(json!({
+                "taskId": "bg-1",
+                "shell": "bash",
+                "command": "gh run watch 50119707730",
+                "outputPath": "/tmp/pi-bash-1.log",
+                "previewTail": "step 1\nstep 2",
+                "exitCode": null,
+                "timedOut": false
+            }))),
+        });
+
+        let running_ctx = ToolPresentationContext {
+            tool_call_id: &tool_call_id,
+            tool_name: "bash",
+            args: &args,
+            fallback_detail: None,
+            fallback_output: None,
+            render_result: Some(&render_result),
+            preview: None,
+            is_pending: false,
+            is_running: false,
+            is_error: false,
+            error_message: None,
+            duration_ms: Some(1_500.0),
+            cwd: "/workspace",
+            expanded: false,
+            expand_hint: "ctrl+o",
+            width: 100,
+            activities: &running_activity,
+            preferences: PresentationPreferences::default(),
+        };
+
+        let running_pres = present_shell_tool(&running_ctx, "$");
+        assert_eq!(
+            running_pres.frame,
+            FrameStyle::Boxed {
+                bg: Some(StyleColor::semantic(SemanticColor::ToolPendingBg)),
+            }
+        );
+        let running_text = body_text(&running_pres.body);
+        assert!(
+            running_text.contains("bg-1"),
+            "expected taskId in body: {running_text}"
+        );
+        assert!(
+            running_text.contains("Running"),
+            "expected Running status in body: {running_text}"
+        );
+        assert!(
+            running_text.contains("/tmp/pi-bash-1.log"),
+            "expected output path in body: {running_text}"
+        );
+        assert!(
+            running_text.contains("step 2"),
+            "expected live previewTail in body: {running_text}"
+        );
+
+        let completed_activity = SingleActivityLookup(ActivitySnapshot {
+            id: ActivityId::new("bg-1"),
+            parent_id: None,
+            linked_tool_call_id: Some(tool_call_id.clone()),
+            kind: "shell".to_string(),
+            status: ActivityStatus::Completed,
+            status_bar_label: Some("bg-1: gh run watch 50119707730".to_string()),
+            status_bar_compact_label: Some("bg-1".to_string()),
+            started_at_ms: Some(1_000),
+            updated_at_ms: Some(12_000),
+            detail: Some(raw_detail(json!({
+                "taskId": "bg-1",
+                "shell": "bash",
+                "command": "gh run watch 50119707730",
+                "outputPath": "/tmp/pi-bash-1.log",
+                "previewTail": "step 2\nall green",
+                "exitCode": 0,
+                "timedOut": false
+            }))),
+        });
+
+        let completed_ctx = ToolPresentationContext {
+            activities: &completed_activity,
+            ..running_ctx
+        };
+        let completed_pres = present_shell_tool(&completed_ctx, "$");
+        assert_eq!(
+            completed_pres.frame,
+            FrameStyle::Boxed {
+                bg: Some(StyleColor::semantic(SemanticColor::ToolSuccessBg)),
+            }
+        );
+        let completed_text = body_text(&completed_pres.body);
+        assert!(
+            completed_text.contains("Completed"),
+            "expected Completed status in body: {completed_text}"
+        );
+        assert!(
+            completed_text.contains("all green"),
+            "expected final previewTail in body: {completed_text}"
+        );
+    }
+
+    #[test]
+    fn present_shell_tool_shows_background_hint_while_running_foreground() {
+        let tool_call_id = ToolCallId::new("call-fg");
+        let args = json!({ "command": "sleep 60" });
+        let ctx = ToolPresentationContext {
+            tool_call_id: &tool_call_id,
+            tool_name: "bash",
+            args: &args,
+            fallback_detail: None,
+            fallback_output: None,
+            render_result: None,
+            preview: None,
+            is_pending: false,
+            is_running: true,
+            is_error: false,
+            error_message: None,
+            duration_ms: Some(12_300.0),
+            cwd: "/workspace",
+            expanded: false,
+            expand_hint: "ctrl+o",
+            width: 100,
+            activities: &EmptyActivityLookup,
+            preferences: PresentationPreferences::default(),
+        };
+
+        let pres = present_shell_tool(&ctx, "$");
+        let lines: Vec<String> = pres
+            .body
+            .iter()
+            .filter_map(|block| match block {
+                ViewBlock::Line(line) => {
+                    Some(line.spans.iter().map(|sp| sp.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        let elapsed_line = lines
+            .iter()
+            .find(|line| line.starts_with("Elapsed "))
+            .expect("expected Elapsed line starting with 'Elapsed ' for Tidy dedup");
+        assert!(
+            elapsed_line.contains("Ctrl+B to background"),
+            "expected Ctrl+B hint on elapsed line: {elapsed_line}"
+        );
     }
 }

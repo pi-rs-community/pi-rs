@@ -516,7 +516,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
     assert_eq!(owner.current().store().leaf_id(), owner_leaf);
     assert!(!owner.current().runtime().agent().is_running());
-    assert!(!outcome.aborted);
+    assert!(!outcome.is_aborted());
     assert_eq!(outcome.usage.total_tokens, 37);
     assert!(outcome.messages.iter().any(|message| {
         matches!(message, Message::Assistant(assistant)
@@ -1105,7 +1105,7 @@ async fn isolated_session_abort_finishes_with_an_aborted_outcome() {
     owner.children().abort(&isolated_id).unwrap();
     let outcome = owner.children().wait(&isolated_id).await.unwrap();
 
-    assert!(outcome.aborted);
+    assert!(outcome.is_aborted());
     assert_eq!(owner.location().storage_key(), Some(owner_key.as_str()));
     manager.shutdown().await.unwrap();
 }
@@ -1160,7 +1160,14 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
     assert!(foreign_wait.is_err());
 
     owner.children().abort(&isolated_id).unwrap();
-    assert!(owner.children().wait(&isolated_id).await.unwrap().aborted);
+    assert!(
+        owner
+            .children()
+            .wait(&isolated_id)
+            .await
+            .unwrap()
+            .is_aborted()
+    );
     manager.close_session(&owner).await.unwrap();
     assert!(matches!(
         owner

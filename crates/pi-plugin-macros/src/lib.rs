@@ -279,28 +279,28 @@ fn expand_export(
             PluginKind::Plugin => (
                 quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
                 quote!(::pi_plugin::Plugin),
-                Ident::new("pi_plugin_create_v48", proc_macro2::Span::call_site()),
-                quote!(::pi_plugin::native::PluginCreateV48),
+                Ident::new("pi_plugin_create_v49", proc_macro2::Span::call_site()),
+                quote!(::pi_plugin::native::PluginCreateV49),
                 quote!(0),
             ),
             PluginKind::Provider => (
                 quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
                 quote!(::pi_plugin::ProviderPlugin),
                 Ident::new(
-                    "pi_provider_plugin_create_v48",
+                    "pi_provider_plugin_create_v49",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ProviderPluginCreateV48),
+                quote!(::pi_plugin::native::ProviderPluginCreateV49),
                 quote!(0),
             ),
             PluginKind::Channel => (
                 quote!(::pi_plugin::native::NativePluginKind::Channel as u32),
                 quote!(::pi_plugin::channel::ChannelPlugin),
                 Ident::new(
-                    "pi_channel_plugin_create_v48",
+                    "pi_channel_plugin_create_v49",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ChannelPluginCreateV48),
+                quote!(::pi_plugin::native::ChannelPluginCreateV49),
                 quote!(::pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION),
             ),
         };
@@ -336,7 +336,7 @@ fn expand_export(
             quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
             quote! {
                 #[unsafe(no_mangle)]
-                pub fn pi_plugin_create_tui_v48(
+                pub fn pi_plugin_create_tui_v49(
                     context: &::pi_plugin::PrepareContext,
                     options: &::pi_plugin::native::PluginOptionsValue,
                 ) -> ::core::result::Result<
@@ -366,7 +366,7 @@ fn expand_export(
                     }
                 }
 
-                const _: ::pi_plugin::native::PluginCreateTuiV48 = pi_plugin_create_tui_v48;
+                const _: ::pi_plugin::native::PluginCreateTuiV49 = pi_plugin_create_tui_v49;
             },
         )
     } else {

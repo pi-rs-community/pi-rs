@@ -1,3 +1,4 @@
+mod background_shells;
 mod command_completions;
 mod commands_and_pickers;
 mod composer_and_selection;

@@ -31,7 +31,7 @@ pub use session::{
     EphemeralSessionStatus, IsolatedContextMode, IsolatedFollowUp, IsolatedFollowUpReceipt,
     IsolatedForkPoint, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionHandle,
     IsolatedSessionId, IsolatedSessionOptions, IsolatedSessionOutcome, IsolatedSessionRequest,
-    IsolatedSessionTurnHandle, IsolatedSessionTurnId, PreparedSessionSwitch,
+    IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedSessionTurnId, PreparedSessionSwitch,
     ReplacedSessionContext, SessionContext, SessionContextAccess, SessionEntryKind,
     SessionEntryView, SessionExecutionOrigin, SessionReplacement, SessionSnapshot,
 };

@@ -6,8 +6,8 @@ use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use crate::{
-    AbortSignal, ContextParts, ModelsContext, PluginContextHandle, RunId, SessionContext,
-    ToolCallId, ToolReplay, ToolResult, ToolSpec, ToolUpdate, UiContext,
+    AbortSignal, ContextParts, DetachSignal, ModelsContext, PluginContextHandle, RunId,
+    SessionContext, ToolCallId, ToolReplay, ToolResult, ToolSpec, ToolUpdate, UiContext,
 };
 
 /// Whether a tool is declared by default or loaded through discovery.
@@ -177,6 +177,8 @@ impl LazyToolCatalog {
 pub struct ToolContext {
     env: crate::Environment,
     abort_signal: AbortSignal,
+    detach_signal: DetachSignal,
+    is_nested: bool,
     pub session: SessionContext,
     pub models: ModelsContext,
     pub ui: UiContext,
@@ -200,6 +202,8 @@ impl ToolContext {
         Self {
             env: context.env().clone(),
             abort_signal,
+            detach_signal: DetachSignal::none(),
+            is_nested: false,
             session: context.session,
             models: context.models,
             ui: context.ui,
@@ -223,6 +227,28 @@ impl ToolContext {
 
     pub fn signal(&self) -> &AbortSignal {
         &self.abort_signal
+    }
+
+    /// Cooperative background-detachment signal for the current tool batch.
+    pub fn detach_signal(&self) -> &DetachSignal {
+        &self.detach_signal
+    }
+
+    #[doc(hidden)]
+    pub fn with_detach_signal(mut self, detach_signal: DetachSignal) -> Self {
+        self.detach_signal = detach_signal;
+        self
+    }
+
+    /// Returns `true` when this tool was invoked nested inside another tool (for example `codemode`).
+    pub fn is_nested(&self) -> bool {
+        self.is_nested
+    }
+
+    #[doc(hidden)]
+    pub fn with_nested(mut self, nested: bool) -> Self {
+        self.is_nested = nested;
+        self
     }
 
     /// The same execution identity observed by agent plugin hooks. Standalone
@@ -667,5 +693,22 @@ mod tests {
             crate::ToolReplay::Never
         );
         assert!(denied_registries.tool_infos().is_empty());
+    }
+
+    #[test]
+    fn tool_context_defaults_and_preserves_detach_signal_and_nested_flag() {
+        let standalone = ToolContext::standalone(crate::AbortHandle::new().1);
+        assert!(!standalone.detach_signal().is_detached());
+        assert!(!standalone.is_nested());
+
+        let (detach_handle, detach_signal) = crate::DetachHandle::new();
+        let configured = standalone
+            .with_detach_signal(detach_signal)
+            .with_nested(true)
+            .with_env(crate::Environment::default());
+        assert!(configured.is_nested());
+        assert!(!configured.detach_signal().is_detached());
+        assert!(detach_handle.detach());
+        assert!(configured.detach_signal().is_detached());
     }
 }

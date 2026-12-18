@@ -3,6 +3,7 @@ mod abort;
 mod agent_context;
 mod assistant_stream;
 mod context_usage;
+mod detach;
 mod environment;
 mod events;
 mod ids;
@@ -13,6 +14,7 @@ mod model_operations;
 mod serde_support;
 pub mod session;
 mod stream;
+mod suspend;
 mod tool;
 mod usage;
 pub use abort::{AbortError, AbortHandle, AbortSignal};
@@ -22,6 +24,7 @@ pub use context_usage::{
     ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem,
     PromptContribution,
 };
+pub use detach::{DetachHandle, DetachSignal};
 pub use environment::{Environment, EnvironmentBuilder};
 pub use events::AgentEvent;
 pub use ids::{ModelId, PluginId, ProviderId, RunId, ToolCallId};
@@ -41,6 +44,7 @@ pub use model_operations::{
     ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelType,
 };
 pub use stream::{ContentMetadata, ResponseMetadataPatch, StreamEvent};
+pub use suspend::{SuspendHandle, SuspendKind, SuspendReason, SuspendSignal};
 pub use tool::{
     ConstrainedSampling, GrammarFormat, ToolDeclaration, ToolExecutionMode, ToolReference,
     ToolReplay, ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,

@@ -14,6 +14,8 @@ use crate::SubagentRuntime;
 enum Action {
     Interrupt,
     FollowUp,
+    Suspend,
+    Resume,
 }
 
 struct SubagentCommand {
@@ -25,7 +27,12 @@ pub(crate) fn register_commands(
     context: &mut RegisterContext<'_>,
     runtime: &SubagentRuntime,
 ) -> pi_plugin::Result<()> {
-    for action in [Action::Interrupt, Action::FollowUp] {
+    for action in [
+        Action::Interrupt,
+        Action::FollowUp,
+        Action::Suspend,
+        Action::Resume,
+    ] {
         context.register_command(Arc::new(SubagentCommand {
             runtime: runtime.clone(),
             action,
@@ -45,6 +52,22 @@ struct Target {
 struct FollowUp {
     target: String,
     task: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Suspend {
+    target: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resume {
+    target: String,
+    #[serde(default)]
+    task: Option<String>,
 }
 
 fn required(value: &str, field: &str) -> Result<(), CommandError> {
@@ -68,6 +91,16 @@ impl Command for SubagentCommand {
             Action::FollowUp => CommandSpec {
                 name: "subagents:followup".into(),
                 description: "Give a direct child more work in its existing session".into(),
+                argument_hint: Some("{\"target\":\"agent-id\",\"task\":\"...\"}".into()),
+            },
+            Action::Suspend => CommandSpec {
+                name: "subagents:suspend".into(),
+                description: "Pause a direct child at its next safepoint".into(),
+                argument_hint: Some("{\"target\":\"agent-id\",\"reason\":\"...\"}".into()),
+            },
+            Action::Resume => CommandSpec {
+                name: "subagents:resume".into(),
+                description: "Resume a paused direct child in its existing session".into(),
                 argument_hint: Some("{\"target\":\"agent-id\",\"task\":\"...\"}".into()),
             },
         }
@@ -109,6 +142,26 @@ impl Command for SubagentCommand {
                 } else {
                     "Follow-up delivered to the running agent."
                 }
+            }
+            Action::Suspend => {
+                let input: Suspend = serde_json::from_str(&arguments)
+                    .map_err(|error| CommandError::InvalidArguments(error.to_string()))?;
+                required(&input.target, "target")?;
+                self.runtime
+                    .suspend(&owner, &input.target, input.reason)
+                    .await
+                    .map_err(CommandError::Execution)?;
+                "Agent pause requested; it will stop cleanly at its next safepoint."
+            }
+            Action::Resume => {
+                let input: Resume = serde_json::from_str(&arguments)
+                    .map_err(|error| CommandError::InvalidArguments(error.to_string()))?;
+                required(&input.target, "target")?;
+                self.runtime
+                    .resume(&owner, &input.target, input.task)
+                    .await
+                    .map_err(CommandError::Execution)?;
+                "Agent resumed in its existing session."
             }
         };
         context.ui.notify(NoticeLevel::Info, notice)?;

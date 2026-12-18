@@ -1768,3 +1768,149 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
     assert_eq!(recovered["lastReport"]["summary"], "legacy v1 summary");
     reopen_manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pause_and_resume_agent_covers_queued_and_running_safepoint_and_interrupt() {
+    let directory = tempfile::tempdir().unwrap();
+    let sample_file = directory.path().join("notes.txt");
+    std::fs::write(&sample_file, "hello from disk\n").unwrap();
+
+    // Test 1: Queued agent can be paused immediately, surfaced by wait_agent, and resumed.
+    let (manager, root1) = root(
+        TestFactory::new([
+            ScriptedTurn::WaitForAbort,
+            ScriptedTurn::Text("resumed queued".into()),
+        ]),
+        &directory,
+    )
+    .await;
+    let mut ids = Vec::new();
+    for index in 0..9 {
+        let spawn = invoke(
+            &root1,
+            "spawn_agent",
+            json!({"agent":"reviewer","task":format!("slot task {index}"),"detached":true}),
+        )
+        .await;
+        ids.push(
+            tool_details(&spawn)["agentId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let queued_id = ids[8].clone();
+    let paused = invoke(
+        &root1,
+        "pause_agent",
+        json!({"target":queued_id,"reason":"wait for foreground edits"}),
+    )
+    .await;
+    assert_eq!(tool_details(&paused)["agent"]["state"], "suspended");
+    assert_eq!(
+        tool_details(&paused)["agent"]["suspendReason"]["summary"],
+        "wait for foreground edits"
+    );
+
+    // wait_agent returns immediately for a suspended child instead of blocking until timeout.
+    let waited = invoke(
+        &root1,
+        "wait_agent",
+        json!({"targets":[queued_id],"mode":"all","timeoutMs":500}),
+    )
+    .await;
+    assert_eq!(tool_details(&waited)["agents"][0]["state"], "suspended");
+
+    // Activity snapshot is in-flight but NOT spinning.
+    let paused_activity = root1
+        .snapshot()
+        .activities
+        .into_iter()
+        .find(|a| a.id.as_str() == queued_id)
+        .expect("paused activity published");
+    assert_eq!(paused_activity.status, pi_plugin::ActivityStatus::Suspended);
+    assert!(paused_activity.status.is_in_flight());
+    assert!(!paused_activity.status.is_spinning());
+
+    // Interrupting a suspended child settles it cleanly to interrupted.
+    let interrupted = invoke(&root1, "interrupt_agent", json!({"target":queued_id})).await;
+    assert_eq!(tool_details(&interrupted)["agent"]["state"], "interrupted");
+    manager.shutdown().await.unwrap();
+
+    // Test 2: Running child paused via /subagents:suspend stops at safepoint and /subagents:resume continues in place.
+    let child_turns = vec![
+        ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
+            "call-wait-parent",
+            "wait_agent",
+            raw_json_value(&json!({"targets":["parent"],"mode":"any","timeoutMs":5000})),
+        )]),
+        ScriptedTurn::Text("resumed after tool safepoint".into()),
+    ];
+    let (manager2, root2) = root(TestFactory::new(child_turns), &directory).await;
+    let spawn = invoke(
+        &root2,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"wait for parent signal","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until the child is actively running its `wait_agent` tool call.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let active = root2
+            .snapshot()
+            .activities
+            .into_iter()
+            .find(|a| a.id.as_str() == agent_id);
+        if active.as_ref().is_some_and(|a| {
+            a.status == pi_plugin::ActivityStatus::Running
+                && a.status_bar_label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("wait_agent"))
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for child wait_agent tool to start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    root2
+        .prompt(format!(
+            r#"/subagents:suspend {{"target":"{agent_id}","reason":"inspecting before turn 2"}}"#
+        ))
+        .await
+        .unwrap();
+    // Unblock the child's wait_agent tool so it reaches the safepoint cleanly without aborting.
+    invoke(
+        &root2,
+        "send_message",
+        json!({"target":agent_id,"message":"proceed to safepoint"}),
+    )
+    .await;
+
+    let suspended = wait_for_agent_state(&root2, &agent_id, "suspended").await;
+    let child_session_id = suspended["childSessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        suspended["suspendReason"]["summary"],
+        "inspecting before turn 2"
+    );
+
+    root2
+        .prompt(format!(r#"/subagents:resume {{"target":"{agent_id}"}}"#))
+        .await
+        .unwrap();
+    let completed = wait_for_agent_state(&root2, &agent_id, "idle").await;
+    assert_eq!(completed["childSessionId"], child_session_id);
+    assert_eq!(
+        completed["lastReport"]["summary"],
+        "resumed after tool safepoint"
+    );
+    manager2.shutdown().await.unwrap();
+}

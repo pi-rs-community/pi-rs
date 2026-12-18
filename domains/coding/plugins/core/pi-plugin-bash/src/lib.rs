@@ -4,14 +4,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod background;
+
 use async_trait::async_trait;
-use pi_core::{ContentBlock, TextContent, ToolCallId, ToolResult, ToolSpec, ToolUpdate};
+use pi_core::{
+    ContentBlock, DetachHandle, DetachSignal, TextContent, ToolCallId, ToolResult, ToolSpec,
+    ToolUpdate,
+};
 use pi_plugin::{
-    Presentation, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
+    PluginError, Presentation, SessionExecutionOrigin, SessionPluginContext, SessionShutdownEvent,
+    SessionStartEvent, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
     ToolUpdateSink,
 };
-use pi_shell::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellRequest, TruncatedBy};
+use pi_shell::{
+    MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellOutcome, ShellRequest, TruncatedBy,
+};
 use serde_json::{Value, json, value::RawValue};
+
+pub use background::{
+    BackgroundShellRuntime, BackgroundTaskRegistration, BackgroundTaskSnapshot,
+    BackgroundTaskStatus, CompletionDispatcher, ShellTaskSettledPresenter, ShellTaskTool,
+    TasksCommand,
+};
 
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
@@ -27,6 +41,10 @@ impl ToolPresenter for BashPresenter {
         tool_name == "bash"
     }
 
+    fn subscribes_to_activities(&self, _tool_name: &str) -> bool {
+        true
+    }
+
     fn present_tool(
         &self,
         ctx: &ToolPresentationContext<'_>,
@@ -37,12 +55,30 @@ impl ToolPresenter for BashPresenter {
 }
 
 /// Immutable settings captured when a runtime generation is built.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BashToolOptions {
     pub shell_path: Option<PathBuf>,
     pub command_prefix: Option<String>,
     pub expose_session_environment: bool,
+    pub background_tasks: bool,
+    pub background_runtime: Option<Arc<BackgroundShellRuntime>>,
 }
+
+impl PartialEq for BashToolOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.shell_path == other.shell_path
+            && self.command_prefix == other.command_prefix
+            && self.expose_session_environment == other.expose_session_environment
+            && self.background_tasks == other.background_tasks
+            && match (&self.background_runtime, &other.background_runtime) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for BashToolOptions {}
 
 impl Default for BashToolOptions {
     fn default() -> Self {
@@ -56,7 +92,19 @@ impl BashToolOptions {
             shell_path,
             command_prefix,
             expose_session_environment: true,
+            background_tasks: false,
+            background_runtime: None,
         }
+    }
+
+    pub fn with_background_tasks(
+        mut self,
+        enabled: bool,
+        runtime: Arc<BackgroundShellRuntime>,
+    ) -> Self {
+        self.background_tasks = enabled;
+        self.background_runtime = enabled.then_some(runtime);
+        self
     }
 }
 
@@ -99,6 +147,44 @@ impl pi_plugin::Plugin for ConfiguredBashPlugin {
             options: self.options.clone(),
         }))?;
         context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
+        if self.options.background_tasks
+            && let Some(runtime) = self.options.background_runtime.as_ref()
+        {
+            context.register_tool(Arc::new(ShellTaskTool::new(Arc::clone(runtime))))?;
+            context.register_command(Arc::new(TasksCommand::new(Arc::clone(runtime), "tasks")))?;
+            context.register_command(Arc::new(TasksCommand::new(Arc::clone(runtime), "bg")))?;
+            context.register_message_presenter(Arc::new(ShellTaskSettledPresenter));
+        }
+        Ok(())
+    }
+
+    async fn session_start(
+        &self,
+        context: &SessionPluginContext,
+        _event: &SessionStartEvent,
+    ) -> Result<(), PluginError> {
+        if self.options.background_tasks
+            && let Some(runtime) = self.options.background_runtime.as_ref()
+        {
+            runtime
+                .bind_session(&context.identity().id, context.session.clone())
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn session_shutdown(
+        &self,
+        context: &SessionPluginContext,
+        event: &SessionShutdownEvent,
+    ) -> Result<(), PluginError> {
+        if self.options.background_tasks
+            && let Some(runtime) = self.options.background_runtime.as_ref()
+        {
+            runtime
+                .handle_session_shutdown(&context.identity().id, event.reason)
+                .await;
+        }
         Ok(())
     }
 }
@@ -117,11 +203,21 @@ impl Tool for BashTool {
     async fn execute(
         &self,
         context: ToolContext,
-        _id: ToolCallId,
+        id: ToolCallId,
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_shell_tool(&BashToolOptions::default(), None, context, input, updates).await
+        execute_shell_tool(
+            &BashToolOptions::default(),
+            None,
+            "bash",
+            None,
+            context,
+            id,
+            input,
+            updates,
+        )
+        .await
     }
 }
 
@@ -164,6 +260,27 @@ pub fn shell_tool_spec(
     tool
 }
 
+/// Extends a shell [`ToolSpec`] with the optional `background` parameter and anti-polling guidance
+/// when background tasks are enabled on a configured product shell plugin.
+pub fn with_background_shell_spec(mut tool: ToolSpec) -> ToolSpec {
+    if let Ok(mut params) = serde_json::from_str::<Value>(tool.parameters.get())
+        && let Some(props) = params.get_mut("properties").and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "background".into(),
+            json!({
+                "type": "boolean",
+                "description": "Run this command in the background when it is long-running (CI watchers, builds, test suites, dev servers). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
+            }),
+        );
+        tool.parameters = raw_json(params);
+    }
+    tool.prompt_guidelines.push(
+        "Set background=true for long-running commands (CI watchers, dev servers, large builds/tests) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use shell_task or read on the log file only if asked for progress or to stop a task.".to_string(),
+    );
+    tool
+}
+
 #[async_trait]
 impl Tool for ConfiguredBashTool {
     fn spec(&self) -> ToolSpec {
@@ -171,31 +288,66 @@ impl Tool for ConfiguredBashTool {
         if !self.options.expose_session_environment {
             spec.prompt_guidelines.clear();
         }
+        if self.options.background_tasks {
+            spec = with_background_shell_spec(spec);
+        }
         spec
     }
 
     async fn execute(
         &self,
         context: ToolContext,
-        _id: ToolCallId,
+        id: ToolCallId,
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_shell_tool(&self.options, None, context, input, updates).await
+        execute_shell_tool(
+            &self.options,
+            None,
+            "bash",
+            None,
+            context,
+            id,
+            input,
+            updates,
+        )
+        .await
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
 /// Executes a shell tool with the shared Pi output contract. The optional
-/// configuration selects another shell's process arguments and output prefix.
+/// configuration selects another shell's process arguments and output prefix,
+/// and `display_command` overrides the user/model-visible command recorded for
+/// background tasks (so PowerShell wrapper scripts stay hidden).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_shell_tool(
     options: &BashToolOptions,
     configuration: Option<pi_shell::ShellConfiguration>,
+    shell_kind: &str,
+    display_command: Option<&str>,
     context: ToolContext,
+    tool_call_id: ToolCallId,
     input: Arc<RawValue>,
     updates: ToolUpdateSink,
 ) -> Result<ToolResult, ToolError> {
     let input = json_value(&input)?;
     let command = require_str(&input, "command")?;
+    let visible_command = display_command.unwrap_or(command);
+    let background = match input.get("background") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid("Invalid background: must be a boolean")),
+    };
     let timeout = match input.get("timeout") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -212,6 +364,49 @@ pub async fn execute_shell_tool(
             Some(Duration::from_secs_f64(seconds))
         }
     };
+
+    let (bg_session, reserved_slot) = if background {
+        if !options.background_tasks {
+            return Err(invalid(
+                "Background execution is not enabled in this session",
+            ));
+        }
+        if context.is_nested() {
+            return Err(invalid(
+                "Background execution is not supported inside nested tool calls",
+            ));
+        }
+        if context.session.execution_origin().ok() != Some(SessionExecutionOrigin::User) {
+            return Err(invalid(
+                "Background execution is only supported in interactive user sessions",
+            ));
+        }
+        let runtime = options
+            .background_runtime
+            .as_ref()
+            .ok_or_else(|| execution("Background shell runtime is not configured"))?;
+        let session_id = context.session.id().map_err(|error| {
+            execution(format!("session unavailable for background task: {error}"))
+        })?;
+        let reservation = runtime.try_reserve_slot(&session_id).map_err(execution)?;
+        (
+            Some((session_id, Arc::clone(runtime))),
+            Arc::new(Mutex::new(Some(reservation))),
+        )
+    } else if options.background_tasks
+        && !context.is_nested()
+        && context.session.execution_origin().ok() == Some(SessionExecutionOrigin::User)
+        && let Some(runtime) = options.background_runtime.as_ref()
+        && let Ok(session_id) = context.session.id()
+    {
+        (
+            Some((session_id, Arc::clone(runtime))),
+            Arc::new(Mutex::new(None)),
+        )
+    } else {
+        (None, Arc::new(Mutex::new(None)))
+    };
+
     let _ = updates.send(ToolUpdate {
         content: Vec::new(),
         details: None,
@@ -237,14 +432,92 @@ pub async fn execute_shell_tool(
             }
         })),
     };
+
+    let (detach_signal, _watcher_guard) = if let Some((ref session_id, ref runtime)) = bg_session {
+        let (combined_handle, combined_signal) = DetachHandle::new();
+        let parent_detach = context.detach_signal().clone();
+        let probe = background.then(|| runtime.startup_probe_duration());
+        let check_runtime = Arc::clone(runtime);
+        let check_session_id = session_id.clone();
+        let watcher_slot = Arc::clone(&reserved_slot);
+        let ui_ctx = context.ui.clone();
+        let watcher = tokio::spawn(async move {
+            match probe {
+                Some(duration) => {
+                    // Slot was already atomically reserved up front for `background: true`.
+                    tokio::select! {
+                        () = parent_detach.wait() => {
+                            combined_handle.detach();
+                        }
+                        () = tokio::time::sleep(duration) => {
+                            combined_handle.detach();
+                        }
+                    }
+                }
+                None => {
+                    parent_detach.wait().await;
+                    match check_runtime.try_reserve_slot(&check_session_id) {
+                        Ok(reservation) => {
+                            *watcher_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(reservation);
+                            combined_handle.detach();
+                        }
+                        Err(message) => {
+                            let _ = ui_ctx.notify(pi_plugin::NoticeLevel::Warning, message);
+                        }
+                    }
+                }
+            }
+        });
+        (combined_signal, AbortOnDrop(Some(watcher)))
+    } else {
+        (DetachSignal::none(), AbortOnDrop(None))
+    };
+
     let started_at = Instant::now();
-    let result = match configuration {
+    let outcome = match configuration {
         Some(configuration) => {
-            pi_shell::execute_configured(request, environment, configuration).await
+            pi_shell::execute_configured_detachable(
+                request,
+                environment,
+                configuration,
+                detach_signal,
+            )
+            .await
         }
-        None => pi_shell::execute_with_environment(request, environment).await,
+        None => pi_shell::execute_detachable(request, environment, detach_signal).await,
     }
     .map_err(|error| execution(error.to_string()))?;
+
+    let result = match outcome {
+        ShellOutcome::Completed(result) => result,
+        ShellOutcome::Detached(detached) => {
+            let (session_id, runtime) =
+                bg_session.expect("detach signal is only armed when background runtime is bound");
+            let reservation = reserved_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("detach only triggers while holding an atomic slot reservation");
+            let reg = runtime.register_detached(
+                &session_id,
+                context.session.clone(),
+                tool_call_id,
+                shell_kind,
+                visible_command.to_string(),
+                detached,
+                reservation,
+            );
+            context.detach_signal().acknowledge_detached();
+            return Ok(background::format_background_tool_result(
+                &reg,
+                shell_kind,
+                visible_command,
+            ));
+        }
+    };
     let details = bash_details(&result);
     let mut output = format_output(
         &result,

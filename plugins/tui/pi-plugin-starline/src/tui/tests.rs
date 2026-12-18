@@ -17,7 +17,10 @@ use pi_plugin::ratatui::{
     TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
     TuiOverlayPlacement, TuiOverlayUpdate, TuiRegionWidget, TuiTheme,
 };
-use pi_plugin::{ContextUsage, EmptyActivityLookup, ScopedModel};
+use pi_plugin::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
+    EmptyActivityLookup, ScopedModel,
+};
 
 use crate::config::{StarlineConfig, StarlineIconMode, StarlineSegment};
 use crate::probes::{GitFileChange, GitProbeSnapshot, RuntimeProbeSnapshot};
@@ -992,5 +995,300 @@ fn popover_clamps_readonly_scroll_at_bottom_and_ignores_noop_picker_hover() {
     assert_eq!(
         model_pop.handle_mouse(mouse_event(TuiMouseEventKind::Move, 8, 2, p_area), p_area),
         TuiOverlayUpdate::Ignored
+    );
+}
+
+struct TestActivityLookup(Vec<ActivitySnapshot>);
+
+impl ActivityLookup for TestActivityLookup {
+    fn get(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
+        self.0.iter().find(|a| &a.id == id)
+    }
+
+    fn by_tool_call(&self, tool_call_id: &pi_core::ToolCallId) -> Option<&ActivitySnapshot> {
+        self.0
+            .iter()
+            .find(|a| a.linked_tool_call_id.as_ref() == Some(tool_call_id))
+    }
+
+    fn all(&self) -> Vec<&ActivitySnapshot> {
+        self.0.iter().collect()
+    }
+}
+
+fn raw_detail(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
+fn sample_mixed_activities() -> Vec<ActivitySnapshot> {
+    vec![
+        ActivitySnapshot {
+            id: ActivityId::new("bg-1"),
+            parent_id: None,
+            linked_tool_call_id: Some(pi_core::ToolCallId::new("call-bash-1")),
+            kind: "shell".to_string(),
+            status: ActivityStatus::Running,
+            status_bar_label: Some("bg-1: gh run watch 50119707730".to_string()),
+            status_bar_compact_label: Some("bg-1".to_string()),
+            started_at_ms: Some(1_000_000),
+            updated_at_ms: Some(1_042_000),
+            detail: Some(raw_detail(serde_json::json!({
+                "taskId": "bg-1",
+                "shell": "bash",
+                "command": "gh run watch 50119707730",
+                "outputPath": "/tmp/pi-bash-1.log",
+                "previewTail": "step 1\nwatching run 50119707730",
+                "exitCode": null,
+                "timedOut": false
+            }))),
+        },
+        ActivitySnapshot {
+            id: ActivityId::new("scout-1"),
+            parent_id: None,
+            linked_tool_call_id: Some(pi_core::ToolCallId::new("call-sub-1")),
+            kind: "subagent".to_string(),
+            status: ActivityStatus::Running,
+            status_bar_label: Some("scout: inspect runtime".to_string()),
+            status_bar_compact_label: Some("scout".to_string()),
+            started_at_ms: Some(1_010_000),
+            updated_at_ms: Some(1_042_000),
+            detail: None,
+        },
+        ActivitySnapshot {
+            id: ActivityId::new("worker-2"),
+            parent_id: None,
+            linked_tool_call_id: Some(pi_core::ToolCallId::new("call-sub-2")),
+            kind: "subagent".to_string(),
+            status: ActivityStatus::Suspended,
+            status_bar_label: Some("worker: paused refactor".to_string()),
+            status_bar_compact_label: Some("worker".to_string()),
+            started_at_ms: Some(1_020_000),
+            updated_at_ms: Some(1_042_000),
+            detail: Some(raw_detail(serde_json::json!({
+                "suspendReason": "user requested pause"
+            }))),
+        },
+    ]
+}
+
+#[test]
+fn starline_activities_pill_and_popover_unify_shell_subagent_and_suspended_rows() {
+    let (runtime, _host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(Arc::clone(&ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: false },
+        extension_statuses: Vec::new(),
+    };
+    let runtime_env = sample_runtime_env();
+    let activities = TestActivityLookup(sample_mixed_activities());
+    let mut env = sample_env(&runtime_env);
+    env.now_ms = 1_042_000;
+    env.activities = &activities;
+
+    let footer_area = Rect::new(0, 0, 120, 1);
+    let mut footer_buf = Buffer::empty(footer_area);
+    footer.render(footer_area, &mut footer_buf, &env, &host);
+    let footer_text = buffer_text(&footer_buf);
+    assert!(
+        footer_text.contains("3"),
+        "expected unified footer pill showing 3 active tasks:\n{footer_text}"
+    );
+
+    let pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    let pop_area = Rect::new(0, 0, 64, 14);
+    let mut pop_buf = Buffer::empty(pop_area);
+    pop.render(pop_area, &mut pop_buf, &host);
+    let pop_text = buffer_text(&pop_buf);
+    assert!(
+        pop_text.contains("Activities"),
+        "expected Activities title when non-subagent rows are present:\n{pop_text}"
+    );
+    assert!(pop_text.contains("●"), "expected running icon:\n{pop_text}");
+    assert!(
+        pop_text.contains("‖"),
+        "expected suspended icon:\n{pop_text}"
+    );
+    assert!(
+        pop_text.contains("[shell]") && pop_text.contains("[subagent]"),
+        "expected [shell] and [subagent] kind badges:\n{pop_text}"
+    );
+    assert!(
+        pop_text.contains("/tmp/pi-bash-1.log") && pop_text.contains("watching run 50119707730"),
+        "expected selected shell row output path and preview tail:\n{pop_text}"
+    );
+}
+
+#[test]
+fn starline_activities_popover_dispatches_shell_and_subagent_commands() {
+    let (runtime, _host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(Arc::clone(&ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: false },
+        extension_statuses: Vec::new(),
+    };
+    let runtime_env = sample_runtime_env();
+    let activities = TestActivityLookup(sample_mixed_activities());
+    let mut env = sample_env(&runtime_env);
+    env.now_ms = 1_042_000;
+    env.activities = &activities;
+
+    // Populate ui_state via footer render just like live runtime.
+    let footer_area = Rect::new(0, 0, 120, 1);
+    let mut footer_buf = Buffer::empty(footer_area);
+    footer.render(footer_area, &mut footer_buf, &env, &host);
+
+    let pop_area = Rect::new(0, 0, 64, 14);
+
+    // Row 0: bg-1 (shell, running) -> 'x' stops, Enter/'l' opens log.
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('x')), pop_area),
+        TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand("/tasks stop bg-1".into()))
+    );
+
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), pop_area),
+        TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand("/tasks log bg-1".into()))
+    );
+
+    // Row 1: scout-1 (subagent, running) -> 'p' suspends, 'x' interrupts.
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Down), pop_area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('p')), pop_area),
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::RunCommand(r#"/subagents:suspend {"target":"scout-1"}"#.into())
+        )
+    );
+
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Down), pop_area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('x')), pop_area),
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::RunCommand(r#"/subagents:interrupt {"target":"scout-1"}"#.into())
+        )
+    );
+
+    // Row 2: worker-2 (subagent, Suspended) -> 'r' resumes.
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Down), pop_area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Down), pop_area),
+        TuiOverlayUpdate::Handled
+    );
+    assert_eq!(
+        pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('r')), pop_area),
+        TuiOverlayUpdate::CompleteWithEffect(
+            (),
+            TuiEffect::RunCommand(r#"/subagents:resume {"target":"worker-2"}"#.into())
+        )
+    );
+}
+
+#[test]
+fn starline_activities_reads_real_subagent_suspend_summary_and_pins_preview_with_many_rows() {
+    let (runtime, _host) = sample_runtime_with_config(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    });
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(Arc::clone(&ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: false },
+        extension_statuses: Vec::new(),
+    };
+    let runtime_env = sample_runtime_env();
+
+    // Open popover while empty, then populate 15 rows (including a real pi-plugin-subagents
+    // suspended snapshot using `lastReport.summary`).
+    let mut pop = PillPopoverOverlay::new(Arc::clone(&ui_state), StarlineSegment::Subagents, 0, 10);
+    let mut rows = Vec::new();
+    for i in 1..=14 {
+        rows.push(ActivitySnapshot {
+            id: ActivityId::new(format!("bg-{i}")),
+            parent_id: None,
+            linked_tool_call_id: None,
+            kind: "shell".to_string(),
+            status: ActivityStatus::Running,
+            status_bar_label: Some(format!("bg-{i}: task {i}")),
+            status_bar_compact_label: Some(format!("bg-{i}")),
+            started_at_ms: Some(1_000_000),
+            updated_at_ms: Some(1_372_000),
+            detail: Some(raw_detail(serde_json::json!({
+                "outputPath": format!("/tmp/bg-{i}.log"),
+                "previewTail": format!("tail-output-{i}"),
+            }))),
+        });
+    }
+    rows.push(ActivitySnapshot {
+        id: ActivityId::new("sub-paused"),
+        parent_id: None,
+        linked_tool_call_id: None,
+        kind: "subagent".to_string(),
+        status: ActivityStatus::Suspended,
+        status_bar_label: Some("worker: gated action".to_string()),
+        status_bar_compact_label: Some("worker".to_string()),
+        started_at_ms: Some(1_000_000),
+        updated_at_ms: Some(1_372_000),
+        detail: Some(raw_detail(serde_json::json!({
+            "lastReport": { "summary": "awaiting approval from owner" }
+        }))),
+    });
+    let activities = TestActivityLookup(rows);
+    let mut env = sample_env(&runtime_env);
+    env.now_ms = 1_372_000;
+    env.activities = &activities;
+    let footer_area = Rect::new(0, 0, 120, 1);
+    let mut footer_buf = Buffer::empty(footer_area);
+    footer.render(footer_area, &mut footer_buf, &env, &host);
+
+    // Popover opened empty -> now populated: bottom hint must reflect selected shell row AND
+    // pinned preview must stay visible despite 15 rows exceeding popover height (12).
+    let pop_area = Rect::new(0, 0, 64, 12);
+    let mut buf1 = Buffer::empty(pop_area);
+    pop.render(pop_area, &mut buf1, &host);
+    let text1 = buffer_text(&buf1);
+    assert!(
+        text1.contains("6m12s") || text1.contains("6m 12s"),
+        "expected formatted elapsed duration instead of raw seconds:\n{text1}"
+    );
+    assert!(
+        text1.contains("/tmp/bg-1.log") && text1.contains("tail-output-1"),
+        "expected pinned preview visible even with 15 rows:\n{text1}"
+    );
+    assert!(
+        text1.contains("x stop"),
+        "empty-to-populated popover must update bottom hint for row 0:\n{text1}"
+    );
+
+    // Press Up once to wrap to row 14 (sub-paused) and verify real `lastReport.summary` renders!
+    pop.handle_key(TuiKeyEvent::plain(TuiKeyCode::Up), pop_area);
+    let mut buf2 = Buffer::empty(pop_area);
+    pop.render(pop_area, &mut buf2, &host);
+    let text2 = buffer_text(&buf2);
+    assert!(
+        text2.contains("paused: awaiting approval from owner"),
+        "expected real subagent lastReport.summary in pinned preview:\n{text2}"
     );
 }

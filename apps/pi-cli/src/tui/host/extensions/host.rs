@@ -141,7 +141,23 @@ async fn edit(text: String, command: Option<String>, cwd: &Path) -> Result<Strin
 }
 
 #[cfg(unix)]
+struct ShellResumeGuard(Vec<u32>);
+
+#[cfg(unix)]
+impl Drop for ShellResumeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            pi_shell::resume_shell_groups(&self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn suspend() -> Result<(), String> {
+    // Suspend active `pi-shell` child process groups alongside the TUI so commands
+    // such as `cargo test` do not keep running and block on full output pipes while
+    // `pi` is stopped. `pi-mcp` servers and detached helpers stay untouched.
+    let _resume_shells = ShellResumeGuard(pi_shell::suspend_active_shell_groups());
     // rustix provides the target-specific SIGCONT number on every Unix platform.
     let mut continued = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
         rustix::process::Signal::CONT.as_raw(),

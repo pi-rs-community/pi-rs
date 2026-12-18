@@ -9,6 +9,13 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 49 adds cooperative task suspension primitives (`SuspendHandle`, `SuspendSignal`,
+/// `SuspendReason`, `SuspendKind`, `ToolCallSuspend`, `ToolCallPatch::suspend`,
+/// `ActivityStatus::{Suspending, Suspended}`, `IsolatedSessionStop`,
+/// `EphemeralSessionStatus::Suspended`, and `SessionContextAccess::{suspend,
+/// suspend_isolated_session, suspend_isolated_session_turn, continue_isolated_session}`),
+/// plus cooperative tool-detachment primitives (`DetachHandle`, `DetachSignal`,
+/// `ToolContext::{detach_signal, is_nested}`).
 /// ABI 48 compacts core wire/event enums (`StreamEvent`, `SessionEntry`, `Message`, `ContentBlock`,
 /// `AgentEvent`, `ModelSpec`, `ToolResult`) via `Box`/`Arc` boxing of cold/large variants, adds O(1)
 /// `AssistantStreamView::{usage, content_block}` read accessors, and freezes `Arc<ToolSpec>` /
@@ -81,9 +88,10 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 48;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 49;
 /// Ratatui companion plugin ABI version.
 ///
+/// ABI 5 adds `ActivityStatus::{Suspending, Suspended}` to `TuiLayoutEnv::activities`.
 /// ABI 4 adds declarative scrollable viewports (`TuiScrollRegion`, `ScrollClipMeta`,
 /// `ScrollClippedView`), `RenderedView::scroll_regions`, `RenderedBlock::scroll_regions`,
 /// `TuiLayoutEnv::expanded_tool_max_lines`, `TuiHost::{scroll_offset, clip_scrollable_view}`,
@@ -97,7 +105,7 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 48;
 /// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 4;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 5;
 /// Daemon touchpoint channel plugin ABI version.
 ///
 /// ABI 5 adds [`crate::channel::InboundKind::ObservedSignal`] for passive channel-observed signals.
@@ -218,7 +226,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v48`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v49`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -227,7 +235,7 @@ pub struct NativePluginDescriptorV1 {
     /// `0` otherwise. Always present to keep descriptor layout identical across features.
     pub ratatui_layout_hash: u64,
     /// Non-zero (`CHANNEL_PLUGIN_ABI_VERSION`) when `kind == NativePluginKind::Channel as u32`
-    /// and the library exports `pi_channel_plugin_create_v48`; `0` otherwise.
+    /// and the library exports `pi_channel_plugin_create_v49`; `0` otherwise.
     /// Always present to keep descriptor layout identical across features.
     pub channel_abi_version: u32,
 }
@@ -241,23 +249,23 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV48 =
+pub type PluginCreateV49 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV48 =
+pub type PluginCreateTuiV49 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV48 = fn(
+pub type ProviderPluginCreateV49 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;
 
 #[cfg(feature = "channel")]
-pub type ChannelPluginCreateV48 =
+pub type ChannelPluginCreateV49 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,

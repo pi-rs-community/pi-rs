@@ -221,7 +221,12 @@ async fn parallel_isolated_launches_prepare_concurrently() {
     .await;
     probe.release_settled.notify_waiters();
     for id in [&first, &second] {
-        assert!(bounded(owner.children().wait(id)).await.unwrap().aborted);
+        assert!(
+            bounded(owner.children().wait(id))
+                .await
+                .unwrap()
+                .is_aborted()
+        );
     }
     bounded(manager.shutdown()).await.unwrap();
 }
@@ -308,9 +313,14 @@ async fn isolated_abort_waits_for_prompt_cleanup_and_preserves_the_terminal_outc
     })
     .await;
     probe.release_settled.notify_one();
-    assert!(bounded(wait).await.unwrap().aborted);
+    assert!(bounded(wait).await.unwrap().is_aborted());
     assert!(probe.finished.load(Ordering::SeqCst));
-    assert!(bounded(owner.children().wait(&id)).await.unwrap().aborted);
+    assert!(
+        bounded(owner.children().wait(&id))
+            .await
+            .unwrap()
+            .is_aborted()
+    );
     bounded(manager.shutdown()).await.unwrap();
 }
 
@@ -355,7 +365,12 @@ async fn isolated_shutdown_signals_every_child_before_draining_any_prompt() {
     probe.release_settled.notify_waiters();
     bounded(shutdown).await.unwrap();
     for id in [first, second] {
-        assert!(bounded(owner.children().wait(&id)).await.unwrap().aborted);
+        assert!(
+            bounded(owner.children().wait(&id))
+                .await
+                .unwrap()
+                .is_aborted()
+        );
     }
 }
 
@@ -381,7 +396,12 @@ async fn cancelled_isolated_shutdown_retains_the_task_for_a_second_drain() {
     probe.release_settled.notify_one();
     bounded(retry).await.unwrap();
     assert!(probe.finished.load(Ordering::SeqCst));
-    assert!(bounded(owner.children().wait(&id)).await.unwrap().aborted);
+    assert!(
+        bounded(owner.children().wait(&id))
+            .await
+            .unwrap()
+            .is_aborted()
+    );
     assert!(manager.sessions().is_empty());
 }
 
@@ -414,7 +434,7 @@ async fn closing_an_isolated_owner_drains_prompt_cleanup() {
         }
     })
     .await;
-    assert!(bounded(wait).await.unwrap().aborted);
+    assert!(bounded(wait).await.unwrap().is_aborted());
     assert!(manager.sessions().is_empty());
     bounded(manager.shutdown()).await.unwrap();
 }
@@ -499,7 +519,12 @@ async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_fir
     owner.children().abort(&id).unwrap();
     bounded(probe.settled.notified()).await;
     probe.release_settled.notify_one();
-    assert!(bounded(owner.children().wait(&id)).await.unwrap().aborted);
+    assert!(
+        bounded(owner.children().wait(&id))
+            .await
+            .unwrap()
+            .is_aborted()
+    );
     bounded(manager.shutdown()).await.unwrap();
 }
 
@@ -563,7 +588,7 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
     bounded(probe.settled.notified()).await;
     probe.release_settled.notify_one();
     let first = bounded(owner.children().wait(&id)).await.unwrap();
-    assert!(!first.aborted);
+    assert!(!first.is_aborted());
     assert_eq!(child_builds.load(Ordering::SeqCst), 1);
 
     revision.store(1, Ordering::SeqCst);
@@ -659,6 +684,161 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
         removed.event,
         AgentSessionEvent::ActivityRemoved { id: ref got } if got == &id
     ));
+
+    bounded(manager.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
+    use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
+    use pi_plugin::{
+        IsolatedSessionStop, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct GateTool {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for GateTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "gate_work".into(),
+                label: "gate_work".into(),
+                description: "blocks until released".into(),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object","properties":{}}"#)
+                    .unwrap(),
+                execution_mode: pi_core::ToolExecutionMode::Sequential,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _call_id: ToolCallId,
+            _args: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            assert!(
+                !context.signal().is_aborted(),
+                "cooperative suspend must not abort in-flight tools"
+            );
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("step-1-complete"))
+        }
+    }
+
+    struct GatePlugin(Arc<GateTool>);
+
+    #[pi_plugin::plugin]
+    impl Plugin for GatePlugin {
+        fn id(&self) -> pi_core::PluginId {
+            pi_core::PluginId::new("gate-tool-plugin")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_tool(self.0.clone())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executions = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(GateTool {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        executions: Arc::clone(&executions),
+    });
+
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        {
+            let tool = Arc::clone(&tool);
+            move |request: SessionGenerationRequest| {
+                let tool = Arc::clone(&tool);
+                async move {
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .plugin(GatePlugin(tool))
+                        .provider(ScriptedProviderPlugin::scripted([
+                            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                                "tc-1",
+                                "gate_work",
+                                pi_core::json::parse_raw_value(b"{}").unwrap(),
+                            )]),
+                            ScriptedTurn::Text("resumed-final-answer".into()),
+                        ]))
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            active_tools: vec!["gate_work".into()],
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    Ok(PreparedSessionGeneration::new(
+                        runtime,
+                        SessionOptions::default(),
+                    ))
+                }
+            }
+        },
+    ));
+
+    let owner = owner(&manager).await;
+    let isolated_id = bounded(owner.children().launch(IsolatedSessionRequest::new(
+        CustomMessageContent::Text("start work".into()),
+    )))
+    .await
+    .unwrap();
+
+    // Wait until the child is executing its tool, then request safepoint suspension.
+    bounded(entered.notified()).await;
+    let reason = SuspendReason::user_paused("Paused by parent").with_suspend_id("susp-iso-1");
+    owner
+        .children()
+        .suspend(&isolated_id, reason.clone())
+        .unwrap();
+    release.notify_one();
+
+    let paused = bounded(owner.children().wait(&isolated_id)).await.unwrap();
+    assert_eq!(
+        paused.stop,
+        IsolatedSessionStop::Suspended {
+            reason: reason.clone(),
+        }
+    );
+    assert!(paused.is_suspended());
+    assert!(!paused.is_aborted());
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+    // Resume the exact same child session in place (no new user message required).
+    let receipt = bounded(owner.children().continue_suspended(&isolated_id))
+        .await
+        .unwrap();
+    assert!(receipt.started);
+    let resumed = bounded(owner.children().wait_turn(&isolated_id, &receipt.turn_id))
+        .await
+        .unwrap();
+    assert_eq!(resumed.stop, IsolatedSessionStop::Completed);
+    let final_text = resumed.messages.iter().rev().find_map(|m| match m {
+        pi_core::Message::Assistant(a) => a.content.iter().find_map(|b| match b {
+            pi_core::ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    assert_eq!(final_text, Some("resumed-final-answer"));
 
     bounded(manager.shutdown()).await.unwrap();
 }

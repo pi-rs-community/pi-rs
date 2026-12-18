@@ -823,11 +823,28 @@ pub(super) fn describe_activity(activity: &ActivitySnapshot, now_ms: u64) -> Str
     let mut parts = Vec::new();
     match activity.status {
         ActivityStatus::Queued => parts.push("queued".to_string()),
-        ActivityStatus::Starting | ActivityStatus::Running | ActivityStatus::Interrupting => {
+        ActivityStatus::Starting
+        | ActivityStatus::Running
+        | ActivityStatus::Suspending
+        | ActivityStatus::Interrupting => {
             if let Some(ref t) = took {
-                parts.push(format!("running {t}"));
+                let verb = if activity.status == ActivityStatus::Suspending {
+                    "suspending"
+                } else {
+                    "running"
+                };
+                parts.push(format!("{verb} {t}"));
+            } else if activity.status == ActivityStatus::Suspending {
+                parts.push("suspending".to_string());
             } else {
                 parts.push("running".to_string());
+            }
+        }
+        ActivityStatus::Suspended => {
+            if let Some(ref t) = took {
+                parts.push(format!("paused {t}"));
+            } else {
+                parts.push("paused".to_string());
             }
         }
         ActivityStatus::Completed => parts.push("exited 0".to_string()),

@@ -16,8 +16,8 @@ use pi_plugin::ratatui::{
     TuiOverlayLauncher, TuiOverlayUpdate, TuiRegistry, TuiRegistryBuilder, TuiSpotEvent, TuiTheme,
 };
 use pi_plugin::{
-    EmptyActivityLookup, Environment, Plugin, PrepareContext, PresentationDensity,
-    PresentationIconSet, RegistriesBuilder,
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
+    PrepareContext, PresentationDensity, PresentationIconSet, RegistriesBuilder,
 };
 use serde_json::json;
 
@@ -30,6 +30,24 @@ use crate::tui::chrome::{ACTION_COPY_CHIP, ACTION_GROUP_HEADER, ACTION_NESTED_FO
 use crate::tui::settings_overlay::TidySettingsOverlay;
 use crate::tui::turns::TURN_ENTRY_TYPE;
 
+struct TestActivities(Vec<ActivitySnapshot>);
+
+impl ActivityLookup for TestActivities {
+    fn get(&self, id: &ActivityId) -> Option<&ActivitySnapshot> {
+        self.0.iter().find(|a| &a.id == id)
+    }
+
+    fn by_tool_call(&self, tool_call_id: &ToolCallId) -> Option<&ActivitySnapshot> {
+        self.0
+            .iter()
+            .find(|a| a.linked_tool_call_id.as_ref() == Some(tool_call_id))
+    }
+
+    fn all(&self) -> Vec<&ActivitySnapshot> {
+        self.0.iter().collect()
+    }
+}
+
 struct MockHost {
     theme: DefaultTuiTheme,
     registry: Arc<TuiRegistry>,
@@ -41,6 +59,7 @@ struct MockHost {
     pad: usize,
     expanded_tool_max_lines: Option<usize>,
     scroll_offsets: HashMap<u64, usize>,
+    activities: TestActivities,
 }
 
 impl MockHost {
@@ -59,6 +78,7 @@ impl MockHost {
             pad: 1,
             expanded_tool_max_lines: None,
             scroll_offsets: HashMap::new(),
+            activities: TestActivities(Vec::new()),
         }
     }
 
@@ -71,7 +91,7 @@ impl MockHost {
             is_running: self.is_running,
             animation_frame: 0,
             now_ms: self.now_ms,
-            activities: &EmptyActivityLookup,
+            activities: &self.activities,
             density: PresentationDensity::Comfortable,
             icon_set: PresentationIconSet::Unicode,
             active_provider: "anthropic",
@@ -3050,4 +3070,57 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
             .fg(pi_plugin::ratatui::ThemeToken::Success)
     );
     assert_eq!(custom_identity, custom_border);
+}
+
+#[test]
+fn tidy_renders_linked_shell_background_activity_on_bash_group() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        group_tools: true,
+        background_jobs: true,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let tool_call_id = ToolCallId::new("c-bash-bg");
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        item_version: 0,
+        meta_version: 0,
+        kind: TranscriptEntryKind::Tool {
+            id: tool_call_id.clone(),
+            name: "bash".into(),
+            detail: None,
+            input: Some(json!({"command": "gh run watch 50119707730"}).to_string()),
+            output: Some("Command moved to background as bg-1.".into()),
+            render_result: Some(json!({
+                "details": { "background": true, "taskId": "bg-1" }
+            })),
+            state: TranscriptToolState::Succeeded,
+            started_elapsed_ms: None,
+            expanded: false,
+            preview_diff: None,
+            has_extension_override: false,
+        },
+        meta: TranscriptEntryMeta::default(),
+    }];
+    let mut host = MockHost::new(Arc::clone(&reg), entries);
+    host.now_ms = 1_700_000_015_000;
+    host.activities = TestActivities(vec![ActivitySnapshot {
+        id: ActivityId::new("bg-1"),
+        parent_id: None,
+        linked_tool_call_id: Some(tool_call_id),
+        kind: "shell".to_string(),
+        status: ActivityStatus::Running,
+        status_bar_label: Some("bg-1: gh run watch 50119707730".to_string()),
+        status_bar_compact_label: Some("bg-1".to_string()),
+        started_at_ms: Some(1_700_000_000_000),
+        updated_at_ms: Some(1_700_000_015_000),
+        detail: None,
+    }]);
+
+    let layout = host.run_layout();
+    let rendered = layout_text(&layout);
+    assert!(
+        rendered.contains("running") && rendered.contains("15s"),
+        "expected Tidy compact group header/row to show linked shell running duration, got:\n{rendered}"
+    );
 }

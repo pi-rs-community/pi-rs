@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use pi_core::{
-    AbortHandle, AssistantMessage, AssistantStream, Message, ModelId, ProviderId, RunId,
-    ThinkingBudgets, ThinkingLevel, ToolCallId, ToolExecutionMode, UserMessage,
+    AbortHandle, AssistantMessage, AssistantStream, DetachHandle, Message, ModelId, ProviderId,
+    RunId, SuspendHandle, SuspendReason, ThinkingBudgets, ThinkingLevel, ToolCallId,
+    ToolExecutionMode, UserMessage,
 };
 use pi_plugin::{
     BeforeAgentStartEvent, FrozenRegistries, PluginDriver, ProviderPluginDriver, RunSystemPrompt,
@@ -89,6 +90,8 @@ pub(crate) struct AgentState {
 
 struct ActiveRun {
     abort_handle: AbortHandle,
+    suspend_handle: SuspendHandle,
+    active_detach: Arc<Mutex<Option<DetachHandle>>>,
     completion: watch::Receiver<bool>,
 }
 
@@ -771,6 +774,40 @@ impl Agent {
         }
     }
 
+    /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
+    pub fn suspend(&self, reason: SuspendReason) -> bool {
+        if let Some(active) = self
+            .inner
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            active.suspend_handle.suspend(reason)
+        } else {
+            false
+        }
+    }
+
+    /// Requests cooperative background detachment of currently executing tools in the active batch
+    /// without aborting them or freezing queued messages.
+    pub fn detach_active_tools(&self) -> bool {
+        let slot = self
+            .inner
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|active| Arc::clone(&active.active_detach));
+        let Some(slot) = slot else {
+            return false;
+        };
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(DetachHandle::detach)
+    }
+
     pub async fn wait_for_idle(&self) {
         let mut completion = self
             .inner
@@ -1231,12 +1268,16 @@ impl Agent {
         let runtime = self.runtime();
         let run_id = RunId::next();
         let (completion_sender, completion) = watch::channel(false);
+        let (suspend_handle, suspend_signal) = SuspendHandle::new();
+        let active_detach = Arc::new(Mutex::new(None));
         *self
             .inner
             .active_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveRun {
             abort_handle,
+            suspend_handle,
+            active_detach: Arc::clone(&active_detach),
             completion,
         });
         {
@@ -1397,6 +1438,8 @@ impl Agent {
             queues: queue_adapter,
             turn_control,
             intent_sink,
+            suspend: suspend_signal,
+            active_detach: Some(active_detach),
             telemetry: self.inner.config.telemetry.clone(),
             events: Arc::clone(&events),
         };

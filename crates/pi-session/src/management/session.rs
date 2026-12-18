@@ -517,6 +517,33 @@ impl Session {
         )
     }
 
+    /// Continues a cooperatively suspended session in place without inserting a new user message.
+    pub async fn continue_suspended(&self) -> Result<PromptOutcome, SessionError> {
+        Ok(match self.continue_suspended_with_receipt(|| {}).await? {
+            Some(outcome) => PromptOutcome::Agent(outcome),
+            None => PromptOutcome::Handled,
+        })
+    }
+
+    pub(crate) async fn continue_suspended_with_receipt(
+        &self,
+        admitted: impl FnOnce() + Send,
+    ) -> Result<Option<AgentLoopOutcome>, SessionError> {
+        let abort_epoch = self.submission_abort_epoch_value();
+        let generation = self.current();
+        generation.ensure_open()?;
+        if generation.is_summarizing() {
+            return Err(SessionError::Runtime(
+                "Cannot continue while compaction is in progress. Wait for compaction to finish and retry.".into(),
+            ));
+        }
+        if generation.accepts_live_messages() {
+            return Err(SessionError::Busy);
+        }
+        self.run_submission_at_epoch(SessionSubmission::ContinueSuspended, admitted, abort_epoch)
+            .await
+    }
+
     /// Explicitly resumes an interrupted operation, refreshing a stale idle generation first.
     pub async fn resume_interrupted(
         &self,
@@ -794,6 +821,17 @@ impl Session {
 
     pub fn abort(&self) {
         self.slot.abort();
+    }
+
+    /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
+    pub fn suspend(&self, reason: pi_core::SuspendReason) -> bool {
+        self.current().suspend(reason)
+    }
+
+    /// Requests cooperative background detachment of active tools in the current batch without
+    /// aborting them or freezing queued messages.
+    pub fn detach_active_tools(&self) -> bool {
+        self.current().detach_active_tools()
     }
 
     pub(crate) fn bump_submission_abort_epoch(&self) {

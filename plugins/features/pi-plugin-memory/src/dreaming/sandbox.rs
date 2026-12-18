@@ -424,6 +424,7 @@ fn block_tool(reason: impl Into<String>) -> ToolCallPatch {
             reason: reason.into(),
             terminate: false,
         }),
+        ..ToolCallPatch::default()
     }
 }
 

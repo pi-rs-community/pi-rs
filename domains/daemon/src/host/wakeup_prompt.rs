@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use pi_core::{ContentBlock, ImageContent, PluginId};
+use pi_core::{ImageContent, PluginId};
 use pi_daemon_kernel::{
     ApprovalGatePlugin, CheckpointSaveTool, DaemonError, DurableOutbox, InboxClaim,
     NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, RunOutboxContext, SignalExecutionPolicy,
@@ -14,9 +14,9 @@ use pi_plugin::channel::{
     ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
 };
 use pi_plugin::{
-    AgentEndEvent, AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin,
-    PluginError, RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
-    ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
+    ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };
 use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_edit::EditPlugin;
@@ -31,7 +31,7 @@ use pi_plugin_write::WritePlugin;
 
 use super::tool_fence::{
     DaemonBoundTool, DaemonDynamicScheduleTool, DaemonDynamicThreadContextTool, PathArgMode,
-    check_daemon_tool_confinement, is_personal_notes_args,
+    check_daemon_tool_confinement,
 };
 use super::workspace_tool::{DaemonSessionState, WorkspaceEnterMode, WorkspaceEnterTool};
 use super::worktrees::ManagedWorktreeService;
@@ -468,6 +468,7 @@ impl Plugin for DaemonSessionPlugin {
                     reason: err.to_string(),
                     terminate: false,
                 }),
+                ..ToolCallPatch::default()
             });
         }
         Ok(ToolCallPatch::default())
@@ -515,57 +516,6 @@ impl Plugin for DaemonLiveApprovalGatePlugin {
     ) -> Result<ToolCallPatch, PluginError> {
         self.inner
             .tool_call(self.rebind_agent_context(context), event)
-            .await
-    }
-
-    async fn tool_result(
-        &self,
-        context: AgentPluginContext,
-        mut event: ToolResultEvent,
-    ) -> Result<ToolResultPatch, PluginError> {
-        let ws_snapshot = self
-            .state
-            .workspace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if ws_snapshot.mode == Some(WorkspaceEnterMode::ReadOnly) {
-            // In `read_only` mode, mutating file tools targeting repository paths are synchronously
-            // blocked by `DaemonSessionPlugin` rather than deferred for approval; exclude them from
-            // sibling deferral lookahead so earlier read tools do not set `terminate = true`.
-            let current_id = event.tool_call.id.clone();
-            let mut saw_current = false;
-            event.assistant_message.content.retain(|block| match block {
-                ContentBlock::ToolCall(call) if call.id == current_id => {
-                    saw_current = true;
-                    true
-                }
-                ContentBlock::ToolCall(call)
-                    if saw_current
-                        && matches!(call.name.as_str(), "write" | "edit" | "hashline_edit")
-                        && !is_personal_notes_args(
-                            &self.state.home_memory,
-                            ws_snapshot.snapshot.cwd(),
-                            call.arguments.get(),
-                        ) =>
-                {
-                    false
-                }
-                _ => true,
-            });
-        }
-        self.inner
-            .tool_result(self.rebind_agent_context(context), event)
-            .await
-    }
-
-    async fn agent_end(
-        &self,
-        context: AgentPluginContext,
-        event: AgentEndEvent,
-    ) -> Result<(), PluginError> {
-        self.inner
-            .agent_end(self.rebind_agent_context(context), event)
             .await
     }
 }

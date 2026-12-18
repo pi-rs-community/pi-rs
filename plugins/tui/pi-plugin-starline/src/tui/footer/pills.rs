@@ -77,10 +77,16 @@ pub(super) fn build_pills(
     let mut pills = Vec::with_capacity(cfg.segments.len());
 
     let activities = env.activities.all();
-    ui_state.sync_subagents(&activities, env.now_ms);
-    let active_subagent_count = activities
+    ui_state.sync_activities(&activities, env.now_ms);
+    let active_activities: Vec<_> = activities
         .iter()
+        .copied()
         .filter(|a| a.status.is_in_flight())
+        .collect();
+    let active_activity_count = active_activities.len();
+    let active_shell_count = active_activities
+        .iter()
+        .filter(|a| a.kind == "shell")
         .count();
 
     let active_model = if !env.active_model.is_empty() {
@@ -286,13 +292,21 @@ pub(super) fn build_pills(
                 }
             }
             StarlineSegment::Subagents => {
-                if active_subagent_count > 0 {
-                    let icon = if use_nerd { "󱜙 " } else { "agents:" };
+                if active_activity_count > 0 {
+                    let prefix = if active_shell_count == active_activity_count {
+                        if use_nerd { "󰆍 " } else { "bg:" }
+                    } else if active_shell_count > 0 {
+                        if use_nerd { "󱜙 " } else { "tasks:" }
+                    } else if use_nerd {
+                        "󱜙 "
+                    } else {
+                        "agents:"
+                    };
                     let accent =
                         resolve_segment_color(cfg, segment, theme, ThemeToken::BorderAccent);
                     pills.push(RenderedPill::new(
                         segment,
-                        format!("{icon}{active_subagent_count}"),
+                        format!("{prefix}{active_activity_count}"),
                         accent,
                         use_nerd_caps,
                     ));

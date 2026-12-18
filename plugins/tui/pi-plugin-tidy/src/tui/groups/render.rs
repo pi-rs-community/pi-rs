@@ -428,7 +428,12 @@ fn build_tool_row_lines(
             ActivityStatus::Queued
             | ActivityStatus::Starting
             | ActivityStatus::Running
+            | ActivityStatus::Suspending
             | ActivityStatus::Interrupting => (spin, theme.fg(ThemeToken::Accent)),
+            ActivityStatus::Suspended => (
+                if ascii { "||" } else { "‖" },
+                theme.fg(ThemeToken::Warning),
+            ),
             ActivityStatus::Completed => {
                 (if ascii { "+" } else { "✓" }, theme.fg(ThemeToken::Success))
             }
@@ -457,9 +462,11 @@ fn build_tool_row_lines(
         let desc = describe_activity(activity, env.now_ms.max(0) as u64);
         let desc_style = match activity.status {
             ActivityStatus::Failed | ActivityStatus::TimedOut => theme.fg(ThemeToken::Error),
-            ActivityStatus::Running | ActivityStatus::Starting | ActivityStatus::Queued => {
-                theme.fg(ThemeToken::Warning)
-            }
+            ActivityStatus::Running
+            | ActivityStatus::Starting
+            | ActivityStatus::Suspending
+            | ActivityStatus::Suspended
+            | ActivityStatus::Queued => theme.fg(ThemeToken::Warning),
             _ => theme.fg(ThemeToken::Muted),
         };
         let row_spans = vec![

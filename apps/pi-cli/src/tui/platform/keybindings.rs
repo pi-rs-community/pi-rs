@@ -39,6 +39,7 @@ pub(crate) enum AppAction {
     Clear,
     Exit,
     Suspend,
+    BackgroundTask,
     ThinkingCycle,
     ThinkingSave,
     ModelCycleForward,
@@ -82,6 +83,7 @@ impl AppAction {
         Self::Clear,
         Self::Exit,
         Self::Suspend,
+        Self::BackgroundTask,
         Self::ThinkingCycle,
         Self::ThinkingSave,
         Self::ModelCycleForward,
@@ -124,6 +126,7 @@ impl AppAction {
         Self::Clear,
         Self::Exit,
         Self::Suspend,
+        Self::BackgroundTask,
         Self::EditorDeleteToLineEnd,
         Self::ThinkingCycle,
         Self::ThinkingSave,
@@ -154,6 +157,7 @@ impl AppAction {
                 | Self::Clear
                 | Self::Exit
                 | Self::Suspend
+                | Self::BackgroundTask
                 | Self::ThinkingCycle
                 | Self::ThinkingSave
                 | Self::ModelCycleForward
@@ -184,6 +188,7 @@ impl AppAction {
             Self::Clear => "app.clear",
             Self::Exit => "app.exit",
             Self::Suspend => "app.suspend",
+            Self::BackgroundTask => "app.task.background",
             Self::ThinkingCycle => "app.thinking.cycle",
             Self::ThinkingSave => "app.thinking.save",
             Self::ModelCycleForward => "app.model.cycleForward",
@@ -258,6 +263,7 @@ impl AppAction {
             Self::Clear => "Clear editor (or interrupt/quit when empty)",
             Self::Exit => "Exit when editor is empty",
             Self::Suspend => "Suspend to background",
+            Self::BackgroundTask => "Move running task to background",
             Self::ThinkingCycle => "Cycle thinking level",
             Self::ThinkingSave => "Save thinking level for current model",
             Self::ModelCycleForward => "Cycle to next model",
@@ -310,6 +316,7 @@ impl AppAction {
                     vec![KeySpec::ctrl('z')]
                 }
             }
+            Self::BackgroundTask => vec![KeySpec::ctrl('b')],
             Self::ThinkingCycle => vec![
                 KeySpec::new(KeyCode::BackTab, KeyModifiers::SHIFT),
                 KeySpec::new(KeyCode::BackTab, KeyModifiers::NONE),
@@ -1004,5 +1011,57 @@ mod tests {
         assert_eq!(kb.key_text(AppAction::FollowUp), "ctrl+y");
         // Canonical ID takes precedence over legacy alias.
         assert_eq!(kb.key_text(AppAction::ToolsExpand), "ctrl+k");
+    }
+
+    #[test]
+    fn background_task_keybinding_defaults_customization_and_hotkeys() {
+        for platform in [
+            KeybindingPlatform {
+                is_macos: true,
+                is_windows: false,
+                is_wsl: false,
+            },
+            KeybindingPlatform {
+                is_macos: false,
+                is_windows: false,
+                is_wsl: false,
+            },
+            KeybindingPlatform {
+                is_macos: false,
+                is_windows: false,
+                is_wsl: true,
+            },
+            KeybindingPlatform {
+                is_macos: false,
+                is_windows: true,
+                is_wsl: false,
+            },
+        ] {
+            let kb = KeybindingsManager::for_platform(platform);
+            assert!(kb.matches(
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                AppAction::BackgroundTask
+            ));
+            assert_eq!(kb.key_display(AppAction::BackgroundTask), "Ctrl+B");
+            assert!(kb.hotkey_rows().iter().any(|(keys, desc)| {
+                keys == "Ctrl+B" && desc == "Move running task to background"
+            }));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("keybindings.json"),
+            r#"{ "app.task.background": "ctrl+y" }"#,
+        )
+        .unwrap();
+        let custom = KeybindingsManager::load(Some(dir.path()));
+        assert!(custom.matches(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            AppAction::BackgroundTask
+        ));
+        assert!(!custom.matches(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            AppAction::BackgroundTask
+        ));
     }
 }

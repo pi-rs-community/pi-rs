@@ -63,7 +63,7 @@ Execution contexts and `PrepareContext` expose `env()` as an immutable, domain-n
 boundaries) and zero-cost in-process typed extensions. Coding plugins and hosts layer
 `WorkspaceSnapshot`, `cwd`, `agent_dir`, and `project_trusted` onto `Environment` through
 `pi-workspace` (`CodingContextExt`, `coding_environment`, and metadata keys `"pi-rs.workspace"`,
-`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 48
+`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 49
 and the exact-build fingerprint reject artifacts with previous context layouts.
 
 Native callbacks receive Pi plugin capabilities directly on their context. There is no `pi()`

@@ -26,6 +26,7 @@ struct SubagentGlyphs {
     arrow: &'static str,
     ellipsis: &'static str,
     queued: &'static str,
+    paused: &'static str,
     done: &'static str,
     fail: &'static str,
     interrupted: &'static str,
@@ -44,6 +45,7 @@ impl SubagentGlyphs {
                 arrow: "->",
                 ellipsis: "...",
                 queued: "o",
+                paused: "||",
                 done: "+",
                 fail: "x",
                 interrupted: "!",
@@ -58,6 +60,7 @@ impl SubagentGlyphs {
                 arrow: "→",
                 ellipsis: "…",
                 queued: "○",
+                paused: "‖",
                 done: "✓",
                 fail: "✗",
                 interrupted: "⊘",
@@ -494,12 +497,17 @@ impl SubagentPresenter {
                 )]),
                 ActivityStatus::Starting
                 | ActivityStatus::Running
+                | ActivityStatus::Suspending
                 | ActivityStatus::Interrupting => ViewLine::new(vec![ViewSpan::styled(
                     format!(
                         "Running in isolated session ({} for details)",
                         ctx.expand_hint
                     ),
                     ViewStyle::semantic(SemanticColor::Dim),
+                )]),
+                ActivityStatus::Suspended => ViewLine::new(vec![ViewSpan::styled(
+                    format!("Paused at safepoint ({} to expand)", ctx.expand_hint),
+                    ViewStyle::semantic(SemanticColor::Warning),
                 )]),
                 ActivityStatus::Failed => {
                     let err_line = tracked
@@ -1612,8 +1620,14 @@ fn role_style(role: &str) -> ViewStyle {
 
 fn rail_color(status: ActivityStatus) -> StyleColor {
     match status {
-        ActivityStatus::Starting | ActivityStatus::Running | ActivityStatus::Interrupting => {
+        ActivityStatus::Starting
+        | ActivityStatus::Running
+        | ActivityStatus::Suspending
+        | ActivityStatus::Interrupting => {
             StyleColor::slot("subagent.rail.active", SemanticColor::BorderAccent)
+        }
+        ActivityStatus::Suspended => {
+            StyleColor::slot("subagent.rail.suspended", SemanticColor::Warning)
         }
         ActivityStatus::Failed => StyleColor::slot("subagent.rail.error", SemanticColor::Error),
         _ => StyleColor::slot("subagent.rail.idle", SemanticColor::BorderMuted),
@@ -1625,8 +1639,14 @@ fn status_icon(status: ActivityStatus, glyphs: SubagentGlyphs) -> StatusIcon {
         ActivityStatus::Queued => {
             StatusIcon::symbol(glyphs.queued, ViewStyle::semantic(SemanticColor::Muted))
         }
-        ActivityStatus::Starting | ActivityStatus::Running | ActivityStatus::Interrupting => {
+        ActivityStatus::Starting
+        | ActivityStatus::Running
+        | ActivityStatus::Suspending
+        | ActivityStatus::Interrupting => {
             StatusIcon::spinner(ViewStyle::semantic(SemanticColor::Accent))
+        }
+        ActivityStatus::Suspended => {
+            StatusIcon::symbol(glyphs.paused, ViewStyle::semantic(SemanticColor::Warning))
         }
         ActivityStatus::Completed => {
             StatusIcon::symbol(glyphs.done, ViewStyle::semantic(SemanticColor::Success))
@@ -1651,9 +1671,11 @@ fn status_text_style(status: ActivityStatus) -> ViewStyle {
         ActivityStatus::Starting | ActivityStatus::Running => {
             ViewStyle::semantic(SemanticColor::Accent)
         }
-        ActivityStatus::Interrupting | ActivityStatus::Interrupted | ActivityStatus::TimedOut => {
-            ViewStyle::semantic(SemanticColor::Warning)
-        }
+        ActivityStatus::Suspending
+        | ActivityStatus::Suspended
+        | ActivityStatus::Interrupting
+        | ActivityStatus::Interrupted
+        | ActivityStatus::TimedOut => ViewStyle::semantic(SemanticColor::Warning),
         ActivityStatus::Completed => ViewStyle::semantic(SemanticColor::Muted),
         ActivityStatus::Failed => ViewStyle::semantic(SemanticColor::Error),
     }
@@ -1664,6 +1686,8 @@ fn status_label(status: ActivityStatus, has_report: bool) -> &'static str {
         ActivityStatus::Queued => "queued",
         ActivityStatus::Starting => "starting",
         ActivityStatus::Running => "running",
+        ActivityStatus::Suspending => "suspending",
+        ActivityStatus::Suspended => "paused",
         ActivityStatus::Interrupting => "interrupting",
         ActivityStatus::Completed => {
             if has_report {
@@ -1683,6 +1707,8 @@ fn parse_activity_status(raw: &str) -> Option<ActivityStatus> {
         "queued" => Some(ActivityStatus::Queued),
         "starting" => Some(ActivityStatus::Starting),
         "running" => Some(ActivityStatus::Running),
+        "suspending" => Some(ActivityStatus::Suspending),
+        "suspended" | "paused" => Some(ActivityStatus::Suspended),
         "interrupting" => Some(ActivityStatus::Interrupting),
         "idle" | "succeeded" | "completed" => Some(ActivityStatus::Completed),
         "failed" => Some(ActivityStatus::Failed),
@@ -1770,6 +1796,8 @@ fn agent_view_from_activity(activity: &ActivitySnapshot) -> Option<AgentView> {
         ActivityStatus::Queued => AgentState::Queued,
         ActivityStatus::Starting => AgentState::Starting,
         ActivityStatus::Running => AgentState::Running,
+        ActivityStatus::Suspending => AgentState::Suspending,
+        ActivityStatus::Suspended => AgentState::Suspended,
         ActivityStatus::Interrupting => AgentState::Interrupting,
         ActivityStatus::Completed => AgentState::Idle,
         ActivityStatus::Failed => AgentState::Failed,

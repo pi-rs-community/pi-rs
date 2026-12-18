@@ -2668,3 +2668,112 @@ async fn failed_js_extension_diagnostic_is_categorized_as_extension_issue_and_om
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
+    for (mode, expect_enabled) in [
+        (PresentationMode::Tui, true),
+        (PresentationMode::Rpc, true),
+        (PresentationMode::Print, false),
+        (PresentationMode::Json, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let config = native_only_config(&project, &agent_dir);
+        let (trust, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(true),
+            false,
+            pi_settings::DefaultProjectTrust::Always,
+        )
+        .unwrap();
+        let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+            .with_plugin_context(mode, PluginContextBinding::new());
+        let manager = SessionManager::new(factory);
+        let session = manager
+            .create_session(
+                crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::ephemeral(),
+                    &project,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let active = session.snapshot().agent.active_tools;
+        let has_shell_task = active.iter().any(|t| t == "shell_task");
+        assert_eq!(
+            has_shell_task, expect_enabled,
+            "mode={mode:?}, active={active:?}"
+        );
+        let bash_spec = session
+            .catalog()
+            .tool_specs()
+            .into_iter()
+            .find(|s| s.name == "bash")
+            .expect("bash tool registered");
+        let params: serde_json::Value = serde_json::from_str(bash_spec.parameters.get()).unwrap();
+        assert_eq!(
+            params["properties"].get("background").is_some(),
+            expect_enabled,
+            "mode={mode:?}"
+        );
+        manager.shutdown().await.unwrap();
+    }
+
+    // Isolated subagent sessions under PresentationMode::Tui must stay synchronous (no shell_task,
+    // no `background` parameter on bash).
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+    let subagent_session = manager
+        .create_session(pi_session::CreateSessionOptions {
+            generation_overlay: SessionGenerationOverlay::new()
+                .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
+            ..crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::ephemeral(),
+                &project,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !subagent_session
+            .snapshot()
+            .agent
+            .active_tools
+            .iter()
+            .any(|t| t == "shell_task"),
+        "Subagent sessions must not register shell_task"
+    );
+    let sub_bash_spec = subagent_session
+        .catalog()
+        .tool_specs()
+        .into_iter()
+        .find(|s| s.name == "bash")
+        .expect("bash tool registered");
+    let sub_params: serde_json::Value =
+        serde_json::from_str(sub_bash_spec.parameters.get()).unwrap();
+    assert!(
+        sub_params["properties"].get("background").is_none(),
+        "Subagent bash tool must omit background parameter"
+    );
+    manager.shutdown().await.unwrap();
+}

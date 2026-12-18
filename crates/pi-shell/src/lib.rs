@@ -6,6 +6,7 @@ mod process_tree;
 pub use capture::{ShellCapture, ShellCaptureRequest, ShellCaptureStatus, capture};
 mod user_output;
 pub use operations::{ShellOperations, ShellOperationsRequest, execute_with_operations};
+pub use process_tree::{resume_shell_groups, suspend_active_shell_groups};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -14,7 +15,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use pi_core::AbortSignal;
+use pi_core::{AbortSignal, DetachSignal};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -197,6 +198,180 @@ pub enum ShellError {
     Process(String),
 }
 
+/// Outcome of a detachable shell execution.
+pub enum ShellOutcome {
+    Completed(ShellResult),
+    Detached(Box<DetachedShell>),
+}
+
+/// Incremental progress emitted by [`DetachedShell::run_to_completion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedShellProgress {
+    pub output_tail: String,
+    pub total_bytes: usize,
+}
+
+/// An in-flight shell process detached from its originating foreground tool call without killing
+/// its process tree.
+///
+/// Dropping a `DetachedShell` before [`Self::run_to_completion`] terminates the entire managed
+/// process group and aborts its pipe readers.
+pub struct DetachedShell {
+    process_tree: process_tree::ProcessTree,
+    child: tokio::process::Child,
+    readers: process_tree::PipeReaders,
+    receiver: mpsc::Receiver<(ShellStream, Vec<u8>)>,
+    capture: OutputCapture,
+    chunk_decoders: [ChunkDecoder; 2],
+    started_at: std::time::Instant,
+    deadline: Option<tokio::time::Instant>,
+    capture_policy: CapturePolicy,
+    output_path: PathBuf,
+    chunks_open: bool,
+}
+
+impl DetachedShell {
+    /// Path to the live temporary log file where combined stdout/stderr are persisted.
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// Bounded UTF-8 tail captured up to this point.
+    pub fn output_snapshot(&self) -> String {
+        self.capture.tail_text()
+    }
+
+    /// Wall-clock duration since the shell process was spawned.
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// Drives the detached process to exit, timeout, or explicit cancellation via `cancel`.
+    ///
+    /// Foreground abort signals from the original tool turn are not observed here; only `cancel`,
+    /// the original timeout `deadline`, or natural exit stops the process.
+    pub async fn run_to_completion<F>(
+        mut self,
+        cancel: AbortSignal,
+        mut on_update: F,
+    ) -> Result<ShellResult, ShellError>
+    where
+        F: FnMut(DetachedShellProgress) + Send,
+    {
+        const UPDATE_INTERVAL: Duration = Duration::from_millis(200);
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let mut status = None;
+        let mut shell_exit_after = None;
+        let mut idle_deadline = None;
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+        let mut last_flush = std::time::Instant::now();
+        let mut dirty = false;
+
+        loop {
+            if status.is_some() && !self.chunks_open {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.wait(), if !cancelled && !timed_out => {
+                    cancelled = true;
+                    self.process_tree.terminate();
+                    let _ = self.child.start_kill();
+                }
+                () = wait_deadline(self.deadline), if self.deadline.is_some() && !cancelled && !timed_out => {
+                    timed_out = true;
+                    self.process_tree.terminate();
+                    let _ = self.child.start_kill();
+                }
+                result = self.child.wait(), if status.is_none() => {
+                    status = Some(result.map_err(|error| ShellError::Process(error.to_string()))?);
+                    if !cancelled && !timed_out {
+                        shell_exit_after = Some(self.started_at.elapsed());
+                    }
+                    idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                }
+                chunk = self.receiver.recv(), if self.chunks_open => {
+                    match chunk {
+                        Some((stream, bytes)) => {
+                            record_chunk(
+                                &mut self.capture,
+                                &mut self.chunk_decoders,
+                                None,
+                                stream,
+                                &bytes,
+                            )
+                            .await?;
+                            dirty = true;
+                            if last_flush.elapsed() >= UPDATE_INTERVAL {
+                                self.capture.flush_if_persisting().await?;
+                                on_update(DetachedShellProgress {
+                                    output_tail: self.capture.tail_text(),
+                                    total_bytes: self.capture.total_bytes,
+                                });
+                                last_flush = std::time::Instant::now();
+                                dirty = false;
+                                flush_deadline = None;
+                            } else if flush_deadline.is_none() {
+                                flush_deadline = Some(tokio::time::Instant::now() + UPDATE_INTERVAL);
+                            }
+                            if status.is_some() {
+                                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                            }
+                        }
+                        None => self.chunks_open = false,
+                    }
+                }
+                () = wait_deadline(flush_deadline), if flush_deadline.is_some() => {
+                    if dirty {
+                        self.capture.flush_if_persisting().await?;
+                        on_update(DetachedShellProgress {
+                            output_tail: self.capture.tail_text(),
+                            total_bytes: self.capture.total_bytes,
+                        });
+                        last_flush = std::time::Instant::now();
+                        dirty = false;
+                    }
+                    flush_deadline = None;
+                }
+                () = wait_deadline(idle_deadline), if idle_deadline.is_some() => break,
+            }
+        }
+
+        finish_chunk_stream(&mut self.capture, &mut self.chunk_decoders, None).await?;
+        drop(self.readers);
+        self.process_tree.release();
+        let status = status.expect("the pipe grace timer starts only after shell exit");
+        cancelled |= cancel.is_aborted();
+        self.capture.finish().await?;
+        if dirty {
+            on_update(DetachedShellProgress {
+                output_tail: self.capture.tail_text(),
+                total_bytes: self.capture.total_bytes,
+            });
+        }
+        let truncation = self.capture.truncation();
+        let output = truncation
+            .as_ref()
+            .map_or_else(|| self.capture.tail_text(), |value| value.content.clone());
+        let truncated = truncation.is_some();
+        Ok(ShellResult {
+            output,
+            exit_code: if cancelled && matches!(self.capture_policy, CapturePolicy::UserShell) {
+                None
+            } else {
+                shell_exit_code(status)
+            },
+            cancelled,
+            timed_out,
+            shell_exit_after: shell_exit_after.filter(|_| timed_out),
+            truncated,
+            truncation,
+            full_output_path: self.capture.full_output_path,
+        })
+    }
+}
+
 pub async fn execute(request: ShellRequest) -> Result<ShellResult, ShellError> {
     execute_with_environment(request, BTreeMap::new()).await
 }
@@ -219,6 +394,23 @@ pub async fn execute_with_environment(
     execute_launch(request, environment, launch, CapturePolicy::Raw).await
 }
 
+/// Executes with per-child environment overrides and cooperative detachment support.
+pub async fn execute_detachable(
+    request: ShellRequest,
+    environment: BTreeMap<OsString, Option<OsString>>,
+    detach_signal: DetachSignal,
+) -> Result<ShellOutcome, ShellError> {
+    let launch = resolve_shell(request.shell_path.clone())?;
+    execute_launch_outcome(
+        request,
+        environment,
+        launch,
+        CapturePolicy::Raw,
+        detach_signal,
+    )
+    .await
+}
+
 pub async fn execute_configured(
     request: ShellRequest,
     environment: BTreeMap<OsString, Option<OsString>>,
@@ -236,14 +428,55 @@ pub async fn execute_configured(
     .await
 }
 
+/// Executes a configured shell adapter with cooperative detachment support.
+pub async fn execute_configured_detachable(
+    request: ShellRequest,
+    environment: BTreeMap<OsString, Option<OsString>>,
+    configuration: ShellConfiguration,
+    detach_signal: DetachSignal,
+) -> Result<ShellOutcome, ShellError> {
+    execute_launch_outcome(
+        request,
+        environment,
+        ShellLaunch {
+            configuration,
+            command_transport: CommandTransport::Argument,
+        },
+        CapturePolicy::Raw,
+        detach_signal,
+    )
+    .await
+}
+
 async fn execute_launch(
     request: ShellRequest,
     environment: BTreeMap<OsString, Option<OsString>>,
     launch: ShellLaunch,
     capture_policy: CapturePolicy,
 ) -> Result<ShellResult, ShellError> {
+    match execute_launch_outcome(
+        request,
+        environment,
+        launch,
+        capture_policy,
+        DetachSignal::none(),
+    )
+    .await?
+    {
+        ShellOutcome::Completed(result) => Ok(result),
+        ShellOutcome::Detached(_) => unreachable!("DetachSignal::none() never detaches"),
+    }
+}
+
+async fn execute_launch_outcome(
+    request: ShellRequest,
+    environment: BTreeMap<OsString, Option<OsString>>,
+    launch: ShellLaunch,
+    capture_policy: CapturePolicy,
+    detach_signal: DetachSignal,
+) -> Result<ShellOutcome, ShellError> {
     if request.abort_signal.is_aborted() {
-        return Ok(ShellResult {
+        return Ok(ShellOutcome::Completed(ShellResult {
             output: String::new(),
             exit_code: None,
             cancelled: true,
@@ -252,7 +485,7 @@ async fn execute_launch(
             truncated: false,
             truncation: None,
             full_output_path: None,
-        });
+        }));
     }
     let cwd = std::fs::canonicalize(&request.cwd).map_err(|_| {
         ShellError::InvalidCwd(format!(
@@ -353,6 +586,41 @@ async fn execute_launch(
                 process_tree.terminate();
                 let _ = child.start_kill();
             }
+            () = detach_signal.wait(), if !cancelled && !timed_out && status.is_none() => {
+                // Drain any already-buffered output chunks before handing off.
+                while let Ok((stream, bytes)) = receiver.try_recv() {
+                    record_chunk(
+                        &mut capture,
+                        &mut chunk_decoders,
+                        request.on_chunk.as_ref(),
+                        stream,
+                        &bytes,
+                    )
+                    .await?;
+                }
+                // Prefer synchronous completion if the shell already exited in the same tick.
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    status = Some(exit_status);
+                    shell_exit_after = Some(started_at.elapsed());
+                    idle_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                } else {
+                    let output_path = capture.ensure_persisting().await?;
+                    return Ok(ShellOutcome::Detached(Box::new(DetachedShell {
+                        process_tree,
+                        child,
+                        readers,
+                        receiver,
+                        capture,
+                        chunk_decoders,
+                        started_at,
+                        deadline,
+                        capture_policy,
+                        output_path,
+                        chunks_open,
+                    })));
+                }
+            }
             result = child.wait(), if status.is_none() => {
                 status = Some(result.map_err(|error| ShellError::Process(error.to_string()))?);
                 if !cancelled && !timed_out {
@@ -394,7 +662,7 @@ async fn execute_launch(
         .as_ref()
         .map_or_else(|| capture.tail_text(), |value| value.content.clone());
     let truncated = truncation.is_some();
-    Ok(ShellResult {
+    Ok(ShellOutcome::Completed(ShellResult {
         output,
         exit_code: if cancelled && matches!(capture_policy, CapturePolicy::UserShell) {
             None
@@ -407,7 +675,7 @@ async fn execute_launch(
         truncated,
         truncation,
         full_output_path: capture.full_output_path,
-    })
+    }))
 }
 
 fn shell_exit_code(status: std::process::ExitStatus) -> Option<i32> {
@@ -876,6 +1144,10 @@ impl OutputCapture {
     }
 
     async fn finish(&mut self) -> Result<(), ShellError> {
+        self.flush_if_persisting().await
+    }
+
+    async fn flush_if_persisting(&mut self) -> Result<(), ShellError> {
         if let Some(output) = self.full_output.as_mut() {
             output
                 .flush()
@@ -883,6 +1155,17 @@ impl OutputCapture {
                 .map_err(|error| ShellError::Process(error.to_string()))?;
         }
         Ok(())
+    }
+
+    async fn ensure_persisting(&mut self) -> Result<PathBuf, ShellError> {
+        if self.full_output.is_none() {
+            self.start_persisting().await?;
+        }
+        self.flush_if_persisting().await?;
+        Ok(self
+            .full_output_path
+            .clone()
+            .expect("start_persisting sets full_output_path"))
     }
 
     fn total_lines(&self) -> usize {
@@ -1908,5 +2191,315 @@ setInterval(() => {}, 60000);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("descendant process {pid} survived shell cancellation");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detach_moves_running_process_without_killing_and_ignores_foreground_abort() {
+        let directory = tempfile::tempdir().unwrap();
+        let (abort_handle, abort_signal) = AbortHandle::new();
+        let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+        let detach_trigger = detach_handle.clone();
+        let outcome = execute_detachable(
+            ShellRequest {
+                command: "printf 'phase1\\n'; sleep 0.25; printf 'phase2\\n'".into(),
+                cwd: directory.path().into(),
+                timeout: Some(Duration::from_secs(10)),
+                shell_path: Some("/bin/sh".into()),
+                abort_signal,
+                on_chunk: Some(Arc::new(move |chunk| {
+                    if chunk.text.contains("phase1") {
+                        detach_trigger.detach();
+                    }
+                })),
+            },
+            BTreeMap::new(),
+            detach_signal,
+        )
+        .await
+        .unwrap();
+
+        let ShellOutcome::Detached(detached) = outcome else {
+            panic!("expected detached shell outcome");
+        };
+        let log_path = detached.output_path().to_path_buf();
+        assert!(log_path.exists(), "temp log file must exist on detach");
+
+        // Aborting the original foreground turn must NEVER kill the detached shell.
+        abort_handle.abort();
+
+        let (_bg_cancel, bg_signal) = AbortHandle::new();
+        let mut updates = Vec::new();
+        let result = detached
+            .run_to_completion(bg_signal, |progress| updates.push(progress.output_tail))
+            .await
+            .unwrap();
+        assert!(!result.cancelled);
+        assert!(!result.timed_out);
+        assert_eq!(result.exit_code, Some(0));
+        let full = std::fs::read_to_string(&log_path).unwrap();
+        assert!(full.contains("phase1"), "log missing phase1: {full:?}");
+        assert!(full.contains("phase2"), "log missing phase2: {full:?}");
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_cancel_and_drop_kill_entire_process_tree() {
+        for mode in ["cancel", "drop"] {
+            let directory = tempfile::tempdir().unwrap();
+            let pid_file = directory.path().join("descendant.pid");
+            let (_abort, abort_signal) = AbortHandle::new();
+            let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+            let detach_trigger = detach_handle.clone();
+            let command = format!(
+                "sleep 30 & child=$!; printf '%s' \"$child\" > '{}'; printf 'ready\\n'; wait",
+                pid_file.display()
+            );
+            let outcome = execute_detachable(
+                ShellRequest {
+                    command,
+                    cwd: directory.path().into(),
+                    timeout: None,
+                    shell_path: Some("/bin/sh".into()),
+                    abort_signal,
+                    on_chunk: Some(Arc::new(move |chunk| {
+                        if chunk.text.contains("ready") {
+                            detach_trigger.detach();
+                        }
+                    })),
+                },
+                BTreeMap::new(),
+                detach_signal,
+            )
+            .await
+            .unwrap();
+            let ShellOutcome::Detached(detached) = outcome else {
+                panic!("expected detached shell in mode {mode}");
+            };
+            let log_path = detached.output_path().to_path_buf();
+            let pid = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+
+            if mode == "cancel" {
+                let (cancel_handle, cancel_signal) = AbortHandle::new();
+                cancel_handle.abort();
+                let result = detached
+                    .run_to_completion(cancel_signal, |_| {})
+                    .await
+                    .unwrap();
+                assert!(result.cancelled);
+            } else {
+                drop(detached);
+            }
+
+            let mut dead = false;
+            for _ in 0..100 {
+                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = std::fs::remove_file(&log_path);
+            assert!(dead, "descendant {pid} survived detached {mode}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_shell_honors_original_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_abort, abort_signal) = AbortHandle::new();
+        let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+        let detach_trigger = detach_handle.clone();
+        let outcome = execute_detachable(
+            ShellRequest {
+                command: "printf 'go\\n'; sleep 10".into(),
+                cwd: directory.path().into(),
+                timeout: Some(Duration::from_millis(350)),
+                shell_path: Some("/bin/sh".into()),
+                abort_signal,
+                on_chunk: Some(Arc::new(move |chunk| {
+                    if chunk.text.contains("go") {
+                        detach_trigger.detach();
+                    }
+                })),
+            },
+            BTreeMap::new(),
+            detach_signal,
+        )
+        .await
+        .unwrap();
+        let ShellOutcome::Detached(detached) = outcome else {
+            panic!("expected detached shell");
+        };
+        let log_path = detached.output_path().to_path_buf();
+        let (_cancel, cancel_signal) = AbortHandle::new();
+        let result = detached
+            .run_to_completion(cancel_signal, |_| {})
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        assert!(result.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_vs_detach_race_prefers_completed_when_already_exited() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_abort, abort_signal) = AbortHandle::new();
+        let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+        let detach_trigger = detach_handle.clone();
+        let outcome = execute_detachable(
+            ShellRequest {
+                command: "printf 'fast\\n'".into(),
+                cwd: directory.path().into(),
+                timeout: None,
+                shell_path: Some("/bin/sh".into()),
+                abort_signal,
+                on_chunk: Some(Arc::new(move |chunk| {
+                    if chunk.text.contains("fast") {
+                        // Give the shell process a moment to exit before detaching, exercising
+                        // the try_wait check in the detach select branch.
+                        std::thread::sleep(Duration::from_millis(50));
+                        detach_trigger.detach();
+                    }
+                })),
+            },
+            BTreeMap::new(),
+            detach_signal,
+        )
+        .await
+        .unwrap();
+        match outcome {
+            ShellOutcome::Completed(result) => {
+                assert_eq!(result.exit_code, Some(0));
+                assert!(result.output.contains("fast"));
+            }
+            ShellOutcome::Detached(detached) => {
+                let _ = std::fs::remove_file(detached.output_path());
+                panic!("already-exited shell must return Completed, not Detached");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_shell_streams_large_and_split_utf8_output_to_temp_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_abort, abort_signal) = AbortHandle::new();
+        let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+        let detach_trigger = detach_handle.clone();
+        let command = "printf 'start\\n'; sleep 0.1; i=0; while [ $i -lt 1500 ]; do printf '进度更新行-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done";
+        let outcome = execute_detachable(
+            ShellRequest {
+                command: command.into(),
+                cwd: directory.path().into(),
+                timeout: Some(Duration::from_secs(10)),
+                shell_path: Some("/bin/sh".into()),
+                abort_signal,
+                on_chunk: Some(Arc::new(move |chunk| {
+                    if chunk.text.contains("start") {
+                        detach_trigger.detach();
+                    }
+                })),
+            },
+            BTreeMap::new(),
+            detach_signal,
+        )
+        .await
+        .unwrap();
+        let ShellOutcome::Detached(detached) = outcome else {
+            panic!("expected detached shell");
+        };
+        let log_path = detached.output_path().to_path_buf();
+        let (_cancel, cancel_signal) = AbortHandle::new();
+        let result = detached
+            .run_to_completion(cancel_signal, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        let full = std::fs::read_to_string(&log_path).unwrap();
+        assert!(full.len() > MAX_OUTPUT_BYTES);
+        assert!(full.contains("进度更新行-0000"));
+        assert!(full.contains("进度更新行-1499"));
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_shell_flushes_quiet_burst_to_log_and_callback_before_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_abort, abort_signal) = AbortHandle::new();
+        let (detach_handle, detach_signal) = pi_core::DetachHandle::new();
+        let detach_trigger = detach_handle.clone();
+        // Emit initial line, wait briefly for detach, emit a single burst, then stay silent for 2s.
+        let command = "printf 'boot\\n'; sleep 0.12; printf 'Listening on :3000\\n'; sleep 2";
+        let outcome = execute_detachable(
+            ShellRequest {
+                command: command.into(),
+                cwd: directory.path().into(),
+                timeout: Some(Duration::from_secs(10)),
+                shell_path: Some("/bin/sh".into()),
+                abort_signal,
+                on_chunk: Some(Arc::new(move |chunk| {
+                    if chunk.text.contains("boot") {
+                        detach_trigger.detach();
+                    }
+                })),
+            },
+            BTreeMap::new(),
+            detach_signal,
+        )
+        .await
+        .unwrap();
+        let ShellOutcome::Detached(detached) = outcome else {
+            panic!("expected detached shell");
+        };
+        let log_path = detached.output_path().to_path_buf();
+        let (cancel_handle, cancel_signal) = AbortHandle::new();
+        let callback_tail = Arc::new(Mutex::new(String::new()));
+        let callback_tail_clone = Arc::clone(&callback_tail);
+        let worker = tokio::spawn(async move {
+            detached
+                .run_to_completion(cancel_signal, move |progress| {
+                    *callback_tail_clone.lock().unwrap() = progress.output_tail;
+                })
+                .await
+        });
+
+        // Within 700ms (well before the 2s quiet sleep ends), BOTH the on-disk temp log and
+        // on_update callback must reflect "Listening on :3000".
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut saw_on_disk = false;
+        let mut saw_in_callback = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&log_path)
+                && text.contains("Listening on :3000")
+            {
+                saw_on_disk = true;
+            }
+            if callback_tail.lock().unwrap().contains("Listening on :3000") {
+                saw_in_callback = true;
+            }
+            if saw_on_disk && saw_in_callback {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        cancel_handle.abort();
+        let _ = worker.await;
+        let _ = std::fs::remove_file(&log_path);
+        assert!(
+            saw_on_disk,
+            "quiet burst must flush from BufWriter to temp log file before exit"
+        );
+        assert!(
+            saw_in_callback,
+            "quiet burst must be delivered to on_update callback before exit"
+        );
     }
 }

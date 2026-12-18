@@ -307,6 +307,9 @@ impl PiRuntime {
             match outcome.stop {
                 AgentLoopStop::Completed => EphemeralSessionStatus::Completed,
                 AgentLoopStop::Aborted => EphemeralSessionStatus::Aborted,
+                AgentLoopStop::Suspended => {
+                    EphemeralSessionStatus::Suspended(outcome.suspend_reason)
+                }
                 AgentLoopStop::MaxToolIterations => {
                     EphemeralSessionStatus::Failed("maximum tool iterations exceeded".to_string())
                 }

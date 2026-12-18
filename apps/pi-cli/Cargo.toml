@@ -64,6 +64,7 @@ pi-runtime = { workspace = true, features = ["ratatui"] }
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true
+pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
 pi-plugin-openai.workspace = true
@@ -95,6 +96,7 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
+pi-plugin-bash.workspace = true
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true
 pi-plugin-tidy = { workspace = true, features = ["ratatui"] }

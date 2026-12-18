@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_core::{
-    AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, RunId, ToolCall,
-    ToolCallId, ToolExecutionMode, ToolResult, Usage,
+    AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal, RunId,
+    ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
 };
 use pi_plugin::{LazyToolCatalog, NestedToolExecutor, NestedToolResult, ToolError};
 use serde_json::value::RawValue;
@@ -180,6 +180,7 @@ impl InvocationNestedExecutor {
             .emit_start(&call, &signal, Arc::clone(&events))
             .await
             .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let nested_detach = DetachSignal::none();
         let prepared = scheduler
             .prepare_call(
                 &self.run_id,
@@ -189,6 +190,7 @@ impl InvocationNestedExecutor {
                 0,
                 call,
                 &signal,
+                &nested_detach,
                 Arc::clone(&events),
             )
             .await;

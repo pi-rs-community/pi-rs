@@ -761,7 +761,9 @@ impl AcpState {
                     )
                     .await?;
                     return Ok(acp::PromptResponse::new(match outcome.stop {
-                        AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => acp::StopReason::EndTurn,
+                        AgentLoopStop::Completed
+                        | AgentLoopStop::TerminatedByTools
+                        | AgentLoopStop::Suspended => acp::StopReason::EndTurn,
                         AgentLoopStop::Aborted => acp::StopReason::Cancelled,
                         AgentLoopStop::ProviderError => acp::StopReason::Refusal,
                         AgentLoopStop::MaxToolIterations => acp::StopReason::MaxTurnRequests,

@@ -10,6 +10,6 @@ pub use events::{
     BeforeAgentStartEvent, BeforeAgentStartPatch, ContextEvent, ContextHookBatch, ContextPatch,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageEndPatch,
     MessageStartEvent, MessageUpdateEvent, Plugin, ToolCallBlock, ToolCallEvent, ToolCallPatch,
-    ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent,
-    ToolResultPatch, TurnEndEvent, TurnStartEvent,
+    ToolCallSuspend, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent,
+    ToolResultEvent, ToolResultPatch, TurnEndEvent, TurnStartEvent,
 };

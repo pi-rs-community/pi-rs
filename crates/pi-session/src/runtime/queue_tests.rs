@@ -948,6 +948,7 @@ async fn message_started_serializes_with_concurrent_edit_queue_and_never_commits
                     active_tools: Vec::new(),
                 },
                 stop: AgentLoopStop::Completed,
+                suspend_reason: None,
             }),
         )
         .await

@@ -6,13 +6,14 @@ use std::time::Instant;
 use pi_agent::{AgentLoopStop, AgentStateSnapshot};
 use pi_core::{
     AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
-    Message, StreamEvent, ToolCallId, Usage, UsageCost, UserMessage,
+    Message, StreamEvent, SuspendHandle, SuspendReason, SuspendSignal, ToolCallId, Usage,
+    UsageCost, UserMessage,
 };
 use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionId,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
-    IsolatedSessionProgressSubscription, IsolatedSessionTurnId, IsolatedToolProgressStatus,
-    IsolatedToolProgressStep,
+    IsolatedSessionProgressSubscription, IsolatedSessionStop, IsolatedSessionTurnId,
+    IsolatedToolProgressStatus, IsolatedToolProgressStep,
 };
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
@@ -117,7 +118,13 @@ struct IsolatedTurnState {
 struct IsolatedTurnRun {
     result: watch::Receiver<Option<IsolatedResult>>,
     abort: AbortHandle,
+    suspend: SuspendHandle,
     task: tokio::sync::Mutex<Option<OwnedTask<()>>>,
+}
+
+enum IsolatedTurnInput {
+    Messages(Vec<Message>),
+    ContinueSuspended,
 }
 
 /// Dropping a Tokio JoinHandle detaches it. Managed turn tasks instead cancel
@@ -143,6 +150,24 @@ impl Drop for TerminalResult {
 }
 
 impl IsolatedSessionRun {
+    fn suspend_active(&self, reason: SuspendReason) {
+        let turn = {
+            let state = self
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .active
+                .as_ref()
+                .and_then(|id| state.turns.get(id))
+                .cloned()
+        };
+        if let Some(turn) = turn {
+            turn.suspend.suspend(reason.clone());
+            let _ = self.session.suspend(reason);
+        }
+    }
+
     fn abort_active(&self) {
         let turn = {
             let state = self
@@ -259,7 +284,7 @@ impl IsolatedSessionRegistry {
                 &run,
                 &mut state,
                 initial_turn_id,
-                vec![user_message(input)],
+                IsolatedTurnInput::Messages(vec![user_message(input)]),
                 Some(launch_signal),
             )
         };
@@ -419,8 +444,13 @@ impl IsolatedSessionRegistry {
             let turn_id = IsolatedSessionTurnId::new(uuid::Uuid::now_v7().to_string());
             let mut messages = std::mem::take(&mut state.mailbox);
             messages.push(clone_message(&message)?);
-            let (admitted, readiness) =
-                start_turn_locked(&run, &mut state, turn_id.clone(), messages, None);
+            let (admitted, readiness) = start_turn_locked(
+                &run,
+                &mut state,
+                turn_id.clone(),
+                IsolatedTurnInput::Messages(messages),
+                None,
+            );
             break (turn_id, admitted, readiness);
         };
         wait_until_turn_admitted(&mut admitted, &mut readiness).await;
@@ -428,6 +458,75 @@ impl IsolatedSessionRegistry {
             turn_id,
             started: true,
         })
+    }
+
+    pub(crate) async fn continue_suspended(
+        &self,
+        owner_registration_id: &str,
+        id: &IsolatedSessionId,
+    ) -> Result<IsolatedFollowUpReceipt, String> {
+        let run = self.owned_session(owner_registration_id, id)?;
+        let (turn_id, mut admitted, mut readiness) = {
+            let mut state = run
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.active.is_some() {
+                return Err(format!(
+                    "isolated session {} already has an active turn",
+                    id.as_str()
+                ));
+            }
+            let turn_id = IsolatedSessionTurnId::new(uuid::Uuid::now_v7().to_string());
+            let mailbox = std::mem::take(&mut state.mailbox);
+            let input = if mailbox.is_empty() {
+                IsolatedTurnInput::ContinueSuspended
+            } else {
+                IsolatedTurnInput::Messages(mailbox)
+            };
+            let (admitted, readiness) =
+                start_turn_locked(&run, &mut state, turn_id.clone(), input, None);
+            (turn_id, admitted, readiness)
+        };
+        wait_until_turn_admitted(&mut admitted, &mut readiness).await;
+        Ok(IsolatedFollowUpReceipt {
+            turn_id,
+            started: true,
+        })
+    }
+
+    pub(crate) fn suspend_turn(
+        &self,
+        owner_registration_id: &str,
+        id: &IsolatedSessionId,
+        turn_id: &IsolatedSessionTurnId,
+        reason: SuspendReason,
+    ) -> Result<(), String> {
+        let run = self.owned_session(owner_registration_id, id)?;
+        let turn = run.turn(turn_id)?;
+        turn.suspend.suspend(reason.clone());
+        let is_active = run
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .as_ref()
+            == Some(turn_id);
+        if is_active {
+            let _ = run.session.suspend(reason);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn suspend(
+        &self,
+        owner_registration_id: &str,
+        id: &IsolatedSessionId,
+        reason: SuspendReason,
+    ) -> Result<(), String> {
+        self.owned_session(owner_registration_id, id)?
+            .suspend_active(reason);
+        Ok(())
     }
 
     pub(crate) fn abort_turn(
@@ -600,7 +699,7 @@ fn start_turn_locked(
     run: &Arc<IsolatedSessionRun>,
     state: &mut IsolatedTurnState,
     turn_id: IsolatedSessionTurnId,
-    input: Vec<Message>,
+    input: IsolatedTurnInput,
     launch_signal: Option<AbortSignal>,
 ) -> (
     watch::Receiver<bool>,
@@ -610,6 +709,7 @@ fn start_turn_locked(
     let (admitted_sender, admitted) = watch::channel(false);
     let (result_sender, result) = watch::channel(None);
     let (abort, abort_signal) = AbortHandle::new();
+    let (suspend, suspend_signal) = SuspendHandle::new();
     let session = run.session.clone();
     let session_id = session.id();
     let prompt = OwnedTask(tokio::spawn(async move {
@@ -620,6 +720,7 @@ fn start_turn_locked(
             admitted_sender,
             launch_signal,
             abort_signal,
+            suspend_signal,
         )
         .await
     }));
@@ -644,6 +745,7 @@ fn start_turn_locked(
         Arc::new(IsolatedTurnRun {
             result: result.clone(),
             abort,
+            suspend,
             task: tokio::sync::Mutex::new(Some(task)),
         }),
     );
@@ -696,10 +798,11 @@ async fn wait_until_turn_admitted(
 async fn run_prompt(
     session: Session,
     session_id: String,
-    input: Vec<Message>,
+    input: IsolatedTurnInput,
     admitted: watch::Sender<bool>,
     launch_signal: Option<AbortSignal>,
     abort_signal: AbortSignal,
+    suspend_signal: SuspendSignal,
 ) -> IsolatedResult {
     if launch_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return Err("isolated session launch was cancelled".to_string());
@@ -710,10 +813,43 @@ async fn run_prompt(
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
-    let mut prompt = std::pin::pin!(session.run_messages_with_receipt(input, move || {
-        admitted.send_replace(true);
-    }));
-    let (result, launch_cancelled) = if let Some(launch_signal) = launch_signal {
+    let prompt_future = async {
+        match input {
+            IsolatedTurnInput::Messages(messages) => {
+                session
+                    .run_messages_with_receipt(messages, move || {
+                        admitted.send_replace(true);
+                    })
+                    .await
+            }
+            IsolatedTurnInput::ContinueSuspended => {
+                let first_admitted = admitted.clone();
+                match session
+                    .continue_suspended_with_receipt(move || {
+                        first_admitted.send_replace(true);
+                    })
+                    .await?
+                {
+                    Some(outcome) => Ok(outcome),
+                    None => {
+                        session
+                            .run_messages_with_receipt(
+                                vec![user_message(CustomMessageContent::Text(
+                                    "Continue and complete your task from where you paused."
+                                        .to_owned(),
+                                ))],
+                                move || {
+                                    admitted.send_replace(true);
+                                },
+                            )
+                            .await
+                    }
+                }
+            }
+        }
+    };
+    let mut prompt = std::pin::pin!(prompt_future);
+    let (result, launch_cancelled) = if let Some(ref launch_signal) = launch_signal {
         tokio::select! {
             biased;
             () = launch_signal.wait() => {
@@ -722,6 +858,19 @@ async fn run_prompt(
             () = abort_signal.wait() => {
                 (finish_cancelled_prompt(&session, prompt.as_mut()).await, false)
             }
+            () = suspend_signal.wait() => {
+                let reason = suspend_signal
+                    .reason()
+                    .unwrap_or_else(|| SuspendReason::user_paused("Session suspended"));
+                finish_suspended_prompt(
+                    &session,
+                    reason,
+                    Some(launch_signal),
+                    &abort_signal,
+                    prompt.as_mut(),
+                )
+                .await
+            }
             result = &mut prompt => (result, false),
         }
     } else {
@@ -729,6 +878,19 @@ async fn run_prompt(
             biased;
             () = abort_signal.wait() => {
                 (finish_cancelled_prompt(&session, prompt.as_mut()).await, false)
+            }
+            () = suspend_signal.wait() => {
+                let reason = suspend_signal
+                    .reason()
+                    .unwrap_or_else(|| SuspendReason::user_paused("Session suspended"));
+                finish_suspended_prompt(
+                    &session,
+                    reason,
+                    None,
+                    &abort_signal,
+                    prompt.as_mut(),
+                )
+                .await
             }
             result = &mut prompt => (result, false),
         }
@@ -743,10 +905,20 @@ async fn run_prompt(
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
+    let stop = match outcome.stop {
+        AgentLoopStop::Aborted => IsolatedSessionStop::Aborted,
+        AgentLoopStop::Suspended => IsolatedSessionStop::Suspended {
+            reason: outcome
+                .suspend_reason
+                .or_else(|| suspend_signal.reason())
+                .unwrap_or_else(|| SuspendReason::user_paused("Session suspended")),
+        },
+        _ => IsolatedSessionStop::Completed,
+    };
     Ok(IsolatedSessionOutcome {
         session_id,
         messages: outcome.new_messages,
-        aborted: outcome.stop == AgentLoopStop::Aborted,
+        stop,
         usage: usage_delta(&after, &before),
     })
 }
@@ -795,6 +967,48 @@ async fn finish_cancelled_prompt<F: Future>(
         result
     })
     .await
+}
+
+async fn finish_suspended_prompt<F: Future>(
+    session: &Session,
+    reason: SuspendReason,
+    launch_signal: Option<&AbortSignal>,
+    abort_signal: &AbortSignal,
+    mut prompt: std::pin::Pin<&mut F>,
+) -> (F::Output, bool) {
+    enum SuspendWait<T> {
+        LaunchAborted,
+        TurnAborted,
+        Finished(T),
+    }
+
+    let outcome = {
+        let mut suspending = std::pin::pin!(poll_fn(|context| {
+            let _ = session.suspend(reason.clone());
+            let result = prompt.as_mut().poll(context);
+            let _ = session.suspend(reason.clone());
+            result
+        }));
+        if let Some(launch_signal) = launch_signal {
+            tokio::select! {
+                biased;
+                () = launch_signal.wait() => SuspendWait::LaunchAborted,
+                () = abort_signal.wait() => SuspendWait::TurnAborted,
+                result = &mut suspending => SuspendWait::Finished(result),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = abort_signal.wait() => SuspendWait::TurnAborted,
+                result = &mut suspending => SuspendWait::Finished(result),
+            }
+        }
+    };
+    match outcome {
+        SuspendWait::LaunchAborted => (finish_cancelled_prompt(session, prompt).await, true),
+        SuspendWait::TurnAborted => (finish_cancelled_prompt(session, prompt).await, false),
+        SuspendWait::Finished(result) => (result, false),
+    }
 }
 
 const MAX_SNAPSHOT_PROGRESS_STEPS: usize = 32;
