@@ -2221,15 +2221,15 @@ fn tidy_standalone_expanded_tool_scroll_clips_in_rail_and_frame_with_aligned_nes
             "bottom border scroll indicator missing in {:?}",
             rendered[13]
         );
-        let content_w = (host.width - host.pad * 2) - 4;
+        let content_w = host.width - 2 - host.pad.min(1) * 2;
         assert_eq!(
             block.scroll_regions.as_ref(),
             &vec![pi_plugin::ratatui::TuiScrollRegion {
                 key: 0,
                 line_start: 1,
                 line_end: 13,
-                col_start: host.pad + 2,
-                col_end: host.pad + 2 + content_w,
+                col_start: 1 + host.pad.min(1),
+                col_end: 1 + host.pad.min(1) + content_w,
                 total_lines: 61,
                 offset: 0,
             }]
@@ -2549,11 +2549,11 @@ fn tidy_open_turn_rail_shifts_boxed_tool_scroll_regions_right_by_two_columns() {
         .find(|b| b.transcript_index == Some(1))
         .expect("railed tool block");
     assert_eq!(railed_tool.scroll_regions.len(), 1);
-    // Normal tool card content starts at `pad + 2 = 3`; open-turn rail for a boxed card adds
-    // `"│ "` (`TURN_RAIL_BOX_CELLS = 2`) -> shifts right by 2 -> col `pad + 4`.
+    // Normal tool card content starts at `1 + inner_pad_x = 2` (flush outer edges); open-turn rail
+    // for a boxed card adds `"│ "` (`TURN_RAIL_BOX_CELLS = 2`) -> shifts right by 2 -> col `4`.
     assert_eq!(
         railed_tool.scroll_regions[0].col_start,
-        host.pad + 4,
+        1 + host.pad.min(1) + 2,
         "open-turn box rail must shift scroll region right by 2 cols"
     );
     let _ = plugin;
@@ -2712,26 +2712,26 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
     };
 
     // 1. Rail style with open groups above and below pinned `edit`:
-    //    - Intermediate text keeps a 1-cell space after open-turn `│` (`" │ Updating..."`).
-    //    - Group gutter sits at col `pad + 2` (`" │ │ ..."`).
-    //    - Pinned `edit` top & bottom rules start at col `pad + 2` (`" │ ── ..."`), NEVER
+    //    - Intermediate text keeps a 1-cell space after open-turn `│` (`"│ Updating..."`).
+    //    - Group gutter sits at col `2` (`"│ │ ..."`).
+    //    - Pinned `edit` top & bottom rules start at col `2` (`"│ ── ..."`), NEVER
     //      colliding into `│├─` and NEVER turning open-sided `─` into dangling `├`.
     //    - Copy-chip hit-spot aligns with the actual chip glyph column.
-    //    - Final reply still connects the open-turn rail (`" ├─ "` -> `" │ "` -> `" ╰─"`).
+    //    - Final reply still connects the open-turn rail (`"├─ "` -> `"│ "` -> `"╰─"`).
     {
         let (host, layout) = open_turn(TidyStyle::Rail, true);
         let full_text = layout_text(&layout);
         assert!(
-            full_text.contains(" │ Updating models.json."),
+            full_text.contains("│ Updating models.json."),
             "intermediate assistant text must have a space after open-turn rail:\n{full_text}"
         );
         assert!(
-            full_text.contains(" │ ▾ 1 call"),
-            "open group header must align at pad + 2:\n{full_text}"
+            full_text.contains("│ ▾ 1 call"),
+            "open group header must align at col 2:\n{full_text}"
         );
         assert!(
-            full_text.contains(" │ │ "),
-            "open group gutter must align at pad + 2:\n{full_text}"
+            full_text.contains("│ │ "),
+            "open group gutter must align at col 2:\n{full_text}"
         );
         let edit_block = layout
             .blocks
@@ -2741,12 +2741,12 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
         let top_plain = edit_block.lines[0].to_string();
         let bot_plain = edit_block.lines.last().unwrap().to_string();
         assert!(
-            top_plain.starts_with(" │ ── "),
-            "rail pinned edit top must start with ` │ ── ` (no `│├─` collision or dangling `├`): {top_plain:?}\n{full_text}"
+            top_plain.starts_with("│ ── "),
+            "rail pinned edit top must start with `│ ── ` (no `│├─` collision or dangling `├`): {top_plain:?}\n{full_text}"
         );
         assert!(
-            bot_plain.starts_with(" │ ──"),
-            "rail pinned edit bottom must start with ` │ ──` (no dangling `├`): {bot_plain:?}\n{full_text}"
+            bot_plain.starts_with("│ ──"),
+            "rail pinned edit bottom must start with `│ ──` (no dangling `├`): {bot_plain:?}\n{full_text}"
         );
         let reply_block = layout
             .blocks
@@ -2759,7 +2759,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
             "railed pinned box right edge must match final reply right edge"
         );
         assert!(
-            reply_block.lines[0].to_string().starts_with(" ├─ "),
+            reply_block.lines[0].to_string().starts_with("├─ "),
             "rail final reply still connects to open-turn rail:\n{full_text}"
         );
         assert!(
@@ -2768,7 +2768,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                 .last()
                 .unwrap()
                 .to_string()
-                .starts_with(" ╰─"),
+                .starts_with("╰─"),
             "rail final reply still closes open-turn rail:\n{full_text}"
         );
         let chip_spot = edit_block
@@ -2796,7 +2796,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
     }
 
     // 2. Frame style with open groups above and below pinned `edit`:
-    //    - Pinned box joins both corners at col `pad + 2` (`" │ ├─ ... ╮"` and `" │ ├─...╯"`),
+    //    - Pinned box joins both corners at col `2` (`"│ ├─ ... ╮"` and `"│ ├─...╯"`),
     //      preserving the `edit` box's own border style (not overwritten to `BorderMuted`).
     {
         let (host, layout) = open_turn(TidyStyle::Frame, true);
@@ -2809,12 +2809,12 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
         let top_plain = edit_block.lines[0].to_string();
         let bot_plain = edit_block.lines.last().unwrap().to_string();
         assert!(
-            top_plain.starts_with(" │ ├─ ") && top_plain.ends_with('╮'),
-            "frame pinned edit top must join group rail at pad + 2: {top_plain:?}\n{full_text}"
+            top_plain.starts_with("│ ├─ ") && top_plain.ends_with('╮'),
+            "frame pinned edit top must join group rail at col 2: {top_plain:?}\n{full_text}"
         );
         assert!(
-            bot_plain.starts_with(" │ ├─") && bot_plain.ends_with('╯'),
-            "frame pinned edit bottom must join group rail at pad + 2: {bot_plain:?}\n{full_text}"
+            bot_plain.starts_with("│ ├─") && bot_plain.ends_with('╯'),
+            "frame pinned edit bottom must join group rail at col 2: {bot_plain:?}\n{full_text}"
         );
         let expected_edit_border = host
             .theme()
@@ -2843,12 +2843,12 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
         let top_plain = edit_block.lines[0].to_string();
         let bot_plain = edit_block.lines.last().unwrap().to_string();
         assert!(
-            top_plain.starts_with(" │ ╭─ ") && top_plain.ends_with('╮'),
-            "folded neighbors keep ` │ ╭─ `: {top_plain:?}"
+            top_plain.starts_with("│ ╭─ ") && top_plain.ends_with('╮'),
+            "folded neighbors keep `│ ╭─ `: {top_plain:?}"
         );
         assert!(
-            bot_plain.starts_with(" │ ╰─") && bot_plain.ends_with('╯'),
-            "folded neighbors keep ` │ ╰─`: {bot_plain:?}"
+            bot_plain.starts_with("│ ╰─") && bot_plain.ends_with('╯'),
+            "folded neighbors keep `│ ╰─`: {bot_plain:?}"
         );
     }
 }
@@ -2856,8 +2856,8 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
 #[test]
 fn pinned_tool_outside_open_turn_keeps_unjoined_corners() {
     for (style, expected_top, expected_bot) in [
-        (TidyStyle::Frame, " ╭─ ", " ╰─"),
-        (TidyStyle::Rail, " ── ", " ──"),
+        (TidyStyle::Frame, "╭─ ", "╰─"),
+        (TidyStyle::Rail, "── ", "──"),
     ] {
         let (_plugin, reg) = build_tidy_registry(TidyConfig {
             style,
@@ -3123,4 +3123,123 @@ fn tidy_renders_linked_shell_background_activity_on_bash_group() {
         rendered.contains("running") && rendered.contains("15s"),
         "expected Tidy compact group header/row to show linked shell running duration, got:\n{rendered}"
     );
+}
+
+#[test]
+fn tidy_cards_span_full_width_and_map_output_pad_to_inner_padding() {
+    for (style, pad, expected_body_prefix, expected_quote_chip_present) in [
+        (TidyStyle::Frame, 1usize, "│ hello world", true),
+        (TidyStyle::Frame, 0usize, "│hello world", true),
+        (TidyStyle::Rail, 1usize, "  hello world", true),
+        (TidyStyle::Rail, 0usize, " hello world", true),
+    ] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style,
+            collapse_turns: TidyCollapseTurns::AfterRun,
+            ..TidyConfig::default()
+        });
+        let entries = vec![
+            TranscriptEntry {
+                index: 0,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::User {
+                    text: "ping".into(),
+                },
+                meta: TranscriptEntryMeta::default(),
+            },
+            TranscriptEntry {
+                index: 1,
+                item_version: 0,
+                meta_version: 0,
+                kind: TranscriptEntryKind::Assistant {
+                    thinking: String::new(),
+                    text: "hello world\n\n> quoted note".into(),
+                    segments: vec![TranscriptAssistantSegment::Text(
+                        "hello world\n\n> quoted note".into(),
+                    )],
+                    streaming: false,
+                    error: None,
+                },
+                meta: TranscriptEntryMeta {
+                    model: Some("test-model".into()),
+                    ..TranscriptEntryMeta::default()
+                },
+            },
+        ];
+        let mut host = MockHost::new(Arc::clone(&reg), entries);
+        host.width = 60;
+        host.pad = pad;
+
+        let layout = host.run_layout();
+        let reply = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(1))
+            .expect("final reply block");
+        let top = reply.lines[0].to_string();
+        assert_eq!(
+            crate::tui::chrome::line_width(&reply.lines[0]),
+            host.width,
+            "{style:?} pad={pad} top border must span full viewport width: {top:?}"
+        );
+        match style {
+            TidyStyle::Frame => {
+                assert!(top.starts_with("╭─"), "{top:?}");
+                assert!(top.ends_with('╮'), "{top:?}");
+            }
+            TidyStyle::Rail => {
+                assert!(top.starts_with("──"), "{top:?}");
+                assert!(top.ends_with('─'), "{top:?}");
+            }
+        }
+        let body_row = reply
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .find(|line| line.contains("hello world"))
+            .expect("body line");
+        assert!(
+            body_row.starts_with(expected_body_prefix),
+            "{style:?} pad={pad}: expected {expected_body_prefix:?}, got {body_row:?}"
+        );
+        if style == TidyStyle::Frame {
+            // Symmetric inner horizontal padding (`outputPad` on both left and right):
+            // content width is `width - 2 - 2 * pad`.
+            let expected_content_w = host.width - 2 - pad * 2;
+            let fill_row = reply
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .find(|line| line.contains("hello world"))
+                .expect("body line");
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(fill_row.as_str()),
+                host.width
+            );
+            let pad_str = " ".repeat(pad);
+            assert!(
+                fill_row.ends_with('│')
+                    && unicode_width::UnicodeWidthStr::width(
+                        fill_row
+                            .trim_start_matches('│')
+                            .trim_end_matches('│')
+                            .strip_prefix(&pad_str)
+                            .and_then(|s| s.strip_suffix(&pad_str))
+                            .unwrap()
+                    ) == expected_content_w,
+                "{style:?} pad={pad}: expected symmetric inner content width {expected_content_w} in {fill_row:?}"
+            );
+        }
+        let quote_chips = reply
+            .spots
+            .iter()
+            .filter(|s| s.action_id == ACTION_COPY_CHIP && s.line > 0)
+            .count();
+        assert_eq!(
+            quote_chips > 0,
+            expected_quote_chip_present,
+            "{style:?} pad={pad} blockquote copy chip spot"
+        );
+    }
 }

@@ -35,7 +35,7 @@ use crate::nested_calls::nested_run_of;
 use super::super::chrome::{
     ACTION_GROUP_HEADER, ACTION_GROUP_THOUGHT_ROW, ACTION_GROUP_TOOL_ROW, TidyFrameOptions,
     clip_spans_to_width, line_width, make_spot, render_tidy_frame_lines, spans_width,
-    trim_blank_line_edges_with_offset,
+    tidy_frame_chrome_width, tidy_inner_pad_x, trim_blank_line_edges_with_offset,
 };
 use super::super::state::TidyUiState;
 use super::super::turns::{AnchoredDelegateNotice, render_anchored_notice_rows};
@@ -738,7 +738,8 @@ pub(crate) fn render_standalone_thinking_segment(
     Option<Arc<dyn Any + Send + Sync>>,
 ) {
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
     let expanded = ui_state.thought_expanded(transcript_index, segment_index);
@@ -748,7 +749,8 @@ pub(crate) fn render_standalone_thinking_segment(
     let payload = format!("\n{transcript_index}\n{segment_index}");
 
     if expanded {
-        let inner_w = width.saturating_sub(pad.saturating_mul(2) + 4).max(8);
+        let chrome_w = tidy_frame_chrome_width(inner_pad_x);
+        let inner_w = width.saturating_sub(chrome_w).max(8);
         let thinking_style = theme
             .fg(ThemeToken::ThinkingText)
             .add_modifier(Modifier::ITALIC);
@@ -776,12 +778,8 @@ pub(crate) fn render_standalone_thinking_segment(
             Some(g) => format!("{g} thinking"),
             None => "thinking".to_string(),
         };
-        let mut opts = TidyFrameOptions::new(
-            TidyStyle::Frame,
-            width.saturating_sub(pad.saturating_mul(2)).max(6),
-            pad,
-            border_style,
-        );
+        let mut opts = TidyFrameOptions::new(TidyStyle::Frame, width.max(6), pad, border_style);
+        opts.inner_pad_x = inner_pad_x;
         opts.title_spans = vec![Span::styled(
             label,
             border_style.add_modifier(Modifier::ITALIC),
@@ -845,7 +843,7 @@ pub(crate) fn render_tool_group_block(
 ) -> (RenderedBlock, Option<u64>) {
     let now = Instant::now();
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
     let width_usize = width.max(1);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;

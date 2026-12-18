@@ -31,7 +31,7 @@ use super::super::chrome::{
     ACTION_NOTICE_ROW, ACTION_QUOTE_CHIP, ACTION_TURN_HEADER, FRAME_PADDING_Y, TidyFrameOptions,
     clip_spans_to_width, close_bottom_rail_corner, decode_copy_chip_payload, join_top_rail_corner,
     make_copy_chip_spot, make_spot, message_header_spans, render_tidy_frame_lines, spans_width,
-    trim_blank_line_edges_with_offset,
+    tidy_frame_chrome_width, tidy_inner_pad_x, trim_blank_line_edges_with_offset,
 };
 use super::super::groups::{tool_color_style, tool_kind_name};
 use super::super::state::TidyUiState;
@@ -91,7 +91,7 @@ pub(super) fn render_turn_summary_block(
     host: &dyn TuiHost,
 ) -> RenderedBlock {
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
     let width_usize = width.max(1);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
@@ -549,10 +549,12 @@ pub(super) fn render_final_reply_block(
     }
 
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let width_usize = width.max(1);
-    let available = width_usize.saturating_sub(pad.saturating_mul(2)).max(6);
-    let inner_w = available.saturating_sub(4).max(1);
+    let available = width_usize.max(6);
+    let chrome_w = tidy_frame_chrome_width(inner_pad_x);
+    let inner_w = available.saturating_sub(chrome_w).max(1);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
     let is_closed_frame = frame_style == TidyStyle::Frame;
@@ -645,6 +647,7 @@ pub(super) fn render_final_reply_block(
     let chip_copied = copied_chip.as_deref() == Some(reply_chip_id.as_str());
 
     let mut opts = TidyFrameOptions::new(frame_style, available, pad, border_style);
+    opts.inner_pad_x = inner_pad_x;
     opts.lead = lead;
     opts.title_spans = title_spans;
     opts.copy_chip = Some((reply_chip_id, reply_markdown));
@@ -655,9 +658,9 @@ pub(super) fn render_final_reply_block(
     opts.chip_copied = chip_copied;
 
     let (mut frame_lines, mut spots) = render_tidy_frame_lines(body_lines, &opts, theme);
-    let body_row_offset = 1 + opts.padding_top;
+    let body_row_offset = opts.body_row_offset();
     let body_row_end = frame_lines.len().saturating_sub(1 + opts.padding_bottom);
-    let body_col_offset = pad + 2;
+    let body_col_offset = opts.body_col_offset();
 
     // Place blockquote copy chips (inside the quote line for closed frames so the outer frame wall
     // stays unbroken, or in the open left gutter for rail style) and shift remaining spots.
@@ -683,6 +686,7 @@ pub(super) fn render_final_reply_block(
                         body_row_end,
                         inner_w,
                         body_col_offset,
+                        inner_pad_x,
                         ascii,
                         glyph,
                         chip_style,
@@ -695,14 +699,15 @@ pub(super) fn render_final_reply_block(
                             &q_text,
                         ));
                     }
-                } else if let Some(line) = frame_lines.get_mut(line_idx)
-                    && splice_rail_quote_chip(line, glyph, chip_style)
+                } else if !(rail_open && inner_pad_x == 0)
+                    && let Some(line) = frame_lines.get_mut(line_idx)
+                    && splice_rail_quote_chip(line, inner_pad_x, glyph, chip_style)
                 {
                     let chip_w = UnicodeWidthStr::width(glyph);
                     spots.push(make_copy_chip_spot(
                         line_idx,
-                        pad + 1,
-                        pad + 1 + chip_w,
+                        pad + inner_pad_x,
+                        pad + inner_pad_x + chip_w,
                         &q_chip_id,
                         &q_text,
                     ));
@@ -750,12 +755,24 @@ pub(super) fn render_final_reply_block(
 fn split_closed_frame_row(
     line: &Line<'static>,
     side_str: &str,
+    inner_pad_x: usize,
 ) -> Option<(Vec<Span<'static>>, Vec<Span<'static>>, Vec<Span<'static>>)> {
+    if inner_pad_x == 0 {
+        let left_idx = (0..line.spans.len()).find(|&i| line.spans[i].content == side_str)?;
+        let right_idx = (left_idx + 1..line.spans.len())
+            .rev()
+            .find(|&i| line.spans[i].content == side_str)?;
+        let left = line.spans[..=left_idx].to_vec();
+        let middle = line.spans[(left_idx + 1)..right_idx].to_vec();
+        let right = line.spans[right_idx..].to_vec();
+        return Some((left, middle, right));
+    }
+    let pad_str = " ".repeat(inner_pad_x);
     let left_idx = (0..line.spans.len().saturating_sub(1))
-        .find(|&i| line.spans[i].content == side_str && line.spans[i + 1].content == " ")?;
+        .find(|&i| line.spans[i].content == side_str && line.spans[i + 1].content == pad_str)?;
     let right_idx = (left_idx + 3..line.spans.len())
         .rev()
-        .find(|&i| line.spans[i].content == side_str && line.spans[i - 1].content == " ")?;
+        .find(|&i| line.spans[i].content == side_str && line.spans[i - 1].content == pad_str)?;
     let left = line.spans[..=left_idx + 1].to_vec();
     let middle = line.spans[(left_idx + 2)..(right_idx - 1)].to_vec();
     let right = line.spans[(right_idx - 1)..].to_vec();
@@ -776,8 +793,8 @@ fn trim_trailing_space_spans(spans: &mut Vec<Span<'static>>) {
     }
 }
 
-fn is_closed_frame_quote_row(line: &Line<'static>, side_str: &str) -> bool {
-    let Some((_, middle, _)) = split_closed_frame_row(line, side_str) else {
+fn is_closed_frame_quote_row(line: &Line<'static>, side_str: &str, inner_pad_x: usize) -> bool {
+    let Some((_, middle, _)) = split_closed_frame_row(line, side_str, inner_pad_x) else {
         return false;
     };
     middle
@@ -793,6 +810,7 @@ fn place_closed_frame_quote_chip(
     body_end: usize,
     content_w: usize,
     body_col_offset: usize,
+    inner_pad_x: usize,
     ascii: bool,
     glyph: &str,
     chip_style: Style,
@@ -809,12 +827,14 @@ fn place_closed_frame_quote_chip(
 
     let limit = body_end.min(frame_lines.len());
     let mut quote_end = quote_start + 1;
-    while quote_end < limit && is_closed_frame_quote_row(&frame_lines[quote_end], side_str) {
+    while quote_end < limit
+        && is_closed_frame_quote_row(&frame_lines[quote_end], side_str, inner_pad_x)
+    {
         quote_end += 1;
     }
 
     let try_place_on = |line: &mut Line<'static>, allow_clip: bool| -> Option<(usize, usize)> {
-        let (left, mut body, right) = split_closed_frame_row(line, side_str)?;
+        let (left, mut body, right) = split_closed_frame_row(line, side_str, inner_pad_x)?;
         trim_trailing_space_spans(&mut body);
         let mut used_w = spans_width(&body);
         if used_w + needed > content_w {
@@ -856,12 +876,22 @@ fn place_closed_frame_quote_chip(
         .map(|(col_start, col_end)| (quote_start, col_start, col_end))
 }
 
-fn splice_rail_quote_chip(line: &mut Line<'static>, glyph: &str, chip_style: Style) -> bool {
+fn splice_rail_quote_chip(
+    line: &mut Line<'static>,
+    inner_pad_x: usize,
+    glyph: &str,
+    chip_style: Style,
+) -> bool {
+    let lead_spaces = " ".repeat(1 + inner_pad_x);
     for idx in 0..line.spans.len() {
-        if line.spans[idx].content == "  " {
-            line.spans[idx] = Span::raw(" ");
-            line.spans
-                .insert(idx + 1, Span::styled(glyph.to_string(), chip_style));
+        if line.spans[idx].content == lead_spaces {
+            if inner_pad_x == 0 {
+                line.spans[idx] = Span::styled(glyph.to_string(), chip_style);
+            } else {
+                line.spans[idx] = Span::raw(" ".repeat(inner_pad_x));
+                line.spans
+                    .insert(idx + 1, Span::styled(glyph.to_string(), chip_style));
+            }
             return true;
         }
     }

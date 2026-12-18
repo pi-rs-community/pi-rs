@@ -250,6 +250,7 @@ impl Generation {
         self.runtime
             .prepare_model_configuration(Some(selection), Some(thinking_level))?
             .commit();
+        self.cache_warmer.cancel();
         self.events
             .publish_configuration(records, self.runtime.agent().state(), thinking_changed);
         if thinking_changed.is_some() {
@@ -292,6 +293,7 @@ impl Generation {
         self.runtime
             .prepare_model_configuration(None, Some(thinking_level))?
             .commit();
+        self.cache_warmer.cancel();
         self.events.publish_configuration(
             records,
             self.runtime.agent().state(),

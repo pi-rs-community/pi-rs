@@ -113,6 +113,11 @@ pub enum AgentSessionEvent {
     UsageRecorded {
         usage: Usage,
     },
+    /// A background prompt-cache warming refresh completed and recorded its cost.
+    CacheWarmed {
+        usage: Usage,
+        note: Option<String>,
+    },
     SessionInfoChanged {
         name: Option<String>,
     },
@@ -467,6 +472,10 @@ impl AgentSessionEventHub {
 
     pub(crate) fn publish_usage(&self, usage: Usage) {
         self.publish(AgentSessionEvent::UsageRecorded { usage }, |_| {});
+    }
+
+    pub(crate) fn publish_cache_warmed(&self, usage: Usage, note: Option<String>) {
+        self.publish(AgentSessionEvent::CacheWarmed { usage, note }, |_| {});
     }
 
     pub(crate) fn publish_configuration(

@@ -68,6 +68,14 @@ impl AgentTurnControl for LiveModelTurnControl {
         self.previous.should_stop_after_turn(context, signal).await
     }
 
+    fn on_provider_request(
+        &self,
+        provider_id: &pi_core::ProviderId,
+        request: &pi_plugin::ProviderRequest,
+    ) {
+        self.previous.on_provider_request(provider_id, request);
+    }
+
     async fn prepare_next_turn(
         &self,
         context: AgentTurnContext,

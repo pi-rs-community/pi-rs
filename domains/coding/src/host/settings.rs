@@ -6,16 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi::ReqwestTransportConfig;
+use pi::plugin::CacheRetention;
 use pi::runtime::{DiagnosticKind, QueueMode, ResourceDiagnostic};
 use pi::session::{
-    AutoRetrySettings, CompactionSettings, CompactionSettingsResolver, InitialModelRequest,
-    ModelSwitchPolicy, SessionError, SessionOptions, SessionSetting, SessionSettingsWriter,
+    AutoRetrySettings, CacheWarmingMode, CompactionSettings, CompactionSettingsResolver,
+    InitialModelRequest, ModelSwitchPolicy, SessionError, SessionOptions, SessionSetting,
+    SessionSettingsWriter,
 };
 use pi_core::{ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_plugin_openai::{CodexTransport, CodexTransportOptions};
 use pi_settings::{
-    QueueModeSetting, SettingsContext, SettingsManager, SettingsSnapshot, SettingsValues,
-    ThinkingLevelSetting, TransportSetting,
+    CacheRetentionSetting, CacheWarmingModeSetting, QueueModeSetting, SettingsContext,
+    SettingsManager, SettingsSnapshot, SettingsValues, ThinkingLevelSetting, TransportSetting,
 };
 
 use crate::{Config, expand_tilde_path};
@@ -264,6 +266,11 @@ impl GenerationSettings {
             "autocompleteMaxVisible": self.values.autocomplete_max_visible,
             "themeBackground": self.values.theme_background,
             "fullscreenCopyOnSelect": self.values.fullscreen_copy_on_select,
+            "cacheWarming": self.values.cache_warming.as_str(),
+            "notices": {
+                "cacheMisses": self.values.notices.cache_misses,
+                "cacheWarming": self.values.notices.cache_warming,
+            },
         });
         if let serde_json::Value::Object(target) = &mut base {
             merge_json_maps(target, &self.raw_effective);
@@ -434,6 +441,24 @@ pub(crate) fn settings_thinking_budgets(settings: &SettingsValues) -> Option<Thi
     })
 }
 
+pub(crate) fn settings_cache_retention(
+    retention: Option<CacheRetentionSetting>,
+) -> Option<CacheRetention> {
+    retention.map(|value| match value {
+        CacheRetentionSetting::None => CacheRetention::None,
+        CacheRetentionSetting::Short => CacheRetention::Short,
+        CacheRetentionSetting::Long => CacheRetention::Long,
+    })
+}
+
+pub(crate) fn settings_cache_warming_mode(mode: CacheWarmingModeSetting) -> CacheWarmingMode {
+    match mode {
+        CacheWarmingModeSetting::Off => CacheWarmingMode::Off,
+        CacheWarmingModeSetting::Streaming => CacheWarmingMode::Streaming,
+        CacheWarmingModeSetting::Idle => CacheWarmingMode::Idle,
+    }
+}
+
 pub(crate) fn session_compaction_settings(
     settings: pi_settings::CompactionSettings,
 ) -> CompactionSettings {
@@ -483,6 +508,7 @@ pub(crate) fn session_options(
             max_retries: settings.retry.max_retries,
             base_delay_ms: settings.retry.base_delay_ms,
         })
+        .cache_warming(settings_cache_warming_mode(settings.cache_warming))
         .initial_model(initial_model)
         .model_switch(ModelSwitchPolicy {
             scope_patterns: settings.enabled_models.clone().unwrap_or_default(),

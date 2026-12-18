@@ -3505,3 +3505,202 @@ fn named_theme_paints_canvas_and_tidy_code_surfaces_and_respects_theme_backgroun
     assert_eq!(reset_buf[(inline_x, inline_y)].bg, Color::Reset);
     assert_eq!(reset_buf[(code_x, code_y)].bg, Color::Reset);
 }
+
+#[test]
+fn cache_miss_and_warming_notices_respect_notice_settings_and_coalesce() {
+    let mut app = demo_app();
+    app.session.provider = "anthropic".to_string();
+    app.session.model = "claude-sonnet-4-6".to_string();
+    let mut model = pi_core::ModelSpec::new(
+        "anthropic",
+        "claude-sonnet-4-6",
+        "Claude Sonnet 4.6",
+        "anthropic-messages",
+    );
+    model.cost.cache_read = 0.30;
+    app.session.model_specs = vec![model];
+
+    let assistant_record = |id: &str, seq: u64, ts: i64, cache_read: u64, cache_write: u64| {
+        let msg = pi_core::AssistantMessage {
+            content: Vec::new(),
+            api: "anthropic-messages".to_string(),
+            provider: pi_core::ProviderId::new("anthropic"),
+            model: pi_core::ModelId::new("claude-sonnet-4-6"),
+            provider_thinking_level: None,
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pi_core::Usage {
+                input: 0,
+                output: 10,
+                cache_read,
+                cache_write,
+                total_tokens: 10 + cache_read + cache_write,
+                cost: pi_core::UsageCost {
+                    cache_read: cache_read as f64 * 0.30 / 1_000_000.0,
+                    cache_write: cache_write as f64 * 3.75 / 1_000_000.0,
+                    total: (cache_read as f64 * 0.30 + cache_write as f64 * 3.75) / 1_000_000.0,
+                    ..pi_core::UsageCost::default()
+                },
+                ..pi_core::Usage::default()
+            },
+            stop_reason: pi_core::StopReason::Stop,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            duration_ms: None,
+            thinking_level: None,
+            timestamp_ms: ts,
+        };
+        Arc::new(pi_session::SessionRecord {
+            id: id.to_string(),
+            parent_id: None,
+            timestamp_ms: ts,
+            seq,
+            entry: Arc::new(pi_session::SessionEntry::Message(
+                pi_session::MessageEntry {
+                    message: pi_session::AgentMessage::from_message(pi_core::Message::Assistant(
+                        Arc::new(msg),
+                    ))
+                    .unwrap(),
+                    terminate: false,
+                },
+            )),
+            raw: None,
+        })
+    };
+
+    // Notices default to off: neither cache miss nor warm events emit transcript notices.
+    assert!(!app.host.ui_settings.notices.cache_misses);
+    assert!(!app.host.ui_settings.notices.cache_warming);
+    app.apply_session_event(AgentSessionEvent::EntryAppended {
+        entry: assistant_record("e1", 1, 10_000, 0, 50_000),
+        origin: pi_session::EntryAppendOrigin::Agent,
+    });
+    app.apply_session_event(AgentSessionEvent::EntryAppended {
+        entry: assistant_record("e2", 2, 400_000, 0, 51_000),
+        origin: pi_session::EntryAppendOrigin::Agent,
+    });
+    app.apply_session_event(AgentSessionEvent::CacheWarmed {
+        usage: pi_core::Usage {
+            cache_read: 51_000,
+            output: 1,
+            total_tokens: 51_001,
+            cost: pi_core::UsageCost {
+                total: 0.05,
+                ..pi_core::UsageCost::default()
+            },
+            ..pi_core::Usage::default()
+        },
+        note: None,
+    });
+    assert!(
+        !app.transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, TranscriptItem::Notice(_)))
+    );
+
+    // Enabling notices surfaces significant cache misses and coalesces consecutive warm notices.
+    app.host.ui_settings.notices.cache_misses = true;
+    app.host.ui_settings.notices.cache_warming = true;
+    app.apply_session_event(AgentSessionEvent::EntryAppended {
+        entry: assistant_record("e3", 3, 900_000, 0, 52_000),
+        origin: pi_session::EntryAppendOrigin::Agent,
+    });
+    let miss_notice = app
+        .transcript
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Notice(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("expected cache miss notice");
+    assert!(miss_notice.contains("Cache miss"), "{miss_notice}");
+    assert!(
+        miss_notice.contains("51.0k tokens re-billed"),
+        "{miss_notice}"
+    );
+
+    app.apply_session_event(AgentSessionEvent::CacheWarmed {
+        usage: pi_core::Usage {
+            cache_read: 52_000,
+            output: 1,
+            total_tokens: 52_001,
+            cost: pi_core::UsageCost {
+                total: 0.05,
+                ..pi_core::UsageCost::default()
+            },
+            ..pi_core::Usage::default()
+        },
+        note: None,
+    });
+    app.apply_session_event(AgentSessionEvent::CacheWarmed {
+        usage: pi_core::Usage {
+            cache_read: 52_000,
+            output: 1,
+            total_tokens: 52_001,
+            cost: pi_core::UsageCost {
+                total: 0.05,
+                ..pi_core::UsageCost::default()
+            },
+            ..pi_core::Usage::default()
+        },
+        note: None,
+    });
+    let warm_notices: Vec<&str> = app
+        .transcript
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Notice(text) if text.starts_with("Cache warmed") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warm_notices, vec!["Cache warmed: $0.100"]);
+}
+
+#[tokio::test]
+async fn session_command_reports_cache_warming_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
+        let pi_runtime = pi_runtime::PiRuntime::builder()
+            .provider(
+                pi_plugin_openai::OpenAiCompatiblePlugin::new(
+                    pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
+                        "https://example.invalid/v1",
+                    ),
+                )
+                .unwrap(),
+            )
+            .agent_options(pi_agent::AgentOptions {
+                provider_id: ProviderId::new("openai-compatible"),
+                ..pi_agent::AgentOptions::default()
+            })
+            .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+            .build()?;
+        Ok(PreparedSessionGeneration::new(
+            pi_runtime,
+            SessionOptions::default().cache_warming(pi_session::CacheWarmingMode::Idle),
+        ))
+    });
+    let session = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(dir.path().join("session.jsonl")).unwrap(),
+                dir.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let info = run_effect(&session, "/session".to_string(), EffectMode::Submit)
+        .await
+        .unwrap();
+    assert!(info.contains("Session Info"), "{info}");
+    assert!(info.contains("Cache warming: idle (Inactive"), "{info}");
+    sessions.shutdown().await.unwrap();
+}

@@ -427,6 +427,7 @@ pub(crate) fn extract_execution_hint_from_env(
 pub struct DreamCommand {
     service: Arc<DreamService>,
     auto_dream_enabled: bool,
+    on_wiki_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DreamCommand {
@@ -434,6 +435,18 @@ impl DreamCommand {
         Self {
             service,
             auto_dream_enabled,
+            on_wiki_changed: None,
+        }
+    }
+
+    pub fn with_on_wiki_changed(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_wiki_changed = Some(callback);
+        self
+    }
+
+    fn notify_wiki_changed(&self) {
+        if let Some(callback) = &self.on_wiki_changed {
+            callback();
         }
     }
 }
@@ -493,6 +506,7 @@ impl Command for DreamCommand {
             DreamCommandAction::Apply { run_id } => {
                 match self.service.apply(run_id.as_deref(), now_ms).await {
                     Ok(res) => {
+                        self.notify_wiki_changed();
                         let _ = context.ui.notify(NoticeLevel::Info, res.message);
                     }
                     Err(err) => {
@@ -517,6 +531,7 @@ impl Command for DreamCommand {
             DreamCommandAction::Rollback { target_revision } => {
                 match self.service.rollback(target_revision, now_ms).await {
                     Ok(res) => {
+                        self.notify_wiki_changed();
                         let _ = context.ui.notify(NoticeLevel::Info, res.message);
                     }
                     Err(err) => {
@@ -535,6 +550,7 @@ impl Command for DreamCommand {
                     .await
                 {
                     Ok(outcome) => {
+                        self.notify_wiki_changed();
                         let text = format_dream_run_result(&outcome.output);
                         let _ = context.ui.notify(NoticeLevel::Info, text);
                     }

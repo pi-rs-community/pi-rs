@@ -188,6 +188,27 @@ impl Session {
         self.current().runtime_inventory().clone()
     }
 
+    /// Configured prompt-cache warming mode for the current generation.
+    pub fn cache_warming_mode(&self) -> crate::CacheWarmingMode {
+        self.current().cache_warming_mode()
+    }
+
+    /// Current live prompt-cache warmer status for `/session` and diagnostics.
+    pub fn cache_warming_status(&self) -> crate::CacheWarmingStatus {
+        self.current().cache_warming_status()
+    }
+
+    /// Updates the prompt-cache warming mode for the current generation.
+    pub fn set_cache_warming_mode(&self, mode: crate::CacheWarmingMode) {
+        self.current().set_cache_warming_mode(mode);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_warming_delay_override_for_test(&self, delay_ms: Option<u64>) {
+        self.current()
+            .set_cache_warming_delay_override_for_test(delay_ms);
+    }
+
     /// Returns the authoritative frontend state at its current revision.
     pub fn snapshot(&self) -> AgentSessionSnapshot {
         self.current().snapshot()

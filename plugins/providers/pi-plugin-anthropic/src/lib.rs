@@ -555,16 +555,18 @@ async fn stream_messages(
     }
     let compat = compatibility_with_base_url(&request, Some(base_url));
     let cache_retention = resolve_cache_retention(request.cache_retention, Some(context.env()));
-    let thread_session_id =
-        if compat.supports_message_threads && cache_retention != CacheRetention::None {
-            request
-                .session_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        } else {
-            None
-        };
+    let thread_session_id = if compat.supports_message_threads
+        && cache_retention != CacheRetention::None
+        && !context.disable_continuation()
+    {
+        request
+            .session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
 
     let mut diagnostics: Vec<Arc<serde_json::value::RawValue>> = Vec::new();
     let (response, provider_thinking_level, thread_context) = loop {
@@ -1164,6 +1166,16 @@ mod tests {
         ];
 
         assert_eq!(models.len(), 17);
+        let opus_4_6 = models
+            .iter()
+            .find(|model| model.id == ModelId::new("claude-opus-4-6"))
+            .expect("claude-opus-4-6");
+        let prompt_cache = opus_4_6
+            .prompt_cache
+            .as_deref()
+            .expect("claude-opus-4-6 should declare promptCache TTLs");
+        assert_eq!(prompt_cache.short, Some(300.0));
+        assert_eq!(prompt_cache.long, Some(3600.0));
         for (id, context_window, max_tokens, input_cost, output_cost, cache_read, cache_write) in
             expected
         {

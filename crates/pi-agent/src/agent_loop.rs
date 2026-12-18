@@ -64,6 +64,7 @@ pub struct AgentLoopConfig {
     pub model_id: ModelId,
     pub thinking_level: ThinkingLevel,
     pub thinking_budgets: Option<ThinkingBudgets>,
+    pub cache_retention: Option<pi_plugin::CacheRetention>,
     pub block_images: bool,
     pub tool_execution: ToolExecutionMode,
     pub max_tool_iterations: Option<usize>,
@@ -158,6 +159,11 @@ pub trait AgentTurnControl: Send + Sync {
     ) -> Result<bool, AgentTurnControlError> {
         Ok(false)
     }
+
+    /// Invoked immediately before a semantic provider request is dispatched.
+    /// Auxiliary features such as prompt cache warming use this seam to capture
+    /// the exact outgoing request without duplicating request assembly.
+    fn on_provider_request(&self, _provider_id: &ProviderId, _request: &ProviderRequest) {}
 }
 
 pub struct NoopAgentTurnControl;
@@ -275,6 +281,7 @@ struct AssistantResponseServices {
     registries: Arc<FrozenRegistries>,
     plugins: Arc<PluginDriver>,
     provider_plugins: Arc<ProviderPluginDriver>,
+    turn_control: Arc<dyn AgentTurnControl>,
     telemetry: TelemetryContext,
     events: Arc<dyn AgentEventSink>,
 }
@@ -481,6 +488,7 @@ async fn run_loop(
         registries: Arc::clone(&registries),
         plugins: Arc::clone(&plugins),
         provider_plugins,
+        turn_control: Arc::clone(&turn_control),
         telemetry,
         events: Arc::clone(&events),
     };
@@ -1105,7 +1113,7 @@ async fn stream_assistant_response(
         thinking_level: config.thinking_level,
         thinking_budgets: config.thinking_budgets,
         max_output_tokens: None,
-        cache_retention: None,
+        cache_retention: config.cache_retention,
         headers: Default::default(),
         sampling_params: Default::default(),
         session_id: config.session_id.clone(),
@@ -1116,6 +1124,9 @@ async fn stream_assistant_response(
     };
 
     events.record_context_request(&request);
+    services
+        .turn_control
+        .on_provider_request(&config.provider_id, &request);
     let call_context = ProviderCallContext::new(
         generation,
         config.provider_id.clone(),

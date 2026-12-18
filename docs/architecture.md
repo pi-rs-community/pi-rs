@@ -107,7 +107,7 @@ recovery writes. Fresh isolated sessions use their inherited selection. Generic 
 perform no implicit resource discovery.
 Coding's private `prompt::CodingSystemPrompt` adapts its resource and prompt builders at this seam.
 It follows current Pi's section rendering, `AGENTS.*`/`CLAUDE.*` context discovery, native path display outside `<cwd>`, and serialized options; plugin prompt hooks remain
-run-local. Section-capable plugins (`pi-plugin-memory` `memory`, `pi-plugin-mcp` `mcp_servers`, `pi-plugin-workspace` `workspace`, and parent-session `pi-plugin-subagents` `subagents`) mutate `options.sections` so their blocks participate in structured `SystemMessage.sections` diffing without forcing a head rewrite. Non-persisted session-stable suffixes (such as `HermesMemoryPlugin`'s frozen core memory) attach via `RunSystemPrompt::with_transient_suffix` and project onto the leading `Message::System` without collapsing mid-conversation section or tool deltas; per-turn dynamic transient blocks (Hermes external prefetch via `with_transient_turn_section` and Daemon per-wake context via `with_transient_turn_suffix`) project into a non-persisted mid-conversation `Message::System` anchored before the current turn's user message so `messages[0]`, top-level `tools`, prior turns, and intra-turn tool loops stay prefix-cacheable; head transforms (assigned child-subagent profiles, Daemon static prefix reshaping) and explicit forced prompts preserve mid-conversation tool-declaration deltas rather than folding later `tools_added`/`tools_removed` back into `messages[0]`. `ToolNamespace.instructions` stays out of the system prompt. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
+run-local. Section-capable plugins (`pi-plugin-memory` `memory`, `pi-plugin-mcp` `mcp_servers`, `pi-plugin-workspace` `workspace`, and parent-session `pi-plugin-subagents` `subagents`) mutate `options.sections` so their blocks participate in structured `SystemMessage.sections` diffing without forcing a head rewrite; `WikiMemoryPlugin` freezes its rendered `<memory>` snapshot per `session_id` across mid-session `wiki_note_save` writes (invalidated on `session_start`, `session_compact`, `session_shutdown`, `/reload`, and `/dream apply|rollback|run`) so saving notes does not bust the prompt-cache prefix. Non-persisted session-stable suffixes (such as `HermesMemoryPlugin`'s frozen core memory) attach via `RunSystemPrompt::with_transient_suffix` and project onto the leading `Message::System` without collapsing mid-conversation section or tool deltas; per-turn dynamic transient blocks (Hermes external prefetch via `with_transient_turn_section` and Daemon per-wake context via `with_transient_turn_suffix`) project into a non-persisted mid-conversation `Message::System` anchored before the current turn's user message so `messages[0]`, top-level `tools`, prior turns, and intra-turn tool loops stay prefix-cacheable; head transforms (assigned child-subagent profiles, Daemon static prefix reshaping) and explicit forced prompts preserve mid-conversation tool-declaration deltas rather than folding later `tools_added`/`tools_removed` back into `messages[0]`. `ToolNamespace.instructions` stays out of the system prompt. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
 10 tool declarations and 16 prompt scenarios. The checked-in fixture is exercised by Coding's
 `prompt::oracle_tests` without requiring Node during Cargo tests. Installation-specific documentation
 paths are normalized, not pointed at the upstream distribution. An explicit forced prompt bypasses
@@ -138,6 +138,7 @@ updates remain visible to native observers/history while the Pi RPC projector om
 `entry_appended` frames. Explicit custom/context appends keep that notification. Provenance is not
 stored in v4 records and is not inferred from command names or entry payload types.
 `SessionOptions` selects a shell executor and compaction policy. Defaults have no
+product-specific disk discovery or shell execution. Prompt-cache diagnostics (`pi_session_core::cache_stats`: `detect_cache_miss`, `compute_cache_waste`, `CacheMissTracker`) and the session-scoped background `CacheWarmer` (`pi_session::runtime::cache_warmer`, matching `legacy/pi` economics: 90% TTL delay with a 10s expiry margin, `$0.05` minimum expected savings, 60m streaming / 30m idle safety horizons, `max_output_tokens = Some(1)`, `ProviderCallContext::with_disable_continuation(true)`, persisted as `UsageAttribution::Adjustment` with `details.kind = "cache_warm"`) live inside `pi-session-core` and `pi-session`; bare SDK `SessionOptions::default()` defaults `cache_warming` to `Off`, while `pi-settings` / `pi-coding` default global-only `cacheWarming` to `"idle"`, expose optional `cacheRetention`, and gate interactive TUI notices behind `notices.{cacheMisses,cacheWarming}` (both `false` by default).
 shell executor and use `GenericCompactionPolicy`; `domains/coding/src/session` supplies
 `CodingShellExecutor` and `CodingCompactionPolicy`, including shell defaults, Coding summary text,
 and read/write/edit tracking. The shell request/result types and old `bashExecution` projections
@@ -726,7 +727,15 @@ released. This avoids depending on `Cmd+C` / `Ctrl+Shift+C`, which terminal emul
 consume instead of forwarding to fullscreen applications; forwarded shortcuts remain available for
 re-copy and stay distinct from `Ctrl+C`. Animation ticks pause while a selection is active.
 Main-screen mode never enables mouse capture and leaves visible-text selection to the terminal.
-Semantic `/copy` remains independent and copies the last completed assistant message.
+Semantic `/copy` remains independent and copies the last completed assistant message. The
+fullscreen transcript scrollbar matches `legacy/pi` geometry, `auto`/`always`/`hidden` visibility,
+and pointer scrubbing, with three deliberate divergences: `fullscreenScrollbar` defaults to
+`"hidden"` (unlike `legacy/pi`'s `"auto"` default) so framed cards and transcript content span the
+full terminal width symmetrically out of the box; when enabled, scrollbar cells paint right-aligned
+1/8-cell hairlines (`▕`, widening to `▐` on hover/drag) flush against the terminal grid's rightmost
+edge; and `auto` mode reserves that rightmost column without drawing a full-height track (showing
+only the floating `▕` / `▐` thumb while scrolling, while `always` draws the full track and `hidden`
+reclaims full width) so right-edge card borders remain intact and unbroken at all times.
 
 `pi-media` owns provider-neutral multimodal byte processing. Its first Module, `image`, owns
 magic-byte detection, BMP normalization, PNG/JPEG encoding selection, dimension/base64-size limits,
@@ -5323,7 +5332,9 @@ from first-class Rust Ratatui TUI plugins:
   nested-call helpers and headless `/tidy` commands; an optional `tidy-cdylib` example
   (`features = ["native"]`) preserves native `cdylib` export parity. Under `features = ["ratatui"]`
   (enabled by `apps/pi-cli` and `bindings/pi-napi` via `pi-coding/ratatui`), `TidyPlugin`
-  implements `TuiPlugin` to own all `rail`/`frame` chrome,
+  implements `TuiPlugin` to own all `rail`/`frame` chrome (spanning the full transcript content
+  width with zero redundant outer margin and mapping `outputPad` `0`/`1` symmetrically to inner
+  horizontal card padding),
   vertical rhythm, side-by-side split diffs, Markdown/LaTeX transforms, inline hex color swatches,
   ruled code blocks and blockquote copy chips, 3-level tool & carrier-thinking groups with pinned
   tools and background job status, whole-turn folding (`collapseTurns`) with continuous open-turn

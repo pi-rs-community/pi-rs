@@ -1478,7 +1478,8 @@ async fn wiki_memory_and_mid_convo_deltas_keep_anthropic_system_and_tools_prefix
         "expected Wiki memory in structured <memory> section: {initial_system_text}"
     );
 
-    // Turn 2 must deliver the updated memory section and tool removal as a mid-convo system message.
+    // Turn 2 must deliver the tool removal as a mid-convo system message, while keeping
+    // the session's `<memory>` section frozen (no redundant `<memory>` churn after `wiki_note_save`).
     let turn2_mid_systems: Vec<&serde_json::Value> = captured[2]["messages"]
         .as_array()
         .unwrap()
@@ -1491,8 +1492,8 @@ async fn wiki_memory_and_mid_convo_deltas_keep_anthropic_system_and_tools_prefix
     );
     let mid_json = serde_json::to_string(&turn2_mid_systems).unwrap();
     assert!(
-        mid_json.contains("Keep leading system and tools byte-identical across turns."),
-        "expected updated wiki inbox note in mid-convo system delta: {mid_json}"
+        !mid_json.contains("Updated system prompt section \\\"memory\\\""),
+        "session-frozen Wiki <memory> must not churn mid-session after wiki_note_save: {mid_json}"
     );
     assert!(
         mid_json.contains("\"type\":\"tool_removal\"") && mid_json.contains("spawn_agent"),

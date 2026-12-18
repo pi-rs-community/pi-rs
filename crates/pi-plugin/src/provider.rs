@@ -59,6 +59,36 @@ pub struct ProviderRequest {
 pub type ProviderStream =
     Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send + 'static>>;
 
+/// Awaits the next item from a [`ProviderStream`] without requiring callers
+/// to depend on `futures-core` or `futures` directly.
+pub async fn next_provider_stream_event(
+    stream: &mut ProviderStream,
+) -> Option<Result<StreamEvent, ProviderError>> {
+    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// Builds a [`ProviderStream`] backed by an in-memory iterator of stream events.
+pub fn provider_stream_from_iter<I>(events: I) -> ProviderStream
+where
+    I: IntoIterator<Item = Result<StreamEvent, ProviderError>>,
+    I::IntoIter: Send + Unpin + 'static,
+{
+    struct IterStream<T>(T);
+
+    impl<T: Iterator<Item = Result<StreamEvent, ProviderError>> + Unpin> Stream for IterStream<T> {
+        type Item = Result<StreamEvent, ProviderError>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.0.next())
+        }
+    }
+
+    Box::pin(IterStream(events.into_iter()))
+}
+
 /// Generation-local execution capabilities passed separately from semantic
 /// provider request data. Concrete providers invoke wire-level hooks at the
 /// point where their final payload exists.
@@ -68,6 +98,7 @@ pub struct ProviderCallContext {
     provider_id: ProviderId,
     model_id: ModelId,
     provider_plugins: Arc<ProviderPluginDriver>,
+    disable_continuation: bool,
 }
 
 impl std::fmt::Debug for ProviderCallContext {
@@ -93,7 +124,17 @@ impl ProviderCallContext {
             provider_id,
             model_id,
             provider_plugins,
+            disable_continuation: false,
         }
+    }
+
+    pub fn with_disable_continuation(mut self, disable: bool) -> Self {
+        self.disable_continuation = disable;
+        self
+    }
+
+    pub fn disable_continuation(&self) -> bool {
+        self.disable_continuation
     }
 
     pub fn without_plugins(provider_id: ProviderId, model_id: ModelId) -> Self {

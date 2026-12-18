@@ -311,6 +311,7 @@ impl TestLoop {
                 model_id: ModelId::new("test"),
                 thinking_level: ThinkingLevel::Off,
                 thinking_budgets: None,
+                cache_retention: None,
                 block_images: false,
                 tool_execution: ToolExecutionMode::default(),
                 max_tool_iterations: Some(10),

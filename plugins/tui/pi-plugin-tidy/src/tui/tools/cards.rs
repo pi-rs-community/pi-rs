@@ -34,7 +34,8 @@ use crate::presenter::{is_latex_path, is_markdown_path};
 
 use super::super::chrome::{
     ACTION_NESTED_FOLD_ROW, TidyFrameOptions, clip_spans_to_width, make_spot,
-    render_tidy_frame_lines, trim_blank_line_edges_with_offset, wrap_plain_lines,
+    render_tidy_frame_lines, tidy_frame_chrome_width, tidy_inner_pad_x,
+    trim_blank_line_edges_with_offset, wrap_plain_lines,
 };
 use super::super::state::TidyUiState;
 
@@ -91,12 +92,14 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
         let theme = host.theme();
         let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
         let icons = cfg.icons && !ascii;
-        let pad = if unframed { 0 } else { env.pad };
-        let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
+        let pad = 0usize;
+        let inner_pad_x = tidy_inner_pad_x(env);
+        let available = width.max(6);
+        let chrome_w = tidy_frame_chrome_width(inner_pad_x);
         let content_w = if unframed {
             width.max(1)
         } else {
-            available.saturating_sub(4).max(1)
+            available.saturating_sub(chrome_w).max(1)
         };
 
         let parsed_args = input
@@ -291,6 +294,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
         let chip_copied = copied_id.as_deref() == Some(chip_id.as_str());
 
         let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+        opts.inner_pad_x = inner_pad_x;
         opts.title_spans = title_spans;
         if let Some(meta) = scroll_meta {
             opts.bottom_label = Some(vec![Span::styled(
@@ -630,6 +634,7 @@ impl TidyToolWidgetRenderer {
         }
 
         let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+        opts.inner_pad_x = tidy_inner_pad_x(env);
         opts.title_spans = title_spans;
         if let Some(meta) = scroll_meta {
             opts.bottom_label = Some(vec![Span::styled(

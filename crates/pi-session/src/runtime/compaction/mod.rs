@@ -224,6 +224,7 @@ impl Generation {
 
         match result {
             Ok(committed) => {
+                self.cache_warmer.cancel();
                 let record = committed.record;
                 let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
                     unreachable!()
@@ -569,6 +570,7 @@ impl Generation {
             .await;
         match persisted {
             Ok(committed) => {
+                self.cache_warmer.cancel();
                 self.finish_standalone_compaction(
                     standalone_operation_id.as_deref(),
                     crate::OperationOutcome::Completed,

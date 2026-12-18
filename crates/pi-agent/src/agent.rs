@@ -108,6 +108,7 @@ pub struct AgentOptions {
     pub model_id: ModelId,
     pub thinking_level: ThinkingLevel,
     pub thinking_budgets: Option<ThinkingBudgets>,
+    pub cache_retention: Option<pi_plugin::CacheRetention>,
     pub block_images: bool,
     pub active_tools: Vec<String>,
     pub messages: Vec<Message>,
@@ -132,6 +133,7 @@ impl Default for AgentOptions {
             model_id: ModelId::new("test"),
             thinking_level: ThinkingLevel::Off,
             thinking_budgets: None,
+            cache_retention: None,
             block_images: false,
             active_tools: Vec::new(),
             messages: Vec::new(),
@@ -443,6 +445,10 @@ impl Agent {
 
     pub fn thinking_budgets(&self) -> Option<ThinkingBudgets> {
         self.inner.config.thinking_budgets
+    }
+
+    pub fn cache_retention(&self) -> Option<pi_plugin::CacheRetention> {
+        self.inner.config.cache_retention
     }
 
     pub fn convert_to_llm(&self) -> ConvertToLlm {
@@ -1408,6 +1414,7 @@ impl Agent {
             model_id: selected.model_id,
             thinking_level: selected.thinking_level,
             thinking_budgets: self.inner.config.thinking_budgets,
+            cache_retention: self.inner.config.cache_retention,
             block_images: self.inner.config.block_images,
             tool_execution: self.inner.config.tool_execution,
             max_tool_iterations: self.inner.config.max_tool_iterations,

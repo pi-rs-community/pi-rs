@@ -5,14 +5,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::{
-    AutoClassifierSettings, BranchSummarySettings, CompactionSettings, DaemonInteractionSettings,
-    DefaultProjectTrust, DoubleEscapeActionSetting, FeatureSettings, FullscreenExitOutputSetting,
-    FullscreenScrollbarSetting, ImageSettings, MarkdownSettings, MermaidModeSetting, PackageSource,
-    PermissionsSettings, PresentationDensitySetting, PresentationIconSetSetting,
-    ProviderRetrySettings, QueueModeSetting, QuietStartupSetting, RetrySettings,
-    SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues,
-    TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting,
-    TreeFilterModeSetting, TuiModeSetting,
+    AutoClassifierSettings, BranchSummarySettings, CacheRetentionSetting, CacheWarmingModeSetting,
+    CompactionSettings, DaemonInteractionSettings, DefaultProjectTrust, DoubleEscapeActionSetting,
+    FeatureSettings, FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings,
+    MarkdownSettings, MermaidModeSetting, NoticeSettings, PackageSource, PermissionsSettings,
+    PresentationDensitySetting, PresentationIconSetSetting, ProviderRetrySettings,
+    QueueModeSetting, QuietStartupSetting, RetrySettings, SettingsDiagnostic,
+    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues, TerminalSettings,
+    ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting, TreeFilterModeSetting,
+    TuiModeSetting,
 };
 
 pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, SettingsError> {
@@ -108,6 +109,22 @@ pub(crate) fn decode_values(
             TransportSetting::parse_setting,
         )
         .unwrap_or_default(),
+        cache_warming: optional_enum(
+            document,
+            "cacheWarming",
+            origin,
+            diagnostics,
+            CacheWarmingModeSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        cache_retention: optional_enum(
+            document,
+            "cacheRetention",
+            origin,
+            diagnostics,
+            CacheRetentionSetting::parse_setting,
+        ),
+        notices: decode_notices(document, origin, diagnostics),
         steering_mode: queue_mode(document, "steeringMode", origin, diagnostics),
         follow_up_mode: queue_mode(document, "followUpMode", origin, diagnostics),
         compaction: decode_compaction(document, &compaction_tokens, origin, diagnostics),
@@ -600,6 +617,23 @@ fn decode_images(
             .unwrap_or(defaults.auto_resize),
         block_images: optional_bool(object, "blockImages", origin, diagnostics)
             .unwrap_or(defaults.block_images),
+    }
+}
+
+fn decode_notices(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> NoticeSettings {
+    let defaults = NoticeSettings::default();
+    let Some(object) = optional_object(document, "notices", origin, diagnostics) else {
+        return defaults;
+    };
+    NoticeSettings {
+        cache_misses: optional_bool(object, "cacheMisses", origin, diagnostics)
+            .unwrap_or(defaults.cache_misses),
+        cache_warming: optional_bool(object, "cacheWarming", origin, diagnostics)
+            .unwrap_or(defaults.cache_warming),
     }
 }
 

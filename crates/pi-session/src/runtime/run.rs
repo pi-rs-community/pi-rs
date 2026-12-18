@@ -385,6 +385,7 @@ impl Generation {
             .finish_run(self.runtime.agent(), &run_id, &result)
             .await;
         self.emit_agent_settled().await;
+        self.cache_warmer.on_agent_settled(self.log.leaf_id());
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
                 (TelemetryRunOutcome::Aborted, None)

@@ -5,7 +5,8 @@ use pi_core::PluginId;
 use pi_plugin::ratatui::style::{Modifier, Style};
 use pi_plugin::ratatui::text::{Line, Span};
 use pi_plugin::ratatui::{
-    AttachmentTransform, ThemeToken, TuiCursor, TuiHoverBand, TuiSpot, TuiSpotHover, TuiTheme,
+    AttachmentTransform, ThemeToken, TuiCursor, TuiHoverBand, TuiLayoutEnv, TuiSpot, TuiSpotHover,
+    TuiTheme,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -93,6 +94,20 @@ pub(crate) fn make_copy_chip_spot(
     }
 }
 
+/// Horizontal inset inside a Tidy card's side walls (`1` for `│ text │`, `0` for `│text│`).
+///
+/// Maps the host's `outputPad` (`0` or `1`) symmetrically to inner horizontal card padding while
+/// keeping outer card edges flush with the transcript content width.
+pub(crate) fn tidy_inner_pad_x(env: &TuiLayoutEnv<'_>) -> usize {
+    env.pad.min(1)
+}
+
+/// Total horizontal chrome width consumed by a Tidy frame's left/right walls and symmetric inner
+/// padding (`2 + 2 * inner_pad_x`).
+pub(crate) fn tidy_frame_chrome_width(inner_pad_x: usize) -> usize {
+    2usize.saturating_add(inner_pad_x.saturating_mul(2))
+}
+
 /// Parameters controlling [`render_tidy_frame_lines`].
 pub(crate) struct TidyFrameOptions {
     /// `true` for TS `"rail"` (horizontal top/bottom rules, open sides); `false` for `"frame"` (`╭─╮│╰─╯`).
@@ -101,6 +116,8 @@ pub(crate) struct TidyFrameOptions {
     pub(crate) width: usize,
     /// Left transcript padding in display cells.
     pub(crate) pad: usize,
+    /// Symmetric horizontal padding inside each side border/inset (`1` for `│ text │`, `0` for `│text│`).
+    pub(crate) inner_pad_x: usize,
     /// Full viewport width inside `pad` (used when `align == Right` and `width < total_width`).
     pub(crate) total_width: usize,
     /// Left or right alignment of the box and its top-border label.
@@ -133,6 +150,7 @@ impl TidyFrameOptions {
             open: style == TidyStyle::Rail,
             width,
             pad,
+            inner_pad_x: 1,
             total_width: width,
             align: TidyAlign::Left,
             lead: 1,
@@ -148,9 +166,10 @@ impl TidyFrameOptions {
         }
     }
 
-    /// Inner body display width before right-border padding (`outer_w - 4`).
+    /// Inner body display width before right-border padding (`outer_w - 2 - 2 * inner_pad_x`).
     pub(crate) fn body_content_width(&self) -> usize {
-        self.width.max(4).saturating_sub(4).max(1)
+        let chrome = tidy_frame_chrome_width(self.inner_pad_x);
+        self.width.max(4).saturating_sub(chrome).max(1)
     }
 
     /// Row index where the first body line starts inside the rendered frame.
@@ -165,7 +184,10 @@ impl TidyFrameOptions {
             TidyAlign::Right => self.total_width.saturating_sub(outer_w),
             TidyAlign::Left => 0,
         };
-        self.pad.saturating_add(right_shift).saturating_add(2)
+        self.pad
+            .saturating_add(right_shift)
+            .saturating_add(1)
+            .saturating_add(self.inner_pad_x)
     }
 
     /// Builds the [`AttachmentTransform`] matching [`render_tidy_frame_lines`].
@@ -312,16 +334,19 @@ pub(crate) fn wrap_plain_lines(text: &str, style: Style, max_width: usize) -> Ve
 
 /// Computes the hugged outer box width matching TS `hugContent`.
 ///
-/// Leaves room for left/right borders + 1-cell inset (`+4`) and guarantees at least `label_width + 10`
-/// so labeled top edges always keep real dashes on both sides.
+/// Leaves room for left/right borders + symmetric `inner_pad_x` (`2 + 2 * inner_pad_x`) and
+/// guarantees at least `label_width + 10` so labeled top edges always keep real dashes on both
+/// sides.
 pub(crate) fn hug_content_width(
     lines: &[Line<'_>],
     max_outer_width: usize,
     label_width: usize,
+    inner_pad_x: usize,
 ) -> usize {
     let widest = lines.iter().map(line_width).max().unwrap_or(0);
+    let chrome = tidy_frame_chrome_width(inner_pad_x);
     let floor = if label_width > 0 { label_width + 10 } else { 0 };
-    max_outer_width.min(widest.saturating_add(4).max(floor).max(6))
+    max_outer_width.min(widest.saturating_add(chrome).max(floor).max(6))
 }
 
 /// Builds a message top-edge label (`identity` + optional `time`) respecting `inline` vs `split`.
@@ -379,7 +404,8 @@ pub(crate) fn render_tidy_frame_lines(
 ) -> (Vec<Line<'static>>, Vec<TuiSpot>) {
     let outer_w = opts.width.max(4);
     let inner_w = outer_w.saturating_sub(2).max(2);
-    let content_w = outer_w.saturating_sub(4).max(1);
+    let pad_x = opts.inner_pad_x;
+    let content_w = inner_w.saturating_sub(pad_x.saturating_mul(2)).max(1);
     let right_shift = match opts.align {
         TidyAlign::Right => opts.total_width.saturating_sub(outer_w),
         TidyAlign::Left => 0,
@@ -539,20 +565,25 @@ pub(crate) fn render_tidy_frame_lines(
             row.push(Span::raw(prefix_str.clone()));
         }
         if opts.open {
-            row.push(Span::raw("  "));
+            let side_pad = " ".repeat(1 + pad_x);
+            row.push(Span::raw(side_pad.clone()));
             row.extend(clipped);
             if fill > 0 {
                 row.push(Span::raw(" ".repeat(fill)));
             }
-            row.push(Span::raw("  "));
+            row.push(Span::raw(side_pad));
         } else {
             row.push(Span::styled(side_str, opts.border_style));
-            row.push(Span::raw(" "));
+            if pad_x > 0 {
+                row.push(Span::raw(" ".repeat(pad_x)));
+            }
             row.extend(clipped);
             if fill > 0 {
                 row.push(Span::raw(" ".repeat(fill)));
             }
-            row.push(Span::raw(" "));
+            if pad_x > 0 {
+                row.push(Span::raw(" ".repeat(pad_x)));
+            }
             row.push(Span::styled(side_str, opts.border_style));
         }
         out.push(Line::from(row));

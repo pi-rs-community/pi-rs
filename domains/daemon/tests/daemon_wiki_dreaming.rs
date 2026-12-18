@@ -1203,7 +1203,7 @@ async fn test_three_gates_automatic_trigger_respects_min_sessions_pending_review
 
 #[test]
 fn test_abi_and_sqlite_schema_versions_unchanged() {
-    assert_eq!(pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION, 49);
+    assert_eq!(pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION, 50);
     assert_eq!(pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
     assert_eq!(pi_daemon::SCHEMA_VERSION, 5);
 }

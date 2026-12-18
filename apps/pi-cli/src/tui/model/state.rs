@@ -10,9 +10,10 @@ use pi_coding::{ProjectTrustOption, ProjectTrustPromptRequest};
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
 use pi_plugin::CommandSpec;
 use pi_session::{
-    AgentSessionEvent, AgentSessionSnapshot, QueueSnapshot, Session, SessionEntry,
-    SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
-    aggregate_document_usage, current_session_context_tokens,
+    AgentSessionEvent, AgentSessionSnapshot, CacheMissTracker, QueueSnapshot, Session,
+    SessionEntry, SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
+    aggregate_document_usage, current_session_context_tokens, format_cache_miss_notice,
+    format_cache_warming_usage, should_notify_cache_miss,
 };
 use ratatui::layout::{Position, Rect};
 
@@ -740,6 +741,8 @@ pub(in crate::tui) struct SessionMirror {
     pub(in crate::tui) session_tokens: u64,
     pub(in crate::tui) session_usage: pi_core::Usage,
     pub(in crate::tui) latest_cache_hit_rate: Option<f64>,
+    pub(in crate::tui) cache_miss_tracker: CacheMissTracker,
+    pub(in crate::tui) last_cache_warming_notice: Option<(usize, f64, Option<String>)>,
     pub(in crate::tui) git_branch: Option<String>,
     pub(in crate::tui) last_git_branch_refresh: Option<Instant>,
     pub(in crate::tui) context_tokens: Option<u64>,
@@ -883,6 +886,7 @@ impl App {
         let mut session_tokens = 0;
         let mut session_usage = pi_core::Usage::default();
         let mut latest_cache_hit_rate = None;
+        let mut cache_miss_tracker = CacheMissTracker::default();
         let mut context_tokens = Some(latest_context_usage(&snapshot.agent.messages).tokens);
         if let Ok(document) = session.history().load()
             && let Ok(branch) = document.branch()
@@ -910,6 +914,7 @@ impl App {
             }
             session_usage = aggregate_document_usage(&document);
             session_tokens = session_usage.total_tokens;
+            cache_miss_tracker = CacheMissTracker::from_document(&document);
             let messages = snapshot
                 .agent
                 .messages
@@ -1021,6 +1026,8 @@ impl App {
                 session_tokens,
                 session_usage,
                 latest_cache_hit_rate,
+                cache_miss_tracker,
+                last_cache_warming_notice: None,
                 git_branch,
                 last_git_branch_refresh: None,
                 context_tokens,
@@ -1154,6 +1161,8 @@ impl App {
                 session_tokens: 0,
                 session_usage: pi_core::Usage::default(),
                 latest_cache_hit_rate: None,
+                cache_miss_tracker: CacheMissTracker::default(),
+                last_cache_warming_notice: None,
                 git_branch: Some("main".to_string()),
                 last_git_branch_refresh: None,
                 context_tokens: None,
@@ -2387,6 +2396,23 @@ impl App {
                 if let Some(usage) = pi_session::session_entry_usage(&entry.entry) {
                     self.record_usage_delta(usage);
                 }
+                if let Some(miss) = self.session.cache_miss_tracker.observe_entry(
+                    entry.entry.as_ref(),
+                    |provider, model| {
+                        self.session
+                            .model_specs
+                            .iter()
+                            .find(|spec| {
+                                spec.provider.as_str() == provider && spec.id.as_str() == model
+                            })
+                            .map(|spec| spec.cost.cache_read)
+                    },
+                ) && self.host.ui_settings.notices.cache_misses
+                    && should_notify_cache_miss(&miss)
+                {
+                    let notice = format_cache_miss_notice(&miss);
+                    self.transcript.items.push(TranscriptItem::Notice(notice));
+                }
                 self.session.session_tokens = self
                     .session
                     .session_tokens
@@ -2407,6 +2433,38 @@ impl App {
                             )
                         });
                     self.host.pending_tui_effects.extend(effects);
+                }
+            }
+            AgentSessionEvent::TreeChanged { document } => {
+                self.session.cache_miss_tracker = CacheMissTracker::from_document(&document);
+                self.session.last_cache_warming_notice = None;
+            }
+            AgentSessionEvent::CacheWarmed { usage, note } => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                self.session.cache_miss_tracker.observe_cache_warm(
+                    &self.session.provider,
+                    &self.session.model,
+                    &usage,
+                    now_ms,
+                );
+                if self.host.ui_settings.notices.cache_warming {
+                    if let Some((index, accumulated_cost, previous_note)) =
+                        self.session.last_cache_warming_notice.as_mut()
+                        && *index + 1 == self.transcript.items.len()
+                        && *previous_note == note
+                        && let Some(TranscriptItem::Notice(text)) =
+                            self.transcript.items.get_mut(*index)
+                    {
+                        *accumulated_cost += usage.cost.total;
+                        *text =
+                            format_cache_warming_usage(*accumulated_cost, previous_note.as_deref());
+                    } else {
+                        let notice = format_cache_warming_usage(usage.cost.total, note.as_deref());
+                        let index = self.transcript.items.len();
+                        self.transcript.items.push(TranscriptItem::Notice(notice));
+                        self.session.last_cache_warming_notice =
+                            Some((index, usage.cost.total, note));
+                    }
                 }
             }
             AgentSessionEvent::UsageRecorded { usage } => {

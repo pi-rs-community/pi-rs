@@ -197,14 +197,19 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
         SystemMessage::fold(&request.system_prompt, &request.messages),
         "exact forced prompt"
     );
-    assert_eq!(
-        request
-            .messages
-            .iter()
-            .filter(|message| matches!(message, Message::System(_)))
-            .count(),
-        1
-    );
+    let forced_systems: Vec<&SystemMessage> = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(system) => Some(system.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forced_systems.len(), 2);
+    assert_eq!(forced_systems[0].instruction_text(), "exact forced prompt");
+    assert!(forced_systems[1].content.is_empty());
+    assert!(forced_systems[1].sections.is_empty());
+    assert!(forced_systems[1].tools_added.is_some() || forced_systems[1].tools_removed.is_some());
     assert_eq!(
         SystemMessage::current_tools(&request.messages)
             .iter()

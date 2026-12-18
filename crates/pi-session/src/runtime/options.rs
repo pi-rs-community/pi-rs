@@ -117,6 +117,8 @@ pub struct SessionOptions {
     pub shell_executor: Option<Arc<dyn SessionShellExecutor>>,
     /// Session-owned retry policy for transient assistant/provider failures.
     pub retry: AutoRetrySettings,
+    /// Prompt-cache warming policy for this session generation.
+    pub cache_warming: super::CacheWarmingMode,
     pub(crate) initial_model_fallback_message: Option<String>,
 }
 
@@ -257,6 +259,11 @@ impl SessionOptions {
 
     pub fn retry(mut self, retry: AutoRetrySettings) -> Self {
         self.retry = retry;
+        self
+    }
+
+    pub fn cache_warming(mut self, mode: super::CacheWarmingMode) -> Self {
+        self.cache_warming = mode;
         self
     }
 

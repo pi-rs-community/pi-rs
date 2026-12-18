@@ -461,6 +461,14 @@ impl GenerationBuilder {
         self
     }
 
+    pub fn cache_retention(
+        mut self,
+        retention: impl Into<Option<pi_plugin::CacheRetention>>,
+    ) -> Self {
+        self.agent_options.cache_retention = retention.into();
+        self
+    }
+
     pub fn block_images(mut self, block: bool) -> Self {
         self.agent_options.block_images = block;
         self

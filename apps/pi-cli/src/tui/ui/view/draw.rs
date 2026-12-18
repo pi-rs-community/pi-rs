@@ -622,14 +622,14 @@ pub(in crate::tui) fn draw_transcript(
                 u16::try_from(visible_background_end.saturating_sub(visible_background_start))
                     .unwrap_or(u16::MAX)
                     .min(content_area.bottom().saturating_sub(background_y));
+            let bg_width = if scrollbar_mode == pi_settings::FullscreenScrollbarSetting::Always {
+                content_area.width
+            } else {
+                area.width
+            };
             frame.render_widget(
                 Block::default().style(Style::default().bg(bg_color)),
-                Rect::new(
-                    content_area.x,
-                    background_y,
-                    content_area.width,
-                    background_height,
-                ),
+                Rect::new(content_area.x, background_y, bg_width, background_height),
             );
         }
         let target_rect = Rect::new(content_area.x, screen_y, content_area.width, visible_height);
@@ -838,6 +838,7 @@ pub(in crate::tui) fn draw_transcript(
             active_theme.fg(theme::FgToken::ScrollbarTrack),
             active_theme.fg(theme::FgToken::ScrollbarThumb),
             scrollbar_mode != pi_settings::FullscreenScrollbarSetting::Always,
+            scrollbar_mode == pi_settings::FullscreenScrollbarSetting::Always,
         );
     }
 

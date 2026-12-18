@@ -103,7 +103,7 @@ pub use prompt::{RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver};
 
 pub use provider::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderRequest, ProviderStream,
+    ProviderRequest, ProviderStream, next_provider_stream_event, provider_stream_from_iter,
 };
 pub use provider_error::{
     ProviderErrorClass, classify_provider_error_message, classify_provider_error_message_with,

@@ -140,6 +140,71 @@ impl TransportSetting {
     }
 }
 
+/// Prompt-cache warming mode (honored in global `settings.json` only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheWarmingModeSetting {
+    Off,
+    Streaming,
+    #[default]
+    Idle,
+}
+
+impl CacheWarmingModeSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Streaming => "streaming",
+            Self::Idle => "idle",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "streaming" => Some(Self::Streaming),
+            "idle" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+}
+
+/// Optional prompt-cache retention tier override for provider requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheRetentionSetting {
+    None,
+    Short,
+    Long,
+}
+
+impl CacheRetentionSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Short => "short",
+            Self::Long => "long",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "short" => Some(Self::Short),
+            "long" => Some(Self::Long),
+            _ => None,
+        }
+    }
+}
+
+/// Optional diagnostic transcript notices shown by interactive frontends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NoticeSettings {
+    pub cache_misses: bool,
+    pub cache_warming: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingLevelSetting {
@@ -300,9 +365,9 @@ impl FullscreenExitOutputSetting {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FullscreenScrollbarSetting {
-    #[default]
     Auto,
     Always,
+    #[default]
     Hidden,
 }
 
@@ -730,6 +795,9 @@ pub struct SettingsValues {
     pub default_thinking_level: Option<ThinkingLevelSetting>,
     pub model_thinking_levels: BTreeMap<String, ThinkingLevelSetting>,
     pub transport: TransportSetting,
+    pub cache_warming: CacheWarmingModeSetting,
+    pub cache_retention: Option<CacheRetentionSetting>,
+    pub notices: NoticeSettings,
     pub steering_mode: QueueModeSetting,
     pub follow_up_mode: QueueModeSetting,
     pub compaction: CompactionSettings,
@@ -790,6 +858,9 @@ impl Default for SettingsValues {
             default_thinking_level: None,
             model_thinking_levels: BTreeMap::new(),
             transport: TransportSetting::Auto,
+            cache_warming: CacheWarmingModeSetting::Idle,
+            cache_retention: None,
+            notices: NoticeSettings::default(),
             steering_mode: QueueModeSetting::OneAtATime,
             follow_up_mode: QueueModeSetting::OneAtATime,
             compaction: CompactionSettings::default(),
@@ -820,7 +891,7 @@ impl Default for SettingsValues {
             show_hardware_cursor: None,
             tui_mode: TuiModeSetting::Fullscreen,
             fullscreen_exit_output: FullscreenExitOutputSetting::Transcript,
-            fullscreen_scrollbar: FullscreenScrollbarSetting::Auto,
+            fullscreen_scrollbar: FullscreenScrollbarSetting::Hidden,
             fullscreen_copy_on_select: true,
             tree_filter_mode: TreeFilterModeSetting::Default,
             double_escape_action: DoubleEscapeActionSetting::Tree,

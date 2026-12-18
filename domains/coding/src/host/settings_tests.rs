@@ -296,6 +296,7 @@ fn session_options_only_adapt_settings_and_keep_model_inputs_distinct() {
             base_delay_ms: 25,
         }
     );
+    assert_eq!(options.cache_warming, pi::session::CacheWarmingMode::Idle);
     assert!(options.shell_executor.is_some());
     assert!(options.compaction_policy.is_some());
     assert!(options.additional_active_tools.is_empty());

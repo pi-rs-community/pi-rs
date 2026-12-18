@@ -476,7 +476,8 @@ native Windows).
 
 Fullscreen mode (`tuiMode: "fullscreen"`) is the default, supports live switching to `regular` in
 `/settings`, replays the final styled transcript on exit (`fullscreenExitOutput: "transcript"`), and
-renders an interactive scrollbar (`fullscreenScrollbar: "auto" | "always" | "hidden"`). Fullscreen
+supports an interactive scrollbar (`fullscreenScrollbar: "hidden" | "auto" | "always"`, defaulting
+to `"hidden"`). Fullscreen
 selection is application-owned because mouse capture is needed for transcript scrolling.
 It covers the complete final frame, including the transcript, startup header, composer, completion
 panel, focused bottom views, project-trust prompt, context panel, and footer. Selection highlighting

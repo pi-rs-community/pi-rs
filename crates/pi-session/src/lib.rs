@@ -75,12 +75,17 @@ pub use plugin::{
 };
 pub use runtime::SessionShellExecutor;
 pub use runtime::{
-    AutoRetrySettings, CompactionSettingsResolver, GenerationFreshness, InitialModelRequest,
+    AutoRetrySettings, CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY, CACHE_WARMING_MAX_AGE_MS,
+    CACHE_WARMING_MAX_IDLE_AGE_MS, CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS, CacheWarmingAction,
+    CacheWarmingDecision, CacheWarmingMode, CacheWarmingPhase, CacheWarmingState,
+    CacheWarmingStatus, CompactionSettingsResolver, GenerationFreshness, InitialModelRequest,
     InitialModelResolveError, InitialModelSelection, ModelCycleResult, ModelSwitchPolicy,
     RestoredSessionConfiguration, RestoredToolSelection, SessionInitialModelSource,
     SessionInitialState, SessionOptions, SessionRuntimeInventory, SessionSetting,
     SessionSettingsWriter, StartupResourceDiagnostic, StartupResourceEntry,
-    ToolSelectionAvailability, resolve_model_scope, validate_initial_model_scope,
+    ToolSelectionAvailability, evaluate_cache_warming, format_cache_warming_status,
+    format_cache_warming_usage, get_cache_warming_delay_ms, get_prompt_cache_ttl_ms,
+    is_cache_warming_replayable, resolve_model_scope, validate_initial_model_scope,
 };
 
 pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;

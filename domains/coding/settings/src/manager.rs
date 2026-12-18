@@ -192,6 +192,8 @@ impl SettingsManager {
         };
         // Daemon interaction preferences are strictly global-owned.
         effective.daemon = global.daemon.clone();
+        // Background prompt-cache warming sends API requests and is strictly global-owned.
+        effective.cache_warming = global.cache_warming;
 
         self.state
             .lock()

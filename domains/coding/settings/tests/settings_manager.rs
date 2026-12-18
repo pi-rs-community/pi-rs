@@ -636,7 +636,7 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
         eff.fullscreen_exit_output,
         FullscreenExitOutputSetting::Transcript
     );
-    assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Auto);
+    assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Hidden);
     assert!(eff.theme_background);
     assert!(eff.fullscreen_copy_on_select);
     assert_eq!(eff.editor_padding_x, 0);
@@ -894,6 +894,7 @@ fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_
             "missing schema key {expected}"
         );
     }
+    assert_eq!(props["fullscreenScrollbar"]["default"], json!("hidden"));
 
     let root = tempfile::tempdir().unwrap();
     let agent_dir = root.path().join("agent");

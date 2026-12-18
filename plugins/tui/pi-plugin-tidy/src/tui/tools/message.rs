@@ -29,8 +29,8 @@ use crate::icons::{MESSAGE_ICON_USER, MessageIconKind, chip_labels, message_icon
 
 use super::super::chrome::{
     ACTION_SKILL_TOGGLE, TidyFrameOptions, hug_content_width, make_spot, message_header_spans,
-    render_tidy_frame_lines, spans_width, trim_blank_line_edges, trim_blank_line_edges_with_offset,
-    wrap_plain_lines,
+    render_tidy_frame_lines, spans_width, tidy_frame_chrome_width, tidy_inner_pad_x,
+    trim_blank_line_edges, trim_blank_line_edges_with_offset, wrap_plain_lines,
 };
 use super::super::state::TidyUiState;
 
@@ -78,9 +78,12 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
         let theme = host.theme();
         let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
         let icons = cfg.icons && !ascii;
-        let pad = env.pad;
-        let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
-        let content_w = available.saturating_sub(4).max(4);
+        let pad = 0usize;
+        let inner_pad_x = tidy_inner_pad_x(env);
+        let available = width.max(6);
+        let content_w = available
+            .saturating_sub(tidy_frame_chrome_width(inner_pad_x))
+            .max(4);
 
         if let Some(label) = notice_label(custom_type, raw_entry) {
             let body_text = notice_body_text(custom_type, raw_entry, fallback, &label);
@@ -146,6 +149,7 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
                     body_lines.push(Line::default());
                 }
                 let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+                opts.inner_pad_x = inner_pad_x;
                 opts.title_spans = title_spans;
                 opts.icons = icons;
                 opts.ascii = ascii;
@@ -205,6 +209,7 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
             body_lines.push(Line::default());
         }
         let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+        opts.inner_pad_x = inner_pad_x;
         opts.title_spans = vec![Span::styled(title, border_style)];
         opts.icons = icons;
         opts.ascii = ascii;
@@ -243,14 +248,16 @@ pub(crate) fn render_tidy_user_message(
 ) -> Option<RenderedView> {
     let style = cfg.user_message_style.resolve(cfg.style)?;
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
-    let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
+    let available = width.max(6);
+    let chrome_w = tidy_frame_chrome_width(inner_pad_x);
     let text_wrap_w = cfg
         .user_message_max_width
         .text_width(available)
-        .min(available.saturating_sub(4).max(1));
+        .min(available.saturating_sub(chrome_w).max(1));
 
     let rendered = host.render_markdown(
         markdown_text,
@@ -313,7 +320,7 @@ pub(crate) fn render_tidy_user_message(
     let outer_width = if cfg.user_message_fill {
         available
     } else {
-        hug_content_width(&body_lines, available, label_with_chip_w)
+        hug_content_width(&body_lines, available, label_with_chip_w, inner_pad_x)
     };
 
     let chip_copied = ui_state
@@ -321,6 +328,7 @@ pub(crate) fn render_tidy_user_message(
         .is_some_and(|(id, _)| id == chip_id);
 
     let mut opts = TidyFrameOptions::new(style, outer_width, pad, border_style);
+    opts.inner_pad_x = inner_pad_x;
     opts.total_width = available;
     opts.align = cfg.user_message_align;
     opts.lead = lead;
@@ -382,7 +390,7 @@ pub(crate) fn render_tidy_skill_invocation(
     } else {
         format!("/skill:{name}")
     };
-    let mut view = render_tidy_user_message(
+    let (mut view, spot_pad) = match render_tidy_user_message(
         ui_state,
         cfg,
         index,
@@ -392,30 +400,33 @@ pub(crate) fn render_tidy_skill_invocation(
         width,
         env,
         host,
-    )
-    .unwrap_or_else(|| {
-        host.render_markdown(
-            &prompt_text,
-            MarkdownOpts {
-                width: Some(width),
-                padding_x: pad,
-                padding_y: 1,
-                code_block_indent: env.code_block_indent,
-                default_style: Some(theme.fg(ThemeToken::UserMessageText)),
-                hyperlinks: env.hyperlinks,
-                streaming: false,
-                allow_mermaid: true,
-                show_images: env.show_images,
-                chip_prefix: None,
-                run_middleware: true,
-            },
-        )
-    });
+    ) {
+        Some(v) => (v, 0usize),
+        None => (
+            host.render_markdown(
+                &prompt_text,
+                MarkdownOpts {
+                    width: Some(width),
+                    padding_x: pad,
+                    padding_y: 1,
+                    code_block_indent: env.code_block_indent,
+                    default_style: Some(theme.fg(ThemeToken::UserMessageText)),
+                    hyperlinks: env.hyperlinks,
+                    streaming: false,
+                    allow_mermaid: true,
+                    show_images: env.show_images,
+                    chip_prefix: None,
+                    run_middleware: true,
+                },
+            ),
+            pad,
+        ),
+    };
     if view.lines.len() >= 2 {
         view.spots.push(make_spot(
             1,
-            pad,
-            width.saturating_sub(pad).max(pad + 1),
+            spot_pad,
+            width.saturating_sub(spot_pad).max(spot_pad + 1),
             ACTION_SKILL_TOGGLE,
             index.to_string(),
             TuiHoverBand::None,
@@ -434,10 +445,13 @@ pub(crate) fn render_tidy_error_card(
     host: &dyn TuiHost,
 ) -> RenderedView {
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
-    let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
-    let inner_width = available.saturating_sub(4).max(1);
+    let available = width.max(6);
+    let inner_width = available
+        .saturating_sub(tidy_frame_chrome_width(inner_pad_x))
+        .max(1);
     let err_style = theme.fg(ThemeToken::Error);
     let wrapped = wrap_plain_lines(text, err_style, inner_width);
     let trimmed = trim_blank_line_edges(wrapped);
@@ -451,6 +465,7 @@ pub(crate) fn render_tidy_error_card(
         "error".to_string()
     };
     let mut opts = TidyFrameOptions::new(cfg.style, available, pad, err_style);
+    opts.inner_pad_x = inner_pad_x;
     opts.title_spans = vec![Span::styled(title, err_style)];
     opts.icons = cfg.icons && !ascii;
     opts.ascii = ascii;
@@ -478,11 +493,14 @@ pub(crate) fn render_tidy_shell_card(
     host: &dyn TuiHost,
 ) -> RenderedView {
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
-    let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
-    let inner_width = available.saturating_sub(4).max(1);
+    let available = width.max(6);
+    let inner_width = available
+        .saturating_sub(tidy_frame_chrome_width(inner_pad_x))
+        .max(1);
     let border_style = if excluded_from_context {
         theme.fg(ThemeToken::Dim)
     } else {
@@ -586,6 +604,7 @@ pub(crate) fn render_tidy_shell_card(
     }
 
     let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+    opts.inner_pad_x = inner_pad_x;
     opts.icons = icons;
     opts.ascii = ascii;
     let (lines, spots) = render_tidy_frame_lines(body, &opts, theme);
@@ -611,11 +630,14 @@ pub(crate) fn render_tidy_summary_card(
     host: &dyn TuiHost,
 ) -> RenderedView {
     let theme = host.theme();
-    let pad = env.pad;
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
     let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
     let icons = cfg.icons && !ascii;
-    let available = width.saturating_sub(pad.saturating_mul(2)).max(6);
-    let inner_w = available.saturating_sub(4).max(1);
+    let available = width.max(6);
+    let inner_w = available
+        .saturating_sub(tidy_frame_chrome_width(inner_pad_x))
+        .max(1);
     let (color_name, fallback_token, icon_kind) = match kind {
         "compaction" => (
             cfg.message_border_colors.compaction.as_str(),
@@ -686,6 +708,7 @@ pub(crate) fn render_tidy_summary_card(
     }
 
     let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+    opts.inner_pad_x = inner_pad_x;
     opts.title_spans = title_spans;
     opts.icons = icons;
     opts.ascii = ascii;

@@ -2,6 +2,7 @@
 mod activity;
 mod boundary;
 mod bridge;
+mod cache_warmer;
 mod configuration;
 mod configuration_hooks;
 mod context;
@@ -23,6 +24,14 @@ mod selection_intent;
 mod shell;
 mod state;
 mod views;
+pub use cache_warmer::{
+    CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY, CACHE_WARMING_MAX_AGE_MS,
+    CACHE_WARMING_MAX_IDLE_AGE_MS, CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS, CacheWarmingAction,
+    CacheWarmingDecision, CacheWarmingMode, CacheWarmingPhase, CacheWarmingState,
+    CacheWarmingStatus, evaluate_cache_warming, format_cache_warming_status,
+    format_cache_warming_usage, get_cache_warming_delay_ms, get_prompt_cache_ttl_ms,
+    is_cache_warming_replayable,
+};
 pub use handle::{GenerationHandle, WeakGenerationHandle};
 pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
@@ -183,6 +192,7 @@ pub(crate) struct Generation {
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
     /// Memoized `(store_sequence, context_tokens)` for `Generation::context_usage()`.
     cached_context_tokens: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+    cache_warmer: Arc<cache_warmer::CacheWarmer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +455,23 @@ impl Generation {
 
     pub(crate) fn session_dispatch_context(&self) -> &SessionDispatchContext {
         &self.session_dispatch_context
+    }
+
+    pub fn cache_warming_mode(&self) -> CacheWarmingMode {
+        self.cache_warmer.mode()
+    }
+
+    pub fn cache_warming_status(&self) -> CacheWarmingStatus {
+        self.cache_warmer.status(self)
+    }
+
+    pub fn set_cache_warming_mode(&self, mode: CacheWarmingMode) {
+        self.cache_warmer.set_mode(mode);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_warming_delay_override_for_test(&self, delay_ms: Option<u64>) {
+        self.cache_warmer.set_delay_override_for_test(delay_ms);
     }
 }
 

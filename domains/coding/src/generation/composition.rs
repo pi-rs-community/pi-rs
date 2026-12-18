@@ -51,8 +51,8 @@ use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_
 use super::activation::ScopedBaseToolLease;
 use crate::host::FeaturesPlugin;
 use crate::host::settings::{
-    GenerationSettings, initial_model_request, settings_queue_mode, settings_thinking_budgets,
-    settings_thinking_level,
+    GenerationSettings, initial_model_request, settings_cache_retention, settings_queue_mode,
+    settings_thinking_budgets, settings_thinking_level,
 };
 use crate::prompt::{CodingSystemPrompt, ResourceLoaderOptions};
 use crate::{Config, Features, expand_tilde_path};
@@ -684,6 +684,7 @@ impl GenerationComponents<'_> {
                 settings.values.default_thinking_level,
             ))
             .thinking_budgets(settings_thinking_budgets(&settings.values))
+            .cache_retention(settings_cache_retention(settings.values.cache_retention))
             .block_images(settings.values.images.block_images)
             .active_tools(active_tools)
             .max_tool_iterations(None)

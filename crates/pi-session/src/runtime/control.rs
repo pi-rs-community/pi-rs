@@ -106,6 +106,17 @@ impl AgentTurnControl for SessionTurnControl {
         }
         Ok(stopped)
     }
+
+    fn on_provider_request(
+        &self,
+        provider_id: &pi_core::ProviderId,
+        request: &pi_plugin::ProviderRequest,
+    ) {
+        if let Some(session) = self.session.upgrade() {
+            session.cache_warmer.start(&session, provider_id, request);
+        }
+        self.previous.on_provider_request(provider_id, request);
+    }
 }
 
 impl Generation {

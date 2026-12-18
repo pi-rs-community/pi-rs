@@ -487,6 +487,7 @@ impl Generation {
         summary_entry: Option<BranchSummaryEntry>,
         from_extension: Option<bool>,
     ) -> Result<(), SessionError> {
+        self.cache_warmer.cancel();
         // Publish immutable native history on the ordered event stream. Command
         // replies must never drive transcript replacement or revision cursors.
         self.events

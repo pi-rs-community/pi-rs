@@ -6,7 +6,7 @@
 
 use pi_settings::{
     DefaultProjectTrust, DoubleEscapeActionSetting, FullscreenExitOutputSetting,
-    FullscreenScrollbarSetting, MermaidModeSetting, PresentationDensitySetting,
+    FullscreenScrollbarSetting, MermaidModeSetting, NoticeSettings, PresentationDensitySetting,
     PresentationIconSetSetting, QueueModeSetting, QuietStartupSetting, SettingsManager,
     SettingsValues, TransportSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
 };
@@ -204,6 +204,7 @@ pub(crate) struct UiSettingsState {
     pub(crate) auto_resize_images: bool,
     pub(crate) block_images: bool,
     pub(crate) enable_skill_commands: bool,
+    pub(crate) notices: NoticeSettings,
     pub(crate) default_project_trust: DefaultProjectTrust,
     pub(crate) enabled_models: Option<Vec<String>>,
     pub(crate) extra_themes: Vec<String>,
@@ -244,6 +245,7 @@ impl Default for UiSettingsState {
             auto_resize_images: defaults.images.auto_resize,
             block_images: defaults.images.block_images,
             enable_skill_commands: defaults.enable_skill_commands,
+            notices: defaults.notices,
             default_project_trust: defaults.default_project_trust,
             enabled_models: defaults.enabled_models,
             extra_themes: defaults.themes,
@@ -310,6 +312,7 @@ impl UiSettingsState {
             auto_resize_images: eff.images.auto_resize,
             block_images: eff.images.block_images,
             enable_skill_commands: eff.enable_skill_commands,
+            notices: eff.notices,
             default_project_trust: snapshot.default_project_trust(),
             enabled_models: eff.enabled_models.clone(),
             extra_themes: eff.themes.clone(),

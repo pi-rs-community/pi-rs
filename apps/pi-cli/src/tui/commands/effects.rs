@@ -6,7 +6,7 @@ use pi_agent::AgentLoopStop;
 use pi_core::{ContextBudget, ContextCategory, ModelId, ProviderId};
 use pi_session::{
     ForkPosition, PromptOutcome, Session, SessionInput, SessionReplacement, ShellExecutionOptions,
-    aggregate_document_usage,
+    aggregate_document_usage, compute_cache_waste, format_cache_warming_status,
 };
 
 use super::registry::builtin_help_text;
@@ -217,6 +217,51 @@ pub(in crate::tui) async fn run_effect(
             .load()
             .map_err(|error| error.to_string())?;
         let usage = aggregate_document_usage(&document);
+        let cache_waste = compute_cache_waste(&document, |provider, model| {
+            session
+                .catalog()
+                .model(&ProviderId::new(provider), &ModelId::new(model))
+                .map(|spec| spec.cost.cache_read)
+        });
+        let warming_mode = session.cache_warming_mode();
+        let warming_status = session.cache_warming_status();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let warming_line = format!(
+            "\nCache warming: {} ({})",
+            warming_mode.as_str(),
+            format_cache_warming_status(&warming_status, now_ms),
+        );
+        let warming_economics = warming_status
+            .decision
+            .as_ref()
+            .filter(|decision| decision.economics_available)
+            .map(|decision| {
+                format!(
+                    "\n  Miss penalty: ${:.3} | Refresh cost: ${:.3}",
+                    decision.miss_cost, decision.warm_cost
+                )
+            })
+            .unwrap_or_default();
+        let cache_waste_line = if cache_waste.missed_tokens > 0 {
+            let miss_label = if cache_waste.miss_count == 1 {
+                "1 miss".to_string()
+            } else {
+                format!("{} misses", cache_waste.miss_count)
+            };
+            if cache_waste.missed_cost >= 0.0001 {
+                format!(
+                    "\nCache re-billed: ${:.3} ({} tokens, {miss_label})",
+                    cache_waste.missed_cost, cache_waste.missed_tokens
+                )
+            } else {
+                format!(
+                    "\nCache re-billed: {} tokens ({miss_label})",
+                    cache_waste.missed_tokens
+                )
+            }
+        } else {
+            String::new()
+        };
         let name = session
             .history()
             .name()
@@ -230,7 +275,7 @@ pub(in crate::tui) async fn run_effect(
             .or_else(|| summary.storage_key.clone())
             .unwrap_or_else(|| "ephemeral (in-memory)".to_string());
         return Ok(format!(
-            "Session Info\n\n{name}File: {}\nID: {}\nMessages: {}\nTokens: {} total ({} cached, {} uncached)\nCost: ${:.3}{context}",
+            "Session Info\n\n{name}File: {}\nID: {}\nMessages: {}\nTokens: {} total ({} cached, {} uncached)\nCost: ${:.3}{cache_waste_line}{warming_line}{warming_economics}{context}",
             file,
             summary.id,
             stats.message_count,

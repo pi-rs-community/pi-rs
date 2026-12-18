@@ -8,6 +8,7 @@
 //! SQLite, Postgres, Redis, S3, or memory implement [`SessionJournal`] and
 //! [`SessionRepository`].
 
+mod cache_stats;
 mod codec;
 mod journal;
 mod projection;
@@ -22,6 +23,11 @@ mod types;
 mod usage;
 mod validation;
 
+pub use cache_stats::{
+    CACHE_MISS_NOISE_FLOOR_TOKENS, CACHE_MISS_NOTICE_MIN_COST, CACHE_MISS_NOTICE_MIN_TOKENS,
+    CACHE_TTL_MS, CACHE_WARM_USAGE_KIND, CacheMiss, CacheMissTracker, CacheWasteTotals,
+    compute_cache_waste, detect_cache_miss, format_cache_miss_notice, should_notify_cache_miss,
+};
 pub use codec::{
     DecodedJsonl, DecodedSessionState, JsonlTailRepair, decode_header_line, decode_jsonl_bytes,
     decode_jsonl_slice, decode_jsonl_transcript_bytes, decode_jsonl_transcript_slice,

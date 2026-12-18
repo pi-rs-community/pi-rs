@@ -165,6 +165,7 @@ impl TidyTranscriptMiddleware {
         entries: &[TranscriptEntry],
         index: usize,
         width: usize,
+        in_rail: bool,
         env: &TuiLayoutEnv<'_>,
     ) -> Option<u64> {
         let entry = entries.get(index)?;
@@ -193,6 +194,7 @@ impl TidyTranscriptMiddleware {
             1u8.hash(&mut h);
             index.hash(&mut h);
             width.hash(&mut h);
+            in_rail.hash(&mut h);
             entry.item_version.hash(&mut h);
             entry.meta_version.hash(&mut h);
             match &entry.kind {
@@ -239,6 +241,7 @@ impl TidyTranscriptMiddleware {
         1u8.hash(&mut h);
         index.hash(&mut h);
         width.hash(&mut h);
+        in_rail.hash(&mut h);
         entry.meta.hash(&mut h);
         match &entry.kind {
             TranscriptEntryKind::User { text } => {
@@ -356,20 +359,21 @@ impl TidyTranscriptMiddleware {
         entries: &[TranscriptEntry],
         index: usize,
         width: usize,
+        in_rail: bool,
         env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
     ) -> Option<RenderedBlock> {
         if let Some(epoch) = cache_epoch
-            && let Some(block_key) = self.item_cache_key(cfg, entries, index, width, env)
+            && let Some(block_key) = self.item_cache_key(cfg, entries, index, width, in_rail, env)
         {
             if let Some(hit) = self.cache_lookup(epoch, block_key) {
                 return hit;
             }
-            let rendered = self.render_tidy_item(cfg, entries, index, width, env, host);
+            let rendered = self.render_tidy_item(cfg, entries, index, width, in_rail, env, host);
             self.cache_store(epoch, block_key, &rendered);
             return rendered;
         }
-        self.render_tidy_item(cfg, entries, index, width, env, host)
+        self.render_tidy_item(cfg, entries, index, width, in_rail, env, host)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,12 +646,14 @@ impl TidyTranscriptMiddleware {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tidy_assistant_entry(
         &self,
         cfg: &TidyConfig,
         entries: &[TranscriptEntry],
         index: usize,
         width: usize,
+        in_rail: bool,
         env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
     ) -> Option<RenderedBlock> {
@@ -688,7 +694,7 @@ impl TidyTranscriptMiddleware {
         };
 
         let theme = host.theme();
-        let pad = env.pad;
+        let pad = if in_rail { 0 } else { env.pad };
         let chip_prefix = format!("msg:{index}");
         let copied_chip = self
             .ui_state
@@ -846,12 +852,14 @@ impl TidyTranscriptMiddleware {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tidy_item(
         &self,
         cfg: &TidyConfig,
         entries: &[TranscriptEntry],
         index: usize,
         width: usize,
+        in_rail: bool,
         env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
     ) -> Option<RenderedBlock> {
@@ -952,7 +960,7 @@ impl TidyTranscriptMiddleware {
                 Some(RenderedBlock::from_view(Some(index), view))
             }
             TranscriptEntryKind::Assistant { .. } => {
-                self.render_tidy_assistant_entry(cfg, entries, index, width, env, host)
+                self.render_tidy_assistant_entry(cfg, entries, index, width, in_rail, env, host)
             }
             _ => host.render_entry_default(index, width),
         }
@@ -1147,7 +1155,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
 
         let theme = host.theme();
         let width = env.width.max(1);
-        let pad = env.pad;
+        let pad = 0usize;
         let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
         let fold_groups = cfg.group_tools;
         let collapse_turns_on = cfg.collapse_turns != TidyCollapseTurns::Off;
@@ -1245,6 +1253,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 entries,
                                 vidx,
                                 width,
+                                false,
                                 env,
                                 host,
                             ) {
@@ -1334,6 +1343,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 entries,
                                 idx,
                                 rail_box_width,
+                                true,
                                 env,
                                 host,
                             ) {
@@ -1428,6 +1438,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                 entries,
                                 fidx,
                                 width,
+                                false,
                                 env,
                                 host,
                             ) {
@@ -1522,7 +1533,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
             }
 
             if let Some(mut block) =
-                self.render_tidy_item_cached(cache_epoch, &cfg, entries, i, width, env, host)
+                self.render_tidy_item_cached(cache_epoch, &cfg, entries, i, width, false, env, host)
             {
                 let is_run_start = matches!(
                     entries[i].kind,

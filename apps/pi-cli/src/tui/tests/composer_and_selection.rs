@@ -546,17 +546,128 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
         .draw(|frame| draw_transcript(frame, frame.area(), &app, 0, palette))
         .unwrap();
 
+    let active_theme = app.active_theme(palette.terminal_appearance);
+    let thumb_fg = active_theme.fg(theme::FgToken::ScrollbarThumb).fg;
+    let track_fg = active_theme.fg(theme::FgToken::ScrollbarTrack).fg;
     let buffer = terminal.backend().buffer();
     let thumb_rows = (0..10)
-        .filter(|&y| buffer[(39, y)].symbol() == "┃")
+        .filter(|&y| buffer[(39, y)].symbol() == "▕" && Some(buffer[(39, y)].fg) == thumb_fg)
         .collect::<Vec<_>>();
     let track_rows = (0..10)
-        .filter(|&y| buffer[(39, y)].symbol() == "│")
+        .filter(|&y| buffer[(39, y)].symbol() == "▕" && Some(buffer[(39, y)].fg) == track_fg)
         .collect::<Vec<_>>();
 
     assert!(!thumb_rows.is_empty(), "expected a visible scrollbar thumb");
     assert!(!track_rows.is_empty(), "expected a visible scrollbar track");
     assert_eq!(thumb_rows.last(), Some(&9));
+}
+
+#[test]
+fn auto_scrollbar_reserves_rightmost_column_with_trackless_hairline_thumb() {
+    use pi_plugin::ratatui::text::Line;
+    use pi_plugin::ratatui::{
+        RenderedBlock, TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiHost,
+        TuiLayoutEnv, TuiPlugin, TuiRegisterContext,
+    };
+
+    struct FrameBorderMiddleware;
+
+    impl TranscriptMiddleware for FrameBorderMiddleware {
+        fn layout(
+            &self,
+            entries: &[TranscriptEntry],
+            env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+            _next: &dyn Fn(&[TranscriptEntry], &TuiLayoutEnv<'_>, &dyn TuiHost) -> TranscriptLayout,
+        ) -> TranscriptLayout {
+            let w = env.width.max(4);
+            let inner = w - 2;
+            let blocks = entries
+                .iter()
+                .map(|entry| RenderedBlock {
+                    transcript_index: Some(entry.index),
+                    extension_index: None,
+                    group_key: None,
+                    lines: std::sync::Arc::new(vec![
+                        Line::from(format!("╭{}╮", "─".repeat(inner))),
+                        Line::from(format!("│{}│", " ".repeat(inner))),
+                        Line::from(format!("╰{}╯", "─".repeat(inner))),
+                    ]),
+                    spots: std::sync::Arc::new(Vec::new()),
+                    scroll_regions: std::sync::Arc::new(Vec::new()),
+                    background_spans: std::sync::Arc::new(Vec::new()),
+                    is_prompt_boundary: true,
+                    working: false,
+                    gap_before: Some(0),
+                    host_attachments: None,
+                })
+                .collect();
+            TranscriptLayout {
+                blocks,
+                next_repaint_in_ms: None,
+            }
+        }
+    }
+
+    struct FrameBorderPlugin;
+
+    impl TuiPlugin for FrameBorderPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(std::sync::Arc::new(FrameBorderMiddleware));
+            Ok(())
+        }
+    }
+
+    let mut builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            pi_core::PluginId::new("test-frame-border"),
+            &FrameBorderPlugin,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .expect("register frame border plugin");
+
+    let mut app = demo_app();
+    app.host.tui_registry = std::sync::Arc::new(builder.freeze());
+    app.transcript.items = (0..10)
+        .map(|index| TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: format!("card-{index:02}"),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        })
+        .collect();
+    app.host.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Auto;
+    app.scroll_transcript_to_end();
+    app.viewport
+        .scrollbar_interaction
+        .mark_activity(std::time::Instant::now());
+
+    let backend = TestBackend::new(40, 10);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
+    terminal
+        .draw(|frame| draw_transcript(frame, frame.area(), &app, 0, palette))
+        .unwrap();
+
+    let active_theme = app.active_theme(palette.terminal_appearance);
+    let thumb_fg = active_theme.fg(theme::FgToken::ScrollbarThumb).fg;
+    let track_fg = active_theme.fg(theme::FgToken::ScrollbarTrack).fg;
+    let buffer = terminal.backend().buffer();
+    // Cards span cols 0..=38 so right borders (`╮`/`│`/`╯`) stay intact on col 38;
+    // col 39 shows only the right-aligned `▕` thumb in `auto` mode (no full-height track).
+    assert!(
+        (0..10).any(|y| buffer[(39, y)].symbol() == "▕" && Some(buffer[(39, y)].fg) == thumb_fg)
+    );
+    assert!(
+        !(0..10).any(|y| buffer[(39, y)].symbol() == "▕" && Some(buffer[(39, y)].fg) == track_fg)
+    );
+    assert!((0..10).any(|y| buffer[(39, y)].symbol() == " "));
+    assert!((0..10).any(|y| buffer[(38, y)].symbol() == "╮"));
+    assert!((0..10).any(|y| buffer[(38, y)].symbol() == "│"));
+    assert!((0..10).any(|y| buffer[(38, y)].symbol() == "╯"));
+    assert!((0..10).any(|y| buffer[(0, y)].symbol() == "╭"));
 }
 
 #[test]
@@ -590,7 +701,7 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
         .expect("jump pill visible");
     assert!(find_buffer_row(buffer, 60, 14, "Jump to latest message").is_some());
 
-    // Hover over scrollbar column activates bold block thumb (`█`).
+    // Hover over scrollbar column activates wider right-aligned thumb (`▐`).
     handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Moved,
@@ -603,7 +714,7 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
     );
     assert!(app.viewport.scrollbar_interaction.hovered);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    assert!((0..14).any(|y| terminal.backend().buffer()[(59, y)].symbol() == "█"));
+    assert!((0..14).any(|y| terminal.backend().buffer()[(59, y)].symbol() == "▐"));
 
     // Clicking the jump-to-latest pill snaps back to the bottom.
     handle_mouse(

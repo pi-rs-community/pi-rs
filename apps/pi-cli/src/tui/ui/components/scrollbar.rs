@@ -74,12 +74,14 @@ impl ScrollbarInteraction {
     }
 }
 
-/// Content width available to transcript lines after reserving 1 column in `always` mode.
+/// Content width available to transcript lines after reserving 1 column whenever the fullscreen
+/// scrollbar is enabled (`auto` or `always`), keeping right-edge card borders intact beside the
+/// right-aligned scrollbar column.
 pub(in crate::tui) fn transcript_content_width(
     area_width: u16,
     mode: FullscreenScrollbarSetting,
 ) -> u16 {
-    if mode == FullscreenScrollbarSetting::Always && area_width > 1 {
+    if mode != FullscreenScrollbarSetting::Hidden && area_width > 1 {
         area_width - 1
     } else {
         area_width
@@ -152,7 +154,12 @@ pub(in crate::tui) fn scroll_top_for_pointer(
         as usize
 }
 
-/// Paints the 1-column scrollbar onto `buffer` with `│` track and `┃`/`█` thumb glyphs.
+/// Paints the 1-column scrollbar onto `buffer` with right-aligned 1/8-cell hairlines (`▕`) that
+/// widen to `▐` while hovered or dragged, flush against the right edge of the terminal grid.
+///
+/// When `draw_track` is `false` (`auto` mode), only thumb rows are painted so the reserved column
+/// stays visually clean outside the thumb.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn paint_scrollbar(
     buffer: &mut Buffer,
     geometry: ScrollbarGeometry,
@@ -160,21 +167,25 @@ pub(in crate::tui) fn paint_scrollbar(
     track_style: Style,
     thumb_style: Style,
     preserve_target_bg: bool,
+    draw_track: bool,
 ) {
-    let thumb_glyph = if active { "█" } else { "┃" };
+    let thumb_glyph = if active { "▐" } else { "▕" };
     let thumb_end = geometry.thumb_top.saturating_add(geometry.thumb_height);
     for offset in 0..geometry.track_height {
         let row = geometry.track_top.saturating_add(offset);
+        let is_thumb = row >= geometry.thumb_top && row < thumb_end;
+        if !is_thumb && !draw_track {
+            continue;
+        }
         let Some(cell) = buffer.cell_mut((geometry.column, row)) else {
             continue;
         };
-        let is_thumb = row >= geometry.thumb_top && row < thumb_end;
         let existing_bg = cell.bg;
         let mut style = if is_thumb { thumb_style } else { track_style };
         if preserve_target_bg {
             style = style.bg(existing_bg);
         }
-        cell.set_symbol(if is_thumb { thumb_glyph } else { "│" });
+        cell.set_symbol(if is_thumb { thumb_glyph } else { "▕" });
         cell.set_style(style);
     }
 }
@@ -219,6 +230,7 @@ mod tests {
         assert_eq!(scroll_top_for_pointer(geom, 0, 0), 0);
         assert_eq!(scroll_top_for_pointer(geom, 8, 0), 40);
 
+        // `always` mode (`draw_track = true`): right-aligned `▕` track + thumb (`▐` active).
         let mut buf = Buffer::empty(area);
         paint_scrollbar(
             &mut buf,
@@ -226,20 +238,62 @@ mod tests {
             false,
             Style::default().fg(Color::DarkGray),
             Style::default().fg(Color::Gray),
+            false,
             true,
         );
-        assert_eq!(buf[(39, 0)].symbol(), "│");
-        assert_eq!(buf[(39, 8)].symbol(), "┃");
-        assert_eq!(buf[(39, 9)].symbol(), "┃");
-
+        assert_eq!(buf[(39, 0)].symbol(), "▕");
+        assert_eq!(buf[(39, 0)].fg, Color::DarkGray);
+        assert_eq!(buf[(39, 8)].symbol(), "▕");
+        assert_eq!(buf[(39, 8)].fg, Color::Gray);
+        assert_eq!(buf[(39, 9)].symbol(), "▕");
+        assert_eq!(buf[(39, 9)].fg, Color::Gray);
         paint_scrollbar(
             &mut buf,
             geom,
             true,
             Style::default().fg(Color::DarkGray),
             Style::default().fg(Color::Gray),
+            false,
             true,
         );
-        assert_eq!(buf[(39, 8)].symbol(), "█");
+        assert_eq!(buf[(39, 8)].symbol(), "▐");
+
+        // `auto` mode (`draw_track = false`): right-aligned `▕` thumb only (`▐` active), no track.
+        let mut auto_buf = Buffer::empty(area);
+        paint_scrollbar(
+            &mut auto_buf,
+            geom,
+            false,
+            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Gray),
+            true,
+            false,
+        );
+        assert_eq!(auto_buf[(39, 0)].symbol(), " ");
+        assert_eq!(auto_buf[(39, 8)].symbol(), "▕");
+        assert_eq!(auto_buf[(39, 8)].fg, Color::Gray);
+        paint_scrollbar(
+            &mut auto_buf,
+            geom,
+            true,
+            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Gray),
+            true,
+            false,
+        );
+        assert_eq!(auto_buf[(39, 0)].symbol(), " ");
+        assert_eq!(auto_buf[(39, 8)].symbol(), "▐");
+        assert_eq!(
+            transcript_content_width(40, FullscreenScrollbarSetting::Auto),
+            39
+        );
+        assert_eq!(
+            transcript_content_width(40, FullscreenScrollbarSetting::Always),
+            39
+        );
+        assert_eq!(
+            transcript_content_width(40, FullscreenScrollbarSetting::Hidden),
+            40
+        );
     }
 }

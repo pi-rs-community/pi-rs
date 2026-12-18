@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,9 +9,9 @@ use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, 
 use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
-    PrepareError, RegisterContext, SessionExecutionOrigin, SessionPluginContext,
-    SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch,
-    ToolContext, ToolError, ToolUpdateSink,
+    PrepareError, RegisterContext, SessionCompactEvent, SessionExecutionOrigin,
+    SessionPluginContext, SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock,
+    ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -290,6 +290,10 @@ pub struct WikiMemoryPlugin {
     dream_service: Option<Arc<DreamService>>,
     auto_dream_enabled: bool,
     auto_dream: Arc<AutoDreamRuntime>,
+    /// Per-session frozen wakeup `<memory>` snapshot so mid-session `wiki_note_save`
+    /// writes or background updates never churn `system` and bust prompt prefix caches.
+    /// Invalidated on session start, compaction, shutdown, `/reload`, and `/dream` apply/rollback.
+    frozen_sections: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl WikiMemoryPlugin {
@@ -299,7 +303,51 @@ impl WikiMemoryPlugin {
             dream_service: None,
             auto_dream_enabled: false,
             auto_dream: Arc::new(AutoDreamRuntime::new(AUTO_DREAM_POLL_INTERVAL)),
+            frozen_sections: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Clears all session-frozen `<memory>` snapshots so subsequent runs render fresh Wiki state.
+    pub fn invalidate_frozen_sections(&self) {
+        self.frozen_sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn invalidate_session_section(&self, session_id: &str) {
+        self.frozen_sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+    }
+
+    fn render_section_for_session(&self, session_id: Option<&str>) -> Result<String, PluginError> {
+        if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+            let guard = self
+                .frozen_sections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.get(id) {
+                return Ok(cached.clone());
+            }
+            drop(guard);
+            let rendered = self
+                .store
+                .render_wakeup_prompt_sections()
+                .map_err(|err| PluginError::Failure(err.to_string()))?;
+            let mut guard = self
+                .frozen_sections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard
+                .entry(id.to_owned())
+                .or_insert_with(|| rendered.clone());
+            return Ok(entry.clone());
+        }
+        self.store
+            .render_wakeup_prompt_sections()
+            .map_err(|err| PluginError::Failure(err.to_string()))
     }
 
     /// Attaches a [`DreamService`] to register `/dream` (with subcommand completions) and, when
@@ -350,11 +398,17 @@ impl Plugin for WikiMemoryPlugin {
             context.register_tool(Arc::new(WikiNoteSaveTool::new(Arc::clone(&self.store))))?;
         }
         if let Some(service) = &self.dream_service {
+            let frozen = Arc::clone(&self.frozen_sections);
             context.register_command_with_completions(
-                Arc::new(DreamCommand::new(
-                    Arc::clone(service),
-                    self.auto_dream_enabled,
-                )),
+                Arc::new(
+                    DreamCommand::new(Arc::clone(service), self.auto_dream_enabled)
+                        .with_on_wiki_changed(Arc::new(move || {
+                            frozen
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear();
+                        })),
+                ),
                 dream_command_completions(),
             )?;
         }
@@ -393,6 +447,7 @@ impl Plugin for WikiMemoryPlugin {
         context: &SessionPluginContext,
         _event: &SessionStartEvent,
     ) -> Result<(), PluginError> {
+        self.invalidate_session_section(&context.identity().id);
         if !self.auto_dream_enabled {
             return Ok(());
         }
@@ -407,24 +462,32 @@ impl Plugin for WikiMemoryPlugin {
         Ok(())
     }
 
+    async fn session_compact(
+        &self,
+        context: &SessionPluginContext,
+        _event: &SessionCompactEvent,
+    ) -> Result<(), PluginError> {
+        self.invalidate_session_section(&context.identity().id);
+        Ok(())
+    }
+
     async fn session_shutdown(
         &self,
-        _context: &SessionPluginContext,
+        context: &SessionPluginContext,
         _event: &SessionShutdownEvent,
     ) -> Result<(), PluginError> {
+        self.invalidate_session_section(&context.identity().id);
         self.auto_dream.shutdown().await;
         Ok(())
     }
 
     async fn before_agent_start(
         &self,
-        _context: AgentPluginContext,
+        context: AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
-        let section = self
-            .store
-            .render_wakeup_prompt_sections()
-            .map_err(|err| PluginError::Failure(err.to_string()))?;
+        let session_id = context.session.id().ok();
+        let section = self.render_section_for_session(session_id.as_deref())?;
         let trimmed = section.trim();
         let non_empty = (!trimmed.is_empty()).then_some(trimmed);
 
@@ -770,6 +833,36 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("keep prefix stable"))
         );
+
+        // With a bound session id, `<memory>` stays frozen across mid-session inbox writes
+        // until invalidated (e.g. by compaction, `/reload`, or `/dream apply`).
+        let frozen_first = plugin
+            .render_section_for_session(Some("session-freeze"))
+            .unwrap();
+        assert!(frozen_first.contains("keep prefix stable"));
+        save_inbox_note(
+            &store,
+            "mid-session-note",
+            "must not bust active session prefix",
+            &[],
+            None,
+            3_000,
+        )
+        .unwrap();
+        let frozen_second = plugin
+            .render_section_for_session(Some("session-freeze"))
+            .unwrap();
+        assert_eq!(
+            frozen_first, frozen_second,
+            "active session must keep its frozen <memory> snapshot across wiki_note_save"
+        );
+        assert!(!frozen_second.contains("must not bust active session prefix"));
+
+        plugin.invalidate_session_section("session-freeze");
+        let refreshed = plugin
+            .render_section_for_session(Some("session-freeze"))
+            .unwrap();
+        assert!(refreshed.contains("must not bust active session prefix"));
     }
 
     #[tokio::test]

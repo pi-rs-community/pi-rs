@@ -413,6 +413,7 @@ impl Generation {
             ),
             pending_recovery: std::sync::Mutex::new(pending_recovery),
             cached_context_tokens: std::sync::Mutex::new(None),
+            cache_warmer: Arc::new(super::cache_warmer::CacheWarmer::new(options.cache_warming)),
         });
         Self::install_session_turn_control(&session)?;
         bridge::attach(&session);
@@ -451,6 +452,7 @@ struct GenerationShutdownGuard<'a>(&'a Generation);
 
 impl Drop for GenerationShutdownGuard<'_> {
     fn drop(&mut self) {
+        self.0.cache_warmer.cancel();
         self.0.usage_recording_open.store(false, Ordering::Release);
         self.0.lifecycle.force(LifecyclePhase::Closed);
         for subscription in &self.0.diagnostic_subscriptions {
@@ -495,6 +497,7 @@ impl Generation {
             return;
         }
         self.lifecycle.force(LifecyclePhase::ShuttingDown);
+        self.cache_warmer.cancel();
         // Hooks may persist their final checkpoint while their context is still
         // valid. Retire it even if shutdown is cancelled while awaiting a hook.
         let _shutdown = GenerationShutdownGuard(self);

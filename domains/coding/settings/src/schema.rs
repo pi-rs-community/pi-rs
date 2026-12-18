@@ -164,6 +164,26 @@ fn insert_runtime_and_resource_properties(properties: &mut Map<String, Value>) {
             "enum": ["auto", "sse", "websocket", "websocket-cached"],
             "default": "auto"
         },
+        "cacheWarming": {
+            "type": "string",
+            "enum": ["off", "streaming", "idle"],
+            "default": "idle",
+            "description": "Background prompt-cache warming mode (honored in global settings only)."
+        },
+        "cacheRetention": {
+            "type": "string",
+            "enum": ["none", "short", "long"],
+            "description": "Optional prompt-cache retention tier override for provider requests."
+        },
+        "notices": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional diagnostic transcript notices.",
+            "properties": {
+                "cacheMisses": { "type": "boolean", "default": false },
+                "cacheWarming": { "type": "boolean", "default": false }
+            }
+        },
         "steeringMode": {
             "$ref": "#/$defs/QueueMode",
             "default": "one-at-a-time"
@@ -349,7 +369,7 @@ fn insert_ui_and_network_properties(properties: &mut Map<String, Value>) {
         "fullscreenScrollbar": {
             "type": "string",
             "enum": ["auto", "always", "hidden"],
-            "default": "auto"
+            "default": "hidden"
         },
         "fullscreenCopyOnSelect": { "type": "boolean", "default": true },
         "treeFilterMode": {
