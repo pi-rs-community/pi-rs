@@ -11,7 +11,7 @@ pub use types::{
     IsolatedMessageReceipt, IsolatedSessionHandle, IsolatedSessionId, IsolatedSessionOptions,
     IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionStop, IsolatedSessionTurnHandle,
     IsolatedSessionTurnId, SessionEntryKind, SessionEntryView, SessionExecutionOrigin,
-    SessionSnapshot,
+    SessionSnapshot, SessionUsageAdjustment,
 };
 
 use std::path::PathBuf;
@@ -183,6 +183,17 @@ macro_rules! impl_session_context {
 
             pub fn context_usage(&self) -> PluginContextResult<Option<ContextUsage>> {
                 self.handle.access()?.context_usage()
+            }
+
+            /// Returns canonical cumulative billed usage for the session, including
+            /// assistant, tool-result, summary, and out-of-band adjustment records.
+            pub fn usage(&self) -> PluginContextResult<Usage> {
+                self.handle.access()?.session_usage()
+            }
+
+            /// Returns committed out-of-band usage adjustment records in the session journal.
+            pub fn usage_adjustments(&self) -> PluginContextResult<Vec<SessionUsageAdjustment>> {
+                self.handle.access()?.session_usage_adjustments()
             }
 
             /// Returns the latest model request's estimated context breakdown, if available.

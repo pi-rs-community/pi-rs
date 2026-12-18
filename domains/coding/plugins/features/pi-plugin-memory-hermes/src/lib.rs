@@ -286,6 +286,12 @@ impl Plugin for HermesMemoryPlugin {
         if let Some(external_session_block) = self.coordinator.cached_system_contribution() {
             prompt_contributions.push(external_session_block);
         }
+        let mut session_addition = prompt_contributions
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut turn_prefetch = None;
         if self.coordinator.has_external()
             && let Some(user_prompt) = latest_user_prompt(&event.input_messages)
         {
@@ -305,32 +311,46 @@ impl Plugin for HermesMemoryPlugin {
                     context.report_hook_error("external_memory_prefetch", warning);
                 }
                 if let Some(block) = block {
+                    turn_prefetch = (!block.text.is_empty()).then(|| block.text.clone());
                     prompt_contributions.push(block);
                 }
             }
         }
-        let mut addition = prompt_contributions
-            .iter()
-            .map(|part| part.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if !addition.is_empty() && is_subagent {
-            addition.push_str(
-                "\n\nThis inherited memory context is read-only in this subagent. Durable memory changes belong to the parent session.",
+        if (!session_addition.is_empty() || turn_prefetch.is_some()) && is_subagent {
+            if !session_addition.is_empty() {
+                session_addition.push_str("\n\n");
+            }
+            session_addition.push_str(
+                "This inherited memory context is read-only in this subagent. Durable memory changes belong to the parent session.",
             );
         }
-        if addition.is_empty() {
+        if session_addition.is_empty() && turn_prefetch.is_none() {
             return Ok(BeforeAgentStartPatch::default());
         }
         if let Some(state) = &event.prompt_state {
             if state.is_explicitly_forced() {
                 return Ok(BeforeAgentStartPatch::default());
             }
+            let mut next = if session_addition.is_empty() {
+                state.clone()
+            } else {
+                state.with_transient_suffix(session_addition)
+            };
+            if let Some(prefetch) = turn_prefetch {
+                next = next.with_transient_turn_section("memory_prefetch", prefetch);
+            }
             return Ok(BeforeAgentStartPatch {
-                prompt_state: Some(state.with_transient_suffix(addition)),
+                prompt_state: Some(next),
                 prompt_contributions,
                 ..BeforeAgentStartPatch::default()
             });
+        }
+        let mut addition = session_addition;
+        if let Some(prefetch) = turn_prefetch {
+            if !addition.is_empty() {
+                addition.push_str("\n\n");
+            }
+            addition.push_str(&prefetch);
         }
         Ok(BeforeAgentStartPatch {
             prompt_state: None,

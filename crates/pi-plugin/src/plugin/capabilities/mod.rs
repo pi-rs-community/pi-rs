@@ -36,6 +36,7 @@ pub use session::{
     IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedSessionTurnId, PreparedSessionSwitch,
     ReplacedSessionContext, SessionContext, SessionContextAccess, SessionEntryKind,
     SessionEntryView, SessionExecutionOrigin, SessionReplacement, SessionSnapshot,
+    SessionUsageAdjustment,
 };
 pub use types::{
     CompactOptions, ContextUsage, ForkOptions, ForkPosition, MessageDelivery, NavigateTreeOptions,

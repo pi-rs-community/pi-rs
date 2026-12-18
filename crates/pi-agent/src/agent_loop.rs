@@ -970,7 +970,6 @@ async fn stream_assistant_response(
         && prompt.is_forced()
     {
         if prompt.has_sections() {
-            let current_tools = pi_core::SystemMessage::current_tools(&request_messages);
             let timestamp_ms = request_messages
                 .iter()
                 .find_map(|message| match message {
@@ -978,19 +977,84 @@ async fn stream_assistant_response(
                     _ => None,
                 })
                 .unwrap_or_else(now_ms);
-            let head = pi_core::SystemMessage {
-                content: if prompt.text().is_empty() {
-                    Vec::new()
+            if prompt.has_head_override() {
+                // Explicit `forceSystemPrompt` / `with_text` or base-prompt transform
+                // (e.g. child subagent specialization, daemon static prefix reshaping).
+                // Collapse leading system messages into `head` while preserving later
+                // mid-conversation tool-declaration deltas (`tools_added`/`tools_removed`)
+                // so providers with mid-convo tool support keep top-level `tools` cached.
+                let leading_system_count = request_messages
+                    .iter()
+                    .take_while(|message| matches!(message, Message::System(_)))
+                    .count();
+                let leading_tools = pi_core::SystemMessage::current_tools(
+                    &request_messages[..leading_system_count],
+                );
+                let head_text = prompt.head_text();
+                let head = pi_core::SystemMessage {
+                    content: if head_text.is_empty() {
+                        Vec::new()
+                    } else {
+                        pi_core::SystemMessage::text(head_text.into_owned(), timestamp_ms).content
+                    },
+                    sections: Vec::new(),
+                    tools_added: (!leading_tools.is_empty()).then_some(leading_tools),
+                    tools_removed: None,
+                    timestamp_ms,
+                };
+                request_messages.drain(..leading_system_count);
+                request_messages.retain_mut(|message| match message {
+                    Message::System(system) => {
+                        let keep = system
+                            .tools_added
+                            .as_ref()
+                            .is_some_and(|tools| !tools.is_empty())
+                            || system
+                                .tools_removed
+                                .as_ref()
+                                .is_some_and(|tools| !tools.is_empty());
+                        if keep && (!system.content.is_empty() || !system.sections.is_empty()) {
+                            let system = Arc::make_mut(system);
+                            system.content.clear();
+                            system.sections.clear();
+                        }
+                        keep
+                    }
+                    _ => true,
+                });
+                request_messages.insert(0, Message::system(head));
+            } else if let Some(suffix) = prompt.transient_head_suffix() {
+                // Non-persisted session-stable suffix (e.g. Hermes frozen `MEMORY.md`/`USER.md`).
+                // Project onto the leading `Message::System` without collapsing mid-conversation
+                // section or tool deltas so the leading prefix and tools stay byte-identical.
+                if let Some(Message::System(head)) = request_messages.first_mut() {
+                    let head = Arc::make_mut(head);
+                    head.sections
+                        .push(("transient_context".to_owned(), Some(suffix)));
                 } else {
-                    pi_core::SystemMessage::text(prompt.text(), timestamp_ms).content
-                },
-                sections: Vec::new(),
-                tools_added: (!current_tools.is_empty()).then_some(current_tools),
-                tools_removed: None,
-                timestamp_ms,
-            };
-            request_messages.retain(|message| !matches!(message, Message::System(_)));
-            request_messages.insert(0, Message::system(head));
+                    request_messages.insert(
+                        0,
+                        Message::system(pi_core::SystemMessage {
+                            content: Vec::new(),
+                            sections: vec![("transient_context".to_owned(), Some(suffix))],
+                            tools_added: None,
+                            tools_removed: None,
+                            timestamp_ms,
+                        }),
+                    );
+                }
+            }
+            if let Some(turn_message) = prompt.transient_turn_message(timestamp_ms) {
+                // Non-persisted per-turn dynamic context (e.g. external memory prefetch,
+                // daemon per-wake context). Anchor before the current turn's user message
+                // so `messages[0]`, top-level `tools`, prior turns, and tool-call steps
+                // within the current turn keep a stable prefix cache.
+                let insert_at = request_messages
+                    .iter()
+                    .rposition(|message| matches!(message, Message::User(_)))
+                    .unwrap_or(request_messages.len());
+                request_messages.insert(insert_at, Message::system(turn_message));
+            }
         } else {
             request_messages.retain_mut(|message| match message {
                 Message::System(system) => {

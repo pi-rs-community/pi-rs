@@ -8,12 +8,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-#[cfg(feature = "ratatui")]
-use pi_core::Usage;
-use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec};
+use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec, Usage};
 use pi_plugin::{
-    ContextUsage, ModelsContextAccess, PluginContextEpoch, PluginContextResult, ScopedModel,
-    SessionContextAccess, UiContextAccess,
+    ContextUsage, ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
+    ScopedModel, SessionContextAccess, UiContextAccess,
 };
 use serde_json::value::RawValue;
 
@@ -27,6 +25,7 @@ pub(crate) struct FakeSessionData {
     pub(crate) entries: Vec<Arc<RawValue>>,
     pub(crate) context_entries: Vec<Arc<RawValue>>,
     pub(crate) context_usage: Option<ContextUsage>,
+    pub(crate) session_usage: Option<Usage>,
     pub(crate) context_budget: Option<ContextBudget>,
     pub(crate) system_prompt: String,
     pub(crate) all_tools: Vec<ToolSpec>,
@@ -122,6 +121,15 @@ impl SessionContextAccess for FakeSessionHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .context_usage
             .clone())
+    }
+
+    fn session_usage(&self) -> PluginContextResult<Usage> {
+        self.data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_usage
+            .clone()
+            .ok_or_else(|| PluginContextError::Unavailable("session usage unset".into()))
     }
 
     fn context_budget(&self) -> PluginContextResult<Option<ContextBudget>> {

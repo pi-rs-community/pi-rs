@@ -327,6 +327,7 @@ impl StarlineRuntimeState {
         let header = session.header().ok();
         let context_usage = session.context_usage().ok().flatten();
         let entries = session.entries().unwrap_or_default();
+        let session_usage = session.usage().ok();
         let cwd = session
             .directory()
             .ok()
@@ -342,7 +343,8 @@ impl StarlineRuntimeState {
             ctxs.models = Some(models);
         }
 
-        let (usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
+        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
+        let usage = session_usage.unwrap_or(entry_usage);
         let workspace_preset = header
             .as_deref()
             .and_then(parse_workspace_preset_from_header);
@@ -420,9 +422,13 @@ impl StarlineRuntimeState {
     }
 
     pub(crate) fn on_compaction_end(&self, context_usage: Option<ContextUsage>) {
+        let authoritative_usage = self.canonical_session_usage();
         self.mutate_snapshot(|snap| {
             snap.is_compacting = false;
             snap.context_tokens = context_usage.and_then(|cu| cu.tokens);
+            if let Some(usage) = authoritative_usage {
+                snap.usage = usage;
+            }
         });
         self.bump();
     }
@@ -437,7 +443,8 @@ impl StarlineRuntimeState {
     pub(crate) fn on_session_tree(&self, session: &SessionContext) {
         let context_usage = session.context_usage().ok().flatten();
         let entries = session.entries().unwrap_or_default();
-        let (usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
+        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
+        let usage = session.usage().unwrap_or(entry_usage);
         self.mutate_snapshot(|snap| {
             snap.usage = usage;
             snap.latest_cache_hit_rate = latest_cache_hit_rate;
@@ -465,6 +472,29 @@ impl StarlineRuntimeState {
         self.bump();
     }
 
+    #[cfg(feature = "ratatui")]
+    pub(crate) fn on_usage_recorded(&self, delta: &pi_core::Usage) {
+        let authoritative_usage = self.canonical_session_usage();
+        self.mutate_snapshot(|snap| {
+            if let Some(usage) = authoritative_usage {
+                snap.usage = usage;
+            } else {
+                add_usage_inplace(&mut snap.usage, delta);
+            }
+        });
+        self.bump();
+    }
+
+    fn canonical_session_usage(&self) -> Option<pi_core::Usage> {
+        let session = self
+            .contexts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session
+            .clone()?;
+        session.usage().ok()
+    }
+
     pub(crate) fn on_agent_start(&self, now_ms: i64) {
         self.mutate_snapshot(|snap| {
             snap.working_started_at_ms = Some(now_ms);
@@ -480,6 +510,14 @@ impl StarlineRuntimeState {
         now_ms: i64,
     ) {
         let Message::Assistant(assistant) = message else {
+            if let Message::ToolResult(tool_result) = message
+                && let Some(usage) = tool_result.usage.as_deref()
+            {
+                self.mutate_snapshot(|snap| {
+                    add_usage_inplace(&mut snap.usage, usage);
+                });
+                self.bump();
+            }
             self.invalidate_breakdown_cache();
             return;
         };
@@ -526,7 +564,11 @@ impl StarlineRuntimeState {
         git_probe_enabled: bool,
     ) {
         let turn_tokens = self.turn_output_tokens.swap(0, Ordering::Relaxed);
+        let authoritative_usage = self.canonical_session_usage();
         self.mutate_snapshot(|snap| {
+            if let Some(usage) = authoritative_usage {
+                snap.usage = usage;
+            }
             if let Some(cu) = context_usage {
                 snap.context_tokens = cu.tokens;
                 if cu.context_window > 0 {

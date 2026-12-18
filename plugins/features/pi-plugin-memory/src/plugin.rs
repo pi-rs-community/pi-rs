@@ -425,32 +425,38 @@ impl Plugin for WikiMemoryPlugin {
             .store
             .render_wakeup_prompt_sections()
             .map_err(|err| PluginError::Failure(err.to_string()))?;
-        if section.trim().is_empty() {
-            return Ok(BeforeAgentStartPatch::default());
-        }
+        let trimmed = section.trim();
+        let non_empty = (!trimmed.is_empty()).then_some(trimmed);
 
         if let Some(state) = event.prompt_state {
-            let next = state.with_transient_transform(
-                "memory-wiki:context",
-                true,
-                Arc::new(move |base: &str| {
-                    if base.is_empty() {
-                        section.clone()
-                    } else {
-                        format!("{base}\n\n{section}")
-                    }
-                }),
-            );
+            if let Some(next) = state
+                .set_section("memory", non_empty)
+                .map_err(PluginError::Failure)?
+            {
+                return Ok(BeforeAgentStartPatch {
+                    prompt_state: Some(next),
+                    ..BeforeAgentStartPatch::default()
+                });
+            }
+            if state.is_explicitly_forced() {
+                return Ok(BeforeAgentStartPatch::default());
+            }
+            let Some(text) = non_empty else {
+                return Ok(BeforeAgentStartPatch::default());
+            };
             return Ok(BeforeAgentStartPatch {
-                prompt_state: Some(next),
+                prompt_state: Some(state.with_transient_suffix(text)),
                 ..BeforeAgentStartPatch::default()
             });
         }
 
+        let Some(text) = non_empty else {
+            return Ok(BeforeAgentStartPatch::default());
+        };
         let combined = if event.system_prompt.is_empty() {
-            section
+            text.to_owned()
         } else {
-            format!("{}\n\n{section}", event.system_prompt)
+            format!("{}\n\n{text}", event.system_prompt)
         };
         Ok(BeforeAgentStartPatch {
             system_prompt: Some(combined),
@@ -654,6 +660,116 @@ mod tests {
         assert!(rendered.contains("Pulse"));
         assert!(rendered.contains("use cargo nextest"));
         assert!(rendered.contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn test_wiki_plugin_uses_named_memory_section_without_forcing_prompt() {
+        struct SectionPrompt;
+        impl SystemPromptResolver for SectionPrompt {
+            fn render(
+                &self,
+                active_tools: &[String],
+                options: Option<&Arc<RawValue>>,
+            ) -> Result<RenderedSystemPrompt, String> {
+                let raw = options.cloned().unwrap_or_else(|| {
+                    Arc::from(serde_json::value::to_raw_value(&json!({ "sections": {} })).unwrap())
+                });
+                let parsed: serde_json::Value =
+                    serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+                let mut sections = vec![("preamble".to_owned(), "BASE PROMPT".to_owned())];
+                if let Some(map) = parsed
+                    .get("sections")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (name, value) in map {
+                        if let Some(content) = value.as_str()
+                            && !content.is_empty()
+                        {
+                            sections
+                                .push((name.clone(), format!("<{name}>\n{content}\n</{name}>")));
+                        }
+                    }
+                }
+                let text = sections
+                    .iter()
+                    .map(|(_, content)| content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(RenderedSystemPrompt {
+                    text,
+                    options: raw,
+                    sections: Some(sections.clone()),
+                    transcript_sections: Some(sections),
+                    forced: false,
+                    active_tools: active_tools.to_vec(),
+                    hidden_tools: Vec::new(),
+                    contributions: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WikiMemoryConfig::default_for_agent_dir(dir.path()).unwrap();
+        let store = Arc::new(WikiMemoryStore::open(cfg).unwrap());
+        let plugin = WikiMemoryPlugin::new(Arc::clone(&store));
+
+        let prompt_state = RunSystemPrompt::new(Arc::new(SectionPrompt), &[]).unwrap();
+        let event = BeforeAgentStartEvent {
+            system_prompt: prompt_state.text().to_owned(),
+            prompt_state: Some(prompt_state),
+            input_messages: Vec::new(),
+            active_tools: Vec::new(),
+            provider_id: ProviderId::new("test"),
+            model_id: ModelId::new("test-model"),
+        };
+
+        let patch1 = plugin
+            .before_agent_start(test_agent_ctx(dir.path()), event)
+            .await
+            .unwrap();
+        let state1 = patch1.prompt_state.expect("section prompt state");
+        assert!(
+            !state1.is_forced(),
+            "WikiMemoryPlugin must not force the prompt on section-capable resolvers"
+        );
+        assert!(state1.text().contains("<memory>\n## Memory Wiki"));
+
+        let initial_sys = state1.section_update(&[], 1).expect("initial sections");
+        assert!(
+            initial_sys
+                .sections
+                .iter()
+                .any(|(name, val)| name == "memory" && val.is_some())
+        );
+
+        // Saving an inbox note updates ONLY the `"memory"` section delta on the next turn.
+        save_inbox_note(&store, "cache-note", "keep prefix stable", &[], None, 2_000).unwrap();
+        let state2_input = RunSystemPrompt::new(Arc::new(SectionPrompt), &[]).unwrap();
+        let event2 = BeforeAgentStartEvent {
+            system_prompt: state2_input.text().to_owned(),
+            prompt_state: Some(state2_input),
+            input_messages: Vec::new(),
+            active_tools: Vec::new(),
+            provider_id: ProviderId::new("test"),
+            model_id: ModelId::new("test-model"),
+        };
+        let patch2 = plugin
+            .before_agent_start(test_agent_ctx(dir.path()), event2)
+            .await
+            .unwrap();
+        let state2 = patch2.prompt_state.expect("turn 2 section prompt state");
+        assert!(!state2.is_forced());
+        let delta = state2
+            .section_update(&[pi_core::Message::system(initial_sys)], 2)
+            .expect("memory delta emitted after inbox note");
+        assert_eq!(delta.sections.len(), 1);
+        assert_eq!(delta.sections[0].0, "memory");
+        assert!(
+            delta.sections[0]
+                .1
+                .as_deref()
+                .is_some_and(|s| s.contains("keep prefix stable"))
+        );
     }
 
     #[tokio::test]

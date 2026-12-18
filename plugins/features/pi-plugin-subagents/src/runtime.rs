@@ -77,11 +77,17 @@ impl Drop for MonitorTask {
     }
 }
 
+const SHUTDOWN_MONITOR_GRACE: Duration = Duration::from_secs(2);
+const USAGE_COST_EPSILON: f64 = 1e-12;
+
 impl MonitorTask {
-    async fn drain(&self) {
+    async fn drain_with_grace(&self, grace: Duration) {
         let mut task = self.task.lock().await;
-        if let Some(task) = task.as_mut() {
-            let _ = task.await;
+        if let Some(handle) = task.as_mut()
+            && tokio::time::timeout(grace, &mut *handle).await.is_err()
+        {
+            self.abort.abort();
+            let _ = handle.await;
         }
         task.take();
     }
@@ -103,6 +109,7 @@ struct RuntimeState {
     observed_messages: HashMap<String, HashSet<String>>,
     active_waits: HashMap<String, usize>,
     recovering_roots: HashSet<String>,
+    closing_owners: HashSet<String>,
     next_submission_seq: u64,
 }
 
@@ -1029,7 +1036,10 @@ impl SubagentRuntime {
         };
         recoverable.sort_by_key(|(depth, submission, ..)| (*depth, *submission));
 
-        for (_, _, agent_id, parent_session_id, child_session_id, child_path) in recoverable {
+        let mut restored = Vec::new();
+        for (depth, submission_seq, agent_id, parent_session_id, child_session_id, child_path) in
+            recoverable
+        {
             let parent = self
                 .lock()
                 .sessions
@@ -1046,10 +1056,7 @@ impl SubagentRuntime {
             };
             match result {
                 Ok(handle) => {
-                    if let Some(agent) = self.lock().agents.get_mut(&agent_id) {
-                        agent.handle = Some(handle);
-                        agent.updated_at = now_ms();
-                    }
+                    restored.push((depth, submission_seq, agent_id, parent_session_id, handle));
                 }
                 Err(error) => {
                     if let Some(agent) = self.lock().agents.get_mut(&agent_id) {
@@ -1058,8 +1065,18 @@ impl SubagentRuntime {
                         ));
                         agent.updated_at = now_ms();
                     }
+                    let _ = self.checkpoint_agent(&agent_id).await;
+                    self.wake();
                 }
             }
+        }
+
+        // Reconcile persisted child usage bottom-up (deepest children first) so nested
+        // child usage rolls into its immediate parent before that parent rolls into root.
+        restored.sort_by_key(|(depth, submission, ..)| (std::cmp::Reverse(*depth), *submission));
+        for (_, _, agent_id, parent_session_id, handle) in restored {
+            self.reconcile_recovered_agent_usage(&agent_id, &parent_session_id, handle)
+                .await;
             let _ = self.checkpoint_agent(&agent_id).await;
             self.wake();
         }
@@ -1118,6 +1135,61 @@ impl SubagentRuntime {
         }
         self.lock().recovering_roots.remove(root_session_id);
         self.wake();
+    }
+
+    async fn reconcile_recovered_agent_usage(
+        &self,
+        agent_id: &str,
+        parent_session_id: &str,
+        handle: IsolatedSessionHandle,
+    ) {
+        let parent = self
+            .lock()
+            .sessions
+            .get(parent_session_id)
+            .map(|registered| registered.session.clone());
+        let child_usage = handle.usage().ok();
+        if let (Some(parent), Some(child_usage)) = (parent, child_usage.as_ref())
+            && has_meaningful_usage(child_usage)
+            && let Ok(adjustments) = parent.usage_adjustments()
+        {
+            let mut recorded_in_parent = Usage::default();
+            for adjustment in &adjustments {
+                if adjustment_matches_agent(adjustment.details.as_deref(), agent_id) {
+                    add_usage(&mut recorded_in_parent, &adjustment.usage);
+                }
+            }
+            let missing_in_parent = usage_delta(child_usage, &recorded_in_parent);
+            if has_meaningful_usage(&missing_in_parent) {
+                let _ = parent
+                    .record_usage(
+                        missing_in_parent,
+                        Some(raw_json(&json!({
+                            "source": "agent",
+                            "agentId": agent_id,
+                            "recovered": true
+                        }))),
+                    )
+                    .await;
+            }
+        }
+
+        if let Some(agent) = self.lock().agents.get_mut(agent_id) {
+            if let Some(child_usage) = child_usage.as_ref() {
+                let missing_in_agent = usage_delta(child_usage, &agent.usage);
+                if has_meaningful_usage(&missing_in_agent) {
+                    add_usage(&mut agent.usage, &missing_in_agent);
+                    if let Some(report) = agent.last_report.as_mut()
+                        && report.outcome == TaskOutcome::Interrupted
+                        && !has_meaningful_usage(&report.usage)
+                    {
+                        report.usage = missing_in_agent;
+                    }
+                }
+            }
+            agent.handle = Some(handle);
+            agent.updated_at = now_ms();
+        }
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
@@ -2520,42 +2592,65 @@ impl SubagentRuntime {
             .filter(|(_, (task_owner, _))| task_owner == owner)
             .map(|(id, (_, task))| (id.clone(), Arc::clone(task)))
             .collect::<Vec<_>>();
-        for (id, task) in tasks {
-            task.drain().await;
-            self.inner
-                .monitors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
+        futures::future::join_all(tasks.iter().map(|(_, task)| async {
+            task.drain_with_grace(SHUTDOWN_MONITOR_GRACE).await;
+        }))
+        .await;
+        let mut monitors = self
+            .inner
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, _) in tasks {
+            monitors.remove(&id);
         }
     }
 
     pub(crate) fn close_owner(&self, owner: &str) {
-        let handles = {
-            let state = self.lock();
-            state
-                .agents
-                .values()
-                .filter(|agent| {
-                    agent.state.is_active()
-                        && (agent.parent_session_id == owner || agent.root_session_id == owner)
-                })
-                .filter_map(|agent| agent.current_turn.clone())
-                .collect::<Vec<_>>()
+        let (handles, active_turn_agents) = {
+            let mut state = self.lock();
+            state.closing_owners.insert(owner.to_string());
+            let mut handles = Vec::new();
+            let mut active_turn_agents = HashSet::new();
+            for agent in state.agents.values() {
+                if (agent.parent_session_id == owner || agent.root_session_id == owner)
+                    && let Some(turn) = agent.current_turn.as_ref()
+                {
+                    active_turn_agents.insert(agent.id.clone());
+                    if agent.state.is_active() {
+                        handles.push(turn.clone());
+                    }
+                }
+            }
+            (handles, active_turn_agents)
         };
         for handle in handles {
             let _ = handle.abort();
         }
-        let monitors = self
+        // Immediately cancel progress, recovery, and still-queued launch monitors, while
+        // letting active turn monitors settle their aborted turn checkpoint and `record_usage`
+        // call within `drain_monitors`'s bounded grace window.
+        let immediate_abort = self
             .inner
             .monitors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter(|(task_owner, _)| task_owner == owner)
-            .map(|(_, task)| Arc::clone(task))
+            .iter()
+            .filter(|(id, (task_owner, _))| {
+                if task_owner != owner {
+                    return false;
+                }
+                if id.starts_with("progress:") || id.starts_with("recovery:") {
+                    return true;
+                }
+                if let Some(agent_id) = id.strip_prefix("launch:") {
+                    return !active_turn_agents.contains(agent_id);
+                }
+                false
+            })
+            .map(|(_, (_, task))| Arc::clone(task))
             .collect::<Vec<_>>();
-        for task in monitors {
+        for task in immediate_abort {
             task.abort.abort();
         }
     }
@@ -2563,6 +2658,7 @@ impl SubagentRuntime {
     pub(crate) fn forget_session(&self, session_id: &str) {
         let mut state = self.lock();
         state.sessions.remove(session_id);
+        state.closing_owners.remove(session_id);
         state.observed_messages.remove(session_id);
         state.active_waits.remove(session_id);
         let closing_root = !state.assignments.contains_key(session_id);
@@ -2600,7 +2696,7 @@ impl SubagentRuntime {
     }
 
     async fn complete_turn(&self, id: &str, turn_id: &str, result: Result<TurnCompletion, String>) {
-        let (parent_handle, usage) = {
+        let (parent_handle, usage, owner_closing) = {
             let mut state = self.lock();
             let Some(agent) = state.agents.get_mut(id) else {
                 return;
@@ -2635,17 +2731,19 @@ impl SubagentRuntime {
                 usage: usage.clone(),
             });
             let owner = agent.parent_session_id.clone();
+            let owner_closing = state.closing_owners.contains(&owner);
             (
                 state
                     .sessions
                     .get(&owner)
                     .map(|registered| registered.session.clone()),
                 usage,
+                owner_closing,
             )
         };
         self.abort_progress_monitor(id);
         let _ = self.checkpoint_agent(id).await;
-        if usage != Usage::default()
+        if has_meaningful_usage(&usage)
             && let Some(session) = parent_handle.as_ref()
         {
             let _ = session
@@ -2657,7 +2755,9 @@ impl SubagentRuntime {
                 )
                 .await;
         }
-        self.notify_parent_if_joined(id).await;
+        if !owner_closing {
+            self.notify_parent_if_joined(id).await;
+        }
         self.wake();
     }
 
@@ -3034,12 +3134,83 @@ fn add_usage(total: &mut Usage, usage: &Usage) {
     total.cache_write = total.cache_write.saturating_add(usage.cache_write);
     total.cache_write_1h = add_optional(total.cache_write_1h, usage.cache_write_1h);
     total.reasoning = add_optional(total.reasoning, usage.reasoning);
+    total.image_output = add_optional(total.image_output, usage.image_output);
     total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
     total.cost.input += usage.cost.input;
     total.cost.output += usage.cost.output;
     total.cost.cache_read += usage.cost.cache_read;
     total.cost.cache_write += usage.cost.cache_write;
     total.cost.total += usage.cost.total;
+}
+
+fn usage_delta(after: &Usage, before: &Usage) -> Usage {
+    let optional_delta = |after: Option<u64>, before: Option<u64>| match (after, before) {
+        (Some(after), Some(before)) => {
+            let diff = after.saturating_sub(before);
+            (diff > 0).then_some(diff)
+        }
+        (Some(after), None) => (after > 0).then_some(after),
+        (None, _) => None,
+    };
+    let cost_delta = |after: f64, before: f64| {
+        let diff = after - before;
+        if diff > USAGE_COST_EPSILON { diff } else { 0.0 }
+    };
+    let input = after.input.saturating_sub(before.input);
+    let output = after.output.saturating_sub(before.output);
+    let cache_read = after.cache_read.saturating_sub(before.cache_read);
+    let cache_write = after.cache_write.saturating_sub(before.cache_write);
+    let total_tokens = after.total_tokens.saturating_sub(before.total_tokens).max(
+        input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+    );
+    Usage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: optional_delta(after.cache_write_1h, before.cache_write_1h),
+        reasoning: optional_delta(after.reasoning, before.reasoning),
+        image_output: optional_delta(after.image_output, before.image_output),
+        total_tokens,
+        cost: pi_core::UsageCost {
+            total_from_provider: None,
+            input: cost_delta(after.cost.input, before.cost.input),
+            output: cost_delta(after.cost.output, before.cost.output),
+            cache_read: cost_delta(after.cost.cache_read, before.cost.cache_read),
+            cache_write: cost_delta(after.cost.cache_write, before.cost.cache_write),
+            total: cost_delta(after.cost.total, before.cost.total),
+        },
+    }
+}
+
+fn has_meaningful_usage(usage: &Usage) -> bool {
+    usage.input > 0
+        || usage.output > 0
+        || usage.cache_read > 0
+        || usage.cache_write > 0
+        || usage.cache_write_1h.unwrap_or(0) > 0
+        || usage.reasoning.unwrap_or(0) > 0
+        || usage.image_output.unwrap_or(0) > 0
+        || usage.total_tokens > 0
+        || usage.cost.total > USAGE_COST_EPSILON
+        || usage.cost.input > USAGE_COST_EPSILON
+        || usage.cost.output > USAGE_COST_EPSILON
+        || usage.cost.cache_read > USAGE_COST_EPSILON
+        || usage.cost.cache_write > USAGE_COST_EPSILON
+}
+
+fn adjustment_matches_agent(details: Option<&serde_json::value::RawValue>, agent_id: &str) -> bool {
+    let Some(raw) = details else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw.get()) else {
+        return false;
+    };
+    value.get("source").and_then(Value::as_str) == Some("agent")
+        && value.get("agentId").and_then(Value::as_str) == Some(agent_id)
 }
 
 fn add_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
@@ -3922,5 +4093,155 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.state(), AgentState::Starting);
+    }
+
+    #[tokio::test]
+    async fn close_owner_and_drain_monitors_allows_aborted_turn_to_record_usage() {
+        use async_trait::async_trait;
+        use pi_plugin::{
+            CustomEntryInput, IsolatedSessionId, IsolatedSessionTurnId, ModelsContextAccess,
+            PluginContextEpoch, PluginContextResult, PluginContextScope, SessionContextAccess,
+            UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct ShutdownUsageAccess {
+            aborted: Arc<Notify>,
+            usage_recorded: Arc<Mutex<Vec<Usage>>>,
+            sent_messages: Arc<Mutex<Vec<CustomMessageInput>>>,
+        }
+
+        impl ModelsContextAccess for ShutdownUsageAccess {}
+        impl UiContextAccess for ShutdownUsageAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for ShutdownUsageAccess {
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                // Simulate disk write yield so close_owner races with complete_turn.
+                tokio::task::yield_now().await;
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new("isolated-child-shutdown"))
+            }
+
+            async fn wait_for_isolated_session_turn(
+                &self,
+                _scope: PluginContextScope,
+                _id: IsolatedSessionId,
+                _turn_id: IsolatedSessionTurnId,
+            ) -> PluginContextResult<IsolatedSessionOutcome> {
+                self.aborted.notified().await;
+                Ok(IsolatedSessionOutcome {
+                    session_id: "child-session".into(),
+                    messages: Vec::new(),
+                    stop: IsolatedSessionStop::Aborted,
+                    usage: Usage {
+                        input: 3,
+                        output: 200,
+                        cache_read: 1_000,
+                        cache_write: 4_000,
+                        total_tokens: 5_203,
+                        ..Usage::default()
+                    },
+                })
+            }
+
+            fn abort_isolated_session_turn(
+                &self,
+                _scope: PluginContextScope,
+                _id: IsolatedSessionId,
+                _turn_id: IsolatedSessionTurnId,
+            ) -> PluginContextResult<()> {
+                self.aborted.notify_one();
+                Ok(())
+            }
+
+            async fn record_usage(
+                &self,
+                usage: Usage,
+                _details: Option<Arc<serde_json::value::RawValue>>,
+            ) -> PluginContextResult<()> {
+                tokio::task::yield_now().await;
+                self.usage_recorded.lock().unwrap().push(usage);
+                Ok(())
+            }
+
+            async fn send_message(
+                &self,
+                message: CustomMessageInput,
+                _options: SendMessageOptions,
+            ) -> PluginContextResult<()> {
+                self.sent_messages.lock().unwrap().push(message);
+                Ok(())
+            }
+        }
+
+        let access = Arc::new(ShutdownUsageAccess::default());
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::default();
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        runtime.spawn_monitor("root".to_string(), agent_id.clone(), turn, None);
+        tokio::task::yield_now().await;
+
+        runtime.close_owner("root");
+        runtime.drain_monitors("root").await;
+        runtime.forget_session("root");
+
+        let recorded = access.usage_recorded.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "graceful shutdown must allow aborted turn monitor to finish record_usage"
+        );
+        assert_eq!(recorded[0].total_tokens, 5_203);
+        assert!(
+            access.sent_messages.lock().unwrap().is_empty(),
+            "shutdown must not emit a joined completion message to a closing parent"
+        );
     }
 }

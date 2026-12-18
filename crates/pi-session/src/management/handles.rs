@@ -755,6 +755,15 @@ impl<'a> IsolatedSessions<'a> {
             .map_err(PluginContextError::Failed)
     }
 
+    pub fn usage(&self, id: &IsolatedSessionId) -> Result<pi_core::Usage, PluginContextError> {
+        self.session
+            .manager()
+            .map_err(|error| PluginContextError::Failed(error.to_string()))?
+            .isolated_sessions
+            .usage(self.session.registration_id(), id)
+            .map_err(PluginContextError::Failed)
+    }
+
     /// Returns a read-only observation handle for a live isolated child.
     ///
     /// Ownership is checked against this session just like wait and abort.

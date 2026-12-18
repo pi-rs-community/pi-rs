@@ -383,23 +383,29 @@ impl Plugin for DaemonSessionPlugin {
         }
 
         let frozen_prefix = Arc::clone(&self.frozen_prefix);
-        let compose = move |base: &str| {
+        let dynamic_suffix = sections.join("\n\n");
+        let compose_static = move |base: &str| {
             let reshaped_base = reshape_base_system_prompt_for_daemon(base, is_dream);
-            if reshaped_base.is_empty() && frozen_prefix.is_empty() && sections.is_empty() {
+            if reshaped_base.is_empty() && frozen_prefix.is_empty() {
                 return String::new();
             }
-            let mut parts = Vec::with_capacity(1 + frozen_prefix.len() + sections.len());
+            let mut parts = Vec::with_capacity(1 + frozen_prefix.len());
             if !reshaped_base.is_empty() {
                 parts.push(reshaped_base);
             }
             parts.extend(frozen_prefix.iter().cloned());
-            parts.extend(sections.iter().cloned());
             parts.join("\n\n")
         };
 
         if let Some(state) = &event.prompt_state {
             if state.is_explicitly_forced() {
-                let system_prompt = compose(&event.system_prompt);
+                let static_prefix = compose_static(&event.system_prompt);
+                let system_prompt = match (static_prefix.is_empty(), dynamic_suffix.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => static_prefix,
+                    (true, false) => dynamic_suffix,
+                    (false, false) => format!("{static_prefix}\n\n{dynamic_suffix}"),
+                };
                 let next_state = if system_prompt.is_empty() {
                     state.clone().without_section_updates()
                 } else {
@@ -413,17 +419,24 @@ impl Plugin for DaemonSessionPlugin {
                     ..BeforeAgentStartPatch::default()
                 });
             }
+            let mut next =
+                state.with_transient_transform("daemon:wakeup", true, Arc::new(compose_static));
+            if !dynamic_suffix.is_empty() {
+                next = next.with_transient_turn_suffix(dynamic_suffix);
+            }
             return Ok(BeforeAgentStartPatch {
-                prompt_state: Some(state.with_transient_transform(
-                    "daemon:wakeup",
-                    true,
-                    Arc::new(compose),
-                )),
+                prompt_state: Some(next),
                 ..BeforeAgentStartPatch::default()
             });
         }
 
-        let system_prompt = compose(&event.system_prompt);
+        let static_prefix = compose_static(&event.system_prompt);
+        let system_prompt = match (static_prefix.is_empty(), dynamic_suffix.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => static_prefix,
+            (true, false) => dynamic_suffix,
+            (false, false) => format!("{static_prefix}\n\n{dynamic_suffix}"),
+        };
         if system_prompt.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
         }

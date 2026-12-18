@@ -107,7 +107,7 @@ recovery writes. Fresh isolated sessions use their inherited selection. Generic 
 perform no implicit resource discovery.
 Coding's private `prompt::CodingSystemPrompt` adapts its resource and prompt builders at this seam.
 It follows current Pi's section rendering, `AGENTS.*`/`CLAUDE.*` context discovery, native path display outside `<cwd>`, and serialized options; plugin prompt hooks remain
-run-local. Static section-capable plugins (`pi-plugin-mcp` `mcp_servers`, `pi-plugin-workspace` `workspace`, and parent-session `pi-plugin-subagents` `subagents`) mutate `options.sections` so their blocks participate in structured `SystemMessage.sections` diffing, while dynamic per-turn `HermesMemoryPlugin` blocks and assigned child-subagent profile specializations compose through non-persisted `RunSystemPrompt` transient overlays without suppressing downstream `options.sections` edits. `ToolNamespace.instructions` stays out of the system prompt. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
+run-local. Section-capable plugins (`pi-plugin-memory` `memory`, `pi-plugin-mcp` `mcp_servers`, `pi-plugin-workspace` `workspace`, and parent-session `pi-plugin-subagents` `subagents`) mutate `options.sections` so their blocks participate in structured `SystemMessage.sections` diffing without forcing a head rewrite. Non-persisted session-stable suffixes (such as `HermesMemoryPlugin`'s frozen core memory) attach via `RunSystemPrompt::with_transient_suffix` and project onto the leading `Message::System` without collapsing mid-conversation section or tool deltas; per-turn dynamic transient blocks (Hermes external prefetch via `with_transient_turn_section` and Daemon per-wake context via `with_transient_turn_suffix`) project into a non-persisted mid-conversation `Message::System` anchored before the current turn's user message so `messages[0]`, top-level `tools`, prior turns, and intra-turn tool loops stay prefix-cacheable; head transforms (assigned child-subagent profiles, Daemon static prefix reshaping) and explicit forced prompts preserve mid-conversation tool-declaration deltas rather than folding later `tools_added`/`tools_removed` back into `messages[0]`. `ToolNamespace.instructions` stays out of the system prompt. `scripts/sync-prompt-conformance.mjs` executes the local TypeScript oracle to capture
 10 tool declarations and 16 prompt scenarios. The checked-in fixture is exercised by Coding's
 `prompt::oracle_tests` without requiring Node during Cargo tests. Installation-specific documentation
 paths are normalized, not pointed at the upstream distribution. An explicit forced prompt bypasses
@@ -4642,7 +4642,10 @@ generation transactionally.
 Every turn monitor records only that turn's usage delta to its immediate parent. Nested usage
 therefore rolls upward once per turn without double-counting earlier turns in the same child
 session. Agent snapshots retain cumulative child usage plus the last typed task report. Monitor
-tasks are owned and drained by the session plugin; owner close or reload interrupts the live tree.
+tasks are owned and drained by the session plugin; graceful owner close aborts live turns while
+giving active turn monitors a bounded drain window to finish persisting their checkpoint and
+`SessionContext::record_usage` adjustment (suppressing post-close parent notifications), and reload
+or hard process restarts remain recoverable.
 Each agent mutation appends a versioned `pi.subagents.agent` checkpoint to the root session.
 Version 2 writes one full `init` record per agent (including lineage, the resolved profile, and
 initial task) followed by compact `update` deltas for state, child-session binding, bounded reports,
@@ -4653,8 +4656,13 @@ During `session_start` on a primary user session (including generic `pi` harness
 custom factory hooks), the plugin rebuilds the root-local tree and spawns a cancellable monitor to
 reattach materialized child sessions without making provider requests. Previously `starting`,
 `running`, or `interrupting` turns reconcile to `interrupted` with an explicit no-replay report;
-the user may continue them through a new `followup_task` turn. Only a durable `queued` initial
-launch that has no child session is resubmitted, in its original root-local FIFO order. This
+the user may continue them through a new `followup_task` turn. After top-down child reattachment,
+recovery reconciles persisted child usage bottom-up via `IsolatedSessionHandle::usage()` against
+the immediate parent's committed `SessionContext::usage_adjustments()` (ABI 50), backfilling any
+unrecorded child delta once without double-counting prior turns or already-committed adjustments and
+healing zeroed interrupted-turn reports before releasing restored handles to follow-up callers. Only
+a durable `queued` initial launch that has no child session is resubmitted, in its original
+root-local FIFO order. This
 deliberately provides Codex-style agent-conversation recovery rather than execution-stack recovery,
 so an uncertain tool call is never repeated implicitly. Collaboration messages are recoverable
 from root-session event records and their target-session projections. Only active wait registrations
@@ -5333,7 +5341,10 @@ from first-class Rust Ratatui TUI plugins:
   `StarlineSettingsStore` / `FileStarlineSettingsStore`, self-contained session/model/thinking/
   compaction/usage/TPS state tracking via standard `Plugin` lifecycle hooks (`session_start`,
   `model_select`, `thinking_level_select`, `session_info_changed`, `session_*compact*`,
-  `session_tree`, `agent_start`, `message_end`, `tool_execution_end`, `agent_settled`), fast
+  `session_tree`, `agent_start`, `message_end`, `tool_execution_end`, `agent_settled`) plus
+  canonical billed-usage reads via `SessionContext::usage()` (including tool-result, summary, and
+  out-of-band adjustment records) and live `TuiLifecycleEvent::UsageRecorded` updates (Ratatui ABI
+  6), fast
   `.git/HEAD` + debounced non-blocking Git/runtime background probes, and `/starline` commands; an
   optional `starline-cdylib` example (`features = ["native"]`) preserves native `cdylib` export
   parity. Under `features = ["ratatui"]`, `StarlinePlugin` implements `TuiPlugin` on the same shared `Arc<Self>`

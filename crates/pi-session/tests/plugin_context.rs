@@ -845,6 +845,16 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     ));
     assert_eq!(document.stats.total_tokens, 36);
     assert_eq!(document.stats.cost_total, 0.25);
+    let session_usage = replacement_context.session.usage().unwrap();
+    assert_eq!(session_usage.total_tokens, 36);
+    assert!((session_usage.cost.total - 0.25).abs() < 1e-9);
+    let adjustments = replacement_context.session.usage_adjustments().unwrap();
+    assert_eq!(adjustments.len(), 1);
+    assert_eq!(adjustments[0].usage.input, 11);
+    assert_eq!(
+        json_value(adjustments[0].details.as_deref().unwrap())["task"],
+        "background_review"
+    );
 
     session.close().await.unwrap();
     assert!(matches!(

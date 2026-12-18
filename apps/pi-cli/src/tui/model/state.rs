@@ -2418,6 +2418,14 @@ impl App {
                     .saturating_add(usage.output)
                     .saturating_add(usage.cache_read)
                     .saturating_add(usage.cache_write);
+                if self.host.tui_registry.has_tui_event_listeners() {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let effects = self.host.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::UsageRecorded(&usage),
+                        now_ms,
+                    );
+                    self.host.pending_tui_effects.extend(effects);
+                }
             }
             AgentSessionEvent::ThinkingLevelChanged { level } => {
                 self.status = format!("Thinking: {}", level.as_str());

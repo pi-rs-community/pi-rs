@@ -15,7 +15,7 @@ use super::types::{
     CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest, EphemeralSessionOutcome,
     EphemeralSessionRequest, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageReceipt,
     IsolatedSessionId, IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionTurnId,
-    SessionExecutionOrigin, SessionSnapshot,
+    SessionExecutionOrigin, SessionSnapshot, SessionUsageAdjustment,
 };
 use crate::{
     AbortSignal, AssistantMessage, CommandSpec, CustomMessageContent, CustomMessageInput, ToolSpec,
@@ -62,6 +62,17 @@ pub trait SessionContextAccess: Send + Sync {
     }
 
     fn context_usage(&self) -> PluginContextResult<Option<ContextUsage>> {
+        unbound()
+    }
+
+    /// Returns the canonical cumulative billed usage across all entries and
+    /// out-of-band adjustment records in the session document.
+    fn session_usage(&self) -> PluginContextResult<Usage> {
+        unbound()
+    }
+
+    /// Returns committed out-of-band usage adjustment records in the session document.
+    fn session_usage_adjustments(&self) -> PluginContextResult<Vec<SessionUsageAdjustment>> {
         unbound()
     }
 
@@ -424,6 +435,14 @@ pub trait SessionContextAccess: Send + Sync {
         _scope: PluginContextScope,
         _id: IsolatedSessionId,
     ) -> PluginContextResult<()> {
+        unbound()
+    }
+
+    fn isolated_session_usage(
+        &self,
+        _scope: PluginContextScope,
+        _id: IsolatedSessionId,
+    ) -> PluginContextResult<Usage> {
         unbound()
     }
 

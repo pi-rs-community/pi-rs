@@ -1359,3 +1359,167 @@ fn codemode_activity_renders_bg_pill_and_supports_stop_and_log_popover_actions()
         TuiOverlayUpdate::CompleteWithEffect((), TuiEffect::RunCommand(cmd)) if cmd == "/tasks log bg-3"
     ));
 }
+
+#[test]
+fn session_start_uses_canonical_session_usage_including_adjustments() {
+    let assistant_usage = Usage {
+        input: 30,
+        output: 20,
+        cache_read: 70,
+        cache_write: 0,
+        total_tokens: 120,
+        cost: UsageCost {
+            total: 0.10,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let canonical_usage = Usage {
+        input: 60,
+        output: 220,
+        cache_read: 470,
+        cache_write: 450,
+        total_tokens: 1_200,
+        cost: UsageCost {
+            total: 1.60,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(
+        StarlineConfig::default(),
+    )));
+    let fake_host = FakeSessionHost::new(FakeSessionData {
+        entries: vec![assistant_usage_entry(&assistant_usage)],
+        session_usage: Some(canonical_usage.clone()),
+        current_model: Some(test_model("openai", "gpt-5.6-sol", true, 200_000)),
+        ..FakeSessionData::default()
+    });
+    fake_host.bind_to(&runtime);
+
+    let snap = runtime.snapshot();
+    assert_eq!(snap.usage.total_tokens, canonical_usage.total_tokens);
+    assert!((snap.usage.cost.total - 1.60).abs() < 1e-9);
+    // Cache hit rate still reflects the latest assistant message (70 / 100 = 70%).
+    assert!((snap.latest_cache_hit_rate.unwrap() - 70.0).abs() < 0.01);
+}
+
+#[test]
+fn tui_usage_recorded_event_updates_cost_pill_live_without_double_counting() {
+    use pi_plugin::ratatui::TuiLifecycleEvent;
+
+    let initial_usage = Usage {
+        input: 30,
+        output: 20,
+        cache_read: 70,
+        cache_write: 0,
+        total_tokens: 120,
+        cost: UsageCost {
+            total: 0.10,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let subagent_delta = Usage {
+        input: 30,
+        output: 200,
+        cache_read: 400,
+        cache_write: 450,
+        total_tokens: 1_080,
+        cost: UsageCost {
+            total: 1.50,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let combined_usage = Usage {
+        input: 60,
+        output: 220,
+        cache_read: 470,
+        cache_write: 450,
+        total_tokens: 1_200,
+        cost: UsageCost {
+            total: 1.60,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(StarlineConfig {
+        enabled: true,
+        ..StarlineConfig::default()
+    })));
+    let fake_host = FakeSessionHost::new(FakeSessionData {
+        entries: vec![assistant_usage_entry(&initial_usage)],
+        session_usage: Some(initial_usage),
+        current_model: Some(test_model("openai", "gpt-5.6-sol", true, 200_000)),
+        ..FakeSessionData::default()
+    });
+    fake_host.bind_to(&runtime);
+    let ui_state = Arc::new(StarlineUiState::new(Arc::clone(&runtime)));
+    let footer = StarlineFooterRegion::new(Arc::clone(&ui_state));
+    let rev_before = footer.revision();
+
+    // Subagent commits adjustment to session ledger, then TUI forwards UsageRecorded.
+    fake_host.mutate(|data| data.session_usage = Some(combined_usage.clone()));
+    footer.on_tui_event(TuiLifecycleEvent::UsageRecorded(&subagent_delta), 2_000);
+    // Duplicate / already-reflected event must stay idempotent when session.usage() is authoritative.
+    footer.on_tui_event(TuiLifecycleEvent::UsageRecorded(&subagent_delta), 2_001);
+
+    assert!(footer.revision() > rev_before);
+    let snap = runtime.snapshot();
+    assert_eq!(snap.usage.total_tokens, combined_usage.total_tokens);
+    assert!((snap.usage.cost.total - 1.60).abs() < 1e-9);
+
+    let runtime_env = sample_runtime_env();
+    let env = sample_env(&runtime_env);
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+    let area = Rect::new(0, 0, 120, 1);
+    let mut buf = Buffer::empty(area);
+    footer.render(area, &mut buf, &env, &host);
+    let rendered = buffer_text(&buf);
+    assert!(
+        rendered.contains("$1.600"),
+        "expected cost pill to reflect subagent usage live:\n{rendered}"
+    );
+}
+
+#[test]
+fn tool_result_message_end_accumulates_tool_usage() {
+    let (runtime, _) = sample_runtime_with_config(StarlineConfig::default());
+    let before = runtime.snapshot().usage.clone();
+    let tool_usage = Usage {
+        input: 100,
+        output: 50,
+        cache_read: 200,
+        cache_write: 150,
+        total_tokens: 500,
+        cost: UsageCost {
+            total: 0.05,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    let msg = Message::ToolResult(Arc::new(pi_core::ToolResultMessage {
+        tool_call_id: pi_core::ToolCallId::new("call-1"),
+        tool_name: "codemode".to_string(),
+        content: Vec::new(),
+        details: None,
+        usage: Some(Box::new(tool_usage.clone())),
+        added_tool_names: None,
+        is_error: false,
+        duration_ms: Some(25),
+        timestamp_ms: 2_000,
+    }));
+    runtime.on_message_end(&msg, None, 2_000);
+
+    let after = runtime.snapshot().usage.clone();
+    assert_eq!(
+        after.total_tokens,
+        before.total_tokens + tool_usage.total_tokens
+    );
+    assert!((after.cost.total - (before.cost.total + 0.05)).abs() < 1e-9);
+}

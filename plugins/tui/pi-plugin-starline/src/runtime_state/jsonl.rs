@@ -28,6 +28,8 @@ struct EntryUsageEnvelope<'a> {
     kind: Option<Cow<'a, str>>,
     #[serde(default)]
     message: Option<MessageUsageEnvelope<'a>>,
+    #[serde(default)]
+    usage: Option<Usage>,
 }
 
 #[derive(Deserialize)]
@@ -59,21 +61,33 @@ pub fn aggregate_entries_usage(entries: &[Arc<RawValue>]) -> (Usage, Option<f64>
         let Ok(entry) = serde_json::from_str::<EntryUsageEnvelope<'_>>(raw.get()) else {
             continue;
         };
-        if entry.kind.as_deref() != Some("message") {
-            continue;
-        }
-        let Some(msg) = entry.message else {
-            continue;
-        };
-        if msg.role.as_deref() != Some("assistant") {
-            continue;
-        }
-        let Some(usage) = msg.usage else {
-            continue;
-        };
-        add_usage_inplace(&mut total, &usage);
-        if let Some(rate) = cache_hit_rate(&usage) {
-            latest_cache_hit_rate = Some(rate);
+        match entry.kind.as_deref() {
+            Some("message") => {
+                let Some(msg) = entry.message else {
+                    continue;
+                };
+                let Some(usage) = msg.usage else {
+                    continue;
+                };
+                match msg.role.as_deref() {
+                    Some("assistant") => {
+                        add_usage_inplace(&mut total, &usage);
+                        if let Some(rate) = cache_hit_rate(&usage) {
+                            latest_cache_hit_rate = Some(rate);
+                        }
+                    }
+                    Some("toolResult") => {
+                        add_usage_inplace(&mut total, &usage);
+                    }
+                    _ => {}
+                }
+            }
+            Some("compaction" | "branch_summary") => {
+                if let Some(usage) = entry.usage {
+                    add_usage_inplace(&mut total, &usage);
+                }
+            }
+            _ => {}
         }
     }
 

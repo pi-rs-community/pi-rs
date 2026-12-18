@@ -111,41 +111,68 @@ fn unix_ms() -> i64 {
 }
 
 fn build_transcript_context(request: &ProviderRequest) -> Value {
-    let tools = request
-        .tools
-        .iter()
-        .map(ToolDeclaration::from)
-        .collect::<Vec<_>>();
-    let mut messages = Vec::with_capacity(request.messages.len() + 1);
-    if !request.system_prompt.is_empty() || !tools.is_empty() {
-        let content = if request.system_prompt.is_empty() {
-            Vec::new()
-        } else {
-            vec![ContentBlock::Text(TextContent::new(
-                request.system_prompt.clone(),
-            ))]
-        };
-        messages.push(Message::system(SystemMessage {
-            content,
-            sections: Vec::new(),
-            tools_added: (!tools.is_empty()).then_some(tools),
-            tools_removed: None,
-            timestamp_ms: 0,
-        }));
-    }
-    messages.extend(
+    let has_system_tool_deltas = request.messages.iter().any(|message| {
+        matches!(
+            message,
+            Message::System(system)
+                if system.tools_added.as_ref().is_some_and(|v| !v.is_empty())
+                    || system.tools_removed.as_ref().is_some_and(|v| !v.is_empty())
+        )
+    });
+    let tools = if has_system_tool_deltas {
+        Vec::new()
+    } else {
         request
-            .messages
+            .tools
             .iter()
-            .cloned()
-            .map(Message::into_provider_message),
-    );
+            .map(ToolDeclaration::from)
+            .collect::<Vec<_>>()
+    };
+    let mut messages: Vec<Message> = request
+        .messages
+        .iter()
+        .cloned()
+        .map(Message::into_provider_message)
+        .collect();
+    if !request.system_prompt.is_empty() || !tools.is_empty() {
+        if let Some(Message::System(head)) = messages.first_mut() {
+            let head = Arc::make_mut(head);
+            if !request.system_prompt.is_empty() {
+                head.content.insert(
+                    0,
+                    ContentBlock::Text(TextContent::new(request.system_prompt.clone())),
+                );
+            }
+            if !tools.is_empty() {
+                head.tools_added = Some(tools);
+            }
+        } else {
+            let content = if request.system_prompt.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentBlock::Text(TextContent::new(
+                    request.system_prompt.clone(),
+                ))]
+            };
+            messages.insert(
+                0,
+                Message::system(SystemMessage {
+                    content,
+                    sections: Vec::new(),
+                    tools_added: (!tools.is_empty()).then_some(tools),
+                    tools_removed: None,
+                    timestamp_ms: 0,
+                }),
+            );
+        }
+    }
     json!({ "messages": messages })
 }
 
 fn build_options(
     request: &ProviderRequest,
     default_cache_retention: Option<CacheRetention>,
+    env: Option<&pi_core::Environment>,
 ) -> Map<String, Value> {
     let mut options = Map::new();
     if let Some(temperature) = request.sampling_params.get("temperature")
@@ -172,7 +199,16 @@ fn build_options(
             options.insert("reasoning".to_string(), json!(clamped));
         }
     }
-    let cache_retention = match request.cache_retention.or(default_cache_retention) {
+    let resolved_retention = request
+        .cache_retention
+        .or(default_cache_retention)
+        .or_else(|| {
+            // Backend defaults apply when unset; only the legacy `PI_CACHE_RETENTION=long`
+            // env opt-in is mapped, matching `legacy/pi/packages/ai/src/api/pi-messages.ts`.
+            (crate::lookup_provider_env(env, "PI_CACHE_RETENTION").as_deref() == Some("long"))
+                .then_some(CacheRetention::Long)
+        });
+    let cache_retention = match resolved_retention {
         Some(CacheRetention::None) => Some("none"),
         Some(CacheRetention::Short) => Some("short"),
         Some(CacheRetention::Long) => Some("long"),
@@ -354,7 +390,11 @@ impl Provider for PiMessagesProvider {
         let payload = json!({
             "model": request.model,
             "context": build_transcript_context(&request),
-            "options": build_options(&request, self.config.default_cache_retention),
+            "options": build_options(
+                &request,
+                self.config.default_cache_retention,
+                Some(context.env()),
+            ),
         });
         let raw_payload: Arc<RawValue> = Arc::from(
             serde_json::value::to_raw_value(&payload)
@@ -937,5 +977,193 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
         assert!(results.iter().any(Result::is_err));
+    }
+
+    #[tokio::test]
+    async fn preserves_leading_system_message_and_mid_convo_tool_deltas_without_duplication() {
+        use pi_core::{ToolExecutionMode, ToolSpec};
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({ "type": "start" }),
+            json!({
+                "type": "done",
+                "reason": "stop",
+                "usage": {
+                    "input": 5, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 7,
+                    "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+                }
+            })
+        );
+        let transport = Arc::new(MockTransport {
+            status: 200,
+            chunks: vec![sse],
+            recorded: recorded.clone(),
+        });
+        let provider = PiMessagesProvider::with_transport(
+            PiMessagesConfig::new("https://radius.example/v1", "test-key"),
+            transport,
+        )
+        .unwrap();
+
+        let make_tool = |name: &str| ToolSpec {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: Arc::from(
+                serde_json::value::to_raw_value(&json!({"type": "object"})).unwrap(),
+            ),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        };
+        let read_tool = make_tool("read");
+        let mcp_tool = make_tool("mcp__docs__lookup");
+
+        let request = ProviderRequest {
+            model: ModelId::new("balanced"),
+            model_spec: None,
+            system_prompt: String::new(),
+            messages: vec![
+                Message::system(SystemMessage {
+                    content: Vec::new(),
+                    sections: vec![("preamble".into(), Some("You are pi.".into()))],
+                    tools_added: Some(vec![ToolDeclaration::from(&read_tool)]),
+                    tools_removed: None,
+                    timestamp_ms: 1,
+                }),
+                Message::user(UserMessage::text("Find docs", 2)),
+                Message::system(SystemMessage {
+                    content: Vec::new(),
+                    sections: vec![("tools".into(), Some("<tools>\nread, mcp\n</tools>".into()))],
+                    tools_added: Some(vec![ToolDeclaration::from(&mcp_tool)]),
+                    tools_removed: None,
+                    timestamp_ms: 3,
+                }),
+            ],
+            tools: vec![read_tool.clone(), mcp_tool.clone()],
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: Some("session-cache".into()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+            deferred: false,
+        };
+
+        let (_, signal) = pi_core::AbortHandle::new();
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PI_CACHE_RETENTION".to_string(), "long".to_string());
+        let env = pi_core::Environment::builder()
+            .extension(crate::map_env_lookup(env_map))
+            .build();
+        let context = ProviderCallContext::new(
+            0,
+            ProviderId::new("radius"),
+            "balanced".into(),
+            Arc::new(
+                pi_plugin::ProviderPluginDriver::new_with_context(
+                    Vec::new(),
+                    pi_plugin::PluginContextEpoch::with_env(
+                        Arc::new(pi_plugin::UnavailablePluginContext),
+                        env,
+                    ),
+                )
+                .unwrap(),
+            ),
+        );
+        let _ = provider
+            .stream(request, context, signal)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let wire_messages = calls[0].2["context"]["messages"].as_array().unwrap();
+        assert_eq!(
+            wire_messages.len(),
+            3,
+            "must not prepend a duplicate leading system message: {wire_messages:?}"
+        );
+        assert_eq!(wire_messages[0]["role"], "system");
+        assert_eq!(wire_messages[0]["sections"]["preamble"], "You are pi.");
+        assert_eq!(
+            wire_messages[0]["toolsAdded"].as_array().unwrap().len(),
+            1,
+            "leading system message must retain only initial tools"
+        );
+        assert_eq!(wire_messages[0]["toolsAdded"][0]["name"], "read");
+        assert_eq!(wire_messages[1]["role"], "user");
+        assert_eq!(wire_messages[2]["role"], "system");
+        assert_eq!(
+            wire_messages[2]["toolsAdded"][0]["name"],
+            "mcp__docs__lookup"
+        );
+        assert_eq!(
+            calls[0].2["options"]["cacheRetention"], "long",
+            "PI_CACHE_RETENTION=long from provider env must map to options.cacheRetention"
+        );
+    }
+
+    #[test]
+    fn merges_system_prompt_into_leading_tool_declaration_system_message() {
+        use pi_core::{ToolExecutionMode, ToolSpec};
+
+        let read_tool = ToolSpec {
+            name: "read".into(),
+            label: "read".into(),
+            description: "read tool".into(),
+            parameters: Arc::from(
+                serde_json::value::to_raw_value(&json!({"type": "object"})).unwrap(),
+            ),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        };
+        let request = ProviderRequest {
+            model: ModelId::new("balanced"),
+            model_spec: None,
+            system_prompt: "Be concise.".into(),
+            messages: vec![
+                Message::system(SystemMessage {
+                    content: Vec::new(),
+                    sections: Vec::new(),
+                    tools_added: Some(vec![ToolDeclaration::from(&read_tool)]),
+                    tools_removed: None,
+                    timestamp_ms: 1,
+                }),
+                Message::user(UserMessage::text("Hi", 2)),
+            ],
+            tools: vec![read_tool],
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+            deferred: false,
+        };
+        let ctx = build_transcript_context(&request);
+        let msgs = ctx["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "Be concise.");
+        assert_eq!(msgs[0]["toolsAdded"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[1]["role"], "user");
     }
 }

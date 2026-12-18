@@ -1249,3 +1249,256 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     pi_single.sessions().shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn wiki_memory_and_mid_convo_deltas_keep_anthropic_system_and_tools_prefix_cacheable() {
+    use std::sync::Mutex;
+
+    let requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post({
+            let requests = Arc::clone(&requests);
+            move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let count = {
+                        let mut guard = requests.lock().unwrap();
+                        guard.push(request);
+                        guard.len()
+                    };
+                    let body = if count == 1 {
+                        // Turn 1: call `wiki_note_save` so the wiki wakeup prompt changes mid-session.
+                        let tool_input = json!({
+                            "topic": "prefix-cache",
+                            "content": "Keep leading system and tools byte-identical across turns.",
+                            "tags": ["cache"]
+                        })
+                        .to_string();
+                        [
+                            format!(
+                                "event: message_start\ndata: {}\n\n",
+                                json!({
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": "msg_1",
+                                        "model": "claude-mid-convo",
+                                        "usage": {"input_tokens": 100, "output_tokens": 0}
+                                    }
+                                })
+                            ),
+                            format!(
+                                "event: content_block_start\ndata: {}\n\n",
+                                json!({
+                                    "type": "content_block_start",
+                                    "index": 0,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": "toolu_1",
+                                        "name": "wiki_note_save",
+                                        "input": {}
+                                    }
+                                })
+                            ),
+                            format!(
+                                "event: content_block_delta\ndata: {}\n\n",
+                                json!({
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": tool_input
+                                    }
+                                })
+                            ),
+                            format!(
+                                "event: content_block_stop\ndata: {}\n\n",
+                                json!({"type": "content_block_stop", "index": 0})
+                            ),
+                            format!(
+                                "event: message_delta\ndata: {}\n\n",
+                                json!({
+                                    "type": "message_delta",
+                                    "delta": {"stop_reason": "tool_use"},
+                                    "usage": {"output_tokens": 12}
+                                })
+                            ),
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+                        ]
+                        .concat()
+                    } else {
+                        [
+                            format!(
+                                "event: message_start\ndata: {}\n\n",
+                                json!({
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": format!("msg_{count}"),
+                                        "model": "claude-mid-convo",
+                                        "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 0}
+                                    }
+                                })
+                            ),
+                            format!(
+                                "event: content_block_start\ndata: {}\n\n",
+                                json!({
+                                    "type": "content_block_start",
+                                    "index": 0,
+                                    "content_block": {"type": "text", "text": ""}
+                                })
+                            ),
+                            format!(
+                                "event: content_block_delta\ndata: {}\n\n",
+                                json!({
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": "ok"}
+                                })
+                            ),
+                            format!(
+                                "event: content_block_stop\ndata: {}\n\n",
+                                json!({"type": "content_block_stop", "index": 0})
+                            ),
+                            format!(
+                                "event: message_delta\ndata: {}\n\n",
+                                json!({
+                                    "type": "message_delta",
+                                    "delta": {"stop_reason": "end_turn"},
+                                    "usage": {"output_tokens": 2}
+                                })
+                            ),
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+                        ]
+                        .concat()
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(root.path());
+    // Remove Hermes memory.json so default WikiMemoryPlugin is active.
+    let _ = fs::remove_file(config.agent_dir.join("memory.json"));
+    config.features = Features {
+        memory: true,
+        subagents: true,
+        ..Features::none()
+    };
+    fs::write(
+        config.agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "anthropic-mid-convo": {
+                    "baseUrl": format!("{base}/v1"),
+                    "api": "anthropic-messages",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "claude-mid-convo",
+                        "contextWindow": 200000,
+                        "maxTokens": 4096,
+                        "compat": {
+                            "supportsMidConvoSystemMessages": true,
+                            "supportsMidConvoToolChanges": true
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    config.provider = "anthropic-mid-convo".into();
+    config.model = Some("claude-mid-convo".into());
+
+    let session_path = config.agent_dir.join("sessions/wiki-cache.jsonl");
+    let pi = Pi::builder(config.clone()).build().unwrap();
+    let session = pi
+        .sessions()
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(&session_path).unwrap(),
+                &config.cwd,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Turn 1: saves a wiki inbox note via tool call, then finishes.
+    session.prompt("Save a cache note").await.unwrap();
+    // Mutate active tools before Turn 2 (dropping `spawn_agent`) while wiki inbox now has a note.
+    let without_spawn: Vec<String> = session
+        .snapshot()
+        .agent
+        .active_tools
+        .iter()
+        .filter(|name| name.as_str() != "spawn_agent")
+        .cloned()
+        .collect();
+    session
+        .config()
+        .set_active_tools(without_spawn)
+        .await
+        .unwrap();
+    session
+        .prompt("Follow up after note and tool change")
+        .await
+        .unwrap();
+
+    let captured = requests.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        3,
+        "expected 2 requests in Turn 1 + 1 in Turn 2"
+    );
+
+    // Top-level `system` and `tools` must remain 100% byte-identical across all 3 requests!
+    assert_eq!(
+        captured[0]["system"], captured[1]["system"],
+        "system prompt must stay byte-identical within Turn 1 tool loop"
+    );
+    assert_eq!(
+        captured[0]["system"], captured[2]["system"],
+        "system prompt must stay byte-identical across Turn 2 after wiki_note_save and tool change"
+    );
+    assert_eq!(
+        captured[0]["tools"], captured[2]["tools"],
+        "top-level tools must stay byte-identical when mid-convo tool removal occurs"
+    );
+    let initial_system_text = captured[0]["system"][0]["text"].as_str().unwrap();
+    assert!(
+        initial_system_text.contains("<memory>\n## Memory Wiki"),
+        "expected Wiki memory in structured <memory> section: {initial_system_text}"
+    );
+
+    // Turn 2 must deliver the updated memory section and tool removal as a mid-convo system message.
+    let turn2_mid_systems: Vec<&serde_json::Value> = captured[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"].as_str() == Some("system"))
+        .collect();
+    assert!(
+        !turn2_mid_systems.is_empty(),
+        "expected mid-conversation system delta on Turn 2"
+    );
+    let mid_json = serde_json::to_string(&turn2_mid_systems).unwrap();
+    assert!(
+        mid_json.contains("Keep leading system and tools byte-identical across turns."),
+        "expected updated wiki inbox note in mid-convo system delta: {mid_json}"
+    );
+    assert!(
+        mid_json.contains("\"type\":\"tool_removal\"") && mid_json.contains("spawn_agent"),
+        "expected tool_removal delta for spawn_agent in mid-convo system message: {mid_json}"
+    );
+
+    pi.sessions().shutdown().await.unwrap();
+    server.abort();
+}

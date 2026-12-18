@@ -1191,6 +1191,85 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
     assert!(screen.contains("? (auto)"), "{screen}");
 }
 
+#[test]
+fn usage_recorded_session_event_forwards_tui_lifecycle_event_to_regions() {
+    use pi_plugin::ratatui::{
+        TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlayLauncher, TuiPlugin,
+        TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext, TuiRegistryBuilder,
+        buffer::Buffer, layout::Rect,
+    };
+    use std::sync::Mutex;
+
+    struct UsageObserverRegion {
+        recorded: Arc<Mutex<Vec<pi_core::Usage>>>,
+    }
+
+    impl TuiRegionWidget for UsageObserverRegion {
+        fn id(&self) -> &str {
+            "test.usage-observer"
+        }
+
+        fn placement(&self) -> TuiRegionPlacement {
+            TuiRegionPlacement::Footer
+        }
+
+        fn desired_height(&self, _width: u16, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> u16 {
+            0
+        }
+
+        fn render(
+            &self,
+            _area: Rect,
+            _buf: &mut Buffer,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) {
+        }
+
+        fn on_tui_event(&self, event: TuiLifecycleEvent<'_>, _now_ms: i64) {
+            if let TuiLifecycleEvent::UsageRecorded(usage) = event {
+                self.recorded.lock().unwrap().push(usage.clone());
+            }
+        }
+    }
+
+    struct UsageObserverPlugin {
+        recorded: Arc<Mutex<Vec<pi_core::Usage>>>,
+    }
+
+    impl TuiPlugin for UsageObserverPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tui_region(Arc::new(UsageObserverRegion {
+                recorded: Arc::clone(&self.recorded),
+            }));
+            Ok(())
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            pi_core::PluginId::new("test-usage-observer"),
+            &UsageObserverPlugin {
+                recorded: Arc::clone(&recorded),
+            },
+            TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+    let mut app = demo_app();
+    app.host.tui_registry = Arc::new(builder.freeze());
+
+    let delta = billed_usage(3, 4, 5, 6);
+    app.apply_session_event(AgentSessionEvent::UsageRecorded {
+        usage: delta.clone(),
+    });
+
+    let seen = recorded.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].total_tokens, delta.total_tokens);
+}
+
 #[tokio::test]
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();

@@ -738,6 +738,7 @@ impl TuiRegistry {
                 session_entries,
                 entries,
             },
+            TuiLifecycleEvent::UsageRecorded(usage) => TuiLifecycleEvent::UsageRecorded(usage),
             TuiLifecycleEvent::Reset(reason) => TuiLifecycleEvent::Reset(*reason),
         };
         let mut effects = Vec::new();

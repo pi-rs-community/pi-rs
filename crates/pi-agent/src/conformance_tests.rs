@@ -2688,3 +2688,298 @@ mod cooperative_detachment {
         }
     }
 }
+
+struct CachingSectionResolver;
+
+impl pi_plugin::SystemPromptResolver for CachingSectionResolver {
+    fn render(
+        &self,
+        active_tools: &[String],
+        options: Option<&Arc<RawValue>>,
+    ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+        let raw = options
+            .cloned()
+            .unwrap_or_else(|| raw_json(r#"{"sections":{}}"#));
+        let tools_text = format!("<tools>\n{}\n</tools>", active_tools.join(", "));
+        let sections = vec![
+            ("preamble".to_string(), "Base preamble".to_string()),
+            ("tools".to_string(), tools_text),
+        ];
+        let text = sections
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Ok(pi_plugin::RenderedSystemPrompt {
+            text,
+            options: raw,
+            sections: Some(sections.clone()),
+            transcript_sections: Some(sections),
+            forced: false,
+            active_tools: active_tools.to_vec(),
+            hidden_tools: Vec::new(),
+            contributions: Vec::new(),
+        })
+    }
+}
+
+fn build_section_agent(
+    turns: impl IntoIterator<Item = ScriptedTurn>,
+    plugins: Vec<Arc<dyn Plugin>>,
+    options: AgentOptions,
+) -> (Agent, Arc<ScriptedProvider>) {
+    let provider_plugin = Arc::new(ScriptedProviderPlugin::scripted(turns));
+    let provider = provider_plugin.provider();
+    let provider_plugins: Vec<Arc<dyn ProviderPlugin>> = vec![provider_plugin];
+    let (plugins, provider_plugins, registries) = RegistriesBuilder::new()
+        .register_plugin_sets(plugins, provider_plugins)
+        .unwrap();
+    let runtime = Arc::new(
+        AgentRuntime::new(
+            1,
+            options.system_prompt.clone(),
+            Arc::new(registries),
+            Arc::new(plugins),
+            Arc::new(provider_plugins),
+        )
+        .with_prompt_resolver(Some(Arc::new(CachingSectionResolver))),
+    );
+    (Agent::with_runtime(options, runtime), provider)
+}
+
+#[tokio::test]
+async fn transient_head_suffix_and_turn_section_keep_leading_system_prefix_stable_across_tool_changes()
+ {
+    struct TransientMemoryOverlayPlugin {
+        turn_recall: Arc<Mutex<String>>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for TransientMemoryOverlayPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("transient-memory-overlay")
+        }
+
+        async fn before_agent_start(
+            &self,
+            _context: AgentPluginContext,
+            event: pi_plugin::BeforeAgentStartEvent,
+        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            let recall = self.turn_recall.lock().unwrap().clone();
+            let state = event
+                .prompt_state
+                .expect("section prompt state")
+                .with_transient_suffix("FROZEN_SESSION_MEMORY")
+                .with_transient_turn_section("memory_prefetch", recall);
+            Ok(pi_plugin::BeforeAgentStartPatch {
+                prompt_state: Some(state),
+                ..pi_plugin::BeforeAgentStartPatch::default()
+            })
+        }
+    }
+
+    let turn_recall = Arc::new(Mutex::new("Recall for turn 1".to_string()));
+    let (agent, provider) = build_section_agent(
+        [
+            ScriptedTurn::Text("Answer 1".into()),
+            ScriptedTurn::Text("Answer 2".into()),
+        ],
+        vec![
+            Arc::new(pi_test_support::TestToolsPlugin::new()),
+            Arc::new(TransientMemoryOverlayPlugin {
+                turn_recall: Arc::clone(&turn_recall),
+            }),
+        ],
+        AgentOptions {
+            active_tools: vec!["echo".into()],
+            ..AgentOptions::default()
+        },
+    );
+
+    agent.prompt("Turn 1").await.unwrap();
+    *turn_recall.lock().unwrap() = "Recall for turn 2".to_string();
+    agent
+        .configure(AgentConfigurationPatch {
+            active_tools: Some(vec!["echo".into(), "delay".into()]),
+            ..AgentConfigurationPatch::default()
+        })
+        .unwrap();
+    agent.prompt("Turn 2").await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+
+    // Leading SystemMessage (index 0) must stay 100% byte-identical across turns
+    // so prefix caches hit on system + initial tools + prior conversation.
+    assert_eq!(
+        requests[0].messages[0], requests[1].messages[0],
+        "leading SystemMessage must remain identical when tools and turn prefetch change"
+    );
+    let Message::System(head) = &requests[0].messages[0] else {
+        panic!("expected leading SystemMessage");
+    };
+    assert!(head.render().contains("FROZEN_SESSION_MEMORY"));
+    assert!(!head.render().contains("Recall for turn 1"));
+    assert_eq!(
+        head.tools_added
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["echo"]
+    );
+
+    // Turn 2 request must deliver the new tool and turn prefetch as mid-convo SystemMessages.
+    let turn2_tail_systems: Vec<&pi_core::SystemMessage> = requests[1]
+        .messages
+        .iter()
+        .skip(1)
+        .filter_map(|m| match m {
+            Message::System(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        turn2_tail_systems.iter().any(|s| {
+            s.tools_added
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| t.name == "delay"))
+        }),
+        "newly activated tool must be emitted in a mid-convo SystemMessage delta"
+    );
+    assert!(
+        turn2_tail_systems
+            .iter()
+            .any(|s| s.render().contains("Recall for turn 2")),
+        "per-turn prefetch must be projected in a mid-convo SystemMessage"
+    );
+
+    // Neither transient memory block may leak into the persisted transcript.
+    let persisted = pi_core::SystemMessage::fold("", &agent.state().messages);
+    assert!(!persisted.contains("FROZEN_SESSION_MEMORY"));
+    assert!(!persisted.contains("Recall for turn"));
+}
+
+#[tokio::test]
+async fn transient_transform_preserves_mid_convo_tool_deltas_and_stable_turn_suffix_position() {
+    struct DaemonLikePlugin {
+        wake_context: Arc<Mutex<String>>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for DaemonLikePlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("daemon-like-overlay")
+        }
+
+        async fn before_agent_start(
+            &self,
+            _context: AgentPluginContext,
+            event: pi_plugin::BeforeAgentStartEvent,
+        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            let wake_ctx = self.wake_context.lock().unwrap().clone();
+            let state = event
+                .prompt_state
+                .expect("section prompt state")
+                .with_transient_transform(
+                    "daemon:static",
+                    true,
+                    Arc::new(|_base| "STATIC_DAEMON_PREFIX".to_string()),
+                )
+                .with_transient_turn_suffix(wake_ctx);
+            Ok(pi_plugin::BeforeAgentStartPatch {
+                prompt_state: Some(state),
+                ..pi_plugin::BeforeAgentStartPatch::default()
+            })
+        }
+    }
+
+    let wake_context = Arc::new(Mutex::new("## Active Wake Context\n- wake 1".to_string()));
+    let (agent, provider) = build_section_agent(
+        [
+            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                "tc-1",
+                "echo",
+                value_arguments("ping", None),
+            )]),
+            ScriptedTurn::Text("Wake 1 done".into()),
+            ScriptedTurn::Text("Wake 2 done".into()),
+        ],
+        vec![
+            Arc::new(pi_test_support::TestToolsPlugin::new()),
+            Arc::new(DaemonLikePlugin {
+                wake_context: Arc::clone(&wake_context),
+            }),
+        ],
+        AgentOptions {
+            active_tools: vec!["echo".into()],
+            ..AgentOptions::default()
+        },
+    );
+
+    agent.prompt("Wake 1 prompt").await.unwrap();
+    *wake_context.lock().unwrap() = "## Active Wake Context\n- wake 2".to_string();
+    agent
+        .configure(AgentConfigurationPatch {
+            active_tools: Some(vec!["echo".into(), "delay".into()]),
+            ..AgentConfigurationPatch::default()
+        })
+        .unwrap();
+    agent.prompt("Wake 2 prompt").await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+
+    // Within Wake 1 (step 0 -> step 1 after tool call), the entire prefix up through
+    // the user message stays identical (turn suffix stays anchored before User, not at tail).
+    assert_eq!(requests[0].messages[0], requests[1].messages[0]);
+    assert_eq!(requests[0].messages[1], requests[1].messages[1]);
+    assert_eq!(requests[0].messages[2], requests[1].messages[2]);
+
+    // Across wakes (Wake 1 -> Wake 2 with new tool + new wake context),
+    // messages[0] (STATIC_DAEMON_PREFIX + initial tool ["echo"]) stays 100% identical!
+    assert_eq!(
+        requests[0].messages[0], requests[2].messages[0],
+        "leading static prefix and initial tools must stay identical across wakes"
+    );
+    let Message::System(head) = &requests[2].messages[0] else {
+        panic!("expected leading SystemMessage");
+    };
+    assert_eq!(head.instruction_text(), "STATIC_DAEMON_PREFIX");
+    assert_eq!(
+        head.tools_added
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["echo"]
+    );
+    // Mid-convo tool delta for "delay" and Wake 2 dynamic context must appear after prior history.
+    let wake2_systems: Vec<&pi_core::SystemMessage> = requests[2]
+        .messages
+        .iter()
+        .skip(1)
+        .filter_map(|m| match m {
+            Message::System(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(wake2_systems.iter().any(|s| {
+        s.tools_added
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|t| t.name == "delay"))
+    }));
+    assert!(
+        wake2_systems
+            .iter()
+            .any(|s| s.instruction_text() == "## Active Wake Context\n- wake 2")
+    );
+    // SystemMessage::fold (used by openai-completions) still renders static prefix BEFORE dynamic wake context.
+    let folded = pi_core::SystemMessage::fold("", &requests[2].messages);
+    assert_eq!(
+        folded,
+        "STATIC_DAEMON_PREFIX\n\n## Active Wake Context\n- wake 2"
+    );
+}

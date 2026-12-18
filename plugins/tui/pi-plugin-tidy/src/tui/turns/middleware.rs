@@ -1736,6 +1736,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                 }
                 self.ui_state.bump_revision();
             }
+            TuiLifecycleEvent::UsageRecorded(_) => {}
             TuiLifecycleEvent::Reset(reason) => match reason {
                 TuiResetReason::NewSession | TuiResetReason::Resume | TuiResetReason::Clear => {
                     self.ui_state.reset_view_state(true);

@@ -244,12 +244,16 @@ impl StarlineUiState {
     }
 
     pub(crate) fn on_tui_event(&self, event: &TuiLifecycleEvent<'_>, _now_ms: i64) {
-        if matches!(
-            event,
-            TuiLifecycleEvent::Reset(TuiResetReason::NewSession | TuiResetReason::Resume)
-        ) {
-            self.runtime.reset_turn_history();
-            self.bump_revision();
+        match event {
+            TuiLifecycleEvent::Reset(TuiResetReason::NewSession | TuiResetReason::Resume) => {
+                self.runtime.reset_turn_history();
+                self.bump_revision();
+            }
+            TuiLifecycleEvent::UsageRecorded(usage) => {
+                self.runtime.on_usage_recorded(usage);
+                self.bump_revision();
+            }
+            _ => {}
         }
     }
 }

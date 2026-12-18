@@ -1,7 +1,10 @@
 use super::context::{
     PiPluginContext, PluginMcpMutation, context_failed, require_command, value, values,
 };
-use crate::{MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SharedSessionRecord};
+use crate::{
+    LaneRecordEntry, MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SessionUsage,
+    SharedSessionRecord, UsageAttribution,
+};
 use async_trait::async_trait;
 use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use pi_plugin::{
@@ -10,7 +13,7 @@ use pi_plugin::{
     IsolatedSessionRequest, IsolatedSessionTurnId, MessageDelivery, NavigateTreeOptions,
     NewSessionOptions, NoticeLevel, PluginContextError, PluginContextReplacement,
     PluginContextScope, SendMessageOptions, SendUserMessageOptions, SessionContextAccess,
-    SessionEntryKind, SessionEntryView, SessionSnapshot,
+    SessionEntryKind, SessionEntryView, SessionSnapshot, SessionUsageAdjustment,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -132,6 +135,31 @@ impl SessionContextAccess for PiPluginContext {
 
     fn context_usage(&self) -> Result<Option<pi_plugin::ContextUsage>, PluginContextError> {
         self.session()?.context_usage().map_err(context_failed)
+    }
+
+    fn session_usage(&self) -> Result<Usage, PluginContextError> {
+        let (_, document) = self.document()?;
+        Ok(crate::aggregate_document_usage(&document))
+    }
+
+    fn session_usage_adjustments(&self) -> Result<Vec<SessionUsageAdjustment>, PluginContextError> {
+        let (_, document) = self.document()?;
+        Ok(document
+            .records
+            .iter()
+            .filter_map(|record| {
+                let LaneRecordEntry::Usage(usage_record) = record.record.as_ref() else {
+                    return None;
+                };
+                let UsageAttribution::Adjustment { details, .. } = &usage_record.attribution else {
+                    return None;
+                };
+                Some(SessionUsageAdjustment {
+                    usage: usage_from_session_usage(&usage_record.usage),
+                    details: details.clone(),
+                })
+            })
+            .collect())
     }
 
     fn context_budget(&self) -> Result<Option<pi_core::ContextBudget>, PluginContextError> {
@@ -681,6 +709,14 @@ impl SessionContextAccess for PiPluginContext {
         self.managed_session()?.children().abort(&id)
     }
 
+    fn isolated_session_usage(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+    ) -> Result<Usage, PluginContextError> {
+        self.managed_session()?.children().usage(&id)
+    }
+
     fn subscribe_isolated_session_progress(
         &self,
         _scope: PluginContextScope,
@@ -915,4 +951,36 @@ fn session_tree(document: &SessionDocument) -> Vec<SessionTreeWireNode> {
         .into_iter()
         .map(|entry| build(entry, &mut children, &document.labels))
         .collect()
+}
+
+fn usage_from_session_usage(usage: &SessionUsage) -> Usage {
+    let clamp = |value: i64| u64::try_from(value).unwrap_or(0);
+    let input = clamp(usage.input);
+    let output = clamp(usage.output);
+    let cache_read = clamp(usage.cache_read);
+    let cache_write = clamp(usage.cache_write);
+    let total_tokens = clamp(usage.total_tokens).max(
+        input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+    );
+    Usage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: usage.cache_write_1h.map(clamp),
+        reasoning: usage.reasoning.map(clamp),
+        image_output: usage.image_output.map(clamp),
+        total_tokens,
+        cost: pi_core::UsageCost {
+            total_from_provider: usage.cost.total_from_provider,
+            input: usage.cost.input.max(0.0),
+            output: usage.cost.output.max(0.0),
+            cache_read: usage.cost.cache_read.max(0.0),
+            cache_write: usage.cost.cache_write.max(0.0),
+            total: usage.cost.total.max(0.0),
+        },
+    }
 }

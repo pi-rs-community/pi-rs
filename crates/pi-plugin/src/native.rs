@@ -9,6 +9,10 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 50 adds `SessionUsageAdjustment`, `SessionContext::{usage, usage_adjustments}`,
+/// `IsolatedSessionHandle::usage`, and `SessionContextAccess::{session_usage,
+/// session_usage_adjustments, isolated_session_usage}` for canonical session/child
+/// billed-usage inspection and crash-recovery usage reconciliation.
 /// ABI 49 adds cooperative task suspension primitives (`SuspendHandle`, `SuspendSignal`,
 /// `SuspendReason`, `SuspendKind`, `ToolCallSuspend`, `ToolCallPatch::suspend`,
 /// `ActivityStatus::{Suspending, Suspended}`, `IsolatedSessionStop`,
@@ -90,9 +94,11 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 49;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 50;
 /// Ratatui companion plugin ABI version.
 ///
+/// ABI 6 adds `TuiLifecycleEvent::UsageRecorded` so TUI plugins (such as statuslines)
+/// observe live out-of-band usage adjustments without waiting for the next assistant turn.
 /// ABI 5 adds `ActivityStatus::{Suspending, Suspended}` to `TuiLayoutEnv::activities`.
 /// ABI 4 adds declarative scrollable viewports (`TuiScrollRegion`, `ScrollClipMeta`,
 /// `ScrollClippedView`), `RenderedView::scroll_regions`, `RenderedBlock::scroll_regions`,
@@ -107,7 +113,7 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 49;
 /// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 5;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 6;
 /// Daemon touchpoint channel plugin ABI version.
 ///
 /// ABI 5 adds [`crate::channel::InboundKind::ObservedSignal`] for passive channel-observed signals.
@@ -228,7 +234,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v49`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v50`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -237,7 +243,7 @@ pub struct NativePluginDescriptorV1 {
     /// `0` otherwise. Always present to keep descriptor layout identical across features.
     pub ratatui_layout_hash: u64,
     /// Non-zero (`CHANNEL_PLUGIN_ABI_VERSION`) when `kind == NativePluginKind::Channel as u32`
-    /// and the library exports `pi_channel_plugin_create_v49`; `0` otherwise.
+    /// and the library exports `pi_channel_plugin_create_v50`; `0` otherwise.
     /// Always present to keep descriptor layout identical across features.
     pub channel_abi_version: u32,
 }
@@ -251,23 +257,23 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV49 =
+pub type PluginCreateV50 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV49 =
+pub type PluginCreateTuiV50 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV49 = fn(
+pub type ProviderPluginCreateV50 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;
 
 #[cfg(feature = "channel")]
-pub type ChannelPluginCreateV49 =
+pub type ChannelPluginCreateV50 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,

@@ -1914,3 +1914,444 @@ async fn pause_and_resume_agent_covers_queued_and_running_safepoint_and_interrup
     );
     manager2.shutdown().await.unwrap();
 }
+
+fn sample_usage(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost: f64,
+) -> pi_core::Usage {
+    pi_core::Usage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: None,
+        reasoning: None,
+        image_output: None,
+        total_tokens: input + output + cache_read + cache_write,
+        cost: pi_core::UsageCost {
+            total_from_provider: Some(true),
+            input: cost * 0.1,
+            output: cost * 0.2,
+            cache_read: cost * 0.1,
+            cache_write: cost * 0.6,
+            total: cost,
+        },
+    }
+}
+
+async fn wait_for_child_provider_requests(providers: &RecordedProviders, expected: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let count: usize = providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(depth, _)| *depth > 0)
+            .map(|(_, provider)| provider.requests().len())
+            .sum();
+        if count >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} child provider requests (got {count})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_parent_tokens(root: &TestSession, expected_min: u64) -> pi_core::Usage {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let doc = root.history().load().unwrap();
+        let usage = pi_session::aggregate_document_usage(&doc);
+        if usage.total_tokens >= expected_min {
+            return usage;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return usage;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn process_restart_reconciles_interrupted_child_usage_into_parent_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let root_usage = sample_usage(10, 5, 0, 0, 0.01);
+    let child_usage = sample_usage(3, 200, 1_000, 5_000, 0.075);
+
+    let factory = TestFactory::new([
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "call-1",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            child_usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ])
+    .with_root_turns([ScriptedTurn::TextWithUsage(
+        "initialized".into(),
+        root_usage.clone(),
+    )]);
+    let providers = factory.providers.clone();
+    let (manager, root, parent_key) = root_in_repo(&repo, factory, &directory).await;
+    root.prompt("initialize persisted parent").await.unwrap();
+
+    let spawn = invoke(
+        &root,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"inspect code","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until step 1 completed (persisting child_usage) and step 2 entered WaitForAbort.
+    wait_for_child_provider_requests(&providers, 2).await;
+
+    // Hard process crash: drop without lifecycle shutdown.
+    drop(root);
+    drop(manager);
+    tokio::task::yield_now().await;
+
+    // Restart #1: recovery must reconcile persisted child usage into parent and agent snapshot.
+    let factory2 = TestFactory::new([]);
+    let runtimes2 = Arc::clone(&factory2.runtimes);
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory2));
+    let root2 = TestSession {
+        session: manager2
+            .open_session(&parent_key, Default::default())
+            .await
+            .unwrap(),
+        runtimes: runtimes2,
+    };
+
+    let expected_total = root_usage.total_tokens + child_usage.total_tokens;
+    let parent_usage = wait_for_parent_tokens(&root2, expected_total).await;
+    assert_eq!(parent_usage.total_tokens, expected_total);
+    assert_eq!(parent_usage.cache_write, child_usage.cache_write);
+    assert!(
+        (parent_usage.cost.total - (root_usage.cost.total + child_usage.cost.total)).abs() < 1e-9
+    );
+
+    let recovered = wait_for_agent_state(&root2, &agent_id, "interrupted").await;
+    assert_eq!(recovered["usage"]["totalTokens"], child_usage.total_tokens);
+    assert_eq!(
+        recovered["lastReport"]["usage"]["totalTokens"],
+        child_usage.total_tokens
+    );
+    manager2.shutdown().await.unwrap();
+
+    // Restart #2: must be idempotent and never double-count the reconciled child usage.
+    let factory3 = TestFactory::new([]);
+    let runtimes3 = Arc::clone(&factory3.runtimes);
+    let manager3 = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory3));
+    let root3 = TestSession {
+        session: manager3
+            .open_session(&parent_key, Default::default())
+            .await
+            .unwrap(),
+        runtimes: runtimes3,
+    };
+    let _ = wait_for_agent_state(&root3, &agent_id, "interrupted").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let parent_usage_after_second_restart =
+        pi_session::aggregate_document_usage(&root3.history().load().unwrap());
+    assert_eq!(
+        parent_usage_after_second_restart.total_tokens,
+        expected_total
+    );
+    assert!(
+        (parent_usage_after_second_restart.cost.total
+            - (root_usage.cost.total + child_usage.cost.total))
+            .abs()
+            < 1e-9
+    );
+    manager3.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_records_completed_steps_of_aborted_subagent_into_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let root_usage = sample_usage(12, 8, 0, 0, 0.02);
+    let child_usage = sample_usage(3, 300, 2_000, 4_000, 0.06);
+
+    let factory = TestFactory::new([
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "call-1",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            child_usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ])
+    .with_root_turns([ScriptedTurn::TextWithUsage(
+        "initialized".into(),
+        root_usage.clone(),
+    )]);
+    let providers = factory.providers.clone();
+    let (manager, root, parent_key) = root_in_repo(&repo, factory, &directory).await;
+    root.prompt("initialize persisted parent").await.unwrap();
+
+    let spawn = invoke(
+        &root,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"inspect before quit","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_child_provider_requests(&providers, 2).await;
+
+    // Graceful shutdown while subagent is in step 2: completed step 1 must be recorded to parent!
+    manager.shutdown().await.unwrap();
+
+    let expected_total = root_usage.total_tokens + child_usage.total_tokens;
+    let persisted_doc = repo.read_document(&parent_key).await.unwrap();
+    let persisted_usage = pi_session::aggregate_document_usage(&persisted_doc);
+    assert_eq!(
+        persisted_usage.total_tokens, expected_total,
+        "graceful shutdown must persist completed subagent step usage into parent journal"
+    );
+    assert!(
+        (persisted_usage.cost.total - (root_usage.cost.total + child_usage.cost.total)).abs()
+            < 1e-9
+    );
+
+    // Reopening must not double-count.
+    let factory2 = TestFactory::new([]);
+    let runtimes2 = Arc::clone(&factory2.runtimes);
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory2));
+    let root2 = TestSession {
+        session: manager2
+            .open_session(&parent_key, Default::default())
+            .await
+            .unwrap(),
+        runtimes: runtimes2,
+    };
+    let _ = wait_for_agent_state(&root2, &agent_id, "interrupted").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let usage_after_reopen = pi_session::aggregate_document_usage(&root2.history().load().unwrap());
+    assert_eq!(usage_after_reopen.total_tokens, expected_total);
+    manager2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_backfills_parent_usage_when_checkpoint_saved_without_usage_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let root_usage = sample_usage(10, 5, 0, 0, 0.01);
+    let child_usage = sample_usage(3, 250, 1_500, 3_500, 0.05);
+
+    let factory = TestFactory::new([
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "call-1",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            child_usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ])
+    .with_root_turns([ScriptedTurn::TextWithUsage(
+        "initialized".into(),
+        root_usage.clone(),
+    )]);
+    let providers = factory.providers.clone();
+    let (manager, root, parent_key) = root_in_repo(&repo, factory, &directory).await;
+    root.prompt("initialize persisted parent").await.unwrap();
+
+    let spawn = invoke(
+        &root,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"checkpoint without usage record","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_child_provider_requests(&providers, 2).await;
+
+    // Extract childSessionId and childPath from the existing checkpoint, then append a
+    // synthetic settled checkpoint that carries agent.usage while the parent journal has
+    // zero UsageAttribution::Adjustment records (reproducing a crash between checkpoint_agent
+    // and parent.record_usage).
+    let (child_session_id, child_path) = root
+        .history()
+        .load()
+        .unwrap()
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            let value = serde_json::to_value(entry).unwrap();
+            if value.get("customType").and_then(Value::as_str) != Some("pi.subagents.agent") {
+                return None;
+            }
+            let patch = value.pointer("/data/patch")?;
+            let id = patch.get("childSessionId")?.as_str()?.to_string();
+            let path = patch.get("childPath")?.as_str()?.to_string();
+            Some((id, path))
+        })
+        .expect("child checkpoint must have bound child session and path");
+    root.navigation()
+        .append_custom_record(
+            "pi.subagents.agent",
+            Some(raw_json_value(&json!({
+                "version": 2,
+                "rootSessionId": root.id(),
+                "agentId": agent_id,
+                "kind": "update",
+                "patch": {
+                    "childSessionId": child_session_id,
+                    "childPath": child_path,
+                    "state": "interrupted",
+                    "lastReport": {
+                        "turnId": "turn-1",
+                        "outcome": "interrupted",
+                        "summary": "Agent completed without a textual response.",
+                        "truncated": false,
+                        "usage": child_usage,
+                    },
+                    "usage": child_usage,
+                    "updatedAt": 1,
+                }
+            }))),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        pi_session::aggregate_document_usage(&root.history().load().unwrap()).total_tokens,
+        root_usage.total_tokens,
+        "precondition: parent journal has checkpointed agent.usage but 0 usage adjustment records"
+    );
+
+    drop(root);
+    drop(manager);
+    tokio::task::yield_now().await;
+
+    let factory2 = TestFactory::new([]);
+    let runtimes2 = Arc::clone(&factory2.runtimes);
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory2));
+    let root2 = TestSession {
+        session: manager2
+            .open_session(&parent_key, Default::default())
+            .await
+            .unwrap(),
+        runtimes: runtimes2,
+    };
+
+    let expected_total = root_usage.total_tokens + child_usage.total_tokens;
+    let recovered_usage = wait_for_parent_tokens(&root2, expected_total).await;
+    assert_eq!(recovered_usage.total_tokens, expected_total);
+    assert!(
+        (recovered_usage.cost.total - (root_usage.cost.total + child_usage.cost.total)).abs()
+            < 1e-9
+    );
+    manager2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn process_restart_reconciles_interrupted_followup_delta_without_double_counting_prior_turn()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let root_usage = sample_usage(10, 5, 0, 0, 0.01);
+    let turn1_usage = sample_usage(3, 100, 0, 1_000, 0.02);
+    let turn2_step1_usage = sample_usage(3, 150, 1_000, 2_000, 0.04);
+
+    let factory = TestFactory::new([
+        ScriptedTurn::TextWithUsage("turn 1 done".into(), turn1_usage.clone()),
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "call-2",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            turn2_step1_usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ])
+    .with_root_turns([ScriptedTurn::TextWithUsage(
+        "initialized".into(),
+        root_usage.clone(),
+    )]);
+    let providers = factory.providers.clone();
+    let (manager, root, parent_key) = root_in_repo(&repo, factory, &directory).await;
+    root.prompt("initialize persisted parent").await.unwrap();
+
+    let spawn = invoke(
+        &root,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"turn 1","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = wait_for_agent_state(&root, &agent_id, "idle").await;
+
+    invoke(
+        &root,
+        "followup_task",
+        json!({"target":agent_id,"task":"turn 2"}),
+    )
+    .await;
+    wait_for_child_provider_requests(&providers, 3).await;
+
+    // Hard crash during turn 2 step 2.
+    drop(root);
+    drop(manager);
+    tokio::task::yield_now().await;
+
+    let factory2 = TestFactory::new([]);
+    let runtimes2 = Arc::clone(&factory2.runtimes);
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(repo.clone(), factory2));
+    let root2 = TestSession {
+        session: manager2
+            .open_session(&parent_key, Default::default())
+            .await
+            .unwrap(),
+        runtimes: runtimes2,
+    };
+
+    let expected_total =
+        root_usage.total_tokens + turn1_usage.total_tokens + turn2_step1_usage.total_tokens;
+    let parent_usage = wait_for_parent_tokens(&root2, expected_total).await;
+    assert_eq!(parent_usage.total_tokens, expected_total);
+    assert!(
+        (parent_usage.cost.total
+            - (root_usage.cost.total + turn1_usage.cost.total + turn2_step1_usage.cost.total))
+            .abs()
+            < 1e-9
+    );
+
+    let recovered = wait_for_agent_state(&root2, &agent_id, "interrupted").await;
+    assert_eq!(
+        recovered["usage"]["totalTokens"],
+        turn1_usage.total_tokens + turn2_step1_usage.total_tokens
+    );
+    assert_eq!(
+        recovered["lastReport"]["usage"]["totalTokens"],
+        turn2_step1_usage.total_tokens
+    );
+    manager2.shutdown().await.unwrap();
+}

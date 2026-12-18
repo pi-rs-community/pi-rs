@@ -399,6 +399,9 @@ pub enum TuiLifecycleEvent<'a> {
         session_entries: &'a [SessionEntryView],
         entries: &'a [TranscriptEntry],
     },
+    /// Emitted when out-of-band provider usage (for example from a subagent or
+    /// background task) is committed to the session usage ledger.
+    UsageRecorded(&'a crate::Usage),
     /// Emitted when the TUI resets view state or toggles global expansion.
     Reset(TuiResetReason),
 }

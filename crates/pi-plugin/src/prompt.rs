@@ -4,6 +4,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub type PromptTransformFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -33,18 +34,25 @@ impl PartialEq for TransientStep {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TransientTurnEntry {
+    section_name: Option<String>,
+    text: String,
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct TransientOverlay {
     steps: Vec<TransientStep>,
+    turn_entries: Vec<TransientTurnEntry>,
     suppress_section_updates: bool,
 }
 
 impl TransientOverlay {
     fn is_empty(&self) -> bool {
-        self.steps.is_empty() && !self.suppress_section_updates
+        self.steps.is_empty() && self.turn_entries.is_empty() && !self.suppress_section_updates
     }
 
-    fn apply(&self, base: &str) -> Option<String> {
+    fn apply_steps(&self, base: &str) -> Option<String> {
         if self.steps.is_empty() {
             return None;
         }
@@ -63,6 +71,24 @@ impl TransientOverlay {
                 }
                 TransientStep::Transform { func, .. } => {
                     current = func(&current);
+                }
+            }
+        }
+        Some(current)
+    }
+
+    fn apply(&self, base: &str) -> Option<String> {
+        if self.steps.is_empty() && self.turn_entries.is_empty() {
+            return None;
+        }
+        let mut current = self.apply_steps(base).unwrap_or_else(|| base.to_owned());
+        for entry in &self.turn_entries {
+            if !entry.text.is_empty() {
+                if current.is_empty() {
+                    current.clone_from(&entry.text);
+                } else {
+                    current.push_str("\n\n");
+                    current.push_str(&entry.text);
                 }
             }
         }
@@ -233,6 +259,85 @@ impl RunSystemPrompt {
     pub fn is_forced(&self) -> bool {
         self.is_explicitly_forced() || !self.overlay.is_empty()
     }
+    /// True when the leading system prompt text was explicitly replaced or reshaped
+    /// (as opposed to appending non-persisted suffixes onto structured sections).
+    pub fn has_head_override(&self) -> bool {
+        self.is_explicitly_forced()
+            || self.overlay.suppress_section_updates
+            || self
+                .overlay
+                .steps
+                .iter()
+                .any(|step| matches!(step, TransientStep::Transform { .. }))
+    }
+    /// Leading prompt text excluding any turn-local transient entries.
+    pub fn head_text(&self) -> Cow<'_, str> {
+        if self.is_explicitly_forced() {
+            Cow::Borrowed(self.text())
+        } else if let Some(applied) = self.overlay.apply_steps(&self.rendered.text) {
+            Cow::Owned(applied)
+        } else {
+            Cow::Borrowed(&self.rendered.text)
+        }
+    }
+    /// Session-stable transient suffix when no head replacement/transform is active.
+    pub fn transient_head_suffix(&self) -> Option<String> {
+        if self.has_head_override() {
+            return None;
+        }
+        let parts: Vec<&str> = self
+            .overlay
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                TransientStep::Suffix(text) if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+    /// Turn-local dynamic transient context projected as a non-persisted mid-conversation
+    /// `SystemMessage` before the current turn's user message.
+    pub fn transient_turn_message(&self, timestamp_ms: i64) -> Option<SystemMessage> {
+        if self.is_explicitly_forced() || self.overlay.turn_entries.is_empty() {
+            return None;
+        }
+        let mut content_parts: Vec<&str> = Vec::new();
+        let mut sections: Vec<(String, Option<String>)> = Vec::new();
+        for entry in &self.overlay.turn_entries {
+            if entry.text.is_empty() {
+                continue;
+            }
+            match &entry.section_name {
+                None => content_parts.push(entry.text.as_str()),
+                Some(name) => {
+                    if let Some((_, Some(existing))) =
+                        sections.iter_mut().find(|(key, _)| key == name)
+                    {
+                        existing.push_str("\n\n");
+                        existing.push_str(&entry.text);
+                    } else {
+                        sections.push((name.clone(), Some(entry.text.clone())));
+                    }
+                }
+            }
+        }
+        let content = if content_parts.is_empty() {
+            Vec::new()
+        } else {
+            SystemMessage::text(content_parts.join("\n\n"), timestamp_ms).content
+        };
+        if content.is_empty() && sections.is_empty() {
+            return None;
+        }
+        Some(SystemMessage {
+            content,
+            sections,
+            tools_added: None,
+            tools_removed: None,
+            timestamp_ms,
+        })
+    }
     pub fn has_sections(&self) -> bool {
         self.uses_sections
             || self.rendered.sections.is_some()
@@ -316,6 +421,39 @@ impl RunSystemPrompt {
         next.overlay.steps.push(TransientStep::Suffix(suffix));
         next.rebuild_composed()
     }
+    /// Appends turn-local dynamic context projected into a non-persisted mid-conversation
+    /// `SystemMessage` (using plain `content`) so `messages[0]` and prior history remain cached.
+    pub fn with_transient_turn_suffix(&self, suffix: impl Into<String>) -> Self {
+        let suffix = suffix.into();
+        if suffix.is_empty() || self.is_explicitly_forced() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.overlay.turn_entries.push(TransientTurnEntry {
+            section_name: None,
+            text: suffix,
+        });
+        next.rebuild_composed()
+    }
+    /// Appends a named turn-local dynamic section projected into a non-persisted mid-conversation
+    /// `SystemMessage` so `messages[0]` and prior history remain cached while `SystemMessage::fold`
+    /// keeps section ordering after leading sections.
+    pub fn with_transient_turn_section(
+        &self,
+        section_name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        let content = content.into();
+        if content.is_empty() || self.is_explicitly_forced() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.overlay.turn_entries.push(TransientTurnEntry {
+            section_name: Some(section_name.into()),
+            text: content,
+        });
+        next.rebuild_composed()
+    }
     pub fn with_transient_transform(
         &self,
         id: impl Into<String>,
@@ -339,6 +477,7 @@ impl RunSystemPrompt {
     }
     pub fn with_text(mut self, text: String) -> Self {
         self.overlay.steps.clear();
+        self.overlay.turn_entries.clear();
         self.composed_text = None;
         if let Some(options) = self.resolver.force_options(self.options(), &text)
             && let Ok(rendered) = self.resolver.render(self.active_tools(), Some(&options))
@@ -660,5 +799,58 @@ mod tests {
             forced_child.section_update(&[], 3).is_none(),
             "suppress_section_updates must survive downstream with_text overrides"
         );
+    }
+
+    #[test]
+    fn transient_head_suffix_and_turn_entries_separate_head_from_turn_projection() {
+        let state = RunSystemPrompt::new(Arc::new(TestSectionResolver), &[])
+            .unwrap()
+            .with_transient_suffix("frozen memory")
+            .with_transient_turn_section("memory_prefetch", "turn recall");
+        assert!(state.is_forced());
+        assert!(!state.is_explicitly_forced());
+        assert!(!state.has_head_override());
+        assert_eq!(
+            state.transient_head_suffix().as_deref(),
+            Some("frozen memory")
+        );
+        assert!(state.text().contains("frozen memory"));
+        assert!(state.text().ends_with("\n\nturn recall"));
+        assert!(!state.head_text().contains("turn recall"));
+
+        let turn_msg = state
+            .transient_turn_message(42)
+            .expect("turn message projected");
+        assert!(turn_msg.content.is_empty());
+        assert_eq!(
+            turn_msg.sections,
+            vec![("memory_prefetch".into(), Some("turn recall".into()))]
+        );
+
+        let daemon = RunSystemPrompt::new(Arc::new(TestSectionResolver), &[])
+            .unwrap()
+            .with_transient_transform(
+                "daemon:wakeup",
+                true,
+                Arc::new(|base| format!("daemon static\n\n{base}")),
+            )
+            .with_transient_turn_suffix("## Active Wake Context\n- direct");
+        assert!(daemon.has_head_override());
+        assert_eq!(daemon.transient_head_suffix(), None);
+        assert!(daemon.head_text().starts_with("daemon static"));
+        assert!(!daemon.head_text().contains("## Active Wake Context"));
+        assert!(daemon.text().contains("## Active Wake Context"));
+        let daemon_turn = daemon
+            .transient_turn_message(99)
+            .expect("daemon turn message");
+        assert_eq!(
+            daemon_turn.instruction_text(),
+            "## Active Wake Context\n- direct"
+        );
+        assert!(daemon_turn.sections.is_empty());
+
+        let forced = daemon.with_text("exact".into());
+        assert_eq!(forced.text(), "exact");
+        assert!(forced.transient_turn_message(100).is_none());
     }
 }

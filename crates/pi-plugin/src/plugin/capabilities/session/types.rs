@@ -12,6 +12,24 @@ use crate::{
     CustomMessageContent, CustomMessageInput, Message, ModelSelection, ThinkingLevel, Usage,
 };
 
+/// One out-of-band usage adjustment committed to the session journal via
+/// [`crate::SessionContext::record_usage`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsageAdjustment {
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for SessionUsageAdjustment {
+    fn eq(&self, other: &Self) -> bool {
+        self.usage == other.usage
+            && self.details.as_deref().map(RawValue::get)
+                == other.details.as_deref().map(RawValue::get)
+    }
+}
+
 /// Stable identity for one independently running session launched from a
 /// plugin context.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -487,6 +505,13 @@ impl IsolatedSessionHandle {
         self.context
             .access()?
             .abort_isolated_session(self.context.scope(), self.id.clone())
+    }
+
+    /// Returns the cumulative billed usage persisted in this managed isolated child session.
+    pub fn usage(&self) -> PluginContextResult<Usage> {
+        self.context
+            .access()?
+            .isolated_session_usage(self.context.scope(), self.id.clone())
     }
 
     /// Subscribes to read-only progress events (tool steps, streaming preview, token updates,

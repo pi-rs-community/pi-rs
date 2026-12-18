@@ -561,6 +561,21 @@ impl IsolatedSessionRegistry {
         Ok(())
     }
 
+    pub(crate) fn usage(
+        &self,
+        owner_registration_id: &str,
+        id: &IsolatedSessionId,
+    ) -> Result<Usage, String> {
+        let run = self.owned_session(owner_registration_id, id)?;
+        let document = run
+            .session
+            .current()
+            .store()
+            .shared_document()
+            .map_err(|error| error.to_string())?;
+        Ok(aggregate_document_usage(&document))
+    }
+
     pub(crate) fn observe(
         &self,
         owner_registration_id: &str,
