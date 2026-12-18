@@ -1,0 +1,9 @@
+mod agent_adapter;
+mod context_batches;
+mod hook_diagnostics;
+mod input_conformance;
+mod lifecycle_adapters;
+mod manifest_validation;
+mod product_hooks;
+mod support;
+mod ui_commands;

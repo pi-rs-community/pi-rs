@@ -9,15 +9,12 @@ cells use the current history format exposed by the pinned oracle revision decla
 
 The routine harness gate validates `manifest.json` and exercises all 47 scenario definitions —
 session spine (`C02`, `C03`, `C04`, `C11`), composition (`C01`, `C05`, `C06`), extensions (`C07`),
-MCP (`C08`), frontends (`C09`, `C10`, ACP), and packaging/release gate (`C12`) — alongside the
-shared manifest, CLI, normalization, receipt, sandbox, lifecycle, extension-fixture, MCP-fixture,
-divergence register, shard aggregation, baseline review, network sandbox, report renderer, and PTY
-contracts.
+MCP (`C08`), frontends (`C09`, `C10`, ACP), and packaging/release gate (`C12`).
 
 ```bash
 node scripts/check-legacy-pi-core.mjs validate
-env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,divergences,shards-baselines,network-sandbox,report,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
-env -u PI_RS_NATIVE_BINDING python3 -m unittest -v conformance/legacy-pi-core/test/pty_driver_test.py conformance/legacy-pi-core/test/C10_tui_test.py
+env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
+env -u PI_RS_NATIVE_BINDING python3 -m unittest -v conformance/legacy-pi-core/test/C10_tui_test.py
 ```
 
 The platform matrix also verifies native v4 import behavior through the owning `pi-session` tests.

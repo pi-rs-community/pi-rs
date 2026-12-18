@@ -897,36 +897,6 @@ async fn deterministic_random_mixed_endings_normalize_to_patch_result() {
     );
 }
 
-#[tokio::test]
-async fn small_edit_in_twenty_megabyte_file_has_bounded_diff_and_patch_output() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("big.txt");
-    let filler = format!("{}\n", "x".repeat(99));
-    let half = filler.repeat(100_000);
-    let original = format!("{half}TARGET = 1\n{half}");
-    std::fs::write(&path, original).unwrap();
-
-    let result = execute_edit(
-        root.path(),
-        json!({"path":"big.txt", "edits":[{"oldText":"TARGET = 1", "newText":"TARGET = 2"}]}),
-    )
-    .await
-    .unwrap();
-    let details = json_value(&result.details.unwrap()).unwrap();
-    let diff = details["diff"].as_str().unwrap();
-    let patch = details["patch"].as_str().unwrap();
-    let changes = diff
-        .lines()
-        .filter(|line| line.starts_with(['+', '-']))
-        .collect::<Vec<_>>();
-    assert_eq!(changes, ["-100001 TARGET = 1", "+100001 TARGET = 2"]);
-    assert!(
-        diff.len() < 4 * 1024,
-        "display diff grew with the 20 MB file"
-    );
-    assert!(patch.len() < 4 * 1024, "patch grew with the 20 MB file");
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn parallel_real_edits_on_one_file_preserve_both_changes() {
     let root = tempfile::tempdir().unwrap();

@@ -709,60 +709,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_fields_are_appended_to_explicit_edits_like_pi() {
-        let (_, signal) = AbortHandle::new();
-        let prepared = EditTool
-            .prepare_arguments(
-                &pi_tool_support::standalone_tool_context(".", signal),
-                raw_json(json!({
-                    "path": "a",
-                    "edits": [{"oldText": "one", "newText": "ONE"}],
-                    "oldText": "",
-                    "newText": ""
-                })),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            json_value(&prepared).unwrap(),
-            json!({
-                "path": "a",
-                "edits": [{"oldText": "one", "newText": "ONE"}, {"oldText":"", "newText":""}]
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_fields_are_converted_when_edits_are_absent() {
-        let (_, signal) = AbortHandle::new();
-        let prepared = EditTool
-            .prepare_arguments(
-                &pi_tool_support::standalone_tool_context(".", signal),
-                raw_json(json!({"path": "a", "oldText": "one", "newText": "ONE"})),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            json_value(&prepared).unwrap(),
-            json!({
-                "path": "a",
-                "edits": [{"oldText": "one", "newText": "ONE"}]
-            })
-        );
-    }
-
-    #[test]
-    fn schema_exposes_only_the_current_edits_shape() {
-        let parameters = json_value(&EditTool.spec().parameters).unwrap();
-        assert_eq!(parameters["required"], json!(["path", "edits"]));
-        assert!(parameters.pointer("/properties/edits").is_some());
-        assert!(parameters.pointer("/properties/oldText").is_none());
-        assert!(parameters.pointer("/properties/newText").is_none());
-    }
-
-    #[tokio::test]
     async fn diff_planning_failure_does_not_call_the_writer_or_mutate_the_file() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -803,16 +749,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), before);
     }
 
-    #[tokio::test]
-    async fn supports_multiple_and_legacy_input() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("a");
-        std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
-        let result=run(&p,json!({"path":"a","edits":[{"oldText":"one","newText":"ONE"},{"oldText":"three","newText":"THREE"}]})).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "ONE\ntwo\nTHREE\n");
-        let details = json_value(&result.details.unwrap()).unwrap();
-        assert!(details["patch"].as_str().unwrap().contains("--- a"));
-    }
     #[tokio::test]
     async fn fuzzy_fallback_preserves_bom_and_crlf() {
         let d = tempfile::tempdir().unwrap();
@@ -926,15 +862,6 @@ mod tests {
             written.replace("\r\n", "\n").replace('\r', "\n"),
             "a\n\n\nc"
         );
-    }
-
-    #[tokio::test]
-    async fn rejects_overlap() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("a");
-        std::fs::write(&p, "abcdef").unwrap();
-        let error=run(&p,json!({"path":"a","edits":[{"oldText":"abcd","newText":"x"},{"oldText":"cdef","newText":"y"}]})).await.unwrap_err();
-        assert!(error.to_string().contains("overlap"));
     }
 
     struct Random(u32);

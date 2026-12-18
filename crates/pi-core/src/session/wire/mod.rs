@@ -15,9 +15,6 @@ use serde_json::value::RawValue;
 use crate::json::parse_raw_value;
 use crate::{CustomMessage, CustomMessageContent, Message, ModelId, ProviderId, Usage};
 
-#[allow(dead_code)]
-pub(crate) mod codec;
-
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWireError {
     #[error("invalid session payload: {0}")]

@@ -365,8 +365,7 @@ adapt their request data and choose which entry point to call. Merely depending 
 does not load a local library or start a connection. Both entry points retain the existing plugin
 lifecycle and generation activation transaction.
 
-Deterministic client/config/library regressions remain the default validation path. The
-`deepwiki_live` integration test is opt-in and ignored because it requires public network access.
+Deterministic client/config/library regressions remain the default validation path.
 
 ## Cua Driver
 
@@ -437,14 +436,6 @@ Then try a small navigation task:
 
 > Use Cua Driver to open https://github.com/CCherry07 in Chrome. Read back the page title and
 > URL and confirm that the profile is visible.
-
-An opt-in integration test checks the installed driver's official schemas, server instructions
-and read-only permission/guide calls without sending desktop input:
-
-```sh
-PI_CUA_DRIVER_BIN="$(command -v cua-driver)" cargo test -p pi-plugin-mcp \
-  --test cua_driver_live -- --ignored --nocapture
-```
 
 ### Migration from the task engine
 
