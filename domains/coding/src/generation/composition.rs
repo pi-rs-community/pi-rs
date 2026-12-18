@@ -70,6 +70,9 @@ const OPTIONAL_BASE_TOOLS: [&str; 6] = [
     "ls",
 ];
 
+const BACKGROUND_TASK_TOOL_NAME: &str = "bg_task";
+const BACKGROUND_CAPABLE_TOOLS: [&str; 3] = ["bash", "powershell", "codemode"];
+
 #[derive(Clone, Copy)]
 enum FeatureToolActivation {
     Hashline,
@@ -97,12 +100,14 @@ impl FeatureToolActivation {
     }
 }
 
-const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 15] = [
+const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 17] = [
     ("hashline_edit", FeatureToolActivation::Hashline),
     ("spawn_agent", FeatureToolActivation::Subagents),
     ("send_message", FeatureToolActivation::Subagents),
     ("followup_task", FeatureToolActivation::Subagents),
     ("wait_agent", FeatureToolActivation::Subagents),
+    ("pause_agent", FeatureToolActivation::Subagents),
+    ("resume_agent", FeatureToolActivation::Subagents),
     ("interrupt_agent", FeatureToolActivation::Subagents),
     ("list_agents", FeatureToolActivation::Subagents),
     ("memory", FeatureToolActivation::HermesMemory),
@@ -115,8 +120,10 @@ const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 15] = [
     ("schedule", FeatureToolActivation::Schedule),
 ];
 
-fn is_ordinary_builtin_tool(name: &str) -> bool {
-    DEFAULT_BASE_TOOLS.contains(&name) || OPTIONAL_BASE_TOOLS.contains(&name)
+fn is_ordinary_builtin_tool(name: &str, background_tasks_enabled: bool) -> bool {
+    DEFAULT_BASE_TOOLS.contains(&name)
+        || OPTIONAL_BASE_TOOLS.contains(&name)
+        || (background_tasks_enabled && name == BACKGROUND_TASK_TOOL_NAME)
 }
 
 fn is_feature_tool_name(name: &str) -> bool {
@@ -660,7 +667,14 @@ impl GenerationComponents<'_> {
         resources.load_context_files = config.discover_prompt_resources;
         resources.discover_prompt_files = config.discover_prompt_resources;
 
-        let active_tools = initial_configured_tools(config, settings, features, memory_flags);
+        let background_tasks_enabled = self.background_tasks.is_some();
+        let active_tools = initial_configured_tools(
+            config,
+            settings,
+            features,
+            memory_flags,
+            background_tasks_enabled,
+        );
 
         let captured_context_files: crate::prompt::ContextFilesCapture = Arc::new(Mutex::new(None));
 
@@ -688,8 +702,14 @@ impl GenerationComponents<'_> {
             )
             .build()?;
 
-        let resolved_base_tools =
-            resolve_active_tools(&runtime, config, settings, features, memory_flags)?;
+        let resolved_base_tools = resolve_active_tools(
+            &runtime,
+            config,
+            settings,
+            features,
+            memory_flags,
+            background_tasks_enabled,
+        )?;
 
         let selection = initial_model_request(
             config.requested_provider.as_deref(),
@@ -760,6 +780,7 @@ impl GenerationComponents<'_> {
 
 fn resolve_base_tool_selection(
     settings: &GenerationSettings,
+    background_tasks_enabled: bool,
     registered_tools: Option<&HashSet<String>>,
 ) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -772,13 +793,25 @@ fn resolve_base_tool_selection(
         ),
         None => Box::new(DEFAULT_BASE_TOOLS.into_iter()),
     };
-    candidates
+    let mut base: Vec<String> = candidates
         .filter(|name| {
             registered_tools.is_none_or(|registered| registered.contains(*name))
                 && seen.insert((*name).to_string())
         })
         .map(str::to_string)
-        .collect()
+        .collect();
+    // Companion management tool `bg_task` follows active detachable tools (`bash`,
+    // `powershell`, `codemode`) rather than leaking into restricted presets (e.g. read-only).
+    if background_tasks_enabled
+        && base
+            .iter()
+            .any(|name| BACKGROUND_CAPABLE_TOOLS.contains(&name.as_str()))
+        && registered_tools.is_none_or(|registered| registered.contains(BACKGROUND_TASK_TOOL_NAME))
+        && seen.insert(BACKGROUND_TASK_TOOL_NAME.to_string())
+    {
+        base.push(BACKGROUND_TASK_TOOL_NAME.to_string());
+    }
+    base
 }
 
 fn append_enabled_feature_tools(
@@ -802,8 +835,9 @@ fn is_known_registered_first_party_tool(
     name: &str,
     features: Features,
     memory: ActiveMemoryFlags,
+    background_tasks_enabled: bool,
 ) -> bool {
-    is_ordinary_builtin_tool(name)
+    is_ordinary_builtin_tool(name, background_tasks_enabled)
         || FEATURE_DEFAULT_TOOLS
             .iter()
             .any(|(tool, activation)| *tool == name && activation.is_active(features, memory))
@@ -814,6 +848,7 @@ fn initial_configured_tools(
     settings: &GenerationSettings,
     features: Features,
     memory: ActiveMemoryFlags,
+    background_tasks_enabled: bool,
 ) -> Vec<String> {
     if config.disable_tools {
         return Vec::new();
@@ -823,15 +858,19 @@ fn initial_configured_tools(
         return selected
             .iter()
             .filter(|name| {
-                is_known_registered_first_party_tool(name, features, memory)
-                    && seen.insert((*name).clone())
+                is_known_registered_first_party_tool(
+                    name,
+                    features,
+                    memory,
+                    background_tasks_enabled,
+                ) && seen.insert((*name).clone())
             })
             .cloned()
             .collect();
     }
-    let mut active_tools = resolve_base_tool_selection(settings, None)
+    let mut active_tools = resolve_base_tool_selection(settings, background_tasks_enabled, None)
         .into_iter()
-        .filter(|name| is_ordinary_builtin_tool(name))
+        .filter(|name| is_ordinary_builtin_tool(name, background_tasks_enabled))
         .collect::<Vec<_>>();
     let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
     append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory, None);
@@ -844,6 +883,7 @@ fn resolve_active_tools(
     settings: &GenerationSettings,
     features: Features,
     memory: ActiveMemoryFlags,
+    background_tasks_enabled: bool,
 ) -> Result<Option<Vec<String>>, RuntimeError> {
     let registered_tools = runtime
         .tool_specs()
@@ -861,7 +901,11 @@ fn resolve_active_tools(
             .collect();
         (explicit, None)
     } else {
-        let base_tools = resolve_base_tool_selection(settings, Some(&registered_tools));
+        let base_tools = resolve_base_tool_selection(
+            settings,
+            background_tasks_enabled,
+            Some(&registered_tools),
+        );
         let mut active_tools = base_tools.clone();
         let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
         append_enabled_feature_tools(
@@ -872,8 +916,12 @@ fn resolve_active_tools(
             Some(&registered_tools),
         );
         for spec in runtime.default_tool_specs() {
-            if !is_known_registered_first_party_tool(&spec.name, features, memory)
-                && seen.insert(spec.name.clone())
+            if !is_known_registered_first_party_tool(
+                &spec.name,
+                features,
+                memory,
+                background_tasks_enabled,
+            ) && seen.insert(spec.name.clone())
             {
                 active_tools.push(spec.name);
             }
@@ -891,6 +939,7 @@ pub(super) fn additional_active_tools(
     runtime: &PiRuntime,
     features: Features,
     memory: ActiveMemoryFlags,
+    background_tasks_enabled: bool,
     reload_registered_tools: Option<&[String]>,
     reload_added_base_tools: &[String],
 ) -> Vec<String> {
@@ -901,7 +950,7 @@ pub(super) fn additional_active_tools(
         .active_tools()
         .into_iter()
         .filter(|name| {
-            !is_known_registered_first_party_tool(name, features, memory)
+            !is_known_registered_first_party_tool(name, features, memory, background_tasks_enabled)
                 || reload_registered_tools.is_some_and(|previous| !previous.contains(name))
                 || reload_added_base_tools.contains(name)
         })

@@ -98,9 +98,11 @@ fn coding_tool_presenters_cover_all_nine_builtin_tools_with_pi_parity() {
             presenters.has_tool_presenter(tool),
             "missing presenter for `{tool}`"
         );
-        assert!(
-            !presenters.tool_presenter_uses_activities(tool),
-            "coding tool `{tool}` should stay statically cacheable once settled"
+        let expects_activities = matches!(tool, "bash" | "powershell");
+        assert_eq!(
+            presenters.tool_presenter_uses_activities(tool),
+            expects_activities,
+            "unexpected activity subscription for coding tool `{tool}`"
         );
     }
 

@@ -27,14 +27,8 @@ fn unregister_active_pgid(pid: u32) {
         .remove(&pid);
 }
 
-/// Suspends all active `pi-shell` Unix process groups (started with `process_group(0)`)
-/// and returns the PGIDs that were signalled so the caller can resume them with
-/// [`resume_shell_groups`] on `SIGCONT`.
-///
-/// Only shells tracked by [`ProcessTree`] are touched; detached daemons, completed shells,
-/// clipboard helpers, and MCP stdio servers are never affected.
 #[cfg(unix)]
-pub fn suspend_active_shell_groups() -> Vec<u32> {
+fn suspend_active_shell_groups_with(mut send_stop: impl FnMut(u32) -> bool) -> Vec<u32> {
     let pgids: Vec<u32> = ACTIVE_SHELL_PGIDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -43,11 +37,24 @@ pub fn suspend_active_shell_groups() -> Vec<u32> {
         .collect();
     let mut stopped = Vec::with_capacity(pgids.len());
     for pid in pgids {
-        if signal_group_unix(pid, nix::sys::signal::Signal::SIGSTOP) {
+        if send_stop(pid) {
             stopped.push(pid);
         }
     }
     stopped
+}
+
+/// Suspends all active `pi-shell` Unix process groups (started with `process_group(0)`)
+/// and returns the PGIDs that were signalled so the caller can resume them with
+/// [`resume_shell_groups`] on `SIGCONT`.
+///
+/// Only shells tracked by [`ProcessTree`] are touched; detached daemons, completed shells,
+/// clipboard helpers, and MCP stdio servers are never affected.
+#[cfg(unix)]
+pub fn suspend_active_shell_groups() -> Vec<u32> {
+    suspend_active_shell_groups_with(|pid| {
+        signal_group_unix(pid, nix::sys::signal::Signal::SIGSTOP)
+    })
 }
 
 /// Resumes Unix shell process groups previously stopped by [`suspend_active_shell_groups`].
@@ -334,19 +341,24 @@ mod tests {
         let pid = child.id();
         let mut tree = ProcessTree::new(Some(pid));
 
-        let stopped = suspend_active_shell_groups();
-        assert!(
-            stopped.contains(&pid),
-            "expected active shell PGID {pid} to be suspended: {stopped:?}"
-        );
+        // Scope real SIGSTOP/SIGCONT to this test's child so parallel shell tests in
+        // the same process are never frozen by global ACTIVE_SHELL_PGIDS traversal.
+        let stopped = suspend_active_shell_groups_with(|target| {
+            target == pid && signal_group_unix(target, Signal::SIGSTOP)
+        });
         resume_shell_groups(&stopped);
+        assert_eq!(
+            stopped,
+            vec![pid],
+            "expected active shell PGID {pid} to be suspended"
+        );
 
         // Releasing unregisters the PGID so later suspend calls ignore it.
         tree.release();
-        let after_release = suspend_active_shell_groups();
+        let after_release = suspend_active_shell_groups_with(|target| target == pid);
         assert!(
-            !after_release.contains(&pid),
-            "released PGID {pid} must not be suspended again"
+            after_release.is_empty(),
+            "released PGID {pid} must not be suspended again: {after_release:?}"
         );
 
         let _ = child.kill();

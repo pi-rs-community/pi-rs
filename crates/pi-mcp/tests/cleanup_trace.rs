@@ -153,16 +153,37 @@ fn observe(outcome: Option<StatusCode>) {
             let pool = tokio::time::timeout(BOUND, McpToolSet::connect(vec![config]))
                 .await.expect("bounded setup").unwrap();
             capture.begin_cleanup();
-            let close = pool.shutdown();
-            tokio::pin!(close);
-            tokio::time::timeout(BOUND, async {
-                tokio::select! {
-                    biased;
-                    signal = &mut fixture.started => signal.expect("actual DELETE was not observed"),
-                    result = &mut close => panic!("shutdown completed before DELETE: {result:?}"),
+            {
+                let close = pool.shutdown();
+                tokio::pin!(close);
+                tokio::time::timeout(BOUND, async {
+                    tokio::select! {
+                        biased;
+                        signal = &mut fixture.started => signal.expect("actual DELETE was not observed"),
+                        result = &mut close => panic!("shutdown completed before DELETE: {result:?}"),
+                    }
+                    close.await.unwrap();
+                }).await.expect("bounded cleanup");
+            }
+            drop(pool);
+            // Allow hyper_util's spawned IdleTask to poll after the Pool drops and emit
+            // `"pool closed, canceling idle interval"` before runtime teardown aborts tasks.
+            let _ = tokio::time::timeout(BOUND, async {
+                let mut yields = 0u8;
+                while !capture
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.cleanup && entry.is_cleanup_completion())
+                {
+                    if yields < 8 {
+                        yields += 1;
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
-                close.await.unwrap();
-            }).await.expect("bounded cleanup");
+            })
+            .await;
         });
         // Retain the scoped subscriber through client runtime teardown, not only close().
         drop(runtime);

@@ -126,6 +126,8 @@ fn subagent_overlay_excludes_mcp(
         "send_message",
         "followup_task",
         "wait_agent",
+        "pause_agent",
+        "resume_agent",
         "interrupt_agent",
         "list_agents",
         "memory",
@@ -712,6 +714,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             &runtime,
             effective_features,
             memory_flags,
+            background_tasks_enabled,
             reload_registered_tools.as_deref(),
             &reload_added_base_tools,
         ))

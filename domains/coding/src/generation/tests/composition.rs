@@ -329,6 +329,7 @@ fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly
                 &runtime,
                 config.effective_features(&settings.values),
                 ActiveMemoryFlags::default(),
+                false,
                 None,
                 &[],
             )
@@ -385,6 +386,8 @@ fn product_runtime_registers_the_agent_collaboration_tools() {
         "send_message",
         "followup_task",
         "wait_agent",
+        "pause_agent",
+        "resume_agent",
         "interrupt_agent",
         "list_agents",
     ] {
@@ -1133,6 +1136,8 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
         ]
@@ -1174,6 +1179,8 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
         ]
@@ -1200,6 +1207,8 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
             "wiki_note_save",
@@ -1214,6 +1223,7 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
                 hermes: false,
                 wiki_note_save: true,
             },
+            false,
             None,
             &[],
         )
@@ -1238,6 +1248,8 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
             "memory",
@@ -1257,6 +1269,7 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
                 hermes: true,
                 wiki_note_save: false,
             },
+            false,
             None,
             &[],
         )
@@ -1378,6 +1391,8 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
             "custom_overlay_tool",
@@ -1844,5 +1859,108 @@ fn headless_runtime_omits_builtin_tidy_and_starline() {
     assert!(
         !commands.iter().any(|name| name == "starline"),
         "{commands:?}"
+    );
+}
+
+#[test]
+fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new());
+    let build = |config: &Config, settings: &GenerationSettings| {
+        let catalog_config = load_provider_catalog_config(config, &settings.values, None);
+        GenerationComponents {
+            features: FeaturesPlugin::new(
+                pi_settings::SettingsManager::new(&config.agent_dir),
+                pi_settings::SettingsContext::new(&config.cwd, false),
+                config.features,
+            ),
+            workspace_plugin: crate::host::load_coding_workspace(config)
+                .unwrap()
+                .into_plugin(),
+            native: &NativePlugins::default(),
+            javascript: None,
+            mcp: None,
+            memory: None,
+            subagents: &SubagentRuntime::default(),
+            background_tasks: Some(&registry),
+            budget_service: None,
+            budget_origin_override: None,
+        }
+        .build_runtime(RuntimeBuildInput {
+            config,
+            settings,
+            catalog_config: &catalog_config,
+            project_trusted: false,
+            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            overlay: &SessionGenerationOverlay::default(),
+            dynamic_providers: None,
+            builtin_providers: pi::providers::catalog::BuiltinProviderSet::prepare_with_overrides(
+                &catalog_config,
+                Some(pi_plugin_openai::CodexCredentials::default()),
+                None,
+            )
+            .unwrap(),
+            telemetry: pi_telemetry::TelemetryContext::noop(),
+            base_tool_lease: None,
+            #[cfg(feature = "ratatui")]
+            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        })
+        .unwrap()
+    };
+
+    let base_config = app_config(directory.path(), None);
+
+    // Default base tools include `bash`, so `bg_task` is activated alongside them
+    // and stays classified as first-party (not a third-party addition on resume).
+    let default_settings = GenerationSettings::default();
+    let default_built = build(&base_config, &default_settings);
+    assert_eq!(
+        default_built.runtime.active_tools(),
+        ["read", "bash", "edit", "write", "bg_task"]
+    );
+    assert!(
+        additional_active_tools(
+            &default_built.runtime,
+            base_config.effective_features(&default_settings.values),
+            ActiveMemoryFlags::default(),
+            true,
+            None,
+            &[],
+        )
+        .is_empty()
+    );
+
+    // Restricted presets without `bash`/`powershell`/`codemode` must not leak `bg_task`.
+    let mut read_only = GenerationSettings::default();
+    read_only.values.default_tools = Some(vec!["read".into(), "grep".into()]);
+    let read_only_built = build(&base_config, &read_only);
+    assert_eq!(read_only_built.runtime.active_tools(), ["read", "grep"]);
+
+    // Explicit `defaultTools` with any detachable tool (`codemode`, `bash`, `powershell`)
+    // automatically pairs with `bg_task`.
+    let mut with_codemode = GenerationSettings::default();
+    with_codemode.values.default_tools = Some(vec!["read".into(), "codemode".into()]);
+    let codemode_built = build(&base_config, &with_codemode);
+    assert_eq!(
+        codemode_built.runtime.active_tools(),
+        ["read", "codemode", "bg_task"]
+    );
+
+    // Explicit CLI `--tools` selection remains exact.
+    let mut cli_bash_only = app_config(directory.path(), None);
+    cli_bash_only.selected_tools = Some(vec!["bash".into()]);
+    assert_eq!(
+        build(&cli_bash_only, &default_settings)
+            .runtime
+            .active_tools(),
+        ["bash"]
+    );
+    let mut cli_with_bg = app_config(directory.path(), None);
+    cli_with_bg.selected_tools = Some(vec!["bash".into(), "bg_task".into()]);
+    assert_eq!(
+        build(&cli_with_bg, &default_settings)
+            .runtime
+            .active_tools(),
+        ["bash", "bg_task"]
     );
 }

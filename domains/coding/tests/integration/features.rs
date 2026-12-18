@@ -26,6 +26,8 @@ const SUBAGENT_TOOLS: &[&str] = &[
     "send_message",
     "followup_task",
     "wait_agent",
+    "pause_agent",
+    "resume_agent",
     "interrupt_agent",
     "list_agents",
 ];
@@ -765,6 +767,8 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
             "memory",
@@ -810,6 +814,8 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
             "send_message",
             "followup_task",
             "wait_agent",
+            "pause_agent",
+            "resume_agent",
             "interrupt_agent",
             "list_agents",
         ]
