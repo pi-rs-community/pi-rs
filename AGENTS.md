@@ -148,23 +148,29 @@ accidental complexity:
 
    - **Iteration:** run the smallest regression that exercises the edited interface, plus a targeted
      `cargo check -p <package>` when compilation coverage is useful. Keep this loop fast.
-   - **Default completion:** run affected-package tests and targeted Clippy for changed Rust packages,
-     then `cargo fmt --all -- --check` and `git diff --check`. If `packages/pi` changed, run its typecheck
-     and relevant Node tests. Add native-bridge or PTY checks only when the Node/NAPI or terminal UI seam
-     changed.
+   - **Default completion (and feature/intermediate commits):** run affected-package tests and
+     targeted Clippy for changed Rust packages, then `cargo fmt --all -- --check` and
+     `git diff --check`. If `packages/pi` changed, run its typecheck and relevant Node tests. Add
+     native-bridge or PTY checks only when the Node/NAPI or terminal UI seam changed.
    - **Documentation only:** use `git diff --check` plus relevant link/path or generated-doc checks. Rust
      tests are not required unless the documentation change accompanies executable behavior.
-   - **Full workspace:** run the full gates when the user requests them; before a requested
-     commit/PR/merge/release; or after changing foundational/public contracts, session wire or
-     persistence, generation lifecycle, native ABI/loading, workspace dependency/features, or another
-     seam with broad transitive impact. Also expand to full when focused evidence suggests spillover.
+   - **Main branch / PR / merge / broad impact:** before a requested commit/push/merge directly on
+     `main`, before a PR/release, when the user requests full tests, or after changing
+     foundational/public contracts, session wire or persistence, generation lifecycle, native
+     ABI/loading, workspace dependency/features, or another seam with broad transitive impact
+     (excluding documentation-only changes), run `cargo test --workspace` (prefer `--no-fail-fast`
+     when triaging failures so all failing targets surface in one pass), targeted Clippy on changed
+     packages, `cargo fmt --all -- --check`, and `git diff --check`. Also expand to full when
+     focused evidence suggests spillover. Run full workspace Clippy
+     (`cargo clippy --workspace --all-targets -- -D warnings`) before a release or when explicitly
+     requested; otherwise CI remains the authoritative full-workspace Clippy gate.
 
    A successful check remains valid across follow-up turns while its code inputs, configuration, and
    toolchain are unchanged. Rerun only checks invalidated by later edits; do not mechanically repeat a
    green full-workspace run for an unrelated follow-up. Report which tier ran and any broader gates not
    run. CI remains the authoritative full-workspace gate.
 
-   The full gates are:
+   The full release / CI gates are:
 
    ```text
    cargo fmt --all -- --check

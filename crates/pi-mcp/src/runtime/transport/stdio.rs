@@ -529,10 +529,16 @@ async fn settle_task(
     task: &'static str,
     handle: &mut OwnedTask<Result<(), McpPeerError>>,
 ) -> Result<(), McpPeerError> {
-    if !handle.is_finished() {
+    let aborted = if !handle.is_finished() {
         handle.abort();
+        true
+    } else {
+        false
+    };
+    match handle.await {
+        Err(error) if aborted && error.is_cancelled() => Ok(()),
+        result => join_result(task, result),
     }
-    join_result(task, handle.await)
 }
 
 struct OwnedTask<T> {
@@ -643,4 +649,42 @@ fn signal_process_tree(pid: u32, _signal: TreeSignal) -> bool {
 #[cfg(windows)]
 fn process_tree_exists(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod settle_task_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn settle_task_treats_its_own_abort_as_clean_shutdown() {
+        let mut pending = OwnedTask::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        assert_eq!(settle_task("stdout", &mut pending).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn settle_task_preserves_panics_and_task_errors() {
+        let mut errored = OwnedTask::spawn(async { Err(McpPeerError::TransportClosed) });
+        while !errored.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            settle_task("stdin", &mut errored).await,
+            Err(McpPeerError::TransportClosed)
+        );
+
+        let mut panicked = OwnedTask::spawn(async {
+            panic!("boom");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let err = settle_task("stdout", &mut panicked).await.unwrap_err();
+        assert!(
+            matches!(err, McpPeerError::Transport(ref msg) if msg.contains("stdio stdout task failed")),
+            "unexpected error: {err:?}"
+        );
+    }
 }
