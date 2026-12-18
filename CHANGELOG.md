@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.0.1](https://github.com/pi-rs-community/pi-rs/compare/v1.0.0...v1.0.1) (2026-12-18)
+
+
+### Features
+
+* **core,agent,shell,session,coding,tui:** add cooperative run suspension and background shell tool detachment ([9a40ffb](https://github.com/pi-rs-community/pi-rs/commit/9a40ffb453cb68e7ee3c1a59574bfd0ea2c3830e))
+* **plugin,agent,session,coding,tui:** add LiveRuntimeScope, unified background tasks, codemode detachment, and OSC 7501/7577 protocols ([a62a730](https://github.com/pi-rs-community/pi-rs/commit/a62a7309e02586b1aacd70b1e9641ffbab594731))
+* **tui,settings,tidy:** add curated built-in themes and themed surface backgrounds ([0a499ae](https://github.com/pi-rs-community/pi-rs/commit/0a499ae9d228c071d9c3f7b166c7f73d6dc63fc0))
+* **tui,tidy:** add scrollable max-height expanded tool viewports (Ratatui ABI 4) and tidy rail parity ([b5d6909](https://github.com/pi-rs-community/pi-rs/commit/b5d6909f69d641630f9839234719191b4236656d))
+* **tui:** add forge, ink, rust, ayu, atelier, and parchment built-in themes with OSC 12 cursor color sync ([bd214e4](https://github.com/pi-rs-community/pi-rs/commit/bd214e4c869ca3b3aada003e95449ed05c557b6b))
+
+
+### Bug Fixes
+
+* **ci,extensions,plugins:** restore reload rollback, fail fast on explicit native plugins, and fix nightly bench upload ([cf3573b](https://github.com/pi-rs-community/pi-rs/commit/cf3573ba4572712e8bfeac840457c428c78af013))
+* **coding,shell,mcp,tui:** fix first-party tool activation and test races ([2435d09](https://github.com/pi-rs-community/pi-rs/commit/2435d095f1ba45b4a2347870d1b33804b9538a1c))
+* **extensions,plugins:** isolate startup load failures into diagnostics ([9fb506a](https://github.com/pi-rs-community/pi-rs/commit/9fb506a8ef4a1441aed3b365ea0cd19b63702591))
+* **mcp:** treat self-aborted stdio tasks as clean shutdown and refine AGENTS validation tiers ([4dee60e](https://github.com/pi-rs-community/pi-rs/commit/4dee60e8be0e49f2b35f33fb99c2b49d32c80fea))
+* **tidy:** align open-turn pinned box rails and distinguish default user border color ([de54aac](https://github.com/pi-rs-community/pi-rs/commit/de54aac66de6c332d28673823f5b59dd596d9b9b))
+* **tui:** enhance border color distinction for user and assistant messages in Tidy plugin tests ([3d6804f](https://github.com/pi-rs-community/pi-rs/commit/3d6804f32eee8db97b02f746e752e15fae84c354))
+
+
+### Miscellaneous Chores
+
+* set next release version to 1.0.1 ([f8e967d](https://github.com/pi-rs-community/pi-rs/commit/f8e967dc9454e71652e34ea7f8144016bfe194fb))
+
 ## [1.0.0](https://github.com/pi-rs-community/pi-rs/compare/v0.8.6...v1.0.0) (2026-12-17)
 
 
