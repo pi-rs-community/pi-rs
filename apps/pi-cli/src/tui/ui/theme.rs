@@ -30,6 +30,30 @@ const BUILTIN_THEMES: &[BuiltinThemeSpec] = &[
         json: include_str!("themes/vesper.json"),
     },
     BuiltinThemeSpec {
+        name: "forge",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · rust copper & glacier blue",
+        json: include_str!("themes/forge.json"),
+    },
+    BuiltinThemeSpec {
+        name: "ink",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · sandalwood & celadon",
+        json: include_str!("themes/ink.json"),
+    },
+    BuiltinThemeSpec {
+        name: "rust",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · cast iron, rust & patina",
+        json: include_str!("themes/rust.json"),
+    },
+    BuiltinThemeSpec {
+        name: "ayu",
+        appearance: TerminalAppearance::Dark,
+        description: "Dark · deep navy & amber",
+        json: include_str!("themes/ayu.json"),
+    },
+    BuiltinThemeSpec {
         name: "geist",
         appearance: TerminalAppearance::Dark,
         description: "Dark · monochrome & ice blue",
@@ -64,6 +88,18 @@ const BUILTIN_THEMES: &[BuiltinThemeSpec] = &[
         appearance: TerminalAppearance::Light,
         description: "Light · warm paper & ink",
         json: include_str!("themes/paper-light.json"),
+    },
+    BuiltinThemeSpec {
+        name: "atelier",
+        appearance: TerminalAppearance::Light,
+        description: "Light · warm studio & terracotta",
+        json: include_str!("themes/atelier.json"),
+    },
+    BuiltinThemeSpec {
+        name: "parchment",
+        appearance: TerminalAppearance::Light,
+        description: "Light · warm parchment & rust",
+        json: include_str!("themes/parchment.json"),
     },
     BuiltinThemeSpec {
         name: "light",
@@ -142,6 +178,27 @@ impl Theme {
 
     pub(crate) fn canvas_bg(&self) -> Option<Color> {
         self.surfaces.canvas_bg
+    }
+
+    /// Preferred hardware cursor RGB color (for OSC 12) when this theme paints an opaque canvas
+    /// background, or `None` for transparent/`system` themes that inherit the terminal's own
+    /// background and cursor color.
+    pub(crate) fn hardware_cursor_rgb(&self) -> Option<(u8, u8, u8)> {
+        let canvas_bg = self.canvas_bg()?;
+        if let Some(rgb) = self.fg_color(FgToken::Text).and_then(color_to_rgb) {
+            return Some(rgb);
+        }
+        let bg_rgb = color_to_rgb(canvas_bg)?;
+        let luma = crate::tui::system_theme::relative_luminance(crate::tui::terminal::RgbColor {
+            red: bg_rgb.0,
+            green: bg_rgb.1,
+            blue: bg_rgb.2,
+        });
+        Some(if luma >= 0.25 {
+            (0x28, 0x2c, 0x34)
+        } else {
+            (0xe4, 0xe4, 0xe7)
+        })
     }
 
     pub(crate) fn code_block_bg(&self) -> Option<Color> {
@@ -1643,12 +1700,18 @@ mod tests {
 
         let expected: &[(&str, TerminalAppearance)] = &[
             ("vesper", TerminalAppearance::Dark),
+            ("forge", TerminalAppearance::Dark),
+            ("ink", TerminalAppearance::Dark),
+            ("rust", TerminalAppearance::Dark),
+            ("ayu", TerminalAppearance::Dark),
             ("geist", TerminalAppearance::Dark),
             ("tokyo-night", TerminalAppearance::Dark),
             ("catppuccin", TerminalAppearance::Dark),
             ("emerald", TerminalAppearance::Dark),
             ("dark", TerminalAppearance::Dark),
             ("paper-light", TerminalAppearance::Light),
+            ("atelier", TerminalAppearance::Light),
+            ("parchment", TerminalAppearance::Light),
             ("light", TerminalAppearance::Light),
         ];
 
@@ -1863,6 +1926,92 @@ mod tests {
                 .filter(|name| name.eq_ignore_ascii_case("tokyo-night"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn hardware_cursor_rgb_tracks_opaque_canvas_themes_and_leaves_system_theme_default() {
+        use crate::tui::system_theme::relative_luminance;
+        use crate::tui::terminal::RgbColor;
+
+        assert_eq!(
+            Theme::system(TerminalAppearance::Dark).hardware_cursor_rgb(),
+            None
+        );
+        assert_eq!(
+            Theme::system(TerminalAppearance::Light).hardware_cursor_rgb(),
+            None
+        );
+        assert_eq!(
+            Theme::system_ansi(TerminalAppearance::Dark).hardware_cursor_rgb(),
+            None
+        );
+
+        let light = Theme::builtin_light();
+        let (lr, lg, lb) = light
+            .hardware_cursor_rgb()
+            .expect("opaque light theme should emit dark hardware cursor color");
+        assert!(
+            relative_luminance(RgbColor {
+                red: lr,
+                green: lg,
+                blue: lb,
+            }) < 0.25,
+            "light theme cursor RGB ({lr}, {lg}, {lb}) should be dark for contrast"
+        );
+
+        let paper = Theme::resolve(
+            Some("paper-light"),
+            TerminalAppearance::Dark,
+            None,
+            None,
+            false,
+            &[],
+        );
+        let (pr, pg, pb) = paper
+            .hardware_cursor_rgb()
+            .expect("paper-light theme should emit dark hardware cursor color");
+        assert!(
+            relative_luminance(RgbColor {
+                red: pr,
+                green: pg,
+                blue: pb,
+            }) < 0.25,
+            "paper-light cursor RGB ({pr}, {pg}, {pb}) should be dark"
+        );
+
+        let dark = Theme::builtin_dark();
+        let (dr, dg, db) = dark
+            .hardware_cursor_rgb()
+            .expect("opaque dark theme should emit light hardware cursor color");
+        assert!(
+            relative_luminance(RgbColor {
+                red: dr,
+                green: dg,
+                blue: db,
+            }) > 0.5,
+            "dark theme cursor RGB ({dr}, {dg}, {db}) should be light for contrast"
+        );
+
+        // Custom opaque light theme omitting `text` still yields a high-contrast dark fallback.
+        let mut custom_val: Value = serde_json::from_str(BUILTIN_LIGHT_JSON).unwrap();
+        custom_val["colors"]["text"] = Value::String(String::new());
+        let custom = Theme::from_json_str(
+            "custom-light",
+            &custom_val.to_string(),
+            TerminalAppearance::Light,
+        )
+        .unwrap();
+        let (cr, cg, cb) = custom.hardware_cursor_rgb().expect(
+            "opaque canvas theme without text token must still choose a contrasting cursor",
+        );
+        assert!(
+            relative_luminance(RgbColor {
+                red: cr,
+                green: cg,
+                blue: cb,
+            }) < 0.2,
+            "fallback cursor on light canvas ({cr}, {cg}, {cb}) should be dark"
         );
     }
 }

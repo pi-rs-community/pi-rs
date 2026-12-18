@@ -18,7 +18,7 @@ use super::controller::{
 };
 use super::platform::clipboard::{self, ClipboardWriter, SystemClipboard};
 use super::platform::input::InputStream as EventStream;
-use super::platform::terminal::{RgbColor, TerminalSession, TuiTerminal, UiPalette};
+use super::platform::terminal::{RgbColor, TerminalSession, UiPalette};
 use super::state::{App, AuthOperation, SessionRebindScope, app_for_session};
 use super::text_selection::ScreenTextSurface;
 use super::transcript::{EditPreviewDone, ToolPreviewProvider, compute_tool_edit_preview};
@@ -79,22 +79,30 @@ pub(crate) async fn run(
 const MAX_DRAINED_SESSION_UPDATES: usize = 256;
 
 fn render_tui_frame(
-    terminal: &mut TuiTerminal,
+    terminal_session: &mut TerminalSession,
     app: &App,
     palette: UiPalette,
     surface: Option<&mut ScreenTextSurface>,
-    fullscreen: bool,
     force_clear: bool,
 ) -> Result<(u16, ratatui::layout::Size), String> {
+    let fullscreen = terminal_session.fullscreen;
     let show_hardware_cursor = app
         .host
         .ui_settings
         .show_hardware_cursor
         .unwrap_or_else(terminal::hardware_cursor_enabled);
+    let desired_cursor_color = if show_hardware_cursor {
+        app.active_theme(palette.terminal_appearance)
+            .hardware_cursor_rgb()
+    } else {
+        None
+    };
     let _ = crossterm::queue!(
-        terminal.backend_mut(),
+        terminal_session.terminal_mut().backend_mut(),
         crossterm::terminal::BeginSynchronizedUpdate
     );
+    let _ = terminal_session.set_cursor_color_queued(desired_cursor_color);
+    let terminal = terminal_session.terminal_mut();
     if force_clear {
         app.host.extension_surface.reset_graphics();
         if fullscreen {
@@ -321,15 +329,8 @@ async fn run_loop(
     let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
     let mut surface = ScreenTextSurface::default();
     let mut surface_dirty = true;
-    let initial_fullscreen = terminal.fullscreen;
-    let (mut transcript_viewport_height, initial_size) = render_tui_frame(
-        terminal.terminal_mut(),
-        &app,
-        palette,
-        None,
-        initial_fullscreen,
-        false,
-    )?;
+    let (mut transcript_viewport_height, initial_size) =
+        render_tui_frame(terminal, &app, palette, None, false)?;
     let mut cached_terminal_size = Some(initial_size);
     surface_requests.publish_regions(&mut app.host.extension_surface);
     let mut last_frame_at = Instant::now();
@@ -440,14 +441,12 @@ async fn run_loop(
                 let rendered_size;
                 let clear_before_draw =
                     std::mem::take(&mut force_clear_screen) || cached_terminal_size.is_none();
-                let fullscreen = terminal.fullscreen;
-                let capture_surface = fullscreen && app.viewport.screen_selection.is_some();
+                let capture_surface = terminal.fullscreen && app.viewport.screen_selection.is_some();
                 (transcript_viewport_height, rendered_size) = render_tui_frame(
-                    terminal.terminal_mut(),
+                    terminal,
                     &app,
                     palette,
                     capture_surface.then_some(&mut surface),
-                    fullscreen,
                     clear_before_draw,
                 )?;
                 surface_dirty = !capture_surface;
@@ -846,20 +845,17 @@ async fn run_loop(
                                         A::Copy => {
                                             if app.viewport.screen_selection.is_some()
                                                 && surface_dirty
-                                            {
-                                                let fullscreen = terminal.fullscreen;
-                                                if let Ok((vh, sz)) = render_tui_frame(
-                                                    terminal.terminal_mut(),
+                                                && let Ok((vh, sz)) = render_tui_frame(
+                                                    terminal,
                                                     &app,
                                                     palette,
                                                     Some(&mut surface),
-                                                    fullscreen,
                                                     false,
-                                                ) {
-                                                    transcript_viewport_height = vh;
-                                                    cached_terminal_size = Some(sz);
-                                                    surface_dirty = false;
-                                                }
+                                                )
+                                            {
+                                                transcript_viewport_height = vh;
+                                                cached_terminal_size = Some(sz);
+                                                surface_dirty = false;
                                             }
                                             if let Some(text) = app
                                                 .viewport.screen_selection
@@ -1061,20 +1057,18 @@ async fn run_loop(
                 }
             }
             _ = auto_scroll_tick.tick(), if app.viewport.selection_auto_scroll.is_some() => {
-                if surface_dirty {
-                    let fullscreen = terminal.fullscreen;
-                    if let Ok((vh, sz)) = render_tui_frame(
-                        terminal.terminal_mut(),
+                if surface_dirty
+                    && let Ok((vh, sz)) = render_tui_frame(
+                        terminal,
                         &app,
                         palette,
                         Some(&mut surface),
-                        fullscreen,
                         false,
-                    ) {
+                    )
+                {
                         transcript_viewport_height = vh;
                         cached_terminal_size = Some(sz);
                         surface_dirty = false;
-                    }
                 }
                 if !step_selection_auto_scroll(&mut app, &surface) {
                     continue;
@@ -1228,13 +1222,11 @@ fn ensure_surface_ready(ctx: &mut InputLoopCtx<'_>) {
     if !*ctx.surface_dirty {
         return;
     }
-    let fullscreen = ctx.terminal.fullscreen;
     if let Ok((vh, sz)) = render_tui_frame(
-        ctx.terminal.terminal_mut(),
+        ctx.terminal,
         ctx.app,
         *ctx.palette,
         Some(ctx.surface),
-        fullscreen,
         false,
     ) {
         *ctx.transcript_viewport_height = vh;

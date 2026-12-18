@@ -71,6 +71,39 @@ pub(in crate::tui) fn write_osc22_pointer_shape(
     }
 }
 
+/// Emit OSC 12 to set the terminal hardware cursor RGB color or OSC 112 to restore the
+/// terminal's default cursor color, wrapping in DCS tmux passthrough when inside tmux.
+pub(in crate::tui) fn write_osc12_cursor_color(
+    writer: &mut impl io::Write,
+    color: Option<(u8, u8, u8)>,
+    in_tmux: bool,
+) -> io::Result<()> {
+    match (color, in_tmux) {
+        (Some((r, g, b)), true) => {
+            write!(
+                writer,
+                "\x1bPtmux;\x1b\x1b]12;#{r:02x}{g:02x}{b:02x}\x1b\x1b\\\x1b\\"
+            )
+        }
+        (Some((r, g, b)), false) => write!(writer, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x1b\\"),
+        (None, true) => write!(writer, "\x1bPtmux;\x1b\x1b]112\x1b\x1b\\\x1b\\"),
+        (None, false) => write!(writer, "\x1b]112\x1b\\"),
+    }
+}
+
+pub(in crate::tui) fn sync_cursor_color_writer(
+    writer: &mut impl io::Write,
+    current: &mut Option<(u8, u8, u8)>,
+    desired: Option<(u8, u8, u8)>,
+    in_tmux: bool,
+) -> io::Result<()> {
+    if *current == desired {
+        return Ok(());
+    }
+    *current = desired;
+    write_osc12_cursor_color(writer, desired, in_tmux)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgramStatusMode {
     Disabled,
@@ -96,6 +129,7 @@ pub(crate) struct TerminalSession {
     pub(in crate::tui) fullscreen: bool,
     active: bool,
     pointer_shape: PointerShape,
+    cursor_color: Option<(u8, u8, u8)>,
     in_tmux: bool,
     progress_owner: Option<String>,
     program_status_mode: ProgramStatusMode,
@@ -110,12 +144,29 @@ impl TerminalSession {
             fullscreen,
             active: true,
             pointer_shape: PointerShape::Default,
+            cursor_color: None,
             in_tmux: std::env::var_os("TMUX").is_some(),
             progress_owner: None,
             program_status_mode: ProgramStatusMode::from_env(),
             auto_program_status: None,
             extension_program_status: None,
         })
+    }
+
+    /// Queue an OSC 12 / OSC 112 hardware cursor color update when the target RGB color changed.
+    ///
+    /// Called inside a synchronized frame update so the cursor color transitions atomically with
+    /// the painted theme canvas and emits zero bytes on steady-state frames.
+    pub(in crate::tui) fn set_cursor_color_queued(
+        &mut self,
+        color: Option<(u8, u8, u8)>,
+    ) -> io::Result<()> {
+        if !self.active || self.cursor_color == color {
+            return Ok(());
+        }
+        let in_tmux = self.in_tmux;
+        let backend = self.terminal.backend_mut();
+        sync_cursor_color_writer(backend, &mut self.cursor_color, color, in_tmux)
     }
 
     /// Emit OSC 22 pointer shape (`pointer` over clickable/expandable targets, `grab`/`grabbing`
@@ -301,6 +352,7 @@ impl TerminalSession {
         }
         self.active = false;
         self.pointer_shape = PointerShape::Default;
+        self.cursor_color = None;
         restore_terminal(&mut self.terminal, self.fullscreen)
     }
 
@@ -884,13 +936,17 @@ pub(in crate::tui) fn restore_terminal_writer(
         &mut first_error,
         write!(
             writer,
-            "\x1b]22;default\x1b\\\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m\x1b[?2031l"
+            "\x1b]22;default\x1b\\\x1b]112\x1b\\\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m\x1b[?2031l"
         ),
     );
     if std::env::var_os("TMUX").is_some() {
         record_terminal_cleanup_error(
             &mut first_error,
             write_osc22_pointer_shape(writer, PointerShape::Default, true),
+        );
+        record_terminal_cleanup_error(
+            &mut first_error,
+            write_osc12_cursor_color(writer, None, true),
         );
     }
     if fullscreen {

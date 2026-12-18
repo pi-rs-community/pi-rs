@@ -457,10 +457,11 @@ framed by `DynamicBorder` while keeping the transcript above and footer below vi
 
 Themes default to `system`, which adapts to terminal appearance via DEC 2031 live dark/light reports
 and OSC 10/11/4 color probing (falling back cleanly to ANSI 16 when unprobed) while leaving the
-terminal canvas transparent. Built-in named presets include `vesper`, `geist`, `tokyo-night`,
-`catppuccin`, `emerald`, `dark`, `paper-light`, and `light` (ordered in `/theme` with presets
-matching the current terminal appearance first), and `/theme <light>/<dark>` (for example
-`/theme paper-light/vesper`) automatically switches with terminal appearance. Named themes paint
+terminal canvas transparent. Built-in named presets include `vesper`, `forge`, `ink`, `rust`,
+`ayu`, `geist`, `tokyo-night`, `catppuccin`, `emerald`, `dark`, `paper-light`, `atelier`,
+`parchment`, and `light` (ordered in `/theme` with presets matching the current terminal appearance
+first), and `/theme <light>/<dark>` (for example `/theme atelier/forge` or `/theme paper-light/vesper`)
+automatically switches with terminal appearance. Named themes paint
 their canvas, fenced code block, and inline-code surfaces by default (toggle `Theme background` in
 `/settings` or set `"themeBackground": false` to keep transparent terminal backgrounds). Custom
 JSON themes with live 250ms file hot-reload in `<agent-dir>/themes/*.json`, trusted

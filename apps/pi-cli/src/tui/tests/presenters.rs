@@ -1829,6 +1829,60 @@ fn terminal_restore_resets_osc22_pointer_before_leaving_alt_screen() {
 }
 
 #[test]
+fn osc12_cursor_color_sync_formats_direct_tmux_and_resets_on_restore() {
+    use super::terminal::{
+        restore_terminal_writer, sync_cursor_color_writer, write_osc12_cursor_color,
+    };
+
+    let mut direct_set = Vec::new();
+    write_osc12_cursor_color(&mut direct_set, Some((0x3f, 0x42, 0x49)), false).unwrap();
+    assert_eq!(direct_set, b"\x1b]12;#3f4249\x1b\\");
+
+    let mut direct_reset = Vec::new();
+    write_osc12_cursor_color(&mut direct_reset, None, false).unwrap();
+    assert_eq!(direct_reset, b"\x1b]112\x1b\\");
+
+    let mut tmux_set = Vec::new();
+    write_osc12_cursor_color(&mut tmux_set, Some((0x3f, 0x42, 0x49)), true).unwrap();
+    assert_eq!(tmux_set, b"\x1bPtmux;\x1b\x1b]12;#3f4249\x1b\x1b\\\x1b\\");
+
+    let mut tmux_reset = Vec::new();
+    write_osc12_cursor_color(&mut tmux_reset, None, true).unwrap();
+    assert_eq!(tmux_reset, b"\x1bPtmux;\x1b\x1b]112\x1b\x1b\\\x1b\\");
+
+    // Stateful transition writes only on actual changes.
+    let mut current = None;
+    let mut stream = Vec::new();
+    sync_cursor_color_writer(&mut stream, &mut current, None, false).unwrap();
+    assert!(stream.is_empty(), "None -> None must emit zero bytes");
+    sync_cursor_color_writer(&mut stream, &mut current, Some((0x40, 0x43, 0x4a)), false).unwrap();
+    assert_eq!(stream, b"\x1b]12;#40434a\x1b\\");
+    stream.clear();
+    sync_cursor_color_writer(&mut stream, &mut current, Some((0x40, 0x43, 0x4a)), false).unwrap();
+    assert!(stream.is_empty(), "unchanged color must emit zero bytes");
+    sync_cursor_color_writer(&mut stream, &mut current, None, false).unwrap();
+    assert_eq!(stream, b"\x1b]112\x1b\\");
+
+    // Terminal restore emits OSC 112 reset before leaving alternate screen.
+    let mut restored = Vec::new();
+    restore_terminal_writer(&mut restored, true, || Ok(())).unwrap();
+    let osc112 = b"\x1b]112\x1b\\";
+    let osc112_pos = restored
+        .windows(osc112.len())
+        .position(|w| w == osc112)
+        .expect("OSC 112 cursor color reset should be written on terminal restore");
+    let alt_leave = b"\x1b[?1049l";
+    let leave_pos = restored
+        .windows(alt_leave.len())
+        .position(|w| w == alt_leave)
+        .expect("LeaveAlternateScreen should follow OSC 112 reset");
+    assert!(
+        osc112_pos < leave_pos,
+        "OSC 112 reset must precede LeaveAlternateScreen"
+    );
+}
+
+#[test]
 fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_at_draw_time() {
     use pi_plugin::PluginId;
     use pi_plugin::ratatui::{
