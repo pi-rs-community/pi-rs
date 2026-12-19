@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/pi-rs-community/pi-rs/compare/v1.0.2...v1.0.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **tidy:** keep notices out of turn folds and render info cards ([bcf05d0](https://github.com/pi-rs-community/pi-rs/commit/bcf05d0231428f34cc676154632a371f6a8eb257))
+
 ## [1.0.2](https://github.com/pi-rs-community/pi-rs/compare/v1.0.1...v1.0.2) (2026-12-18)
 
 
