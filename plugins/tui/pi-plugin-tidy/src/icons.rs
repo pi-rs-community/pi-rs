@@ -28,6 +28,7 @@ pub const MESSAGE_ICON_COMPACTION: &str = "\u{f066}"; // fa-compress
 pub const MESSAGE_ICON_BRANCH: &str = "\u{f126}"; // fa-code-fork
 pub const MESSAGE_ICON_SKILL: &str = "\u{f0d0}"; // fa-magic
 pub const MESSAGE_ICON_CUSTOM: &str = "\u{f12e}"; // fa-puzzle-piece
+pub const MESSAGE_ICON_INFO: &str = "\u{f05a}"; // fa-info-circle
 
 /// Message box kind for [`message_icon`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub enum MessageIconKind {
     Branch,
     Skill,
     Custom,
+    Info,
 }
 
 /// Returns the Nerd Font glyph for a message surface kind.
@@ -47,6 +49,7 @@ pub const fn message_icon(kind: MessageIconKind) -> &'static str {
         MessageIconKind::Branch => MESSAGE_ICON_BRANCH,
         MessageIconKind::Skill => MESSAGE_ICON_SKILL,
         MessageIconKind::Custom => MESSAGE_ICON_CUSTOM,
+        MessageIconKind::Info => MESSAGE_ICON_INFO,
     }
 }
 

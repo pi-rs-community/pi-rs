@@ -57,6 +57,7 @@ struct MockHost {
     is_running: bool,
     width: usize,
     pad: usize,
+    icon_set: PresentationIconSet,
     expanded_tool_max_lines: Option<usize>,
     scroll_offsets: HashMap<u64, usize>,
     activities: TestActivities,
@@ -76,6 +77,7 @@ impl MockHost {
             is_running: false,
             width: 80,
             pad: 1,
+            icon_set: PresentationIconSet::Unicode,
             expanded_tool_max_lines: None,
             scroll_offsets: HashMap::new(),
             activities: TestActivities(Vec::new()),
@@ -93,7 +95,7 @@ impl MockHost {
             now_ms: self.now_ms,
             activities: &self.activities,
             density: PresentationDensity::Comfortable,
-            icon_set: PresentationIconSet::Unicode,
+            icon_set: self.icon_set,
             active_provider: "anthropic",
             active_model: "claude-sonnet-4",
             expand_hint: "ctrl+o",
@@ -3241,5 +3243,508 @@ fn tidy_cards_span_full_width_and_map_output_pad_to_inner_padding() {
             expected_quote_chip_present,
             "{style:?} pad={pad} blockquote copy chip spot"
         );
+    }
+}
+
+#[test]
+fn notice_remains_visible_after_folded_and_unfolded_process_turn() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "Check files".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: String::new(),
+                thinking: "reading".into(),
+                segments: vec![TranscriptAssistantSegment::Thinking("reading".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(2_000),
+                has_tool_calls: true,
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("tool-1"),
+                name: "read".into(),
+                detail: None,
+                input: Some(json!({"path": "a.rs"}).to_string()),
+                output: Some("fn a() {}".into()),
+                render_result: Some(json!({"durationMs": 100.0})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 3,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Done.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(3_000),
+                duration_ms: Some(500),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 4,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice {
+                text: "Session Info\n\nID: session-1".into(),
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+    ];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+
+    let folded_layout = host.run_layout();
+    let folded_text = layout_text(&folded_layout);
+    assert!(folded_text.contains("▸ took"), "{folded_text}");
+    assert!(folded_text.contains("Done."), "{folded_text}");
+    assert!(folded_text.contains("Session Info"), "{folded_text}");
+    assert!(folded_text.contains("ID: session-1"), "{folded_text}");
+    assert!(
+        folded_text.find("Done.").unwrap() < folded_text.find("Session Info").unwrap(),
+        "notice should appear after final reply: {folded_text}"
+    );
+
+    let turn_spot = folded_layout
+        .blocks
+        .iter()
+        .flat_map(|b| b.spots.iter())
+        .find(|s| s.action_id == crate::tui::chrome::ACTION_TURN_HEADER)
+        .expect("turn header spot")
+        .clone();
+    let env = host.layout_env();
+    reg.dispatch_spot_event(&turn_spot, TuiSpotEvent::Click, &host.entries, &env);
+
+    let open_layout = host.run_layout();
+    let open_text = layout_text(&open_layout);
+    let notice_block = open_layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(4))
+        .expect("notice block when turn is expanded");
+    let notice_text = notice_block
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(notice_text.contains("Session Info"), "{notice_text}");
+    assert!(notice_text.contains("ID: session-1"), "{notice_text}");
+    assert!(
+        !notice_block
+            .lines
+            .iter()
+            .any(|line| line.to_string().starts_with('│')),
+        "notice must not be wrapped inside the open-turn rail: {notice_text}"
+    );
+    assert!(
+        open_text.find("Done.").unwrap() < open_text.find("Session Info").unwrap(),
+        "notice should stay after final reply when turn is unfolded: {open_text}"
+    );
+}
+
+#[test]
+fn multiline_notice_renders_as_card_with_title_and_copy_chip_in_rail_and_frame() {
+    for style in [TidyStyle::Rail, TidyStyle::Frame] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style,
+            collapse_turns: TidyCollapseTurns::Off,
+            ..TidyConfig::default()
+        });
+        let raw = "Session Info\n\nFile: a.jsonl\nID: session-1";
+        let entries = vec![TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice { text: raw.into() },
+            meta: TranscriptEntryMeta::default(),
+        }];
+        let mut host = MockHost::new(Arc::clone(&reg), entries);
+        host.width = 60;
+
+        let layout = host.run_layout();
+        let block = layout
+            .blocks
+            .iter()
+            .find(|b| b.transcript_index == Some(0))
+            .expect("notice card block");
+        let top = block.lines.first().expect("top border").to_string();
+        let bottom = block.lines.last().expect("bottom border").to_string();
+        assert_eq!(
+            crate::tui::chrome::line_width(&block.lines[0]),
+            host.width,
+            "{style:?} top border must span full width: {top:?}"
+        );
+        match style {
+            TidyStyle::Rail => {
+                assert!(top.starts_with("──"), "{top:?}");
+                assert!(bottom.starts_with("──"), "{bottom:?}");
+            }
+            TidyStyle::Frame => {
+                assert!(top.starts_with("╭─"), "{top:?}");
+                assert!(bottom.starts_with("╰─"), "{bottom:?}");
+            }
+        }
+        assert!(top.contains(crate::icons::MESSAGE_ICON_INFO), "{top:?}");
+        assert!(top.contains("Session Info"), "{top:?}");
+
+        let text = layout_text(&layout);
+        assert!(text.contains("File: a.jsonl"), "{text}");
+        assert!(text.contains("ID: session-1"), "{text}");
+
+        let copy_spots: Vec<_> = block
+            .spots
+            .iter()
+            .filter(|s| s.action_id == ACTION_COPY_CHIP)
+            .collect();
+        assert_eq!(copy_spots.len(), 1, "expected 1 copy chip: {copy_spots:?}");
+        let spot = copy_spots[0];
+        assert_eq!(spot.line, 0, "copy chip should sit on top edge: {spot:?}");
+        let mut col = 0usize;
+        let mut found = String::new();
+        for ch in top.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col >= spot.col_start && col < spot.col_end {
+                found.push(ch);
+            }
+            col += w;
+        }
+        assert_eq!(found, crate::icons::COPY_CHIP, "top={top:?} spot={spot:?}");
+        let (_, payload) = crate::tui::chrome::decode_copy_chip_payload(&spot.payload)
+            .expect("decodable copy chip payload");
+        assert_eq!(payload, raw);
+    }
+}
+
+#[test]
+fn multiline_notice_without_blank_line_header_falls_back_to_info_title() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        item_version: 0,
+        meta_version: 0,
+        kind: TranscriptEntryKind::Notice {
+            text: "Line 1\nLine 2".into(),
+        },
+        meta: TranscriptEntryMeta::default(),
+    }];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let layout = host.run_layout();
+    let block = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(0))
+        .expect("notice card block");
+    let top = block.lines[0].to_string();
+    let text = layout_text(&layout);
+    assert!(top.contains("info"), "{top:?}");
+    assert!(text.contains("Line 1"), "{text}");
+    assert!(text.contains("Line 2"), "{text}");
+}
+
+#[test]
+fn single_line_notice_stays_unframed_with_and_without_icons() {
+    for icons in [true, false] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style: TidyStyle::Frame,
+            icons,
+            collapse_turns: TidyCollapseTurns::Off,
+            ..TidyConfig::default()
+        });
+        let entries = vec![TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice {
+                text: "Cache warmed: $0.002".into(),
+            },
+            meta: TranscriptEntryMeta::default(),
+        }];
+        let host = MockHost::new(Arc::clone(&reg), entries);
+        let text = layout_text(&host.run_layout());
+        assert!(text.contains("Cache warmed: $0.002"), "{text}");
+        assert!(!text.contains("──"), "icons={icons}: {text}");
+        assert!(!text.contains("╭─"), "icons={icons}: {text}");
+        assert!(!text.contains("╰─"), "icons={icons}: {text}");
+        assert!(!text.contains('│'), "icons={icons}: {text}");
+        assert_eq!(
+            text.contains(crate::icons::MESSAGE_ICON_INFO),
+            icons,
+            "icons={icons}: {text}"
+        );
+    }
+}
+
+#[test]
+fn multiline_notice_card_uses_ascii_chrome_without_nerd_font_icons() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        icons: true,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        item_version: 0,
+        meta_version: 0,
+        kind: TranscriptEntryKind::Notice {
+            text: "Session Info\n\nID: session-1".into(),
+        },
+        meta: TranscriptEntryMeta::default(),
+    }];
+    let mut host = MockHost::new(Arc::clone(&reg), entries);
+    host.icon_set = PresentationIconSet::Ascii;
+    let layout = host.run_layout();
+    let text = layout_text(&layout);
+    assert!(text.contains("+-"), "{text}");
+    assert!(text.contains("Session Info"), "{text}");
+    assert!(text.contains("copy"), "{text}");
+    assert!(!text.contains(crate::icons::MESSAGE_ICON_INFO), "{text}");
+    assert!(!text.contains(crate::icons::COPY_CHIP), "{text}");
+}
+
+#[test]
+fn notice_edge_cases_whitespace_narrow_and_frame_messages_off_fall_back() {
+    for (frame_messages, width, text) in [
+        (true, 60usize, "   \n  "),
+        (true, 5usize, "Session Info\n\nID: 1"),
+        (false, 60usize, "Session Info\n\nID: 1"),
+    ] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style: TidyStyle::Frame,
+            frame_messages,
+            collapse_turns: TidyCollapseTurns::Off,
+            ..TidyConfig::default()
+        });
+        let entries = vec![TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice { text: text.into() },
+            meta: TranscriptEntryMeta::default(),
+        }];
+        let mut host = MockHost::new(Arc::clone(&reg), entries);
+        host.width = width;
+        let rendered = layout_text(&host.run_layout());
+        assert!(!rendered.contains("──"), "{rendered}");
+        assert!(!rendered.contains("╭─"), "{rendered}");
+        assert!(!rendered.contains(crate::icons::COPY_CHIP), "{rendered}");
+    }
+}
+
+#[test]
+fn versioned_notice_card_copy_chip_click_refreshes_cache_to_copied_glyph() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        item_version: 1,
+        meta_version: 0,
+        kind: TranscriptEntryKind::Notice {
+            text: "Session Info\n\nID: session-1".into(),
+        },
+        meta: TranscriptEntryMeta::default(),
+    }];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let first_layout = host.run_layout();
+    let spot = first_layout
+        .blocks
+        .iter()
+        .flat_map(|b| b.spots.iter())
+        .find(|s| s.action_id == ACTION_COPY_CHIP)
+        .expect("notice copy chip spot")
+        .clone();
+    let first_top = first_layout.blocks[0].lines[0].to_string();
+    assert!(first_top.contains(crate::icons::COPY_CHIP), "{first_top:?}");
+
+    let env = host.layout_env();
+    reg.dispatch_spot_event(&spot, TuiSpotEvent::Click, &host.entries, &env);
+
+    let second_layout = host.run_layout();
+    let second_top = second_layout.blocks[0].lines[0].to_string();
+    assert!(
+        second_top.contains(crate::icons::COPIED_CHIP),
+        "{second_top:?}"
+    );
+}
+
+#[test]
+fn error_notices_still_dedupe_after_folded_process_turn() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "Run check".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: String::new(),
+                thinking: "checking".into(),
+                segments: vec![TranscriptAssistantSegment::Thinking("checking".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(2_000),
+                has_tool_calls: true,
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("tool-1"),
+                name: "read".into(),
+                detail: None,
+                input: Some(json!({"path": "a.rs"}).to_string()),
+                output: Some("fn a() {}".into()),
+                render_result: Some(json!({"durationMs": 100.0})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 3,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Done.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(3_000),
+                duration_ms: Some(500),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 4,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice {
+                text: "Error: 429 rate limited".into(),
+            },
+            meta: TranscriptEntryMeta {
+                is_error: true,
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 5,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice {
+                text: "Error: 429 rate limited".into(),
+            },
+            meta: TranscriptEntryMeta {
+                is_error: true,
+                ..Default::default()
+            },
+        },
+    ];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let text = layout_text(&host.run_layout());
+    assert!(text.contains("▸ took"), "{text}");
+    assert!(text.contains("Done."), "{text}");
+    assert!(text.contains("error ×2"), "{text}");
+    assert!(!text.contains(crate::icons::MESSAGE_ICON_INFO), "{text}");
+}
+
+#[test]
+fn error_notice_is_not_mislabeled_as_info_when_dedupe_errors_is_off() {
+    for raw in ["Error: 429 rate limited", "Error: 429\n\nretry later"] {
+        let (_plugin, reg) = build_tidy_registry(TidyConfig {
+            style: TidyStyle::Frame,
+            dedupe_errors: false,
+            frame_messages: true,
+            collapse_turns: TidyCollapseTurns::Off,
+            ..TidyConfig::default()
+        });
+        let entries = vec![TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Notice { text: raw.into() },
+            meta: TranscriptEntryMeta {
+                is_error: true,
+                ..Default::default()
+            },
+        }];
+        let host = MockHost::new(Arc::clone(&reg), entries);
+        let text = layout_text(&host.run_layout());
+        assert!(text.contains("Error: 429"), "{raw:?}: {text}");
+        assert!(
+            !text.contains(crate::icons::MESSAGE_ICON_INFO),
+            "{raw:?}: {text}"
+        );
+        assert!(!text.contains("──"), "{raw:?}: {text}");
+        assert!(!text.contains("╭─"), "{raw:?}: {text}");
     }
 }

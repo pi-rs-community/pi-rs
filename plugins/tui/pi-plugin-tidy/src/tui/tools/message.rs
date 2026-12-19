@@ -726,6 +726,170 @@ pub(crate) fn render_tidy_summary_card(
     }
 }
 
+/// Splits a multi-line notice into `(title, body)`, normalizing CRLF and trimming outer whitespace.
+///
+/// Promotes the leading segment into the card header only when it is a single line of at most
+/// 40 characters separated from a non-empty body by a blank line (`"\n\n"`).
+pub(crate) fn split_notice_title_and_body(raw: &str) -> (String, String) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "");
+    let trimmed = normalized.trim();
+    if let Some((head, rest)) = trimmed.split_once("\n\n") {
+        let head = head.trim_end();
+        let rest = rest.trim();
+        if !head.is_empty()
+            && !head.contains('\n')
+            && head.chars().count() <= 40
+            && !rest.is_empty()
+        {
+            return (head.to_string(), rest.to_string());
+        }
+    }
+    ("info".to_string(), trimmed.to_string())
+}
+
+/// Renders a multi-line non-error notice inside tidy rail/frame chrome with an optional extracted
+/// title header, Markdown body, and clickable copy chip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tidy_notice_card(
+    ui_state: &TidyUiState,
+    cfg: &TidyConfig,
+    index: usize,
+    text: &str,
+    width: usize,
+    env: &TuiLayoutEnv<'_>,
+    host: &dyn TuiHost,
+) -> RenderedView {
+    let theme = host.theme();
+    let pad = 0usize;
+    let inner_pad_x = tidy_inner_pad_x(env);
+    let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
+    let icons = cfg.icons && !ascii;
+    let available = width.max(6);
+    let inner_w = available
+        .saturating_sub(tidy_frame_chrome_width(inner_pad_x))
+        .max(1);
+    let border_style = theme.fg(ThemeToken::Muted);
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "");
+    let copy_payload = normalized.trim().to_string();
+    let (title, body_text) = split_notice_title_and_body(&normalized);
+
+    let mut title_spans = Vec::new();
+    if icons {
+        title_spans.push(Span::styled(
+            format!("{} ", message_icon(MessageIconKind::Info)),
+            border_style,
+        ));
+    }
+    title_spans.push(Span::styled(title, border_style));
+
+    let md = host.render_markdown(
+        &body_text,
+        MarkdownOpts {
+            width: Some(inner_w),
+            padding_x: 0,
+            padding_y: 0,
+            code_block_indent: env.code_block_indent,
+            default_style: Some(theme.fg(ThemeToken::CustomMessageText)),
+            hyperlinks: env.hyperlinks,
+            streaming: false,
+            allow_mermaid: false,
+            show_images: false,
+            chip_prefix: None,
+            run_middleware: false,
+        },
+    );
+    let (mut body_lines, leading_blank) = trim_blank_line_edges_with_offset(md.lines);
+    let kept_md_rows = body_lines.len();
+    if body_lines.is_empty() {
+        body_lines.push(Line::default());
+    }
+
+    let chip_id = format!("notice:{index}");
+    let chip_copied = ui_state
+        .active_copied_chip(Instant::now())
+        .is_some_and(|(id, _)| id == chip_id);
+
+    let mut opts = TidyFrameOptions::new(cfg.style, available, pad, border_style);
+    opts.inner_pad_x = inner_pad_x;
+    opts.title_spans = title_spans;
+    opts.copy_chip = Some((chip_id, copy_payload));
+    opts.icons = icons;
+    opts.ascii = ascii;
+    opts.chip_copied = chip_copied;
+
+    let (lines, spots) = render_tidy_frame_lines(body_lines, &opts, theme);
+    let host_attachments = host.transform_attachments(
+        md.host_attachments,
+        opts.attachment_transform(leading_blank, Some(kept_md_rows)),
+    );
+    RenderedView {
+        lines,
+        spots,
+        scroll_regions: Vec::new(),
+        background_spans: Vec::new(),
+        host_attachments,
+    }
+}
+
+/// Renders a single-line non-error notice as a compact unframed dim row with an optional info icon.
+pub(crate) fn render_tidy_notice_inline(
+    cfg: &TidyConfig,
+    text: &str,
+    width: usize,
+    env: &TuiLayoutEnv<'_>,
+    host: &dyn TuiHost,
+) -> RenderedView {
+    let theme = host.theme();
+    let ascii = env.icon_set == PresentationIconSet::Ascii || theme.ascii_only();
+    let icons = cfg.icons && !ascii;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "");
+    let trimmed = normalized.trim();
+    let display = if icons {
+        format!("{} {trimmed}", message_icon(MessageIconKind::Info))
+    } else {
+        trimmed.to_string()
+    };
+    let lines = wrap_plain_lines(&display, theme.fg(ThemeToken::Dim), width.max(1));
+    RenderedView {
+        lines,
+        spots: Vec::new(),
+        scroll_regions: Vec::new(),
+        background_spans: Vec::new(),
+        host_attachments: None,
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool body helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::split_notice_title_and_body;
+
+    #[test]
+    fn split_notice_title_and_body_handles_blank_lines_crlf_and_long_head() {
+        assert_eq!(
+            split_notice_title_and_body("\r\n\r\nSession Info\r\n\r\nID: 1\r\n\r\n"),
+            ("Session Info".to_string(), "ID: 1".to_string())
+        );
+        assert_eq!(
+            split_notice_title_and_body("line one\nline two\n\nline three"),
+            (
+                "info".to_string(),
+                "line one\nline two\n\nline three".to_string()
+            )
+        );
+        let long_head = "A".repeat(41);
+        let long_input = format!("{long_head}\n\nbody text");
+        assert_eq!(
+            split_notice_title_and_body(&long_input),
+            ("info".to_string(), long_input)
+        );
+        assert_eq!(
+            split_notice_title_and_body("line one\nline two"),
+            ("info".to_string(), "line one\nline two".to_string())
+        );
+    }
+}

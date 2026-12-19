@@ -36,8 +36,9 @@ use super::super::groups::{
 };
 use super::super::state::TidyUiState;
 use super::super::tools::{
-    render_tidy_error_card, render_tidy_shell_card, render_tidy_skill_invocation,
-    render_tidy_summary_card, render_tidy_user_message,
+    render_tidy_error_card, render_tidy_notice_card, render_tidy_notice_inline,
+    render_tidy_shell_card, render_tidy_skill_invocation, render_tidy_summary_card,
+    render_tidy_user_message,
 };
 
 use super::derive::{DerivedTurn, derive_turns, failed_last_index, is_turn_folded};
@@ -183,6 +184,7 @@ impl TidyTranscriptMiddleware {
                     streaming: true, ..
                 } => return None,
                 TranscriptEntryKind::User { .. }
+                | TranscriptEntryKind::Notice { .. }
                 | TranscriptEntryKind::SkillInvocation { .. }
                 | TranscriptEntryKind::Shell { .. }
                 | TranscriptEntryKind::CompactionSummary { .. }
@@ -307,6 +309,10 @@ impl TidyTranscriptMiddleware {
             TranscriptEntryKind::BranchSummary { summary } => {
                 5u8.hash(&mut h);
                 summary.hash(&mut h);
+            }
+            TranscriptEntryKind::Notice { text } => {
+                7u8.hash(&mut h);
+                text.hash(&mut h);
             }
             TranscriptEntryKind::Assistant {
                 text,
@@ -957,6 +963,21 @@ impl TidyTranscriptMiddleware {
                     env,
                     host,
                 );
+                Some(RenderedBlock::from_view(Some(index), view))
+            }
+            TranscriptEntryKind::Notice { text }
+                if cfg.frame_messages && width >= 6 && dedupe_error_text(entry).is_none() =>
+            {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "");
+                let trimmed = normalized.trim();
+                if trimmed.is_empty() {
+                    return host.render_entry_default(index, width);
+                }
+                let view = if trimmed.contains('\n') {
+                    render_tidy_notice_card(&self.ui_state, cfg, index, text, width, env, host)
+                } else {
+                    render_tidy_notice_inline(cfg, text, width, env, host)
+                };
                 Some(RenderedBlock::from_view(Some(index), view))
             }
             TranscriptEntryKind::Assistant { .. } => {

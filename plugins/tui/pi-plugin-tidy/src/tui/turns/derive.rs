@@ -214,7 +214,8 @@ pub(crate) fn derive_turns(
         }
         if matches!(
             entry.kind,
-            TranscriptEntryKind::Shell { .. }
+            TranscriptEntryKind::Notice { .. }
+                | TranscriptEntryKind::Shell { .. }
                 | TranscriptEntryKind::CompactionSummary { .. }
                 | TranscriptEntryKind::BranchSummary { .. }
         ) {
