@@ -561,7 +561,9 @@ impl BudgetConfigStore for FileBudgetConfigStore {
         match self.refresh_locked(&mut guard) {
             ConfigLoadState::Active { .. } => true,
             ConfigLoadState::FailedStartup(_) => false,
-            ConfigLoadState::Inactive => guard.last_valid.as_ref().is_some_and(|cfg| cfg.track_usage),
+            ConfigLoadState::Inactive => {
+                guard.last_valid.as_ref().is_some_and(|cfg| cfg.track_usage)
+            }
         }
     }
 }
@@ -732,12 +734,21 @@ mod tests {
         let legacy = BudgetConfig::from_json_str("{}").unwrap();
         assert!(!legacy.enabled);
         assert!(!legacy.track_usage);
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("trackUsage"));
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("trackUsage")
+        );
 
-        let monitor = BudgetConfig::from_json_str(r#"{"enabled":false,"trackUsage":true}"#).unwrap();
+        let monitor =
+            BudgetConfig::from_json_str(r#"{"enabled":false,"trackUsage":true}"#).unwrap();
         assert!(!monitor.enabled);
         assert!(monitor.track_usage);
-        assert!(serde_json::to_string(&monitor).unwrap().contains("trackUsage"));
+        assert!(
+            serde_json::to_string(&monitor)
+                .unwrap()
+                .contains("trackUsage")
+        );
 
         let store = InMemoryBudgetConfigStore::new(Some(monitor));
         assert_eq!(store.load(), ConfigLoadState::Inactive);
