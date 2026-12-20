@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.4](https://github.com/pi-rs-community/pi-rs/compare/v1.0.3...v1.0.4) (2026-12-20)
+
+
+### Features
+
+* **rpc,session,budget:** add live context budget fallback, O(N) tree serialization, and usage tracking mode ([9cd86ad](https://github.com/pi-rs-community/pi-rs/commit/9cd86ad3e60b7c6ebb2ae0d7001c27a31f12bccb))
+
+
+### Miscellaneous Chores
+
+* set next release version to 1.0.4 ([7e32275](https://github.com/pi-rs-community/pi-rs/commit/7e3227578bc9667dff6dd9e7c631e79d71187443))
+
 ## [1.0.3](https://github.com/pi-rs-community/pi-rs/compare/v1.0.2...v1.0.3) (2026-12-19)
 
 
